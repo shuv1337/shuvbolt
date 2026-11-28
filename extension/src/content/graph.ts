@@ -76,6 +76,18 @@ export function concealed(el: Element, style: (el: Element) => CSSStyleDeclarati
   return false
 }
 
+/** A style whose box is the containing block of fixed boxes inside it (and so of absolute ones), as fill.ts reads it. */
+function holdsFixed(s: CSSStyleDeclaration): boolean {
+  const set = (p: string, none = "none") => (s.getPropertyValue(p) || none) !== none
+  return (
+    ["transform", "translate", "rotate", "scale", "offset-path", "perspective", "filter", "backdrop-filter"].some((p) => set(p)) ||
+    /paint|layout|strict|content/.test(s.getPropertyValue("contain")) ||
+    /transform|translate|rotate|scale|offset-path|perspective|filter|contain/.test(s.getPropertyValue("will-change")) ||
+    set("container-type", "normal") ||
+    s.getPropertyValue("content-visibility") === "auto"
+  )
+}
+
 export const innerText = (el: Element | null | undefined) => ((el as HTMLElement | null)?.innerText ?? el?.textContent ?? "").trim()
 
 /** Closest preceding text when a field has no <label>, e.g. a <span> above it. */
@@ -109,7 +121,7 @@ export function labelText(el: FormControl, labels: ArrayLike<HTMLLabelElement> =
 }
 
 /** The element's parent, or its shadow root's host. */
-const composedParent = (el: Element): Element | null => el.parentElement ?? ((el.getRootNode() as ShadowRoot).host ?? null)
+export const composedParent = (el: Element): Element | null => el.parentElement ?? ((el.getRootNode() as ShadowRoot).host ?? null)
 
 /** The nearest element around `el` matching `selector`, through shadow hosts. */
 function composedClosest(el: Element, selector: string): Element | null {
@@ -186,10 +198,20 @@ function labelMap(root: Document | ShadowRoot): Map<string, HTMLLabelElement[]> 
   return map
 }
 
-/** The heading that names a container: its own first one, else one just before it, a few levels up. */
+/**
+ * The heading that names a container: its own first one, else one just
+ * before it, a few levels up, else the title of the card around it. A
+ * fieldset's legend ("Please enter the following information") names a
+ * group of boxes, not the form: the heading outside still counts beside it.
+ */
 function headingFor(root: Element): string {
   const own = root.querySelector(HEADING)
-  if (own) return innerText(own)
+  if (own && own.localName !== "legend") return innerText(own)
+  const outside = headingBefore(root) || cardTitle(root)
+  return own ? `${innerText(own)} \n ${outside}` : outside
+}
+
+function headingBefore(root: Element): string {
   let node: Element | null = root
   for (let depth = 0; node && depth < 3; depth++, node = node.parentElement) {
     let sibling = node.previousElementSibling
@@ -200,6 +222,25 @@ function headingFor(root: Element): string {
   }
   return ""
 }
+
+/** A card component's title element (Angular Material's, or a `card-title` class). */
+const CARD_TITLE = "mat-card-title, [class*=card-title]"
+/** How far above a form its card may be. */
+const CARD_DEPTH = 6
+
+/** The title of the card around a form: an ancestor a few levels up holding no other boxes, and its title outside the form. */
+function cardTitle(root: Element): string {
+  let node = root.parentElement
+  for (let depth = 0; node && depth < CARD_DEPTH && node !== document.body; depth++, node = node.parentElement) {
+    if (Array.from(node.querySelectorAll("input:not([type=hidden]), select, textarea")).some((el) => !root.contains(el))) return ""
+    const title = node.querySelector(CARD_TITLE)
+    if (title && !root.contains(title)) return innerText(title)
+  }
+  return ""
+}
+
+/** The page's own footer (one in no article, section, aside, main, nav or dialog): its links are the site's, never a form's words. */
+const pageFooter = (el: Element) => (el.localName === "footer" || el.getAttribute("role") === "contentinfo") && !el.parentElement?.closest("article, section, aside, main, nav, dialog, [role=dialog]")
 
 /** A select's options are a list of countries or months, not what the form says; the rest never show as text. */
 const SKIP_TEXT = new Set(["script", "style", "noscript", "template", "svg", "option", "optgroup", "datalist"])
@@ -227,7 +268,7 @@ function spacedText(root: Element, style: (el: Element) => CSSStyleDeclaration, 
         }
       } else if (child.nodeType === Node.ELEMENT_NODE) {
         const el = child as Element
-        if (SKIP_TEXT.has(el.localName) || el.hasAttribute("hidden")) continue
+        if (SKIP_TEXT.has(el.localName) || el.hasAttribute("hidden") || pageFooter(el)) continue
         const s = style(el)
         if (s.display !== "none" && s.visibility !== "hidden") walk(el)
       }
@@ -256,6 +297,56 @@ export function scanGraph(roots: Array<Document | ShadowRoot> = openRoots()): Fo
     if (v === undefined) visibleCache.set(el, (v = shown(el.getBoundingClientRect(), () => style(el))))
     return v
   }
+  // Opacity isn't inherited, so a box inside a faded-out wrapper reads opacity 1
+  // itself; and a box inside a clipping wrapper too thin to show it is drawn
+  // nowhere, unless it escapes the wrapper as CSS has it (fill.ts, clippedBox):
+  // an absolute box escapes the ancestors below its containing block (the
+  // nearest positioned one), a fixed box every ancestor below one that holds
+  // fixed boxes (a transformed one). Each ancestor is read once per scan, so
+  // the walks cost one style read per element.
+  const fadedCache = new WeakMap<Element, boolean>()
+  const clippedCache = new WeakMap<Element, boolean>()
+  const top = (el: Element | null): el is null => !el || el === document.body || el === document.documentElement
+  const faded = (el: Element): boolean => {
+    const cached = fadedCache.get(el)
+    if (cached !== undefined) return cached
+    const parent = composedParent(el)
+    const out = Number(style(el).opacity || 1) <= 0.05 || (!top(parent) && faded(parent))
+    fadedCache.set(el, out)
+    return out
+  }
+  const clips = (el: Element) => {
+    const s = style(el)
+    // A box with no box of its own (display: contents, inline) clips nothing.
+    if (s.display === "contents" || s.display === "inline") return false
+    if (![s.overflow, s.overflowX, s.overflowY].some((o) => o === "hidden" || o === "clip")) return false
+    const r = el.getBoundingClientRect()
+    return r.width < 2 || r.height < 2
+  }
+  type Escape = "none" | "absolute" | "fixed"
+  const escapeOf = (s: CSSStyleDeclaration): Escape => (s.position === "fixed" ? "fixed" : s.position === "absolute" ? "absolute" : "none")
+  // Whether a box that reaches `el` in flow (escaping nothing) is clipped by it or above it.
+  const clippedFrom = (el: Element): boolean => {
+    const cached = clippedCache.get(el)
+    if (cached !== undefined) return cached
+    const parent = composedParent(el)
+    const out = clips(el) || (!top(parent) && clippedAbove(parent, escapeOf(style(el))))
+    clippedCache.set(el, out)
+    return out
+  }
+  // Whether a box escaping as `escape` is clipped by `el` or an ancestor of it.
+  const clippedAbove = (el: Element | null, escape: Escape): boolean => {
+    for (let node = el; !top(node); node = composedParent(node)) {
+      const s = style(node)
+      if (escape === "none" || holdsFixed(s) || (escape === "absolute" && (s.position || "static") !== "static")) return clippedFrom(node)
+    }
+    return false
+  }
+  const hiddenByAncestor = (el: Element) => {
+    const parent = composedParent(el)
+    if (top(parent)) return false
+    return faded(parent) || clippedAbove(parent, escapeOf(style(el)))
+  }
   // A box in a web component inside a <form> is the form's, though the DOM doesn't associate it.
   const formOf = (el: FormControl) => el.form ?? (composedClosest(el, "form") as HTMLFormElement | null)
   const skipped = (el: FormControl) => {
@@ -271,7 +362,7 @@ export function scanGraph(roots: Array<Document | ShadowRoot> = openRoots()): Fo
   if (!optedOut(document.body))
     for (const el of deepQueryAll<FormControl>("input, select, textarea", roots).slice(0, MAX_CONTROLS)) {
       if (el instanceof HTMLInputElement && NOT_TEXT.has((el.getAttribute("type") || "text").toLowerCase())) continue
-      if (!visible(el) || skipped(el) || concealed(el, style)) continue
+      if (!visible(el) || skipped(el) || concealed(el, style) || hiddenByAncestor(el)) continue
       controls.push(el)
     }
 

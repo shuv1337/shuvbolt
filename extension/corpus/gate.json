@@ -8,13 +8,13 @@
   "margin": 0.005,
   "floors": {
     "micro": {
-      "precision": 0.9778,
-      "recall": 0.9892
+      "precision": 0.995,
+      "recall": 0.995
     },
     "roles": {
       "identifier": {
         "precision": 0.995,
-        "recall": 0.9778
+        "recall": 0.995
       },
       "password": {
         "precision": 0.995,
@@ -29,22 +29,22 @@
         "recall": 0.995
       },
       "card": {
-        "precision": 0.8897,
+        "precision": 0.995,
         "recall": 0.995
       },
       "address": {
-        "precision": 0.9627,
+        "precision": 0.995,
         "recall": 0.995
       }
     },
-    "pageKind": 0.9879
+    "pageKind": 0.995
   },
   "ceilings": {
     "decoyFalseTrigger": 0.005,
-    "decoyFormsFalseTrigger": 0.0229
+    "decoyFormsFalseTrigger": 0.005
   },
   "holdout": {
-    "precision": 0.9758,
+    "precision": 0.995,
     "recall": 0.995,
     "pageKind": 0.995,
     "decoyFalseTrigger": 0.005
@@ -53,13 +53,17 @@
     "amazon-add-address",
     "amazon-email",
     "amazon-password",
+    "ancestor-opacity-hidden-step2",
     "apple-account-signin",
     "auth0-identifier",
     "auth0-password",
     "aws-signin",
     "bank-customer-dob-postcode",
+    "bank-logon-footer-contact",
+    "bank-two-masked-zh-login",
     "bestbuy-checkout-below-fold",
     "bofa-home-login",
+    "button-beside-form-username",
     "chase-shadow-login",
     "checkout-billing-shipping",
     "checkout-select-expiry-giftcard",
@@ -71,6 +75,7 @@
     "decoy-admin-user-edit",
     "decoy-alarm-disarm-code",
     "decoy-api-keys",
+    "decoy-aside-signup-lead",
     "decoy-author-hostname",
     "decoy-bank-transfer-pin",
     "decoy-blog-comment",
@@ -91,27 +96,33 @@
     "decoy-filter-by-key",
     "decoy-flight-booking-reference",
     "decoy-flight-search",
+    "decoy-footer-newsletter-with-sso",
     "decoy-gift-card-balance",
     "decoy-giftcard-balance-email",
     "decoy-guest-wifi-portal",
     "decoy-hotel-confirmation",
     "decoy-hr-badge-pin",
+    "decoy-huge-catalog-no-login",
     "decoy-invite-teammates",
     "decoy-job-application",
     "decoy-mortgage-calculator",
     "decoy-news-search-header",
+    "decoy-newsletter-autocomplete-email",
     "decoy-newsletter-footer",
     "decoy-newsletter-popup-account",
     "decoy-newsletter-signup-modal",
     "decoy-org-invite-member",
     "decoy-package-tracking",
     "decoy-parcel-tracking-zip",
+    "decoy-party-game-room-code",
     "decoy-password-strength-checker",
     "decoy-profile-lock-pin",
+    "decoy-promo-email-sms-modal",
     "decoy-protect-pdf-password",
     "decoy-recovery-codes-display",
     "decoy-refer-friend",
     "decoy-seed-phrase-import",
+    "decoy-share-link-password",
     "decoy-store-locator",
     "decoy-store-search-zip",
     "decoy-support-request",
@@ -125,8 +136,12 @@
     "decoy-wifi-router-password",
     "discord-login",
     "dropbox-signup-modal",
+    "dual-id-or-phone-login",
+    "dual-phone-or-login-ru",
     "ebay-signin-phone",
     "facebook-login",
+    "fixed-layout-clipped-wrapper-login",
+    "form-attribute-submit-email",
     "github-2fa-app",
     "github-change-password",
     "github-login",
@@ -151,10 +166,14 @@
     "i18n-nl-login",
     "i18n-pt-login",
     "i18n-pt-totp",
+    "idp-proceed-mat-title",
     "library-card-login",
+    "library-image-submit-pin",
+    "library-name-card-number-pin",
     "linear-email-code",
     "linear-login",
     "linkedin-login",
+    "login-honeypot-password",
     "login-masked-2fa",
     "login-modal-homepage",
     "login-newsletter-footer",
@@ -180,10 +199,17 @@
     "shadow-mybutton-login",
     "shopify-card-frame",
     "shopify-checkout",
+    "signup-before-login-dual-cluster",
+    "signup-create-password-bday",
+    "signup-two-step-names",
     "signup-two-step-password",
     "slack-workspace-signin",
+    "sms-code-step",
+    "sso-workspace-region",
     "stripe-checkout",
     "stripe-dashboard-login",
+    "tailwind-opacity-email",
+    "tel-webkit-masked-password",
     "vercel-totp-boxes",
     "wellsfargo-login",
     "x-login-flow"
