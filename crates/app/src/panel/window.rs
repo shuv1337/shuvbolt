@@ -6,11 +6,12 @@
 //! shortcut itself is `crate::shortcut`.
 
 use rune::{
-    Align, AppHandle, ConfiguredWindowOptions, DisplayTarget, El, Key, KeyEvent, MenuError,
-    MenuItem, OverlayPlacement, ScreenEdge, Shortcut, WindowOptions,
+    Align, AppHandle, ConfiguredWindowOptions, DisplayTarget, El, KeyEvent, MenuError, MenuItem,
+    OverlayPlacement, ScreenEdge, Shortcut, WindowOptions,
 };
 use rune_kit::Kit;
 
+use crate::appearance::Theme;
 use crate::model::App;
 
 /// Where the panel opens: centred near the top of the display under the
@@ -32,7 +33,7 @@ pub const FLAG: &str = "--panel";
 /// The default shortcut pressed inside Shuvbolt: ⇧⌘Space (Ctrl+Shift+Space
 /// off macOS). Only while it isn't registered globally (`App::shortcut_fallback`).
 pub fn is_shortcut(ev: &KeyEvent) -> bool {
-    ev.key == Key::Text(" ".into()) && ev.mods.cmd && ev.mods.shift && !ev.mods.alt
+    crate::keys::Bind::PanelFallback.matches(ev)
 }
 
 /// Borderless, transparent and non-activating: it takes keys while the app
@@ -106,6 +107,13 @@ impl Windows {
     /// Tells the panel whether ⇧⌘Space inside it still closes it.
     pub fn shortcut_fallback(&self, on: bool) {
         self.panel.update(move |s, _| s.shortcut_fallback = on);
+    }
+
+    pub fn set_theme(&self, theme: Theme) {
+        self.panel.update(move |s, tx| {
+            tx.instant();
+            s.theme = theme;
+        });
     }
 
     /// Shows `shortcut` beside the menus' "Open Quick Panel".

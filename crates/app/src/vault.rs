@@ -22,6 +22,7 @@ use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Keybind, Kit, TextInput,
 };
 
+use crate::keys::Bind;
 use crate::model::{App, VaultPane};
 use crate::view::theme::{SLIDERS, STAR_FILL, TRASH, kind_icon};
 use crate::view::{LIST_EDGE, device_name, instant, scroll_col, tnum, vault_name};
@@ -55,7 +56,6 @@ pub fn view(s: &App, k: &Kit, inset: f32, reduced_motion: bool, layer: &mut Vec<
         toolbar = toolbar.trailing(page::toolbar(s, k).transition(instant()));
     }
     layer.extend(crate::palette::view(s, k).map(|card| over("palette-over", card, 72.0)));
-    layer.extend(crate::sheet::view(s, k).map(|card| over("sheet-over", card, 96.0)));
     SplitView::new(main)
         .sidebar(&s.sidebar, |s: &mut App| &mut s.sidebar, sidebar(s, k))
         .toolbar(toolbar)
@@ -68,12 +68,13 @@ pub fn view(s: &App, k: &Kit, inset: f32, reduced_motion: bool, layer: &mut Vec<
 
 /// A card over the whole window, `top` from its top; appears and leaves at
 /// once, and a press beside it closes it, as Esc does.
-fn over(key: &str, card: El, top: f32) -> El {
+pub(crate) fn over(key: &str, card: El, top: f32) -> El {
     col()
         .key(key)
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .items_center()
         .pt(top)
+        .pb(24.0)
         .transition(instant())
         .instant_changes()
         .on_press_tx(|s: &mut App, tx| {
@@ -147,7 +148,7 @@ fn search(s: &App, k: &Kit) -> El {
         .on_key(|s: &mut App, ev, tx| s.search_key(ev, tx))
         .on_change(|s: &mut App, _| s.search_changed());
     if s.search.text.is_empty() && !s.search.focused {
-        input = input.trailing(Keybind::new(&["⌘", "F"]).build(k));
+        input = input.trailing(Keybind::new(&Bind::Search.keycaps()).build(k));
     }
     el().key("search-box")
         .w_full()
@@ -235,6 +236,8 @@ fn rows_of(s: &App, k: &Kit, visible: &[usize]) -> El {
                     on,
                     jump,
                     risk,
+                    s.theme,
+                    k.dark,
                 ),
                 || list_row(&k, item, i, on, risk),
             )
@@ -349,7 +352,7 @@ fn list_row(
         .child(lines)
         .children(crate::health::view::row_dot(k, risk))
         .children((i < 9 && on).then(|| {
-            text(format!("⌘{}", i + 1))
+            text(Bind::Jump((i + 1) as u8).label())
                 .key("jump")
                 .font(k.ty.small)
                 .color(k.c.text_faint)
@@ -411,7 +414,7 @@ fn foot(s: &App, k: &Kit) -> El {
         .variant(IconButtonVariant::GhostMuted)
         .label("Settings")
         .help("Settings")
-        .shortcut("⌘,")
+        .shortcut(Bind::Settings.label())
         .on_press_tx(|s: &mut App, tx| {
             tx.instant();
             if s.settings_open() {
@@ -436,7 +439,7 @@ fn foot(s: &App, k: &Kit) -> El {
         .variant(IconButtonVariant::GhostMuted)
         .label("Recently Deleted")
         .help("Recently Deleted")
-        .shortcut("⇧⌘⌫")
+        .shortcut(Bind::Trash.label())
         .on_press_tx(|s: &mut App, tx| {
             tx.instant();
             s.toggle_trash();
@@ -489,7 +492,7 @@ fn foot(s: &App, k: &Kit) -> El {
                 .variant(IconButtonVariant::GhostMuted)
                 .label("Lock")
                 .help("Lock")
-                .shortcut("⌘L")
+                .shortcut(Bind::Lock.label())
                 .on_press(|s: &mut App| s.lock())
                 .build(k)
                 .key("lock"),

@@ -1,38 +1,12 @@
-//! The vault's keyboard: everything without a mouse. The search has the keys
-//! first; ⇥ moves into the item's fields and back out, ⌘K opens the actions
-//! for the item, ? lists every shortcut, ⌘, has Settings, ⇧⌘⌫ Recently
-//! Deleted, and Esc backs out of each. `SHORTCUTS` is the map the ? sheet and Settings show.
+//! The vault's keyboard: route shortcuts through the active pane and editor.
+
+pub(crate) mod bind;
+pub(crate) use bind::{Bind, cap};
 
 use deadbolt_proto::daemon::FieldInfo;
-use rune::{Key, KeyEvent, Tx};
+use rune::{Chord, ChordKey, ChordMod, Key, KeyEvent, Tx};
 
 use crate::model::{App, Screen, VaultPane, is_secret};
-
-/// Every shortcut, as the ? sheet and Settings list them.
-pub const SHORTCUTS: &[(&[&str], &str)] = &[
-    (&["⌘", "F"], "Search"),
-    (&["↑", "↓"], "Move (or J K)"),
-    (&["⌘", "1–9"], "Jump to an item"),
-    (&["↵"], "Copy password"),
-    (&["⇧", "↵"], "Copy username"),
-    (&["⌥", "↵"], "Copy code"),
-    (&["O"], "Open the website"),
-    (&["⇥"], "Into the fields"),
-    (&["Space"], "Show a secret"),
-    (&["⌘", "K"], "Actions"),
-    (&["⌘", "N"], "New item"),
-    (&["⌃", "⇥"], "Its type, while new"),
-    (&["⌘", "E"], "Edit"),
-    (&["⌘", "D"], "Favorite"),
-    (&["⌘", "⌫"], "Delete"),
-    (&["⇧", "⌘", "⌫"], "Recently deleted"),
-    (&["⇧", "⌘", "H"], "Security"),
-    (&["⌘", ","], "Settings"),
-    (&["⌘", "L"], "Lock"),
-    (&["⇧", "⌘", "Space"], "Quick panel"),
-    (&["⇧", "⌘", "I"], "Import"),
-    (&["?"], "Shortcuts"),
-];
 
 /// Where the keys are, past the search.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -63,11 +37,18 @@ pub fn shown(kind: &str, field: &str) -> bool {
 }
 
 pub(crate) fn plain(ev: &KeyEvent) -> bool {
-    !ev.mods.cmd && !ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl
+    unmodified(ev) && !ev.mods.shift && !ev.mods.alt
 }
 
 pub(crate) fn chord(ev: &KeyEvent, c: char) -> bool {
-    ev.is_command(c) && !ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl
+    Chord::new(ChordKey::Char(c))
+        .with(ChordMod::Primary)
+        .matches(ev)
+}
+
+/// Neither the primary binding modifier nor a physical Control or logo key.
+pub(crate) fn unmodified(ev: &KeyEvent) -> bool {
+    !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.logo
 }
 
 /// J and K, ↑ and ↓: -1, 1 or none.
@@ -110,8 +91,8 @@ impl App {
     }
 
     /// The main window's vault keys, before the overlays and the list
-    /// (`search_key`, `on_key`): ⌘K's actions and the ? sheet take every key
-    /// while open, then ⌘, and ⇥, then the keys of the field ⇥ moved into.
+    /// (`search_key`, `on_key`): Actions takes every key while open, then
+    /// pane shortcuts and Tab, then the keys of the focused item field.
     /// `None` for keys they leave alone.
     pub(crate) fn nav_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
         if self.screen != Screen::Vault || self.installing() {
@@ -125,19 +106,12 @@ impl App {
             return Some(true);
         }
         if self.panel.is_some() {
-            return chord(ev, 'k').then(|| {
+            return Bind::Actions.matches(ev).then(|| {
                 self.open_palette();
                 true
             });
         }
-        if self.nav.sheet {
-            if matches!(ev.key, Key::Escape | Key::Enter) || is_question(ev) {
-                self.nav.sheet = false;
-            }
-            // Locking still locks.
-            return (!chord(ev, 'l')).then_some(true);
-        }
-        if chord(ev, ',') {
+        if Bind::Settings.matches(ev) {
             if self.settings_open() {
                 self.close_settings();
                 self.search.focused = true;
@@ -150,7 +124,7 @@ impl App {
             self.toggle_trash();
             return Some(true);
         }
-        if crate::health::is_shortcut(ev) && !self.hotkey.recorder.is_recording() {
+        if crate::health::is_shortcut(ev) {
             tx.instant();
             self.toggle_security();
             return Some(true);
@@ -163,28 +137,23 @@ impl App {
         if !free || self.edit.delete.is_some() {
             return None;
         }
-        if chord(ev, 'k') {
+        if Bind::Actions.matches(ev) {
             self.open_palette();
             return Some(true);
         }
-        if chord(ev, 'd') {
+        if Bind::Favorite.matches(ev) {
             self.toggle_favorite(tx);
             return Some(true);
         }
         if is_question(ev) && (!self.typing() || self.search.text.is_empty()) {
-            self.nav.sheet = true;
+            self.toggle_shortcuts();
             return Some(true);
         }
         if self.security_open() {
             return None;
         }
-        if let Key::Command(c @ '1'..='9') = ev.key
-            && ev.mods.cmd
-            && !ev.mods.shift
-            && !ev.mods.alt
-            && !ev.mods.ctrl
-        {
-            let at = c as usize - '1' as usize;
+        if let Some(n) = (1..=9).find(|n| Bind::Jump(*n).matches(ev)) {
+            let at = usize::from(n - 1);
             if let Some(id) = self.visible().get(at).map(|i| i.id.clone()) {
                 tx.instant();
                 self.select_by_hand(id.clone(), 0);
@@ -192,14 +161,14 @@ impl App {
             }
             return Some(true);
         }
-        if chord(ev, 'o') || (!self.typing() && is_letter(ev, "o")) {
+        if Bind::Open.matches(ev) || (!self.typing() && is_letter(ev, "o")) {
             self.open_site(tx);
             return Some(true);
         }
         if self.nav.field.is_some() {
             return self.field_key(ev, tx);
         }
-        if ev.key == Key::Tab && !ev.mods.cmd && !ev.mods.alt && !ev.mods.ctrl {
+        if ev.key == Key::Tab && unmodified(ev) && !ev.mods.alt {
             if !ev.mods.shift && !self.shown_fields().is_empty() {
                 tx.instant();
                 self.nav.field = Some(0);
@@ -234,7 +203,7 @@ impl App {
         }
         let field = self.shown_fields()[at].clone();
         match &ev.key {
-            Key::Tab | Key::Escape if !ev.mods.cmd && !ev.mods.alt && !ev.mods.ctrl => {
+            Key::Tab | Key::Escape if unmodified(ev) && !ev.mods.alt => {
                 tx.instant();
                 self.leave_fields();
             }
@@ -243,30 +212,24 @@ impl App {
                     self.toggle_reveal(&field.name);
                 }
             }
-            Key::Enter if !ev.mods.cmd && !ev.mods.ctrl && (ev.mods.shift || ev.mods.alt) => {
+            Key::Enter if unmodified(ev) && (ev.mods.shift || ev.mods.alt) => {
                 return Some(self.list_key(ev, tx));
             }
             Key::Enter if plain(ev) => self.copy_field(&field.name, tx),
             // Typing goes back to the search with what was typed (`vault_key` / `search`).
-            Key::Text(t)
-                if !ev.mods.cmd && !ev.mods.alt && !ev.mods.ctrl && !t.trim().is_empty() =>
-            {
+            Key::Text(t) if unmodified(ev) && !ev.mods.alt && !t.trim().is_empty() => {
                 self.nav.field = None;
                 return None;
             }
             _ => {
-                if chord(ev, 'd') {
+                if Bind::Favorite.matches(ev) {
                     self.toggle_favorite(tx);
                     return Some(true);
                 }
-                if chord(ev, 'n')
-                    || chord(ev, 'e')
+                if Bind::New.matches(ev)
+                    || Bind::Edit.matches(ev)
                     || crate::import::is_shortcut(ev)
-                    || (ev.key == Key::Backspace
-                        && ev.mods.cmd
-                        && !ev.mods.shift
-                        && !ev.mods.alt
-                        && !ev.mods.ctrl)
+                    || Bind::Delete.matches(ev)
                 {
                     self.nav.field = None;
                 }
@@ -322,16 +285,15 @@ impl App {
     /// (`on_key`): the list's, ⌘F to the search, and typing into it from
     /// anywhere, the list hidden or not.
     pub(crate) fn vault_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        if chord(ev, 'f') {
+        if Bind::Search.matches(ev) {
             self.nav.field = None;
             self.sidebar.set_open(true);
             self.focus_search();
             return true;
         }
         if let Key::Text(t) = &ev.key
-            && !ev.mods.cmd
+            && unmodified(ev)
             && !ev.mods.alt
-            && !ev.mods.ctrl
             && !t.trim().is_empty()
             && !self.search.focused
             && !self.editing()
@@ -354,7 +316,7 @@ impl App {
             return true;
         }
         match ev.key {
-            Key::Enter if !ev.mods.cmd && !ev.mods.ctrl => {
+            Key::Enter if unmodified(ev) => {
                 let field = match (ev.mods.shift, ev.mods.alt) {
                     (false, true) => "otp",
                     (true, false) => "username",
@@ -391,7 +353,22 @@ impl App {
     /// the quick-panel fallback, ⌘K / ? / ⌘, / ⇥ fields, Settings or the
     /// install page, the import view, and the form or delete confirm.
     fn intercept_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
-        if !self.hotkey.recorder.is_recording() && self.panel_shortcut(ev, tx) {
+        if self.hotkey.recorder.is_recording() {
+            self.record_key(ev, tx);
+            return Some(true);
+        }
+        if self.panel_shortcut(ev, tx) {
+            return Some(true);
+        }
+        if self.shortcuts_key(ev) {
+            return Some(true);
+        }
+        if self.screen == Screen::Vault
+            && self.panel.is_none()
+            && Bind::Sidebar.matches(ev)
+            && self.nav.palette.is_none()
+        {
+            self.sidebar.toggle();
             return Some(true);
         }
         if let Some(handled) = self.nav_key(ev, tx) {
@@ -404,6 +381,33 @@ impl App {
             return Some(handled);
         }
         self.edit_key(ev, tx)
+    }
+
+    /// The sheet chord must reach the app even with an editor or button focused.
+    pub(crate) fn shortcuts_key(&mut self, ev: &KeyEvent) -> bool {
+        if self.screen != Screen::Vault
+            || self.panel.is_some()
+            || self.deleting()
+            || self.hotkey.recorder.is_recording()
+        {
+            return false;
+        }
+        if is_shortcuts_chord(ev)
+            || self.nav.sheet
+                && ((matches!(ev.key, Key::Escape | Key::Enter) && plain(ev)) || is_question(ev))
+        {
+            self.toggle_shortcuts();
+            true
+        } else {
+            self.nav.sheet && !Bind::Lock.matches(ev) && !Bind::PanelFallback.matches(ev)
+        }
+    }
+
+    pub(crate) fn toggle_shortcuts(&mut self) {
+        if self.panel.is_none() {
+            self.close_palette();
+            self.nav.sheet = !self.nav.sheet;
+        }
     }
 
     /// Keys in the search field (the vault's and the panel's), before its
@@ -427,11 +431,11 @@ impl App {
         }
         // Import Passwords… leaves either for the import view, as the menu
         // item does; without native menus the key is the only way.
-        if crate::import::is_shortcut(ev) && !self.hotkey.recorder.is_recording() {
+        if crate::import::is_shortcut(ev) {
             return None;
         }
         // Locking still locks.
-        if chord(ev, 'l') && !self.hotkey.recorder.is_recording() {
+        if Bind::Lock.matches(ev) {
             return None;
         }
         match pane {
@@ -456,19 +460,12 @@ impl App {
             return handled;
         }
         match ev.key {
-            _ if self.screen == Screen::Vault && chord(ev, 'l') => {
+            _ if self.screen == Screen::Vault && Bind::Lock.matches(ev) => {
                 self.lock();
                 true
             }
             Key::Enter if self.screen == Screen::Locked => {
                 self.submit_unlock();
-                true
-            }
-            _ if self.screen == Screen::Vault
-                && self.panel.is_none()
-                && rune_kit::shell::is_sidebar_toggle(ev) =>
-            {
-                self.sidebar.toggle();
                 true
             }
             _ if self.screen == Screen::Vault && self.panel.is_none() => self.vault_key(ev, tx),
@@ -480,11 +477,15 @@ impl App {
 
 /// ⇧⌘⌫: Recently Deleted.
 pub(crate) fn is_trash_shortcut(ev: &KeyEvent) -> bool {
-    ev.key == Key::Backspace && ev.mods.cmd && ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl
+    Bind::Trash.matches(ev)
 }
 
-fn is_question(ev: &KeyEvent) -> bool {
-    matches!(&ev.key, Key::Text(t) if t == "?") && !ev.mods.cmd && !ev.mods.alt && !ev.mods.ctrl
+pub(crate) fn is_shortcuts_chord(ev: &KeyEvent) -> bool {
+    Bind::Shortcuts.matches(ev)
+}
+
+pub(crate) fn is_question(ev: &KeyEvent) -> bool {
+    matches!(&ev.key, Key::Text(t) if t == "?") && unmodified(ev) && !ev.mods.alt
 }
 
 pub(crate) fn is_letter(ev: &KeyEvent, letter: &str) -> bool {

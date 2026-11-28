@@ -5,8 +5,10 @@
 //! shortcut.
 
 use rune::{Color, El, Key, KeyEvent, Transition, Tx, col, el, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Switch};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, Switch};
 
+use crate::appearance::Theme;
+use crate::keys::plain;
 use crate::model::App;
 use crate::view::theme::{FACT, PAGE_W, TITLE};
 use crate::view::{LIST_EDGE, device_name, scroll_col, tnum};
@@ -22,6 +24,7 @@ pub enum Row {
     Breaches,
     Shortcut,
     Command,
+    Theme,
     Activity,
 }
 
@@ -33,6 +36,7 @@ impl Row {
             Row::Breaches => "breaches",
             Row::Shortcut => "shortcut",
             Row::Command => "command",
+            Row::Theme => "theme",
             Row::Activity => "activity-row",
         }
     }
@@ -50,6 +54,7 @@ pub fn rows(s: &App) -> Vec<Row> {
     if s.installer.is_some() {
         rows.push(Row::Command);
     }
+    rows.push(Row::Theme);
     rows.push(Row::Activity);
     rows
 }
@@ -67,11 +72,11 @@ impl App {
         let rows = rows(self);
         let last = rows.len().saturating_sub(1);
         let at = self.nav.row.min(last);
-        let plain = !ev.mods.cmd && !ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl;
+        let plain = plain(ev);
         let letter = |c: &str| plain && matches!(&ev.key, Key::Text(t) if t == c);
         let step_row = match &ev.key {
-            Key::Up => Some(at.saturating_sub(1)),
-            Key::Down => Some((at + 1).min(last)),
+            Key::Up if plain => Some(at.saturating_sub(1)),
+            Key::Down if plain => Some((at + 1).min(last)),
             _ if letter("k") => Some(at.saturating_sub(1)),
             _ if letter("j") => Some((at + 1).min(last)),
             _ => None,
@@ -89,8 +94,12 @@ impl App {
                 self.close_settings();
                 self.search.focused = true;
             }
-            Key::Left if rows.get(at) == Some(&Row::Clear) => self.step_clear_after(-1),
-            Key::Right if rows.get(at) == Some(&Row::Clear) => self.step_clear_after(1),
+            Key::Left if plain && rows.get(at) == Some(&Row::Clear) => self.step_clear_after(-1),
+            Key::Right if plain && rows.get(at) == Some(&Row::Clear) => self.step_clear_after(1),
+            Key::Left | Key::Right if plain && rows.get(at) == Some(&Row::Theme) => {
+                tx.instant();
+                self.step_theme(if ev.key == Key::Left { -1 } else { 1 });
+            }
             Key::Enter if plain => self.act(rows.get(at).copied(), tx),
             _ if letter(" ") => self.act(rows.get(at).copied(), tx),
             Key::Tab => return false,
@@ -100,7 +109,7 @@ impl App {
     }
 
     /// ↵ or Space on a row.
-    fn act(&mut self, row: Option<Row>, _: &mut Tx) {
+    fn act(&mut self, row: Option<Row>, tx: &mut Tx) {
         match row {
             Some(Row::TouchId) if !self.touch_id_busy => self.toggle_touch_id(),
             Some(Row::Clear) => self.step_clear_after(1),
@@ -112,6 +121,10 @@ impl App {
             Some(Row::Command) => {
                 self.close_settings();
                 self.show_installer();
+            }
+            Some(Row::Theme) => {
+                tx.instant();
+                self.step_theme(1);
             }
             Some(Row::Activity) => self.toggle_activity(),
             _ => {}
@@ -130,8 +143,8 @@ impl App {
 }
 
 pub fn page(s: &App, k: &Kit) -> El {
-    let rows = rows(s);
-    let on = |r: Row| rows.get(s.nav.row) == Some(&r);
+    let ordered_rows = rows(s);
+    let on = |r: Row| ordered_rows.get(s.nav.row) == Some(&r);
     let row_el = |r: Row, label: &str, desc: El, control: El| {
         setting(k, r.key(), on(r), label, desc, control)
     };
@@ -221,6 +234,46 @@ pub fn page(s: &App, k: &Kit) -> El {
             button,
         ));
     }
+    let theme_row = row_el(
+        Row::Theme,
+        "Theme",
+        about(
+            k,
+            if k.dark {
+                "Used when your system is dark"
+            } else {
+                "Light appearance follows your system"
+            },
+        ),
+        SegmentedControl::new(
+            &Theme::ALL.map(|theme| theme.name()),
+            Some(usize::from(s.theme == Theme::OpenCode)),
+        )
+        .label("Dark theme")
+        .fit()
+        .on_pick(|s: &mut App, index, tx| {
+            tx.instant();
+            if let Some(index) = rows(s).iter().position(|r| *r == Row::Theme) {
+                s.nav.row = index;
+            }
+            s.set_theme(Theme::ALL[index]);
+        })
+        .build(k)
+        .key("theme-picker")
+        .on_key_preview(|s: &mut App, ev, tx| {
+            if !plain(ev) {
+                return false;
+            }
+            let delta = match &ev.key {
+                Key::Left => -1,
+                Key::Right => 1,
+                _ => return false,
+            };
+            tx.instant();
+            s.step_theme(delta);
+            true
+        }),
+    );
     let (show, entries) = crate::activity::setting(s, k);
     let mut activity = vec![row_el(
         Row::Activity,
@@ -242,23 +295,24 @@ pub fn page(s: &App, k: &Kit) -> El {
         )
         .child(group(k, "Security", security))
         .child(group(k, "Getting to it", getting))
+        .child(group(k, "Appearance", vec![theme_row]))
         .child(group(k, "Devices", vec![devices(s, k)]))
         .children(update(s, k).map(|row| group(k, "Updates", vec![row])))
-        .child(group(k, "Activity", activity))
         .child(el().key("kb-rule").w_full().h(0.5).fill(k.c.border_weak))
         .child(
             col()
                 .key("keyboard")
                 .w_full()
-                .pt(24.0)
+                .py(24.0)
                 .gap(14.0)
                 .child(
                     text("Keyboard")
                         .font(k.ty.small_medium)
                         .color(k.c.text_faint),
                 )
-                .child(crate::sheet::columns(k)),
-        );
+                .child(crate::sheet::columns(s, k)),
+        )
+        .child(group(k, "Activity", activity));
     scroll_col("settings")
         .w_full()
         .grow(1.0)

@@ -29,7 +29,7 @@ pub fn panel(s: &App, cx: &mut Cx<App>) -> El {
     if s.reduced_motion {
         cx.reduced_motion(true);
     }
-    let k = rune_theme_opencode::kit(cx.system_dark());
+    let k = crate::view::s2::kit(cx.system_dark(), s.theme);
     let mut window = col().key("panel").w_full().h_full().padding(MARGIN);
     let showing = matches!(
         s.panel_phase(),
@@ -294,11 +294,21 @@ fn footer(s: &App, k: &Kit) -> El {
     } else if copy.is_some() || !enter.is_empty() {
         bar = bar.child(copy_line(k, "footer-line", copy, enter, false));
     }
-    bar = bar.child(spacer()).children(extra_copy_hints(s, k));
+    bar = bar.child(spacer()).child(
+        row()
+            .key("extra-copy-hints")
+            .gap(8.0)
+            .center_y()
+            .shrink()
+            .min_w(0.0)
+            .clip_fade(0.0, 0.0, 12.0, 0.0)
+            .children(extra_copy_hints(s, k)),
+    );
+    let mut tools = row().key("h-tools").gap(8.0).center_y();
     if s.screen == Screen::Vault && s.selected_item().is_some() {
-        bar = bar.child(hint(k, "h-actions", &["⌘", "K"], "Actions"));
+        tools = tools.child(crate::view::actions_hint(k));
     }
-    bar.child(hint(k, "h-close", &["esc"], "Close"))
+    bar.child(tools.child(hint(k, "h-close", &[crate::keys::cap("Esc")], "Close")))
 }
 
 fn enter_does(s: &App) -> &'static str {

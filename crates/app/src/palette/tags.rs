@@ -5,7 +5,7 @@ use deadbolt_core::tag::{fold_tag, tag_counts};
 use rune::{Color, El, Key, KeyEvent, Tx, col, row, text};
 use rune_kit::{Keybind, Kit, TextInput};
 
-use crate::keys::{chord, plain};
+use crate::keys::{Bind, cap, plain};
 use crate::model::App;
 use crate::view::{scroll_col, tnum};
 
@@ -36,12 +36,12 @@ impl App {
     /// Keys in `⌘K`'s tag picker (`true` when handled, `false` to let the
     /// filter input edit text).
     pub(crate) fn palette_tags_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        if chord(ev, 'k') {
+        if Bind::Actions.matches(ev) {
             self.close_palette();
             self.search.focused = true;
             return true;
         }
-        if chord(ev, 'l') {
+        if Bind::Lock.matches(ev) {
             self.close_palette();
             self.lock();
             return true;
@@ -173,7 +173,7 @@ pub fn view(s: &App, k: &Kit) -> El {
                 .gap(8.0)
                 .center_y()
                 .child(filter.grow(1.0))
-                .child(Keybind::new(&["esc"]).build(k)),
+                .child(Keybind::new(&[cap("Esc")]).build(k)),
         )
         .child(
             scroll_col("palette-tag-scroll")

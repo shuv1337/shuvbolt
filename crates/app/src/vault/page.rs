@@ -5,8 +5,9 @@
 
 use deadbolt_proto::daemon::{FieldInfo, ItemInfo};
 use rune::{Anim, Color, Edge, El, TextStyle, Transition, col, el, row, spacer, text};
-use rune_kit::{IconButton, IconButtonVariant, Keybind, Kit, RollingText};
+use rune_kit::{IconButton, IconButtonVariant, Kit, RollingText};
 
+use crate::keys::{Bind, cap};
 use crate::model::{App, BAR_W, CODE_BAR, Otp, field_words, group_code, is_secret, title_case};
 use crate::view::theme::{PAGE_W, TITLE};
 use crate::view::{
@@ -547,13 +548,7 @@ fn foot(s: &App, k: &Kit) -> El {
                 .children(key_hints(s, k)),
         )
         .child(spacer())
-        .children(rest.then(|| hint(k, "h-actions", &["⌘", "K"], "Actions")))
-        .children(rest.then(|| {
-            row()
-                .key("h-help")
-                .label("Shortcuts")
-                .child(Keybind::new(&["?"]).build(k))
-        }))
+        .children(rest.then(|| crate::view::shortcut_hints(k)))
 }
 
 /// What ⏎ and the arrows do: the item's copies, the field's keys once ⇥
@@ -567,20 +562,20 @@ fn key_hints(s: &App, k: &Kit) -> Vec<El> {
             "Cancel editing"
         };
         return vec![
-            h("h-save", &["⌘", "S"], "Save"),
-            h("h-cancel", &["esc"], cancel),
+            hint(k, "h-save", &Bind::Save.keycaps(), "Save"),
+            h("h-cancel", &[cap("Esc")], cancel),
         ];
     }
     if s.edit.delete.is_some() {
         return vec![
-            h("h-delete", &["⏎"], "Delete"),
-            h("h-cancel", &["esc"], "Cancel"),
+            h("h-delete", &[cap("Enter")], "Delete"),
+            h("h-cancel", &[cap("Esc")], "Cancel"),
         ];
     }
     if !(s.import_showing() || s.drop_hovering()) {
         if let Some(f) = s.focused_field() {
             let copy = if f.kind == "file" { "Save…" } else { "Copy" };
-            let mut hints = vec![h("h-field-copy", &["⏎"], copy)];
+            let mut hints = vec![h("h-field-copy", &[cap("Enter")], copy)];
             if is_secret(&f.kind) && f.kind != "otp" {
                 let label = if s.revealed.iter().any(|r| r == &f.name) {
                     "Hide"
@@ -589,12 +584,12 @@ fn key_hints(s: &App, k: &Kit) -> Vec<El> {
                 };
                 hints.push(h("h-space", &["Space"], label));
             }
-            hints.push(h("h-back", &["⇥"], "Back"));
+            hints.push(h("h-back", &[cap("Tab")], "Back"));
             return hints;
         }
         let mut hints: Vec<El> = s
             .enter_hint()
-            .map(|label| h("h-copy", &["⏎"], label))
+            .map(|label| h("h-copy", &[cap("Enter")], label))
             .into_iter()
             .collect();
         hints.extend(extra_copy_hints(s, k));
@@ -603,11 +598,11 @@ fn key_hints(s: &App, k: &Kit) -> Vec<El> {
     let mut hints = Vec::new();
     match &s.import.phase {
         crate::import::Phase::Preview(p) if p.new_items() > 0 => {
-            hints.push(h("h-import", &["⏎"], "Import"))
+            hints.push(h("h-import", &[cap("Enter")], "Import"))
         }
-        crate::import::Phase::Preview(_) => hints.push(h("h-done", &["⏎"], "Done")),
+        crate::import::Phase::Preview(_) => hints.push(h("h-done", &[cap("Enter")], "Done")),
         _ => {}
     }
-    hints.push(h("h-cancel", &["esc"], "Cancel"));
+    hints.push(h("h-cancel", &[cap("Esc")], "Cancel"));
     hints
 }

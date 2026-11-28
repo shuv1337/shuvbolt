@@ -279,7 +279,14 @@ fn keys_in_a_secret_text_area() {
     r.type_text("b");
     assert_eq!(r.value("private-key"), "a\n\n\nb");
     for mods in [
-        ctrl(),
+        if cfg!(target_os = "macos") {
+            ctrl()
+        } else {
+            Mods {
+                alt: true,
+                ..ctrl()
+            }
+        },
         Mods {
             cmd: true,
             shift: true,

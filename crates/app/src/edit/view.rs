@@ -14,6 +14,7 @@ use rune_kit::{
 };
 
 use super::{Conflict, Delete, Field, Form, Input, LENGTHS, editable, type_matches};
+use crate::keys::Bind;
 use crate::model::{App, title_case};
 use crate::view::theme::{PLUS, REGENERATE, STAR, STAR_FILL, TRASH, kind_icon, kind_name};
 use crate::view::{Notice, Severity};
@@ -94,7 +95,7 @@ fn head(s: &App, k: &Kit, f: &Form, layer: &mut Vec<El>) -> El {
         .variant(IconButtonVariant::GhostMuted)
         .label(fav_label)
         .help(fav_label)
-        .shortcut("⌘D")
+        .shortcut(Bind::Favorite.label())
         .disabled(f.saving)
         .on_press(|s: &mut App| s.toggle_form_favorite())
         .build(k)
@@ -144,7 +145,7 @@ fn type_row(s: &App, k: &Kit, f: &Form, layer: &mut Vec<El>) -> El {
         .expanded(open)
         .disabled(f.saving)
         .help("Change the type")
-        .shortcut("⌘T")
+        .shortcut(Bind::Types.label())
         .on_press(|s: &mut App| s.toggle_types())
         .build(k)
         .key("type")
@@ -598,7 +599,7 @@ fn fix_actions(s: &App, k: &Kit, f: &Form) -> El {
             .control_size(ControlSize::Small)
             .disabled(f.saving)
             .help("Copy current password")
-            .shortcut("⇧⌘C")
+            .shortcut(Bind::FixCopy.label())
             .on_press_tx(|s: &mut App, tx| {
                 s.copy_base_password(tx);
             })
@@ -612,7 +613,7 @@ fn fix_actions(s: &App, k: &Kit, f: &Form) -> El {
                 .control_size(ControlSize::Small)
                 .disabled(f.saving)
                 .help("Open change-password page")
-                .shortcut("⌘O")
+                .shortcut(Bind::Open.label())
                 .on_press_tx(|s: &mut App, tx| s.open_fix_site(tx))
                 .build(k)
                 .key("open-fix-site"),
@@ -681,7 +682,7 @@ fn foot(k: &Kit, f: &Form) -> El {
                 .control_size(ControlSize::Regular)
                 .disabled(f.saving)
                 .help("Save")
-                .shortcut("⌘S")
+                .shortcut(Bind::Save.label())
                 .on_press(|s: &mut App| s.save())
                 .build(k)
                 .key("save"),
@@ -699,7 +700,7 @@ pub fn item_actions(s: &App, k: &Kit) -> El {
             .variant(IconButtonVariant::GhostMuted)
             .label(fav_label)
             .help(fav_label)
-            .shortcut("⌘D")
+            .shortcut(Bind::Favorite.label())
             .on_press_tx(|s: &mut App, tx| s.toggle_favorite(tx))
             .build(k)
             .key("favorite"),
@@ -710,7 +711,7 @@ pub fn item_actions(s: &App, k: &Kit) -> El {
                 .variant(IconButtonVariant::GhostMuted)
                 .label("Delete")
                 .help("Delete")
-                .shortcut("⌘⌫")
+                .shortcut(Bind::Delete.label())
                 .on_press(|s: &mut App| s.ask_delete())
                 .build(k)
                 .key("delete")
@@ -727,7 +728,7 @@ pub fn item_actions(s: &App, k: &Kit) -> El {
             .control_size(ControlSize::Regular)
             .disabled(!ready)
             .help("Edit")
-            .shortcut("⌘E")
+            .shortcut(Bind::Edit.label())
             .on_press(|s: &mut App| s.edit_selected())
             .build(k)
             .key("edit"),
@@ -807,7 +808,7 @@ pub fn toolbar_new(s: &App, k: &Kit) -> El {
         .variant(IconButtonVariant::GhostMuted)
         .label("New item")
         .help("New item")
-        .shortcut("⌘N")
+        .shortcut(Bind::New.label())
         .disabled(!s.loaded || s.editing())
         .on_press(|s: &mut App| s.new_item())
         .build(k)

@@ -162,6 +162,10 @@ pub(crate) const SCENES: &[Scene] = &[
     ("locked-touch-id", locked_touch_id),
     ("locked-touch-id-reset", locked_touch_id_reset),
     ("vault", vault),
+    ("vault-opencode", |s| {
+        vault(s);
+        s.theme = crate::appearance::Theme::OpenCode;
+    }),
     ("note", |s| kind_scene(s, "note")),
     ("note-revealed", |s| {
         kind_scene(s, "note");
@@ -442,6 +446,16 @@ pub(crate) const SCENES: &[Scene] = &[
     }),
     // Settings on a Mac with Touch ID enabled.
     ("settings-touch-id", settings_touch_id),
+    ("settings-appearance", |s| {
+        vault(s);
+        s.open_settings();
+        if let Some(index) = crate::settings::rows(s)
+            .iter()
+            .position(|row| *row == crate::settings::Row::Theme)
+        {
+            s.nav.row = index;
+        }
+    }),
     // The card, selected.
     ("card", |s| {
         vault(s);

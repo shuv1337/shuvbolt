@@ -158,7 +158,7 @@ impl App {
     /// move, ⏎ picks, esc closes. True when handled.
     pub fn types_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         use rune::Key;
-        if !self.types_open() || ev.mods.cmd || ev.mods.alt {
+        if !self.types_open() || !crate::keys::plain(ev) {
             return false;
         }
         let found = matches(&self.edit.types.filter.text);
