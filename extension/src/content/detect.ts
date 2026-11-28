@@ -9,9 +9,9 @@
 // matched in memory; nothing here leaves the page.
 
 import type { FieldRole, SurfaceKind } from "../messages"
-import { bestRole, FORM_KINDS, hasPhrase, providerFromLabel, scoreField, scoreFormText, squash, words, type FieldFacts, type FormKind, type Provider } from "./clues"
-import { graphOf, innerText, isVisible, within, type FormCluster, type FormGraph, type ScanSource } from "./graph"
-import { clusterFeatures, confirmations, decoyCluster, LOGIN_TOKENS, loginOdds, notLogin, rationalize, unclaimedBoxes, type PageFacts, type ScannedField } from "./rationalize"
+import { bestRole, FORM_KINDS, hasPhrase, namesRole, providerFromLabel, scoreField, scoreFormText, squash, words, type FieldFacts, type FormKind, type Provider } from "./clues"
+import { composedParent, graphOf, innerText, isVisible, within, type FormCluster, type FormGraph, type ScanSource } from "./graph"
+import { clusterFeatures, confirmations, decoyCluster, LOGIN_TOKENS, loginOdds, notLogin, ownText, rationalize, saysNewsletter, unclaimedBoxes, type PageFacts, type ScannedField } from "./rationalize"
 import { deepQueryAll, openRoots } from "./shadow"
 
 export { ignored, isVisible, labelText, type FormControl } from "./graph"
@@ -19,18 +19,26 @@ export { ignored, isVisible, labelText, type FormControl } from "./graph"
 /** A password box that asks for a new password by autocomplete, whatever the detector made of its form: a sign-up, never a sign-in step to submit. */
 export const asksNewPassword = (fields: Field[]) => fields.some((f) => f.el.type === "password" && /\bnew-password\b/.test(f.el.autocomplete))
 
-export const LOGIN_URL = /log-?in|log_in|logon|sign-?in|sign_in|signon|auth|sso|saml|oauth|session|identifier|challenge|mfa|2fa|two-factor|two-step|2-step|totp|\botp\b|verify|webauthn|passkey/i
+export const LOGIN_URL = /log-?in|log_in|logon|sign-?in|sign_in|signon|auth|sso|saml|oauth|\bidp\b|session|identifier|challenge|mfa|2fa|two-factor|two-step|2-step|totp|\botp\b|verify|webauthn|passkey/i
 const SIGNUP_URL = /sign-?up|sign_up|register|registration|join|create-account|onboard/i
 const RESET_URL = /forgot|reset|recover/i
 const CHANGE_PASSWORD_URL = /change-?password|password-?change|update-?password|settings\/security/i
-const SUBMIT_TEXT = /^\s*(sign ?in|log ?in|login|sign ?on|continue|next|submit|verify|confirm|go)\b/i
-const PROCEED_TEXT = /^\s*(continue|next)\b/i
+const SUBMIT_TEXT = /^\s*(sign ?in|log ?in|login|log ?on|sign ?on|continue|next|proceed|submit|verify|confirm|go)\b/i
+const PROCEED_TEXT = /^\s*(continue|next|proceed)\b/i
 const AUTH_HREF = /oauth|auth|login|signin|sign_in|sso|saml|connect/i
 const PROVIDER_ATTR = /\b(google|apple|microsoft|github|facebook|twitter|linkedin|gitlab|slack|discord|amazon|okta)\b/i
 /** Embedded provider widgets: Google Identity Services and Sign in with Apple. */
 const PROVIDER_WIDGETS = ".g_id_signin, #g_id_onload, iframe[src*='accounts.google.com/gsi'], #appleid-signin, iframe[src*='appleid.apple.com']"
 
 const CLICKABLE = "a[href], button, [role=button], input[type=submit], input[type=button], input[type=image]"
+/** A control with more text than this is a card or a paragraph (a product tile, a listing), never a button or a provider's. */
+const MAX_CONTROL_TEXT = 160
+/** Landmarks a page's side forms sit in: a provider button elsewhere on the page says nothing of a form in one. */
+const SIDE = "footer, [role=contentinfo], aside, [role=complementary]"
+/** How far above a form its sign-in card reaches: a provider button within it is the form's own. */
+const SHELL_DEPTH = 4
+/** Fields only a sign-up asks for: a birthday, a name. */
+const SIGNUP_AUTOCOMPLETE = /(^|\s)(bday(-day|-month|-year)?|given-name|family-name|name)(\s|$)/
 const SKIP_INPUT_TYPES = new Set([
   "hidden", "submit", "button", "image", "reset", "checkbox", "radio", "file", "range", "color", "date",
   "datetime-local", "month", "week", "time", "search",
@@ -41,7 +49,8 @@ const FORM_THRESHOLD = 3
 
 /** Label of a button. Matched against vocabularies only, never stored. */
 export function controlText(el: Element): string {
-  const input = el instanceof HTMLInputElement && (el.type === "submit" || el.type === "button") ? el.value : ""
+  // An image button (a library catalogue's) says what it does in its alt text or value.
+  const input = !(el instanceof HTMLInputElement) ? "" : el.type === "submit" || el.type === "button" ? el.value : el.type === "image" ? el.alt || el.value : ""
   const text = el.getAttribute("aria-label") || innerText(el) || input || el.getAttribute("title") || ""
   return text.replace(/\s+/g, " ").trim().slice(0, 120)
 }
@@ -60,21 +69,27 @@ export function visibleLabel(el: Element): string {
 
 // ---- Field facts ---------------------------------------------------------------
 
+/** Boxes that take typed text a page may mask with CSS: a PIN in a tel box shows a number pad and dots. */
+const MASKABLE = new Set(["text", "tel", "number", "email"])
+
 /**
  * A password box, or a text box the page masks with CSS
  * (`-webkit-text-security`) to keep the browser's own password handling away.
  */
 export function masked(el: HTMLInputElement, style: (el: Element) => CSSStyleDeclaration = getComputedStyle): boolean {
   if (el.type === "password") return true
-  if (el.type !== "text") return false
+  if (!MASKABLE.has(el.type)) return false
   const security = style(el).getPropertyValue("-webkit-text-security")
   return !!security && security !== "none"
 }
 
 function factsFor(el: HTMLInputElement, graph: FormGraph, isMasked: boolean): FieldFacts {
-  const code = [el.id, el.name, el.getAttribute("class"), el.getAttribute("data-testid"), el.getAttribute("data-test")]
+  const code = [el.id, el.name, el.getAttribute("data-testid"), el.getAttribute("data-test")]
     .filter((v): v is string => typeof v === "string" && v.length > 0)
     .join(" ")
+  // Class names are a stylesheet's words: squashed together, a utility like
+  // `placeholder:opacity-100` reads "city". They match word by word instead.
+  const classes = (el.getAttribute("class") ?? "").slice(0, 300).replace(/([a-z\d])([A-Z])/g, "$1 $2").replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
   const label = graph.label(el)
   return {
     type: isMasked ? "password" : (el.getAttribute("type") || "text").toLowerCase(),
@@ -82,6 +97,7 @@ function factsFor(el: HTMLInputElement, graph: FormGraph, isMasked: boolean): Fi
     display: words(label),
     question: /[?？]\s*$/.test(Array.from(el.labels ?? [], (l) => innerText(l)).join(" ") || label),
     code: squash(words(code.slice(0, 300))),
+    classes: classes ? words(classes) : "",
     maxLength: el.maxLength > 0 ? el.maxLength : 0,
     inputMode: (el.getAttribute("inputmode") || "").toLowerCase(),
   }
@@ -165,7 +181,7 @@ export interface ClusterVerdict {
   odds: number
 }
 
-const BUTTON = "button, [role=button], input[type=submit], input[type=button]"
+const BUTTON = "button, [role=button], input[type=submit], input[type=button], input[type=image]"
 const SETTINGS_URL = /settings|preferences|admin|console|dashboard|developers?\b|projects?\b/i
 
 /** What the page says around every cluster: its path and title, and how many of its forms ask for a code. */
@@ -175,6 +191,29 @@ function pageFacts(fields: ScannedField[], codeGroups: HTMLInputElement[][], gra
   const title = scoreFormText(words(document.title))
   const codes = new Set([...fields.filter((f) => f.role === "otp").map((f) => f.cluster), ...codeGroups.map((g) => graph.clusterOf(g[0]))])
   return { paths, title: FORM_KINDS.filter((k) => title[k] >= FORM_THRESHOLD), codeClusters: codes.size }
+}
+
+/** How far above a form with no button of its own the button beside it may be. */
+const BESIDE_DEPTH = 2
+
+/** A button outside the form that submits it all the same (`<button form="…">`). */
+const submitsForm = (root: Element, el: Element) => root instanceof HTMLFormElement && (el as HTMLButtonElement).form === root
+
+/**
+ * A cluster's buttons: its own, and any that name its form (`form="…"`);
+ * with none, the buttons just beside it (a sign-in card's "Sign In" after
+ * its form), a level or two up, while that holds no other boxes.
+ */
+function formButtons(root: Element, buttons: Element[], graph: FormGraph): Element[] {
+  const own = buttons.filter((el) => (within(root, el) || submitsForm(root, el)) && graph.visible(el))
+  if (own.length) return own
+  let node = root.parentElement
+  for (let depth = 0; node && depth < BESIDE_DEPTH && node !== document.body; depth++, node = node.parentElement) {
+    if (Array.from(node.querySelectorAll("input:not([type=hidden]), select, textarea")).some((el) => !root.contains(el))) return []
+    const beside = buttons.filter((el) => node!.contains(el) && !root.contains(el) && graph.visible(el))
+    if (beside.length) return beside
+  }
+  return []
 }
 
 /** Every cluster in a form or container whose fields the rules gave a login role, with the model's verdict on it. */
@@ -188,7 +227,7 @@ function judge(graph: FormGraph, collected: ReturnType<typeof collectFields>): C
     const root = cluster.root
     const fields = collected.fields.filter((f) => f.cluster === cluster)
     if (!root || !fields.some((f) => f.role)) continue
-    const labels = buttons.filter((el) => within(root, el) && graph.visible(el)).map(controlText).filter((t) => t && t.length <= 40)
+    const labels = formButtons(root, buttons, graph).map(controlText).filter((t) => t && t.length <= 40)
     const features = clusterFeatures(cluster, fields, graph, page, labels)
     out.push({ cluster, offer: decoyCluster(cluster, fields, graph), features, odds: loginOdds(features) })
   }
@@ -201,17 +240,54 @@ export function clusterVerdicts(source: ScanSource = openRoots()): ClusterVerdic
   return judge(graph, collectFields(graph))
 }
 
+/** How much a field says its cluster is the login form: a password most, then who you are, then a code. */
+const anchorRank = (f: ScannedField) =>
+  f.role === "password" || f.role === "new-password" ? 3 : f.role === "username" || f.role === "email" || f.role === "phone" ? 2 : f.role === "otp" ? 1 : 0
+
+/**
+ * Of clusters that ask for as much, how well each fits the page: one whose
+ * words, buttons or new password say what the path does (sign-up on
+ * /signup, else sign-in) fits best, one that says both next, then one that
+ * says neither, and one that says the other (or a reset, off a reset path)
+ * worst. Off a
+ * sign-up path, one with no boxes a login role leaves unclaimed (a sign-up's
+ * names) fits better. Ties keep page order: the model's odds only set decoys
+ * aside, they don't rank sign-in forms.
+ */
+function fit(cluster: FormCluster | undefined, verdicts: ReadonlyMap<FormCluster, ClusterVerdict>, signupPage: boolean): number[] {
+  const v = cluster && verdicts.get(cluster)
+  const features = v ? v.features : ["unclaimed:0"]
+  const says = (kind: string) => features.includes(`button:${kind}`) || features.includes(`words:${kind}`)
+  const login = says("login")
+  const signup = says("signup") || features.includes("role:new-password")
+  const reset = says("reset") && !login && !signup && !RESET_URL.test(location.pathname)
+  // One that says both ("Sign in or create account") fits either path better than one that says neither.
+  const intent = signupPage ? (signup && !login ? 2 : signup ? 1 : login || reset ? -1 : 0) : login && !signup ? 2 : login ? 1 : signup || reset ? -1 : 0
+  return [intent, !signupPage && features.includes("unclaimed:0") ? 1 : 0]
+}
+
 /**
  * The cluster that holds the most important field: a password, else who
- * you are, else a code; else the first group of one-digit code boxes whose
- * code Deadbolt holds, else the first such group.
+ * you are, else a code; of several, the one that best fits the page (a
+ * sign-in beside a sign-up on /login), else the first. Else the first group
+ * of one-digit code boxes whose code Deadbolt holds, else the first such group.
  */
-function primaryCluster(fields: ScannedField[], codeGroups: HTMLInputElement[][], graph: FormGraph): FormCluster | undefined {
-  const anchor =
-    fields.find((f) => f.role === "password" || f.role === "new-password") ??
-    fields.find((f) => f.role === "username" || f.role === "email" || f.role === "phone") ??
-    fields.find((f) => f.role === "otp")
-  if (anchor) return anchor.cluster
+function primaryCluster(fields: ScannedField[], codeGroups: HTMLInputElement[][], graph: FormGraph, verdicts: ReadonlyMap<FormCluster, ClusterVerdict>): FormCluster | undefined {
+  const rank = new Map<FormCluster | undefined, number>()
+  for (const f of fields) rank.set(f.cluster, Math.max(rank.get(f.cluster) ?? 0, anchorRank(f)))
+  const top = Math.max(0, ...rank.values())
+  if (top) {
+    const candidates = [...rank].filter(([, r]) => r === top).map(([c]) => c)
+    if (candidates.length === 1) return candidates[0]
+    const signupPage = SIGNUP_URL.test(location.pathname)
+    const scored = candidates.map((c) => ({ c, key: fit(c, verdicts, signupPage) }))
+    // Highest first; a tie keeps page order.
+    scored.sort((a, b) => {
+      for (let i = 0; i < a.key.length; i++) if (a.key[i] !== b.key[i]) return b.key[i] - a.key[i]
+      return 0
+    })
+    return scored[0].c
+  }
   const clusterOf = (group: HTMLInputElement[]) => graph.clusterOf(group[0])
   const held = codeGroups.find((g) => heldCode(words(graph.label(g[0])), () => codePageText(clusterOf(g)?.root ?? null)))
   return (held ?? codeGroups[0]) && clusterOf(held ?? codeGroups[0])
@@ -242,12 +318,30 @@ export function providerForControl(el: Element, text: string): Provider | null {
   return match.provider
 }
 
-function collectControls(cluster: FormCluster | undefined, graph: FormGraph) {
+/** Whether a provider button's own words make a new account with it ("Sign up with Google"): no sign-in's. */
+const signsUp = (text: string) => !!providerFromLabel(text)?.signup
+
+/**
+ * The page's buttons as the login form sees them: its submit button, its
+ * buttons' labels, and whether a sign-in-provider button shows on the page
+ * (`provider`, what the scan reports) and beside the form (`near`, what
+ * judges its kind): a "Sign in with SSO" link in the page's main column says
+ * nothing of a newsletter box in its footer. `nearSignup`: every provider
+ * button beside the form signs up with it, none signs in.
+ */
+function collectControls(cluster: FormCluster | undefined, graph: FormGraph, fields: boolean) {
   let submit: Element | undefined
+  // A submit button that names no sign-in step ("E-mail a login link"), taken when no button does.
+  let fallback: Element | undefined
   let provider = false
+  let near = false
+  let signupNear = 0
+  let signinNear = 0
   const buttonText: string[] = []
   const root = cluster?.root ?? null
   const form = cluster?.form ?? null
+  const shell = shellOf(root)
+  const beside = (el: Element) => !shell || within(shell, el)
   // The login form's own buttons first, so a huge nav can't push them past the cap.
   const candidates = new Set<Element>(root ? Array.from(root.querySelectorAll(CLICKABLE)) : [])
   for (const el of deepQueryAll(CLICKABLE, graph.roots)) {
@@ -255,25 +349,86 @@ function collectControls(cluster: FormCluster | undefined, graph: FormGraph) {
     candidates.add(el)
   }
   for (const el of candidates) {
+    // A product tile or a listing's link: too much text to be a button. Read before any layout or
+    // style, with markup's indentation collapsed; an icon's inline <style> is no text of the button's.
+    const raw = (el.textContent ?? "").replace(/\s+/g, " ").trim()
+    if (!el.hasAttribute("aria-label") && raw.length > MAX_CONTROL_TEXT && !el.querySelector("style")) continue
+    // Its label and kind matter only on a page with login fields, and only as the form's own button.
+    const own = fields && !(el instanceof HTMLAnchorElement) && (!root || within(root, el) || submitsForm(root, el))
+    const named = mayNameProvider(el, raw)
+    if (!own && (provider && signinNear > 0 || !named)) continue
     if (!graph.visible(el)) continue
     const text = controlText(el)
-    if (!provider && providerForControl(el, text)) {
+    // Every provider button is one, however many came before: a second one ("Continue with Apple") is never the submit.
+    if (named && providerForControl(el, text)) {
       provider = true
+      if (beside(el)) {
+        near = true
+        if (signsUp(text)) signupNear++
+        else signinNear++
+      }
       continue
     }
     if (!text || text.length > 40 || el instanceof HTMLAnchorElement) continue
-    // Through shadow hosts: a form's button may be inside a web component (<my-button>).
-    if (root && !within(root, el)) continue
+    // Through shadow hosts: a form's button may be inside a web component (<my-button>), or outside it, naming it.
+    if (root && !within(root, el) && !submitsForm(root, el)) continue
     buttonText.push(text)
-    const isSubmitType = (el as HTMLButtonElement).type === "submit"
-    if (!submit && (SUBMIT_TEXT.test(text) || (isSubmitType && form))) submit = el
+    const isSubmitType = (el as HTMLButtonElement).type === "submit" || (el as HTMLInputElement).type === "image"
+    if (!submit && SUBMIT_TEXT.test(text)) submit = el
+    else if (!fallback && isSubmitType && form) fallback = el
   }
-  if (!provider) provider = deepQueryAll(PROVIDER_WIDGETS, graph.roots).length > 0
-  return { submit, buttonText, provider }
+  if (!provider || signinNear === 0) {
+    const widgets = deepQueryAll(PROVIDER_WIDGETS, graph.roots)
+    provider ||= widgets.length > 0
+    const nearWidgets = widgets.filter(beside).length
+    near ||= nearWidgets > 0
+    signinNear += nearWidgets
+  }
+  return { submit: submit ?? fallback, buttonText, provider, near, nearSignup: near && signinNear === 0 && signupNear > 0 }
 }
 
-function decideKind(fields: ScannedField[], otpBoxes: number, text: string, controls: ReturnType<typeof collectControls>, unclaimed: number): FormKind | null {
-  const { buttonText, provider } = controls
+/**
+ * The sign-in card around a form: a few levels up, never past a footer or
+ * aside it sits in, nor up to the page's body. Null for the page itself.
+ */
+function shellOf(root: Element | null): Element | null {
+  if (!root) return null
+  let shell = root
+  for (let depth = 0; depth < SHELL_DEPTH && !shell.matches(SIDE); depth++) {
+    const parent = composedParent(shell)
+    if (!parent || parent === document.body || parent === document.documentElement) break
+    shell = parent
+  }
+  return shell
+}
+
+/** Provider names as they may run into other text ("withGoogle"): a cheap first look before a control's layout and text are read. */
+const PROVIDER_HINT = /google|apple|microsoft|outlook|office|azure|entra|github|facebook|twitter|linkedin|gitlab|slack|discord|amazon|okta|sso|single sign|saml|company|work account|organi[sz]ation|(^|[^a-z])x([^a-z]|$)/
+
+/** Whether a control could be a sign-in-provider button, by its attributes and raw text (whitespace collapsed) alone. */
+function mayNameProvider(el: Element, raw: string): boolean {
+  if (el.hasAttribute("data-provider") || el.hasAttribute("data-social")) return true
+  const text = [el.getAttribute("aria-label"), raw, (el as HTMLInputElement).value, el.getAttribute("title")].filter(Boolean).join(" ")
+  return PROVIDER_HINT.test(text.normalize("NFKD").toLowerCase())
+}
+
+/** What the cluster around the login fields holds beyond them: boxes only a sign-up asks for (a birthday, a name). */
+const asksSignupOnly = (cluster: FormCluster | undefined) =>
+  !!cluster?.root && cluster.controls.some((el) => SIGNUP_AUTOCOMPLETE.test((el.getAttribute("autocomplete") ?? "").toLowerCase()))
+
+/** What decideKind reads of the login cluster beyond its fields and words. */
+interface ClusterShape {
+  /** Boxes no login role claims (unclaimedBoxes). */
+  unclaimed: number
+  /** It has a box only a sign-up asks for (asksSignupOnly). */
+  signupOnly: boolean
+  /** Its own words say newsletter, and not sign in: the page's path and providers aren't its. */
+  newsletter: boolean
+}
+
+function decideKind(fields: ScannedField[], otpBoxes: number, text: string, controls: ReturnType<typeof collectControls>, { unclaimed, signupOnly, newsletter }: ClusterShape): FormKind | null {
+  const { buttonText } = controls
+  const provider = controls.near && !newsletter
   const count = (...roles: FieldRole[]) => fields.filter((f) => f.role && roles.includes(f.role)).length
   const pw = count("password")
   const npw = count("new-password")
@@ -284,15 +439,20 @@ function decideKind(fields: ScannedField[], otpBoxes: number, text: string, cont
   const url = location.pathname
 
   const score = scoreFormText(text + words(buttonText.join(" ")))
+  // A box whose own words ask for a new password ("Create a password", "Confirm password").
+  const created = fields.some((f) => f.role === "new-password" && namesRole(f.facts, ["new-password"]))
+  // The form's words say sign in and nothing of signing up: two masked boxes are a password and a PIN, not a confirmation.
+  const saysLogin = score.login >= FORM_THRESHOLD && score.signup <= 0 && !ac.has("new-password") && !created
   // Shape of the form.
   if (pw === 1 && npw === 0) score.login += 5
   if (pw === 0 && npw === 0 && ident > 0) score.login += 1
-  if (pw >= 2) score.login -= 3
+  if (pw >= 2 && !saysLogin) score.login -= 3
   // With a single password box, autocomplete=new-password is a weak hint
   // (sites use it to block autofill on logins); wording has to confirm it.
   const single = pw + npw === 1
-  if (npw > 0 && !single && !ac.has("current-password")) score.login -= 3
-  if (provider) score.login += 2
+  if (npw > 0 && !single && !ac.has("current-password") && !saysLogin) score.login -= 3
+  // "Sign up with Google" beside a box makes an account; it says nothing of signing in.
+  if (provider && !controls.nearSignup) score.login += 2
   // An email-first step: an identifier and a Continue button.
   if (pw + npw === 0 && ident > 0 && buttonText.some((t) => PROCEED_TEXT.test(t))) score.login += 2
   if (ac.has("webauthn")) score.login += 3
@@ -300,9 +460,13 @@ function decideKind(fields: ScannedField[], otpBoxes: number, text: string, cont
   if (ac.has("username") && pw === 0) score.login += 2
 
   if (npw > 0 && pw === 0) score.signup += single ? 1 : 3
-  if (pw + npw >= 2) score.signup += 3
+  if (pw + npw >= 2 && !saysLogin) score.signup += 3
   if (ac.has("new-password")) score.signup += single ? 1 : 3
-  if (single && npw === 1) score.login += 2
+  // One box asking for a new password, with a sign-up's words or its birthday or name beside it, is a sign-up.
+  if (single && npw === 1) {
+    if (created && (signupOnly || score.signup >= FORM_THRESHOLD)) score.signup += 3
+    else score.login += 2
+  }
   if (pw === 1 && npw === 0) score.signup -= 2
   // A "Create account" link next to an email-first sign-in doesn't make it a sign-up.
   if (pw + npw === 0 && !SIGNUP_URL.test(url)) score.signup = Math.min(score.signup, 2)
@@ -330,16 +494,18 @@ function decideKind(fields: ScannedField[], otpBoxes: number, text: string, cont
   // (a workspace, a region and a work email).
   if (pw + npw === 0 && unclaimed >= 2 && !LOGIN_TOKENS.some((t) => ac.has(t))) {
     score.mfa -= 6
-    score.signup -= 4
+    // A sign-up's first step asks for a name or a birthday: those boxes are its own.
+    if (!signupOnly) score.signup -= 4
     score.login -= 2
   }
+
 
   if (ident > 0 && pw + npw === 0 && !provider) score.newsletter += 1
   if (pw + npw > 0) score.newsletter -= 8
   if (provider) score.newsletter -= 5
 
   // Where we are.
-  if (LOGIN_URL.test(url)) {
+  if (LOGIN_URL.test(url) && !newsletter) {
     score.login += 2
     score.mfa += 1
   }
@@ -417,19 +583,29 @@ export function scanPage(source: ScanSource = openRoots()): ScanResult {
   const decoys = new Set(
     graph.clusters.filter((c) => {
       const v = verdicts.get(c)
-      return v ? v.offer || notLogin(v.odds, v.features) : decoyCluster(c, collected.fields.filter((f) => f.cluster === c), graph)
+      if (v) return v.offer || notLogin(v.odds, v.features)
+      // A cluster with no login role and no code boxes can't stand for the login form: no need to read its words.
+      const own = collected.fields.filter((f) => f.cluster === c)
+      return (own.some((f) => f.role) || collected.codeGroups.some((g) => graph.clusterOf(g[0]) === c)) && decoyCluster(c, own, graph)
     }),
   )
   const all = collected.fields.filter((f) => !f.cluster || !decoys.has(f.cluster))
   const codeGroups = collected.codeGroups.filter((g) => !decoys.has(graph.clusterOf(g[0])!))
-  const cluster = primaryCluster(all, codeGroups, graph)
+  const cluster = primaryCluster(all, codeGroups, graph, verdicts)
   // Judge and report the primary cluster only, so a sign-up form or newsletter
   // box elsewhere on the page doesn't change what the login form is.
   const inScope = (el: Element) => !cluster || graph.clusterOf(el) === cluster
   const scanned = all.filter((f) => inScope(f.el))
-  const controls = collectControls(cluster, graph)
+  const controls = collectControls(cluster, graph, scanned.length > 0 || codeGroups.some((g) => inScope(g[0])))
   const root = cluster?.root ?? null
-  const formKind = decideKind(scanned, codeGroups.some((g) => inScope(g[0])) ? 1 : 0, contextText(root), controls, unclaimedBoxes(cluster, scanned))
+  // A newsletter box in the footer of a sign-in page: the page's title and headings ("Login") are someone else's.
+  const newsletter = saysNewsletter(cluster, graph)
+  const text = newsletter && cluster ? ownText(cluster, graph) : contextText(root)
+  const formKind = decideKind(scanned, codeGroups.some((g) => inScope(g[0])) ? 1 : 0, text, controls, {
+    unclaimed: unclaimedBoxes(cluster, scanned),
+    signupOnly: asksSignupOnly(cluster),
+    newsletter,
+  })
   // Every cluster asking for a code, counted before codes the user brings lose their role below.
   const codeClusters = new Set([...codeGroups.map((g) => graph.clusterOf(g[0])), ...all.filter((f) => f.role === "otp").map((f) => f.cluster)])
   if (formKind) adjustRoles(scanned, formKind)
