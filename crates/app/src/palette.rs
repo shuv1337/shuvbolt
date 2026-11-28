@@ -387,8 +387,10 @@ pub fn view(s: &App, k: &Kit) -> Option<El> {
         )
         .child(
             crate::view::scroll_col("actions-scroll")
+                .scroll_edge_fade(32.0)
                 .shrink()
                 .min_h(0.0)
+                .w_full()
                 .child(rows),
         );
     Some(k.elevate(card, &k.elevation.overlay))

@@ -4,7 +4,7 @@ pub(crate) mod bind;
 pub(crate) use bind::{Bind, cap};
 
 use deadbolt_proto::daemon::FieldInfo;
-use rune::{Chord, ChordKey, ChordMod, Key, KeyEvent, Tx};
+use rune::{Key, KeyEvent, Tx};
 
 use crate::model::{App, Screen, VaultPane, is_secret};
 
@@ -38,12 +38,6 @@ pub fn shown(kind: &str, field: &str) -> bool {
 
 pub(crate) fn plain(ev: &KeyEvent) -> bool {
     unmodified(ev) && !ev.mods.shift && !ev.mods.alt
-}
-
-pub(crate) fn chord(ev: &KeyEvent, c: char) -> bool {
-    Chord::new(ChordKey::Char(c))
-        .with(ChordMod::Primary)
-        .matches(ev)
 }
 
 /// Neither the primary binding modifier nor a physical Control or logo key.

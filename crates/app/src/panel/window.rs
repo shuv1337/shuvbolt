@@ -9,7 +9,7 @@ use rune::{
     Align, AppHandle, ConfiguredWindowOptions, DisplayTarget, El, KeyEvent, MenuError, MenuItem,
     OverlayPlacement, ScreenEdge, Shortcut, WindowOptions,
 };
-use rune_kit::Kit;
+use rune_kit::{IconButton, IconButtonVariant, Kit};
 
 use crate::appearance::Theme;
 use crate::model::App;
@@ -220,22 +220,19 @@ pub fn import_shortcut() -> Shortcut {
     "shift+super+i".parse().expect("parses")
 }
 
-/// The main window's way in off macOS, where there are no native menus: the
-/// hint bar shows the shortcut, and a click opens the panel.
+/// The main window's way in off macOS, where there are no native menus: a
+/// compact sidebar icon button whose tooltip shows the shortcut.
 pub fn entry(s: &App, k: &Kit) -> Option<El> {
     if cfg!(target_os = "macos") {
         return None;
     }
-    let keys = s
-        .hotkey
-        .shortcut
-        .as_ref()
-        .map(rune::Shortcut::keycaps)
-        .unwrap_or_default();
-    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
-    Some(
-        crate::view::hint(k, "h-panel", &keys, "Quick panel")
-            .label("Open quick panel")
-            .on_press(|s: &mut App| s.open_panel()),
-    )
+    let mut button = IconButton::new(&crate::view::theme::QUICK_PANEL)
+        .variant(IconButtonVariant::GhostMuted)
+        .label("Open quick panel")
+        .help("Quick panel")
+        .on_press(|s: &mut App| s.open_panel());
+    if let Some(shortcut) = s.hotkey.shortcut.as_ref() {
+        button = button.shortcut(crate::shortcut::name(shortcut));
+    }
+    Some(button.build(k).key("h-panel"))
 }

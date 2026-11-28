@@ -81,11 +81,6 @@ impl Bind {
     pub(crate) fn matches_on(self, ev: &KeyEvent, platform: KeyPlatform) -> bool {
         let chord = self.chord();
         if platform == KeyPlatform::current() {
-            if let ChordKey::Char(c) = chord.key()
-                && !chord.has(ChordMod::Shift)
-            {
-                return super::chord(ev, c);
-            }
             return chord.matches(ev);
         }
         // Rune's matches_on expects the current *host's* cmd alias. When

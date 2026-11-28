@@ -35,7 +35,6 @@ pub fn columns(s: &App, k: &Kit) -> El {
             hint(k, "Copy primary field", &[cap("Enter")]),
             hint(k, "Copy username", &[cap("Shift"), cap("Enter")]),
             hint(k, "Copy one-time code", &[cap("Alt"), cap("Enter")]),
-            binding(k, "Copy selected secret", Bind::CopySecret),
         ],
     );
     let items = section(
@@ -64,6 +63,7 @@ pub fn columns(s: &App, k: &Kit) -> El {
             binding(k, "Pick an item type", Bind::Types),
             binding(k, "Next type", Bind::KindNext),
             binding(k, "Previous type", Bind::KindPrev),
+            binding(k, "Copy secret field", Bind::CopySecret),
             binding(k, "Copy current password", Bind::FixCopy),
             hint(k, "Cancel", &[cap("Esc")]),
         ],
@@ -93,26 +93,26 @@ pub fn columns(s: &App, k: &Kit) -> El {
             .w_full()
             .wrap()
     }));
-    let column = |key: &str| col().key(key).gap(16.0).w(210.0).grow(1.0).min_w(0.0);
+    let column = |key: &str| col().key(key).gap(10.0).w(210.0).grow(1.0).min_w(0.0);
     row()
         .key("shortcuts")
         .w_full()
-        .gap(30.0)
+        .gap(28.0)
         .flex_wrap()
         .items_start()
         .child(
-            column("find-and-items")
+            column("find-copy-editing")
                 .child(find)
                 .child(copy)
-                .child(items),
+                .child(editing),
         )
-        .child(column("editing-and-app").child(editing).child(app))
+        .child(column("items-and-app").child(items).child(app))
 }
 
 fn section<const N: usize>(k: &Kit, title: &str, rows: [El; N]) -> El {
     col()
         .w_full()
-        .gap(6.0)
+        .gap(4.0)
         .child(
             text(title.to_owned())
                 .font(k.ty.small_medium)
@@ -170,10 +170,10 @@ pub fn view(s: &App, k: &Kit, [w, h]: [f32; 2]) -> Option<El> {
         .role("dialog")
         .label("Keyboard shortcuts")
         .w(width.min(w - 48.0))
-        .max_h(h - 64.0)
+        .max_h(h - 48.0)
         .shrink()
-        .padding(20.0)
-        .gap(16.0)
+        .padding(16.0)
+        .gap(12.0)
         .radius(12.0)
         .continuous_corners()
         .fill(k.c.surface_raised)
@@ -193,6 +193,7 @@ pub fn view(s: &App, k: &Kit, [w, h]: [f32; 2]) -> Option<El> {
         )
         .child(
             scroll_col("sheet-scroll")
+                .scroll_edge_fade(28.0)
                 .shrink()
                 .min_h(0.0)
                 .w_full()

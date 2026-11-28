@@ -43,12 +43,19 @@ pub(crate) fn fact(item: &ItemInfo) -> String {
 
 /// The vault: the sidebar and the page, with ⌘K's actions and the ? sheet
 /// over it in `layer`.
-pub fn view(s: &App, k: &Kit, inset: f32, reduced_motion: bool, layer: &mut Vec<El>) -> El {
+pub fn view(
+    s: &App,
+    k: &Kit,
+    inset: f32,
+    pane_w: f32,
+    reduced_motion: bool,
+    layer: &mut Vec<El>,
+) -> El {
     let main = match s.pane {
         VaultPane::Settings => crate::settings::page(s, k),
         VaultPane::Trash => crate::trash::page(s, k),
         VaultPane::Security => crate::health::view::page(s, k),
-        VaultPane::Item | VaultPane::Import | VaultPane::Install => page::pane(s, k, layer),
+        VaultPane::Item | VaultPane::Import | VaultPane::Install => page::pane(s, k, pane_w, layer),
     }
     .transition(instant());
     let mut toolbar = Toolbar::new();

@@ -277,3 +277,107 @@ fn quick_panel_uses_selected_dark_theme_and_native_keycaps() {
         rune_theme_opencode::kit(true).c.bg_base
     );
 }
+
+#[test]
+fn footers_and_sidebar_presence_fit_without_mid_keycap_clipping() {
+    let mut rt = scene("vault", (820.0, 540.0), true);
+    rt.frame(1.0 / 60.0);
+    let hints = element(&rt, "hints").rect;
+    let tools = element(&rt, "h-tools").rect;
+    for key in ["h-copy", "h-user", "h-code"] {
+        let r = element(&rt, key).rect;
+        assert!(
+            r[0] >= hints[0] && r[0] + r[2] <= tools[0] + 0.25,
+            "{key} overlaps tools at 820x540: {r:?} vs tools {tools:?} in hints {hints:?}"
+        );
+    }
+    assert!(tools[0] + tools[2] <= hints[0] + hints[2] + 0.25);
+
+    let presence = element(&rt, "presence-label").rect;
+    assert!(
+        presence[2] >= 60.0,
+        "sidebar presence label crushed: {presence:?}"
+    );
+    if !cfg!(target_os = "macos") {
+        let panel = element(&rt, "h-panel");
+        assert_eq!(panel.label.as_deref(), Some("Open quick panel"));
+        assert!(
+            panel.rect[2] <= 36.0,
+            "compact icon trigger: {:?}",
+            panel.rect
+        );
+        assert!(
+            presence[0] + presence[2] <= panel.rect[0] + 0.25,
+            "presence overlaps quick-panel trigger: {presence:?} vs {:?}",
+            panel.rect
+        );
+    }
+
+    // At minimum width, whole hints drop cleanly rather than clipping into tools.
+    let mut narrow = scene("vault", (640.0, 420.0), true);
+    narrow.frame(1.0 / 60.0);
+    let narrow_tools = element(&narrow, "h-tools").rect;
+    for key in ["h-copy", "h-user", "h-code"] {
+        if let Some(el) = narrow
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+        {
+            assert!(
+                el.rect[0] + el.rect[2] <= narrow_tools[0] + 0.25,
+                "{key} clips into tools at 640x420: {:?} vs {narrow_tools:?}",
+                el.rect
+            );
+        }
+    }
+
+    // Quick panel footer fits all hints unclipped at its default size.
+    let mut panel = rune::App::new(deadbolt_app::panel::spec())
+        .init(|| rune::tooling::initial_state(&deadbolt_app::panel::spec(), Some("empty")))
+        .headless_runtime(deadbolt_app::panel::SIZE, Env::new(true, 1.0));
+    panel.frame(0.0);
+    panel.frame(1.0 / 60.0);
+    let foot = element(&panel, "footer").rect;
+    let line = element(&panel, "footer-line").rect;
+    let user = element(&panel, "h-user").rect;
+    let code = element(&panel, "h-code").rect;
+    let ptools = element(&panel, "h-tools").rect;
+    assert!(
+        line[0] + line[2] <= user[0] + 0.25,
+        "line vs user: {line:?} / {user:?}"
+    );
+    assert!(
+        user[0] + user[2] <= code[0] + 0.25,
+        "user vs code: {user:?} / {code:?}"
+    );
+    assert!(
+        code[0] + code[2] <= ptools[0] + 0.25,
+        "code vs tools: {code:?} / {ptools:?}"
+    );
+    assert!(ptools[0] + ptools[2] <= foot[0] + foot[2] + 0.25);
+}
+
+#[test]
+fn sheet_columns_fit_above_the_fold_at_default_window_size() {
+    let mut rt = scene("sheet", (820.0, 540.0), true);
+    rt.frame(1.0 / 60.0);
+    let scroll = element(&rt, "sheet-scroll").rect;
+    let grid = element(&rt, "shortcuts").rect;
+    assert!(
+        grid[3] <= scroll[3] + 0.5,
+        "sheet overflows vertically at 820x540: content {} > viewport {}",
+        grid[3],
+        scroll[3]
+    );
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|el| el.text.as_deref() == Some("Copy secret field")),
+        "Copy secret field sits under While editing"
+    );
+    assert!(
+        !rt.elements()
+            .iter()
+            .any(|el| el.text.as_deref() == Some("Copy selected secret"))
+    );
+}

@@ -188,9 +188,35 @@ fn ctrl_routes_form_chords_and_copies_only_the_selected_secret() {
     let mut rt = scene(spec(), "vault");
     ctrl(&mut rt, 'n');
     assert!(rt.state.types_open());
+    press(
+        &mut rt,
+        Key::Escape,
+        Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    );
+    assert!(!rt.state.types_open(), "Shift+Esc closes the type picker");
+    ctrl(&mut rt, 't');
+    assert!(rt.state.types_open());
+    tap(&mut rt, Key::Down);
+    press(
+        &mut rt,
+        Key::Enter,
+        Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    );
+    assert!(!rt.state.types_open(), "Shift+Enter picks the active type");
+    assert_eq!(rt.state.edit.form.as_ref().unwrap().kind, "note");
+    ctrl(&mut rt, 't');
+    assert!(rt.state.types_open());
     ctrl(&mut rt, 't');
     assert!(!rt.state.types_open());
     press(&mut rt, Key::Tab, CTRL);
+    assert_eq!(rt.state.edit.form.as_ref().unwrap().kind, "card");
+    press(&mut rt, Key::Tab, CTRL_SHIFT);
     assert_eq!(rt.state.edit.form.as_ref().unwrap().kind, "note");
     press(&mut rt, Key::Tab, CTRL_SHIFT);
     assert_eq!(rt.state.edit.form.as_ref().unwrap().kind, "login");

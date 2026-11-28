@@ -30,18 +30,21 @@ pub fn panel(s: &App, cx: &mut Cx<App>) -> El {
         cx.reduced_motion(true);
     }
     let k = crate::view::s2::kit(cx.system_dark(), s.theme);
+    let footer_w = cx
+        .layout_size("footer")
+        .map_or(super::SIZE.0 - MARGIN * 2.0, |[w, _]| w);
     let mut window = col().key("panel").w_full().h_full().padding(MARGIN);
     let showing = matches!(
         s.panel_phase(),
         Some(Phase::Open | Phase::Copied { .. }) | None
     );
     if showing {
-        window = window.child(card(s, k));
+        window = window.child(card(s, k, footer_w));
     }
     window
 }
 
-fn card(s: &App, k: &Kit) -> El {
+fn card(s: &App, k: &Kit, footer_w: f32) -> El {
     let (header, body) = match &s.screen {
         Screen::Vault => (search(s, k), vault(s, k)),
         // DELETABLE(v1-migrate): the kits an upgrade makes show only in
@@ -127,7 +130,7 @@ fn card(s: &App, k: &Kit) -> El {
                 .child(body.transition(replace())),
         )
         .child(rule("rule-bottom", k))
-        .child(footer(s, k));
+        .child(footer(s, k, footer_w));
     match crate::palette::view(s, k) {
         Some(actions) => card.child(
             col()
@@ -263,18 +266,20 @@ fn message(k: &Kit, key: &str, body: &str, action: Option<El>) -> El {
 /// What ⏎ does, rolling into the copy's line (as in the vault's copy notice)
 /// once it lands or if it failed; a notice replaces it. The other keys sit on
 /// the right.
-fn footer(s: &App, k: &Kit) -> El {
+fn footer(s: &App, k: &Kit, footer_w: f32) -> El {
     let copied = matches!(s.panel_phase(), Some(Phase::Copied { .. }));
     let copy = s
         .copy
         .as_ref()
         .filter(|copy| copied || copy.error.is_some());
+    let pad = 12.0;
+    let gap = 6.0;
     let mut bar = row()
         .key("footer")
         .w_full()
         .h(FOOTER_H)
-        .px(14.0)
-        .gap(8.0)
+        .px(pad)
+        .gap(gap)
         .center_y();
     let enter = enter_does(s);
     if let (None, Some(notice)) = (copy, &s.notice) {
@@ -294,18 +299,29 @@ fn footer(s: &App, k: &Kit) -> El {
     } else if copy.is_some() || !enter.is_empty() {
         bar = bar.child(copy_line(k, "footer-line", copy, enter, false));
     }
+    let has_actions = s.screen == Screen::Vault && s.selected_item().is_some();
+    let left_reserve = if cfg!(target_os = "macos") {
+        140.0
+    } else {
+        160.0
+    };
+    let tools_w = if cfg!(target_os = "macos") {
+        if has_actions { 150.0 } else { 62.0 }
+    } else if has_actions {
+        172.0
+    } else {
+        66.0
+    };
+    let extra_budget = (footer_w - pad * 2.0 - left_reserve - tools_w - gap * 3.0).max(0.0);
     bar = bar.child(spacer()).child(
         row()
             .key("extra-copy-hints")
-            .gap(8.0)
+            .gap(gap)
             .center_y()
-            .shrink()
-            .min_w(0.0)
-            .clip_fade(0.0, 0.0, 12.0, 0.0)
-            .children(extra_copy_hints(s, k)),
+            .children(extra_copy_hints(s, k, extra_budget, gap)),
     );
-    let mut tools = row().key("h-tools").gap(8.0).center_y();
-    if s.screen == Screen::Vault && s.selected_item().is_some() {
+    let mut tools = row().key("h-tools").gap(gap).center_y();
+    if has_actions {
         tools = tools.child(crate::view::actions_hint(k));
     }
     bar.child(tools.child(hint(k, "h-close", &[crate::keys::cap("Esc")], "Close")))
