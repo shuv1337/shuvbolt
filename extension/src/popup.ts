@@ -257,12 +257,12 @@ function siteBody(reply: PopupReply): HTMLElement {
  * it, and the page is left to the scan again.
  */
 function resetLearnedButton(): HTMLElement {
-  const b = h("button", { class: "link learned", type: "button", title: "Deadbolt learned this page's sign-in form when you filled it by hand" }, "Reset learned form")
+  const b = h("button", { class: "link learned", type: "button", title: "Shuvbolt learned this page's sign-in form when you filled it by hand" }, "Reset learned form")
   b.addEventListener("click", async () => {
     if (tabId === undefined) return
     b.setAttribute("disabled", "")
     const ok = await send<boolean>({ type: "db:popup-recipe-reset", tabId })
-    announce(ok ? "Deadbolt forgot this form" : "Nothing to reset")
+    announce(ok ? "Shuvbolt forgot this form" : "Nothing to reset")
     void render(true)
   })
   return b

@@ -432,7 +432,7 @@ daemon again.
   identity or card field opens its own menu; a right-click anywhere but a
   field opens nothing. Going back to the page's own login form ends it. Only the browser raises either, from the user's
   own key or click.
-  In a top page, a pick in that menu teaches Deadbolt the form, and its
+  In a top page, a pick in that menu teaches Shuvbolt the form, and its
   footer says so: the fields' roles, their places among the form's
   controls, their `id`, `name` and `autocomplete` and a fingerprint of the
   form's shape (never a value, at most 512 bytes) are kept on the login
@@ -440,7 +440,7 @@ daemon again.
   every paired device. Only within ten seconds of the browser raising the
   shortcut or the context menu in that tab, and only on that menu's pick:
   a content script can't teach a form on its own, and an ordinary pick or
-  the popup's Fill never does. The app and `deadbolt show` (without
+  the popup's Fill never does. The app and `shuvbolt show` (without
   `--reveal`) leave the field out. On the next visit to that exact origin
   and path (a single-page app coming back to it included), a page where the
   scan finds no login form gets the menu on those fields as on any login
