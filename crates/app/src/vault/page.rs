@@ -4,9 +4,10 @@
 //! The import view, the form and the notices take the same place.
 
 use deadbolt_proto::daemon::{FieldInfo, ItemInfo};
-use rune::{Anim, Color, Edge, El, TextStyle, Transition, col, el, row, spacer, text};
-use rune_kit::{IconButton, IconButtonVariant, Keybind, Kit, RollingText};
+use rune::{Anim, Color, Edge, El, TextStyle, Transition, col, el, row, text};
+use rune_kit::{IconButton, IconButtonVariant, Kit, RollingText};
 
+use crate::keys::{Bind, cap};
 use crate::model::{App, BAR_W, CODE_BAR, Otp, field_words, group_code, is_secret, title_case};
 use crate::view::theme::{PAGE_W, TITLE};
 use crate::view::{
@@ -23,13 +24,13 @@ const BLEED: f32 = 12.0;
 const BUTTON_W: f32 = 30.0;
 
 /// The page and its foot of key hints.
-pub fn pane(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
+pub fn pane(s: &App, k: &Kit, pane_w: f32, layer: &mut Vec<El>) -> El {
     col()
         .key("vault")
         .w_full()
         .min_h(0.0)
         .child(detail(s, k, layer))
-        .child(foot(s, k))
+        .child(foot(s, k, pane_w))
 }
 
 /// The toolbar over the page: Delete and Edit for the item, and New.
@@ -523,42 +524,44 @@ fn daemon_notice(s: &App, k: &Kit) -> Option<El> {
 
 /// The page's foot: what the keys do now on the left, the way to the rest
 /// on the right.
-fn foot(s: &App, k: &Kit) -> El {
+fn foot(s: &App, k: &Kit, pane_w: f32) -> El {
     let rest = s.edit.form.is_none()
         && s.edit.delete.is_none()
         && !s.import_showing()
         && !s.drop_hovering();
+    let pad = 12.0;
+    let gap = 8.0;
+    let tools_w = if !rest {
+        0.0
+    } else if cfg!(target_os = "macos") {
+        112.0
+    } else {
+        132.0
+    };
+    let left_budget = (pane_w - pad * 2.0 - if rest { tools_w + gap } else { 0.0 }).max(0.0);
     row()
         .key("hints")
         .w_full()
         .h(36.0)
-        .px(20.0)
-        .gap(16.0)
+        .px(pad)
+        .gap(gap)
         .center_y()
         .child(
             row()
                 .key("h-keys")
+                .grow(1.0)
                 .shrink()
                 .min_w(0.0)
-                .pr(16.0)
-                .gap(16.0)
+                .gap(gap)
                 .center_y()
-                .clip_fade(0.0, 0.0, 16.0, 0.0)
-                .children(key_hints(s, k)),
+                .children(key_hints(s, k, left_budget, gap)),
         )
-        .child(spacer())
-        .children(rest.then(|| hint(k, "h-actions", &["⌘", "K"], "Actions")))
-        .children(rest.then(|| {
-            row()
-                .key("h-help")
-                .label("Shortcuts")
-                .child(Keybind::new(&["?"]).build(k))
-        }))
+        .children(rest.then(|| crate::view::shortcut_hints(k)))
 }
 
 /// What ⏎ and the arrows do: the item's copies, the field's keys once ⇥
 /// moved into it, or the form's and the import view's steps while they show.
-fn key_hints(s: &App, k: &Kit) -> Vec<El> {
+fn key_hints(s: &App, k: &Kit, left_budget: f32, gap: f32) -> Vec<El> {
     let h = |key: &str, keys: &[&str], label: &str| hint(k, key, keys, label);
     if let Some(form) = &s.edit.form {
         let cancel = if form.is_new() {
@@ -567,20 +570,20 @@ fn key_hints(s: &App, k: &Kit) -> Vec<El> {
             "Cancel editing"
         };
         return vec![
-            h("h-save", &["⌘", "S"], "Save"),
-            h("h-cancel", &["esc"], cancel),
+            hint(k, "h-save", &Bind::Save.keycaps(), "Save"),
+            h("h-cancel", &[cap("Esc")], cancel),
         ];
     }
     if s.edit.delete.is_some() {
         return vec![
-            h("h-delete", &["⏎"], "Delete"),
-            h("h-cancel", &["esc"], "Cancel"),
+            h("h-delete", &[cap("Enter")], "Delete"),
+            h("h-cancel", &[cap("Esc")], "Cancel"),
         ];
     }
     if !(s.import_showing() || s.drop_hovering()) {
         if let Some(f) = s.focused_field() {
             let copy = if f.kind == "file" { "Save…" } else { "Copy" };
-            let mut hints = vec![h("h-field-copy", &["⏎"], copy)];
+            let mut hints = vec![h("h-field-copy", &[cap("Enter")], copy)];
             if is_secret(&f.kind) && f.kind != "otp" {
                 let label = if s.revealed.iter().any(|r| r == &f.name) {
                     "Hide"
@@ -589,25 +592,38 @@ fn key_hints(s: &App, k: &Kit) -> Vec<El> {
                 };
                 hints.push(h("h-space", &["Space"], label));
             }
-            hints.push(h("h-back", &["⇥"], "Back"));
+            hints.push(h("h-back", &[cap("Tab")], "Back"));
             return hints;
         }
-        let mut hints: Vec<El> = s
-            .enter_hint()
-            .map(|label| h("h-copy", &["⏎"], label))
+        let primary = s.enter_hint();
+        let primary_w = primary.map_or(0.0, |label| {
+            let cap_w = if cfg!(target_os = "macos") {
+                24.0
+            } else {
+                42.0
+            };
+            cap_w + label.len() as f32 * 6.5 + gap
+        });
+        let mut hints: Vec<El> = primary
+            .map(|label| h("h-copy", &[cap("Enter")], label))
             .into_iter()
             .collect();
-        hints.extend(extra_copy_hints(s, k));
+        hints.extend(extra_copy_hints(
+            s,
+            k,
+            (left_budget - primary_w).max(0.0),
+            gap,
+        ));
         return hints;
     }
     let mut hints = Vec::new();
     match &s.import.phase {
         crate::import::Phase::Preview(p) if p.new_items() > 0 => {
-            hints.push(h("h-import", &["⏎"], "Import"))
+            hints.push(h("h-import", &[cap("Enter")], "Import"))
         }
-        crate::import::Phase::Preview(_) => hints.push(h("h-done", &["⏎"], "Done")),
+        crate::import::Phase::Preview(_) => hints.push(h("h-done", &[cap("Enter")], "Done")),
         _ => {}
     }
-    hints.push(h("h-cancel", &["esc"], "Cancel"));
+    hints.push(h("h-cancel", &[cap("Esc")], "Cancel"));
     hints
 }

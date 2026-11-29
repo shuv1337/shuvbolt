@@ -20,8 +20,10 @@ pub use selection::HOLD;
 
 use deadbolt_proto::daemon::{Change, FieldInfo, ItemInfo, Status, code_field};
 use rune::{TextEdit, Tx};
+use std::path::PathBuf;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::appearance::Theme;
 use crate::daemon::{Daemon, Done, Failure, Job};
 use crate::onboarding::Onboarding;
 use crate::onboarding::worker::Worker;
@@ -38,6 +40,8 @@ pub enum Screen {
 
 pub struct App {
     pub installer: Option<crate::install::Installer>,
+    pub theme: Theme,
+    pub(crate) theme_file: Option<PathBuf>,
     /// What shows in the item's place: the item, Settings, Recently
     /// Deleted, Security, the install page or the import view.
     pub pane: VaultPane,
@@ -123,6 +127,8 @@ impl App {
     pub fn new(daemon: Daemon) -> App {
         App {
             installer: None,
+            theme: Theme::default(),
+            theme_file: None,
             pane: VaultPane::Item,
             nav: crate::keys::Nav::default(),
             hotkey: crate::shortcut::Hotkey::default(),

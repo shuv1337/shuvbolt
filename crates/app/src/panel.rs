@@ -329,7 +329,7 @@ impl App {
                 self.dismiss(tx);
                 return true;
             }
-            if ev.is_command('l') && !ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl {
+            if crate::keys::Bind::Lock.matches(ev) {
                 self.lock();
                 return true;
             }

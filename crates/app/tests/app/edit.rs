@@ -814,7 +814,14 @@ fn enter_chords_in_a_form_never_reach_the_list() {
     let chords = [
         shift(),
         alt(),
-        ctrl(),
+        if cfg!(target_os = "macos") {
+            ctrl()
+        } else {
+            Mods {
+                alt: true,
+                ..ctrl()
+            }
+        },
         Mods {
             shift: true,
             cmd: true,

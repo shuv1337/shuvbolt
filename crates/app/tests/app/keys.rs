@@ -121,7 +121,7 @@ fn vault_keys_work_with_nothing_focused() {
     assert_eq!(at(&rt), from);
     assert!(!rt.state.search.focused, "nothing took focus");
 
-    // Modified chords (⌃L, ⇧⌘L) don't fire ⌘L, and ⌘↑ in the search doesn't move the list.
+    // An extra modifier doesn't fire Lock, and a modified Up doesn't move the list.
     let (daemon, jobs, _) = deadbolt_app::daemon::Daemon::scripted();
     rt.state.daemon = daemon;
     press(
@@ -129,6 +129,7 @@ fn vault_keys_work_with_nothing_focused() {
         Key::Command('l'),
         Mods {
             ctrl: true,
+            alt: !cfg!(target_os = "macos"),
             ..Mods::default()
         },
     );

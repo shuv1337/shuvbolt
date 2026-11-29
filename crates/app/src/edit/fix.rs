@@ -38,7 +38,7 @@ impl Form {
 }
 
 pub(crate) fn is_copy_current_shortcut(ev: &KeyEvent) -> bool {
-    ev.is_command('c') && ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl
+    crate::keys::Bind::FixCopy.matches(ev)
 }
 
 impl App {

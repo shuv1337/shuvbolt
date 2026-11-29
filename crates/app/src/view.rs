@@ -8,6 +8,7 @@
 //! first paint, and reduced motion keeps only fades (Rune's runtime does both).
 
 mod notice;
+pub mod s2;
 pub(crate) mod theme;
 
 use deadbolt_proto::daemon::{FieldInfo, ItemInfo, code_field};
@@ -18,7 +19,7 @@ use rune_kit::{
     TextInput,
 };
 
-use crate::keys::shown;
+use crate::keys::{Bind, cap, shown};
 use crate::model::{App, Copy, Screen, has_code};
 use theme::CARD_TITLE;
 
@@ -31,12 +32,19 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     if s.reduced_motion {
         cx.reduced_motion(true);
     }
-    let k = rune_theme_opencode::kit(cx.system_dark());
+    let k = s2::kit(cx.system_dark(), s.theme);
     let inset = cx.titlebar_inset();
     let reduced = cx.is_reduced_motion();
+    let window = cx.layout_size("window").unwrap_or([820.0, 540.0]);
+    let pane_w = cx.layout_size("hints").map_or_else(
+        || window[0] - if s.sidebar.is_open() { 268.0 } else { 0.0 },
+        |[w, _]| w,
+    );
     let mut layer = Vec::new();
     let screen = match &s.screen {
-        Screen::Vault if !s.installing() => crate::vault::view(s, k, inset, reduced, &mut layer),
+        Screen::Vault if !s.installing() => {
+            crate::vault::view(s, k, inset, pane_w, reduced, &mut layer)
+        }
         Screen::Vault => page(k, inset, crate::install::page(s, k)),
         Screen::Connecting => page(k, inset, connecting(k).into()),
         Screen::Onboarding => page(
@@ -47,11 +55,18 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
         Screen::Locked => page(k, inset, unlock(s, k).into()),
         Screen::Failed(message) => page(k, inset, failed(k, message).into()),
     };
+    if s.screen == Screen::Vault && s.nav.sheet {
+        layer.extend(
+            crate::sheet::view(s, k, window)
+                .map(|card| crate::vault::over("sheet-over", card, 24.0)),
+        );
+    }
     let root = col()
         .key("window")
         .w_full()
         .h_full()
         .fill(k.c.bg_deep)
+        .on_key_preview(|s: &mut App, ev, _| s.shortcuts_key(ev))
         .child(screen.grow(1.0).w_full().transition(replace()))
         .children(layer);
     // An export dropped anywhere on the open vault goes straight to its preview.
@@ -356,10 +371,10 @@ pub(crate) fn masked_secret() -> El {
 }
 
 /// A key and what it does, for the hint bars.
-pub(crate) fn hint(k: &Kit, key: &str, keys: &[&str], label: &str) -> El {
+pub(crate) fn hint(k: &Kit, key: &str, keys: &[impl AsRef<str>], label: &str) -> El {
     row()
         .key(key)
-        .gap(6.0)
+        .gap(5.0)
         .center_y()
         .child(Keybind::new(keys).build(k))
         .child(
@@ -369,14 +384,66 @@ pub(crate) fn hint(k: &Kit, key: &str, keys: &[&str], label: &str) -> El {
         )
 }
 
-/// `⇧⏎ Username` and `⌥⏎ Code` hints for the selected item.
-pub(crate) fn extra_copy_hints(s: &App, k: &Kit) -> Vec<El> {
+pub(crate) fn actions_hint(k: &Kit) -> El {
+    hint(k, "h-actions", &Bind::Actions.keycaps(), "Actions")
+        .role("button")
+        .label("Actions")
+        .help("Actions")
+        .radius(k.radius.sm)
+        .px(4.0)
+        .py(3.0)
+        .hover_fill(k.c.hover)
+        .on_press(|s: &mut App| {
+            if s.nav.palette.is_some() {
+                s.close_palette();
+            } else {
+                s.open_palette();
+            }
+        })
+}
+
+pub(crate) fn shortcut_hints(k: &Kit) -> El {
+    row()
+        .key("h-tools")
+        .gap(4.0)
+        .center_y()
+        .child(actions_hint(k))
+        .child(
+            row()
+                .key("h-help")
+                .role("button")
+                .label("Keyboard shortcuts")
+                .help("Keyboard shortcuts")
+                .radius(k.radius.sm)
+                .px(4.0)
+                .py(3.0)
+                .hover_fill(k.c.hover)
+                .on_press(|s: &mut App| s.toggle_shortcuts())
+                .child(Keybind::new(&["?"]).build(k)),
+        )
+}
+
+/// Username and one-time code hints for the selected item, omitting whole
+/// hints (`Code` first, then `Username`) when `budget` cannot fit them whole.
+pub(crate) fn extra_copy_hints(s: &App, k: &Kit, mut budget: f32, gap: f32) -> Vec<El> {
+    let (user_w, code_w) = if cfg!(target_os = "macos") {
+        (100.0, 74.0)
+    } else {
+        (128.0, 96.0)
+    };
     let mut hints = Vec::new();
-    if s.has_username() {
-        hints.push(hint(k, "h-user", &["⇧", "⏎"], "Username").transition(Transition::opacity()));
+    if s.has_username() && budget >= user_w {
+        hints.push(
+            hint(k, "h-user", &[cap("Shift"), cap("Enter")], "Username")
+                .transition(Transition::opacity()),
+        );
+        budget -= user_w + gap;
     }
-    if has_code(s) {
-        hints.push(hint(k, "h-code", &["⌥", "⏎"], "Code").transition(Transition::opacity()));
+    if has_code(s) && budget >= code_w {
+        hints.push(
+            hint(k, "h-code", &[cap("Alt"), cap("Enter")], "Code")
+                .transition(Transition::opacity()),
+        );
     }
     hints
 }
@@ -407,7 +474,7 @@ pub(crate) fn copy_line(k: &Kit, key: &str, copy: Option<&Copy>, does: &str, wra
     };
     let (lead, label, ink) = match copy {
         None => (
-            Keybind::new(&["⏎"])
+            Keybind::new(&[cap("Enter")])
                 .build(k)
                 .key("enter")
                 .transition(replace()),

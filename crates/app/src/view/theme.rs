@@ -187,6 +187,11 @@ glyph!(
     "deadbolt-star-fill",
     r#"<path d="m8 2.35 1.65 3.34 3.69.54-2.67 2.6.63 3.68L8 10.77l-3.3 1.74.63-3.68-2.67-2.6 3.69-.54z" fill="currentColor" stroke="currentColor" stroke-width="1.0" stroke-linejoin="round"/>"#
 );
+glyph!(
+    pub(crate) QUICK_PANEL,
+    "deadbolt-quick-panel",
+    r#"<rect x="2.25" y="3.5" width="11.5" height="9" rx="2" stroke="currentColor" stroke-width="1.25"/><path d="M5 7h6M5 9.75h3.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>"#
+);
 
 pub(crate) fn kind_icon(kind: &str) -> &'static Icon {
     match kind {

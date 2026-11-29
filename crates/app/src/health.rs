@@ -191,7 +191,7 @@ impl Health {
 }
 
 pub fn is_shortcut(ev: &KeyEvent) -> bool {
-    ev.is_command('h') && ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl
+    crate::keys::Bind::Security.matches(ev)
 }
 
 impl App {

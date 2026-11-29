@@ -335,7 +335,9 @@ fn refusal(
 
 /// "⇧⌘Space".
 pub fn name(shortcut: &Shortcut) -> String {
-    shortcut.keycaps().concat()
+    shortcut
+        .keycaps()
+        .join(if cfg!(target_os = "macos") { "" } else { "+" })
 }
 
 impl App {
@@ -522,4 +524,29 @@ pub fn setting(s: &App, k: &Kit) -> (Vec<El>, El) {
             .build(k),
     );
     (problems, control)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn name_joins_keycaps_with_plus_off_macos_only() {
+        let default = default();
+        let alt_mod: Shortcut = if cfg!(target_os = "macos") {
+            "Alt+Super+Space"
+        } else {
+            "Ctrl+Alt+Space"
+        }
+        .parse()
+        .unwrap();
+        if cfg!(target_os = "macos") {
+            assert_eq!(name(&default), "⇧⌘Space");
+            assert!(!name(&alt_mod).contains('+'));
+        } else {
+            assert_eq!(name(&default), "Ctrl+Shift+Space");
+            assert_eq!(name(&alt_mod), "Ctrl+Alt+Space");
+            assert!(!name(&default).contains(['⌘', '⇧', '⌥', '⌃']));
+        }
+    }
 }

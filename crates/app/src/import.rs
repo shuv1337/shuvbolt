@@ -398,7 +398,7 @@ impl App {
 
 /// ⇧⌘I, Import Passwords…'s key.
 pub fn is_shortcut(ev: &KeyEvent) -> bool {
-    ev.is_command('i') && ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl
+    crate::keys::Bind::Import.matches(ev)
 }
 
 /// Whether the window takes this file from a drag.

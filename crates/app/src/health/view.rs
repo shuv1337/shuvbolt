@@ -3,9 +3,10 @@
 
 use deadbolt_proto::daemon::{Finding, FindingKind, RiskLevel};
 use rune::{Anim, Color, El, Shadow, Transition, col, el, icon, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Keybind, Kit};
+use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 
 use super::Tab;
+use crate::keys::cap;
 use crate::model::App;
 use crate::view::theme::{FACT, PAGE_W, TITLE, kind_icon};
 use crate::view::{LIST_EDGE, hint, scroll_col, tnum};
@@ -369,7 +370,7 @@ fn foot(s: &App, k: &Kit) -> El {
         hints.push(hint(
             k,
             "h-fix",
-            &["⏎"],
+            &[cap("Enter")],
             if on_ignored { "Restore" } else { "Fix" },
         ));
         if !on_ignored {
@@ -377,7 +378,7 @@ fn foot(s: &App, k: &Kit) -> El {
             hints.push(hint(k, "h-ignore", &["I"], "Ignore"));
         }
     }
-    hints.push(hint(k, "h-esc", &["esc"], "Back"));
+    hints.push(hint(k, "h-esc", &[cap("Esc")], "Back"));
 
     row()
         .key("security-hints")
@@ -398,13 +399,7 @@ fn foot(s: &App, k: &Kit) -> El {
                 .children(hints),
         )
         .child(spacer())
-        .child(hint(k, "h-actions", &["⌘", "K"], "Actions"))
-        .child(
-            row()
-                .key("h-help")
-                .label("Shortcuts")
-                .child(Keybind::new(&["?"]).build(k)),
-        )
+        .child(crate::view::shortcut_hints(k))
 }
 
 /// Compact risk indicator inside the fixed-height `vault-head` sidebar row.

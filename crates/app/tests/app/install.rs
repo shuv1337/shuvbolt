@@ -103,8 +103,8 @@ fn lock_and_settings_stay_in_the_narrowest_window() {
     rt.set_viewport((640.0, 540.0), 1.0);
     settle(&mut rt, 0.5);
     let elements = rt.elements();
-    // Off macOS the hint bar also opens the quick panel (macOS has its menus).
-    let panel = (!cfg!(target_os = "macos")).then_some("Quick panel");
+    // Off macOS the sidebar foot also opens the quick panel (macOS has its menus).
+    let panel = (!cfg!(target_os = "macos")).then_some("Open quick panel");
     for label in panel.into_iter().chain(["Lock", "Settings"]) {
         let e = elements
             .iter()
