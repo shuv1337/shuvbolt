@@ -178,6 +178,7 @@ fn requests() {
                 },
                 exclude: vec![s("Y3JlZA")],
                 user_verification: Verify::Preferred,
+                passphrase: None,
             }),
             json!({"type": "passkey-create", "origin": "https://github.com",
                    "challenge": "Y2hhbGxlbmdl",
@@ -191,6 +192,7 @@ fn requests() {
                 passkey: s(REF),
                 challenge: s("Y2hhbGxlbmdl"),
                 user_verification: Verify::Required,
+                passphrase: None,
             }),
             json!({"type": "passkey-get", "origin": "https://github.com", "rpId": "github.com",
                    "ref": REF, "challenge": "Y2hhbGxlbmdl", "userVerification": "required"}),
@@ -301,6 +303,7 @@ fn replies() {
                 detail: Some(s("Set up Deadbolt")),
                 capabilities: CAPABILITIES.map(String::from).to_vec(),
                 touch_id_ready: false,
+                extension_version: None,
             },
             json!({"type": "hello", "protocol": 3, "version": "1.2.3", "status": "not-set-up",
                    "detail": "Set up Deadbolt", "capabilities": CAPABILITIES}),
@@ -313,9 +316,11 @@ fn replies() {
                 detail: None,
                 capabilities: vec![s("unlock-prompt")],
                 touch_id_ready: true,
+                extension_version: Some(s("0.0.0.253")),
             },
             json!({"type": "hello", "protocol": 3, "version": "1.2.3", "status": "locked",
-                   "capabilities": ["unlock-prompt"], "touchIdReady": true}),
+                   "capabilities": ["unlock-prompt"], "touchIdReady": true,
+                   "extensionVersion": "0.0.0.253"}),
         ),
         (
             Body::List {
@@ -464,9 +469,11 @@ fn replies() {
             Body::Passkeys(Passkeys {
                 rp_id: s("github.com"),
                 can_verify: false,
+                can_verify_passphrase: true,
                 passkeys: vec![passkey],
             }),
-            json!({"type": "passkeys", "rpId": "github.com", "canVerify": false, "passkeys": [
+            json!({"type": "passkeys", "rpId": "github.com", "canVerify": false,
+                   "canVerifyPassphrase": true, "passkeys": [
                 {"ref": REF, "vault": "Personal", "credentialId": "Y3JlZA", "username": "alex"}
             ]}),
         ),
@@ -577,6 +584,7 @@ fn every_error_code_and_change_has_its_wire_name() {
         (ErrorCode::Exists, "exists"),
         (ErrorCode::Cancelled, "cancelled"),
         (ErrorCode::Weak, "weak"),
+        (ErrorCode::WrongPassphrase, "wrong_passphrase"),
         (ErrorCode::Failed, "failed"),
     ];
     for (code, wire) in codes {

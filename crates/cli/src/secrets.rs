@@ -21,7 +21,9 @@ use zeroize::Zeroizing;
 
 use crate::broker::launch::{self, RouteSpec};
 use crate::paths::Paths;
-use crate::protocol::{Command, Purpose, Reference, Reply, ResolvedSecret, SCHEME, Secret};
+use crate::protocol::{Command, Purpose, Reference, ResolvedSecret, SCHEME, Secret};
+use crate::reply::ReplyExt;
+use crate::streaming::StreamingMatcher;
 use crate::{client, request};
 
 /// What a masked value becomes in a command's output.
@@ -93,7 +95,7 @@ pub struct ReadArgs {
 
 /// An environment variable's value: a reference to resolve, or as given.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum EnvValue {
+pub(crate) enum EnvValue {
     Reference(String),
     Literal(Zeroizing<String>),
 }
@@ -202,9 +204,7 @@ async fn resolve(
         refs: refs.clone(),
         purpose,
     };
-    let Reply::Secrets { secrets } = request(paths, command, from_stdin).await? else {
-        bail!("unexpected reply");
-    };
+    let secrets = request(paths, command, from_stdin).await?.secrets()?;
     if secrets.len() != refs.len() {
         bail!(
             "the daemon answered {} of {} references",
@@ -220,9 +220,7 @@ async fn resolve(
 /// is held back until the next read says whether it completes, so output
 /// flows unless its tail could be the start of a value.
 pub struct Masker {
-    /// Longest first.
-    patterns: Vec<Zeroizing<Vec<u8>>>,
-    held: Zeroizing<Vec<u8>>,
+    matcher: StreamingMatcher,
 }
 
 pub(crate) fn url_encoded(value: &str) -> String {
@@ -237,6 +235,30 @@ pub(crate) fn url_encoded(value: &str) -> String {
     out
 }
 
+/// `text` with each `%XX` escape's hex in lower case: servers and clients
+/// write either case, and a secret masked in one must be masked in the other.
+fn lower_escapes(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            out.push(b'%');
+            out.push(bytes[i + 1].to_ascii_lowercase());
+            out.push(bytes[i + 2].to_ascii_lowercase());
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 impl Masker {
     pub fn new<'a>(values: impl IntoIterator<Item = &'a str>) -> Self {
         let mut patterns: Vec<Zeroizing<Vec<u8>>> = Vec::new();
@@ -244,70 +266,44 @@ impl Masker {
             if value.len() < MIN_MASKED {
                 continue;
             }
+            let url = url_encoded(value);
             let forms = [
-                value.to_string(),
-                url_encoded(value),
-                data_encoding::BASE64_NOPAD.encode(value.as_bytes()),
+                Zeroizing::new(value.as_bytes().to_vec()),
+                Zeroizing::new(url.as_bytes().to_vec()),
+                // %2F and %2f are the same escape: mask either case.
+                Zeroizing::new(lower_escapes(&url)),
+                Zeroizing::new(
+                    data_encoding::BASE64_NOPAD
+                        .encode(value.as_bytes())
+                        .into_bytes(),
+                ),
             ];
             for form in forms {
-                let form = Zeroizing::new(form.into_bytes());
                 if !patterns.contains(&form) {
                     patterns.push(form);
                 }
             }
         }
-        patterns.sort_by_key(|p| std::cmp::Reverse(p.len()));
         Masker {
-            patterns,
-            held: Zeroizing::new(Vec::new()),
+            matcher: StreamingMatcher::new(patterns),
         }
     }
 
     /// What of `chunk` (after what was held) can be written now.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
-        self.held.extend_from_slice(chunk);
-        self.scan(false)
+        self.matcher
+            .push(chunk, |out, _| out.extend_from_slice(CONCEALED))
     }
 
     /// Whether output is held back, waiting for the next read.
     pub fn holding(&self) -> bool {
-        !self.held.is_empty()
+        self.matcher.holding()
     }
 
     /// The rest, at the end of the stream (or after a quiet spell).
     pub fn finish(&mut self) -> Vec<u8> {
-        self.scan(true)
-    }
-
-    fn scan(&mut self, end: bool) -> Vec<u8> {
-        let buf = std::mem::replace(&mut self.held, Zeroizing::new(Vec::new()));
-        let mut out = Vec::with_capacity(buf.len());
-        let mut i = 0;
-        while i < buf.len() {
-            let rest = &buf[i..];
-            // A value that may go on in the next read: wait for it, so a
-            // shorter value inside it can't leave the rest showing.
-            if !end
-                && self
-                    .patterns
-                    .iter()
-                    .any(|p| p.len() > rest.len() && p.starts_with(rest))
-            {
-                self.held.extend_from_slice(rest);
-                break;
-            }
-            match self.patterns.iter().find(|p| rest.starts_with(p)) {
-                Some(p) => {
-                    out.extend_from_slice(CONCEALED);
-                    i += p.len();
-                }
-                None => {
-                    out.push(buf[i]);
-                    i += 1;
-                }
-            }
-        }
-        out
+        self.matcher
+            .finish(|out, _| out.extend_from_slice(CONCEALED))
     }
 }
 
@@ -354,26 +350,25 @@ async fn pump(
     }
 }
 
-/// `shuvbolt run`: resolves the references, runs the command with them in
-/// its environment and exits with its code (128 + the signal if one ended
-/// it).
-pub async fn run(paths: &Paths, args: RunArgs, from_stdin: bool) -> Result<ExitCode> {
-    // Before a secret is in memory: no core dump, not dumpable (Linux),
-    // no debugger (macOS, release builds). The command gets none of it
-    // but the core limit: Linux resets dumpable on its `execve`, macOS
-    // drops `PT_DENY_ATTACH` on the fork.
+/// Hardens this process before holding any secret in memory.
+pub(crate) fn harden(label: &str) {
+    // No core dump, not dumpable (Linux), no debugger (macOS, release builds).
+    // The command gets none of it but the core limit: Linux resets dumpable on
+    // its `execve`, macOS drops `PT_DENY_ATTACH` on the fork.
     let hardening = deadbolt_os::mem::harden_process(deadbolt_os::mem::HardeningOptions {
         deny_debugger: !cfg!(any(debug_assertions, test)),
     });
     for (protection, outcome) in hardening.failures() {
-        tracing::warn!("shuvbolt run: {protection}: {outcome}");
+        tracing::warn!("{label}: {protection}: {outcome}");
     }
-    let mut vars = environment(&args)?;
-    let routes = args
-        .route
-        .iter()
-        .map(|route| RouteSpec::parse(route))
-        .collect::<Result<Vec<_>>>()?;
+}
+
+/// Populates route placeholder env vars into `vars` and returns the
+/// deduplicated references needed by `vars` and `routes`.
+pub(crate) fn route_env_vars(
+    routes: &[RouteSpec],
+    vars: &mut IndexMap<String, EnvValue>,
+) -> Vec<String> {
     let inherited = |name: &str| crate::config::env(name).is_ok() || vars.contains_key(name);
     let placeholders: Vec<(String, String)> = routes
         .iter()
@@ -396,11 +391,38 @@ pub async fn run(paths: &Paths, args: RunArgs, from_stdin: bool) -> Result<ExitC
             refs.push(r.clone());
         }
     }
-    let mut values = resolve(paths, refs, Purpose::Run, from_stdin).await?;
-    let (program, rest) = args
-        .command
-        .split_first()
-        .context("name a command to run after --")?;
+    refs
+}
+
+/// Pairs resolved secrets back with their requested reference URIs.
+pub(crate) fn by_reference(
+    refs: Vec<String>,
+    secrets: Vec<ResolvedSecret>,
+) -> Result<HashMap<String, ResolvedSecret>> {
+    if secrets.len() != refs.len() {
+        bail!(
+            "daemon returned {} secrets for {} references",
+            secrets.len(),
+            refs.len()
+        );
+    }
+    Ok(refs.into_iter().zip(secrets).collect())
+}
+
+/// Taints this process tree, starts the local broker (if `routes` is
+/// non-empty), drops broker-only secrets from memory, supervises the child,
+/// stops the broker, and ends the taint.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn broker_and_supervise(
+    paths: &Paths,
+    routes: &[RouteSpec],
+    program: &OsString,
+    rest: &[OsString],
+    vars: &mut IndexMap<String, EnvValue>,
+    mut values: HashMap<String, ResolvedSecret>,
+    mask: bool,
+    from_stdin: bool,
+) -> Result<ExitCode> {
     // From here until the command exits, this process and everything it
     // starts get nothing from the daemon (`daemon/taint.rs`). Registering
     // before the spawn leaves the command no moment untainted.
@@ -412,11 +434,11 @@ pub async fn run(paths: &Paths, args: RunArgs, from_stdin: bool) -> Result<ExitC
         let broker = if routes.is_empty() {
             None
         } else {
-            let running = launch::launch(launch::config(&routes, &values)?).await?;
+            let running = launch::launch(launch::config(routes, &values)?).await?;
             // The broker has its secrets now. Those only it uses go: the
             // command never sees them, so its output can't hold them, and
             // they aren't left in this process to mask.
-            only_in_env(&mut values, &vars);
+            only_in_env(&mut values, vars);
             let url = format!("http://127.0.0.1:{}", running.port);
             vars.insert(
                 launch::BROKER_URL.to_string(),
@@ -428,7 +450,7 @@ pub async fn run(paths: &Paths, args: RunArgs, from_stdin: bool) -> Result<ExitC
             unset.extend(routes.iter().flat_map(|r| r.unset()));
             Some(running)
         };
-        let result = supervise(program, rest, &vars, &unset, values, !args.no_mask).await;
+        let result = supervise(program, rest, vars, &unset, values, mask).await;
         if let Some(broker) = broker {
             broker.stop().await;
         }
@@ -443,6 +465,36 @@ pub async fn run(paths: &Paths, args: RunArgs, from_stdin: bool) -> Result<ExitC
     result
 }
 
+/// `shuvbolt run`: resolves the references, runs the command with them in
+/// its environment and exits with its code (128 + the signal if one ended
+/// it).
+pub async fn run(paths: &Paths, args: RunArgs, from_stdin: bool) -> Result<ExitCode> {
+    harden("shuvbolt run");
+    let mut vars = environment(&args)?;
+    let routes = args
+        .route
+        .iter()
+        .map(|route| RouteSpec::parse(route))
+        .collect::<Result<Vec<_>>>()?;
+    let refs = route_env_vars(&routes, &mut vars);
+    let values = resolve(paths, refs, Purpose::Run, from_stdin).await?;
+    let (program, rest) = args
+        .command
+        .split_first()
+        .context("name a command to run after --")?;
+    broker_and_supervise(
+        paths,
+        &routes,
+        program,
+        rest,
+        &mut vars,
+        values,
+        !args.no_mask,
+        from_stdin,
+    )
+    .await
+}
+
 /// Drops (and so wipes) the values no variable in `vars` references.
 fn only_in_env(values: &mut HashMap<String, ResolvedSecret>, vars: &IndexMap<String, EnvValue>) {
     values.retain(|reference, _| {
@@ -454,9 +506,9 @@ fn only_in_env(values: &mut HashMap<String, ResolvedSecret>, vars: &IndexMap<Str
 /// Registers this process as a run's (`run-taint`); the id ends it.
 async fn taint(paths: &Paths, from_stdin: bool) -> Result<Secret> {
     client::ensure_running(paths).await?;
-    let Reply::RunTainted { run } = request(paths, Command::RunTaint, from_stdin).await? else {
-        bail!("unexpected reply");
-    };
+    let run = request(paths, Command::RunTaint, from_stdin)
+        .await?
+        .run_tainted()?;
     Ok(run)
 }
 
@@ -884,6 +936,15 @@ mod tests {
         );
         assert_eq!(masked(&["hunter2"], &["aHVudGVyMg=="]), format!("{c}=="));
         assert_eq!(masked(&["42"], &["42 is 42"]), "42 is 42");
+        // A lower-case percent escape hides the value as the upper does.
+        let value = "p@ss/word";
+        assert_eq!(masked(&[value], &["v=p%40ss%2Fword"]), format!("v={c}"));
+        assert_eq!(masked(&[value], &["v=p%40ss%2fword"]), format!("v={c}"));
+        // Split across reads, either case still never shows part of it.
+        assert_eq!(
+            masked(&[value], &["v=p%40ss%", "2fword tail"]),
+            format!("v={c} tail")
+        );
         // Output that can't be a value's start flows straight through.
         let mut masker = Masker::new(["hunter2"]);
         assert_eq!(masker.push(b"ready> "), b"ready> ");

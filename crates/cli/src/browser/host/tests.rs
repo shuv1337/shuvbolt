@@ -4,7 +4,8 @@ use crate::protocol::{
     Change, ErrorCode, FormCard, FormIdentity, Message, SignIn, SiteStatus, SiteValues,
 };
 use deadbolt_proto::browser::{Account, Change as HostChange};
-use tokio::io::AsyncWriteExt;
+use std::sync::atomic::Ordering;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn json(envelope: &Envelope) -> Value {
     let frame = encode(envelope).unwrap();
@@ -189,6 +190,15 @@ fn fake_daemon(paths: &Paths, script: Vec<Vec<Message>>, cycle: bool) {
                 break;
             }
             let (mut conn, _) = listener.accept().await.unwrap();
+            // A real daemon answers a request, so wait for one before
+            // answering: a client that checks the peer first (the client
+            // library does, in a blocking task) must still find this end
+            // open when it writes.
+            _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                conn.read(&mut [0u8; 1024]),
+            )
+            .await;
             for message in &script[n % count] {
                 let line = deadbolt_client::encode_json(b"", message, b"\n").unwrap();
                 conn.write_all(&line).await.ok();
@@ -203,6 +213,14 @@ fn fake_daemon(paths: &Paths, script: Vec<Vec<Message>>, cycle: bool) {
 }
 
 fn test_paths(dir: &std::path::Path) -> Paths {
+    // The fake daemons below run in this process; the check the client
+    // installs in production is for a real one.
+    deadbolt_client::set_daemon_check(Box::new(|socket| {
+        let daemon = deadbolt_client::peer::Peer::of(&socket).map_err(|e| e.to_string())?;
+        (daemon.pid == std::process::id())
+            .then_some(())
+            .ok_or_else(|| format!("unexpected peer pid {}", daemon.pid))
+    }));
     Paths {
         data: dir.join("data"),
         config: dir.join("config"),
@@ -213,13 +231,23 @@ fn test_paths(dir: &std::path::Path) -> Paths {
 }
 
 async fn pushes(paths: Paths, announce: bool, run: Duration) -> (Vec<Value>, bool) {
+    pushes_with(paths, announce, run, EXTENSION_POLL).await
+}
+
+async fn pushes_with(
+    paths: Paths,
+    announce: bool,
+    run: Duration,
+    versions: Duration,
+) -> (Vec<Value>, bool) {
     let (frames, mut outbox) = mpsc::channel(1024);
-    let announce = Arc::new(AtomicBool::new(announce));
+    let announce = Arc::new(Announce::new(announce));
     let watcher = tokio::spawn(watch(
         paths,
         frames,
         announce.clone(),
         Duration::from_millis(10),
+        versions,
     ));
     tokio::time::sleep(run).await;
     watcher.abort();
@@ -228,7 +256,17 @@ async fn pushes(paths: Paths, announce: bool, run: Duration) -> (Vec<Value>, boo
         let body: Value = serde_json::from_slice(&frame[4..]).unwrap();
         pushed.push(body["change"].clone());
     }
-    (pushed, announce.load(Ordering::SeqCst))
+    (pushed, *announce.lock().await)
+}
+
+/// The next change the watch pushed, waiting for it (up to five seconds).
+async fn next_frame(outbox: &mut mpsc::Receiver<Zeroizing<Vec<u8>>>) -> Value {
+    let frame = tokio::time::timeout(Duration::from_secs(5), outbox.recv())
+        .await
+        .expect("no frame")
+        .expect("the watch stopped");
+    let body: Value = serde_json::from_slice(&frame[4..]).unwrap();
+    body["change"].clone()
 }
 
 /// A daemon that won't be watched (another protocol) or hangs up
@@ -279,6 +317,64 @@ async fn a_daemon_that_goes_away_is_announced_when_back() {
     fake_daemon(&paths, vec![vec![watching()]], false);
     let (pushed, _) = pushes(paths, true, Duration::from_millis(300)).await;
     assert_eq!(pushed, ["started"]);
+}
+
+/// `deadbolt update` replaces a registered extension before it restarts the
+/// daemon, but a package manager can replace it with nothing restarting:
+/// the manifest watch says `started` then, so an open browser asks hello and
+/// reloads onto the new files. A manifest that can't be read says nothing.
+#[tokio::test]
+async fn a_replaced_extensions_manifest_is_announced() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = test_paths(dir.path());
+    fake_daemon(
+        &paths,
+        vec![vec![Message::Change {
+            change: Change::Watching,
+        }]],
+        false,
+    );
+    let ext = dir.path().join("extension-standalone");
+    std::fs::create_dir(&ext).unwrap();
+    let write = |version: &str| {
+        std::fs::write(
+            ext.join("manifest.json"),
+            format!(r#"{{"name":"Deadbolt","version":"{version}"}}"#),
+        )
+        .unwrap()
+    };
+    write("0.0.0.253");
+    std::fs::create_dir_all(paths.config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &paths.config,
+        format!("[[extensions]]\ndir = {:?}\n", ext.display().to_string()),
+    )
+    .unwrap();
+
+    let (frames, mut outbox) = mpsc::channel(1024);
+    // Armed by the hello that found the daemon: said once it's watching.
+    let announce = Arc::new(Announce::new(true));
+    let watcher = tokio::spawn(watch(
+        paths,
+        frames,
+        announce.clone(),
+        Duration::from_millis(10),
+        Duration::from_millis(20),
+    ));
+    assert_eq!(next_frame(&mut outbox).await, Value::from("started"));
+    // Replaced while the daemon stays up, then half-written while a poll looks.
+    write("0.0.0.254");
+    assert_eq!(next_frame(&mut outbox).await, Value::from("started"));
+    std::fs::write(ext.join("manifest.json"), "{").unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    write("0.0.0.255");
+    assert_eq!(next_frame(&mut outbox).await, Value::from("started"));
+    watcher.abort();
+    assert!(
+        outbox.try_recv().is_err(),
+        "a manifest that can't be read says nothing"
+    );
+    assert!(!*announce.lock().await, "the daemon never restarted");
 }
 
 #[test]
@@ -829,6 +925,11 @@ async fn passkey_lists_are_rate_limited() {
 /// What `unlock-prompt` opened the app for, in place of opening it.
 static APP_OPENED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// `APP_OPENED` is one counter for the two tests that open the app, which
+/// run at once: they take turns, so neither counts the other's.
+static OPENING: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
 fn open_no_app(_: &Paths) -> std::io::Result<()> {
     APP_OPENED.fetch_add(1, Ordering::SeqCst);
     Ok(())
@@ -846,17 +947,34 @@ fn locked(touch_id_ready: bool) -> Message {
             initialized: true,
             unlocked: false,
             locks_in_secs: None,
+            unlock_timeout_secs: None,
+            lock_on_sleep: true,
+            breach_checks_enabled: false,
+            clipboard_clear_secs: 30,
+            auto_approve_vaults: vec![],
             device: None,
             vaults: vec![],
             peers_online: 0,
             peers: 0,
             touch_id_available: touch_id_ready,
+            enclave_available: touch_id_ready,
+            unlock_method: if touch_id_ready {
+                crate::protocol::UnlockMethod::TouchId
+            } else {
+                crate::protocol::UnlockMethod::Passphrase
+            },
+            passphrase_after_secs: touch_id_ready
+                .then_some(crate::protocol::DEFAULT_TOUCH_ID_PASSPHRASE_AFTER_SECS),
             touch_id_enabled: touch_id_ready,
             touch_id_ready,
             touch_id_reset: false,
+            quick_unlock_ready: touch_id_ready,
+            quick_unlock_reset: false,
             v1_store: false,
             caller: crate::protocol::CallerInfo::unverified("test"),
             update: None,
+            telemetry_endpoint: None,
+            telemetry_dropped: 0,
         })),
     }
 }
@@ -881,11 +999,75 @@ async fn hello_says_touch_id_is_ready() {
     );
 }
 
+/// Hello names the unpacked extension `deadbolt update` keeps current, so it
+/// reloads after an update: the registered directory's manifest version, and
+/// nothing when none is registered or its manifest can't be read.
+#[tokio::test]
+async fn hello_names_the_registered_extensions_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = test_paths(dir.path());
+    fake_daemon(
+        &paths,
+        vec![vec![locked(false)], vec![locked(false)]],
+        false,
+    );
+    let (body, _) = hello(&paths).await;
+    assert_eq!(
+        json(&Envelope { id: None, body })["extensionVersion"],
+        Value::Null
+    );
+
+    let ext = dir.path().join("extension-standalone");
+    std::fs::create_dir(&ext).unwrap();
+    std::fs::write(
+        ext.join("manifest.json"),
+        r#"{"name":"Deadbolt","version":"0.0.0.253","version_name":"0.0.0-dev-253"}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(paths.config.parent().unwrap()).ok();
+    std::fs::write(
+        &paths.config,
+        format!("[[extensions]]\ndir = {:?}\n", ext.display().to_string()),
+    )
+    .unwrap();
+    let (body, _) = hello(&paths).await;
+    assert_eq!(
+        json(&Envelope { id: None, body })["extensionVersion"],
+        "0.0.0.253"
+    );
+}
+
+/// "Open Deadbolt" brings the window forward, and shares the unlock
+/// prompt's burst: both start or raise the app.
+#[tokio::test]
+async fn open_app_brings_the_window_forward() {
+    let _turn = OPENING.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let paths = test_paths(dir.path());
+    let mut host = Host::new(paths);
+    host.serial.open_app = Some(open_no_app);
+    let (frames, _outbox) = mpsc::channel(16);
+    let before = APP_OPENED.load(Ordering::SeqCst);
+    let body = br#"{"id": 1, "type": "open-app"}"#;
+    let answer = host.answer(body, &frames).await.unwrap();
+    assert_eq!(
+        json(&answer),
+        serde_json::json!({"id": 1, "type": "open-app"})
+    );
+    assert_eq!(APP_OPENED.load(Ordering::SeqCst) - before, 1);
+    for _ in 1..UNLOCKS.0 {
+        let _ = host.answer(body, &frames).await.unwrap();
+    }
+    let answer = host.answer(body, &frames).await.unwrap();
+    assert_eq!(json(&answer)["code"], "rate_limited");
+}
+
 /// `unlock-prompt` unlocks with Touch ID when it's ready, opens the app
 /// for the passphrase when it isn't or Touch ID failed, and opens nothing
 /// when the user cancelled Touch ID.
 #[tokio::test]
 async fn unlock_prompt_asks_touch_id_else_opens_the_app() {
+    let _turn = OPENING.lock().await;
     let biometric = |outcome: Message| vec![vec![locked(true)], vec![outcome]];
     let refused = |code: ErrorCode| Message::Error {
         code,
@@ -930,7 +1112,7 @@ async fn unlock_prompt_asks_touch_id_else_opens_the_app() {
         let paths = test_paths(dir.path());
         fake_daemon(&paths, script, false);
         let mut host = Host::new(paths);
-        host.serial.open_app = open_no_app;
+        host.serial.open_app = Some(open_no_app);
         let (frames, _outbox) = mpsc::channel(16);
         let before = APP_OPENED.load(Ordering::SeqCst);
         let body =

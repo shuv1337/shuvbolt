@@ -1,6 +1,6 @@
 //! The quick panel's card: a search field over the vault's rows beside the
-//! selected item, and a footer that says what ⏎ and ⌘K do, then shows the
-//! copy as the vault does. ⌘K's actions open over its corner.
+//! selected item, and a grounded footer tray that says what ⏎ and ⌘K do, then
+//! shows the copy as the vault does. ⌘K's actions open over its corner.
 //!
 //! Motion: it opens at rest on the next frame, like a menu, and only its
 //! close fades (`.25/0`). Rows filter as in the vault (rows that stay slide,
@@ -9,7 +9,9 @@
 //! vault, …) swap with the whole-state replacement. Reduced motion keeps only
 //! fades (Rune).
 
-use rune::{Cx, El, Icon, Spring, SpringPair, Transition, col, el, icon, row, spacer, text};
+use rune::{
+    Cx, El, Icon, Shadow, Spring, SpringPair, Transition, col, el, icon, row, spacer, text,
+};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextInput};
 
 use super::{CLOSE, MARGIN, Phase};
@@ -17,13 +19,16 @@ use crate::model::{App, Screen};
 use crate::view::theme::PANEL_HEADER;
 use crate::view::{
     copy_line, device_name, extra_copy_hints, hint, instant, passphrase_field, replace,
-    search_placeholder, touch_id_button, unlock_error,
+    search_placeholder, touch_id_button, unlock_error, vault_name,
 };
 
-const HEADER_H: f32 = 56.0;
-const FOOTER_H: f32 = 40.0;
+pub(super) const CARD_RADIUS: f32 = 12.0;
+const HEADER_H: f32 = 52.0;
+pub(super) const FOOTER_H: f32 = 42.0;
 /// The list beside the item.
-const LIST_W: f32 = 250.0;
+const LIST_W: f32 = 248.0;
+/// Intrinsic width of an agent `Ask` confirmation card inside the launcher window.
+const ASK_W: f32 = 560.0;
 
 pub fn panel(s: &App, cx: &mut Cx<App>) -> El {
     if s.reduced_motion {
@@ -33,19 +38,30 @@ pub fn panel(s: &App, cx: &mut Cx<App>) -> El {
     let footer_w = cx
         .layout_size("footer")
         .map_or(super::SIZE.0 - MARGIN * 2.0, |[w, _]| w);
+    let is_ask = s.shown_ask().is_some();
     let mut window = col().key("panel").w_full().h_full().padding(MARGIN);
+    if is_ask {
+        window = window
+            .items_center()
+            .on_press_tx(|s: &mut App, tx| s.dismiss(tx));
+    }
     let showing = matches!(
         s.panel_phase(),
         Some(Phase::Open | Phase::Copied { .. }) | None
     );
     if showing {
-        window = window.child(card(s, k, footer_w));
+        let mut el = card(s, k, footer_w);
+        if is_ask {
+            el = el.on_press(|_: &mut App| {});
+        }
+        window = window.child(el);
     }
     window
 }
 
-fn card(s: &App, k: &Kit, footer_w: f32) -> El {
-    let (header, body) = match &s.screen {
+/// The header and body of the screen the card shows.
+fn screen(s: &App, k: &Kit) -> (El, El) {
+    match &s.screen {
         Screen::Vault => (search(s, k), vault(s, k)),
         // DELETABLE(v1-migrate): the kits an upgrade makes show only in
         // Shuvbolt's window, so the first unlock happens there.
@@ -66,7 +82,7 @@ fn card(s: &App, k: &Kit, footer_w: f32) -> El {
         ),
         Screen::Locked => (
             title(k, "locked", k.glyph.lock, "Unlock Shuvbolt"),
-            locked(s, k),
+            locked_screen(s, k),
         ),
         Screen::Onboarding => (
             title(k, "setup", k.glyph.lock, "Set up Shuvbolt"),
@@ -102,33 +118,75 @@ fn card(s: &App, k: &Kit, footer_w: f32) -> El {
             title(k, "connecting", k.glyph.lock, "Shuvbolt"),
             message(k, "connecting", "Starting Shuvbolt…", None),
         ),
+    }
+}
+
+fn elevate_card(k: &Kit, card: El) -> El {
+    let ambient = Shadow {
+        y: 6.0,
+        blur: 12.0,
+        spread: -2.0,
+        color: k.dark_a(if k.dark { 0.52 } else { 0.11 }),
+        ..Shadow::default()
     };
+    let contact = Shadow {
+        y: 2.0,
+        blur: 5.0,
+        spread: -1.0,
+        color: k.dark_a(if k.dark { 0.32 } else { 0.06 }),
+        ..Shadow::default()
+    };
+    let ring = Shadow {
+        spread: 1.0,
+        color: if k.dark {
+            k.light(0.11)
+        } else {
+            k.dark_a(0.10)
+        },
+        ..Shadow::default()
+    };
+    let sheen = Shadow {
+        y: 0.5,
+        color: if k.dark { k.light(0.06) } else { k.light(0.8) },
+        inset: true,
+        ..Shadow::default()
+    };
+    card.box_shadow(ambient)
+        .box_shadow(contact)
+        .box_shadow(ring)
+        .box_shadow(sheen)
+}
+
+fn card(s: &App, k: &Kit, footer_w: f32) -> El {
+    // An agent's Ask takes the card over the vault at intrinsic height, and
+    // waits above the unlock prompt while locked.
+    let ask_mode = s.shown_ask().is_some();
+    let (header, body) = super::ask::card(s, k).unwrap_or_else(|| screen(s, k));
     let close = Spring::new(CLOSE as f32, 0.0);
-    let card = k.elevate(
-        col()
-            .key("card")
-            .w_full()
-            .h_full()
-            .radius(k.radius.lg)
-            .fill(k.c.bg_base)
-            // Only the close fades (`summon` settles what's inside).
-            .transition(Transition::asymmetric(
-                Transition::identity(),
-                Transition::opacity().springs(SpringPair::new(close, close)),
-            )),
-        &k.elevation.floating,
-    );
-    let card = card
+    let mut shell = col()
+        .key("card")
+        .w_full()
+        .radius(CARD_RADIUS)
+        .continuous_corners()
+        .fill(k.c.bg_base)
+        // Only the close fades (`summon` settles what's inside).
+        .transition(Transition::asymmetric(
+            Transition::identity(),
+            Transition::opacity().springs(SpringPair::new(close, close)),
+        ));
+    shell = if ask_mode {
+        shell.max_w(ASK_W)
+    } else {
+        shell.h_full()
+    };
+    let mut body_wrap = col().key("body").w_full().child(body.transition(replace()));
+    if !ask_mode {
+        body_wrap = body_wrap.grow(1.0).min_h(0.0);
+    }
+    let card = elevate_card(k, shell)
         .child(header.transition(replace()))
         .child(rule("rule-top", k))
-        .child(
-            col()
-                .key("body")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .child(body.transition(replace())),
-        )
+        .child(body_wrap)
         .child(rule("rule-bottom", k))
         .child(footer(s, k, footer_w));
     match crate::palette::view(s, k) {
@@ -152,17 +210,17 @@ fn card(s: &App, k: &Kit, footer_w: f32) -> El {
     }
 }
 
-fn rule(key: &str, k: &Kit) -> El {
+pub(super) fn rule(key: &str, k: &Kit) -> El {
     el().key(key).h(1.0).w_full().fill(k.c.border_weak)
 }
 
-fn header(key: &str) -> El {
+pub(super) fn header(key: &str) -> El {
     row()
         .key(key)
         .w_full()
         .h(HEADER_H)
         .px(18.0)
-        .gap(12.0)
+        .gap(10.0)
         .center_y()
 }
 
@@ -173,7 +231,7 @@ fn search(s: &App, k: &Kit) -> El {
         .plain()
         .placeholder(search_placeholder(s))
         .leading_icon(k.glyph.search)
-        .leading_icon_size(18.0)
+        .leading_icon_size(17.0)
         .text_style(PANEL_HEADER)
         .height(HEADER_H)
         .width(None)
@@ -187,16 +245,40 @@ fn search(s: &App, k: &Kit) -> El {
                 .on_action(|s: &mut App, _| s.clear_search());
         }
     }
+    if s.search.text.is_empty() && !s.items.is_empty() {
+        let vname = vault_name(s, "");
+        if !vname.is_empty() {
+            field = field.trailing(
+                row()
+                    .key("vault-pill")
+                    .h(20.0)
+                    .px(7.0)
+                    .center_y()
+                    .radius(5.0)
+                    .continuous_corners()
+                    .fill(if k.dark {
+                        k.c.layer_01
+                    } else {
+                        k.dark_a(0.045)
+                    })
+                    .child(
+                        text(vname.to_owned())
+                            .font(k.ty.small)
+                            .color(k.c.text_muted),
+                    ),
+            );
+        }
+    }
     header("search")
         .px(10.0)
         .child(field.build(k).key("search-field").label("Search items"))
 }
 
-/// Icon and text where the search field puts its own (its 6 pt gap).
+/// Icon and text where the search field puts its own.
 fn title(k: &Kit, key: &str, glyph: &'static Icon, label: &str) -> El {
     header(key)
-        .gap(6.0)
-        .child(icon(glyph, 18.0).color(k.c.icon_muted))
+        .gap(8.0)
+        .child(icon(glyph, 17.0).color(k.c.icon_muted))
         .child(
             text(label.to_owned())
                 .font(PANEL_HEADER)
@@ -204,83 +286,185 @@ fn title(k: &Kit, key: &str, glyph: &'static Icon, label: &str) -> El {
         )
 }
 
-/// The list beside the selected item.
+/// The list beside the selected item, or a centred empty state when nothing matches.
 fn vault(s: &App, k: &Kit) -> El {
     let visible = s.visible_at();
+    if s.loaded && s.items.is_empty() {
+        return empty_state(
+            k,
+            "empty",
+            "No items yet",
+            "Add or import items in Shuvbolt's window.",
+            Some(
+                Button::new("Open Shuvbolt")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Regular)
+                    .on_press_tx(|s: &mut App, tx| s.open_main(tx))
+                    .build(k)
+                    .key("open-main"),
+            ),
+        );
+    }
+    if s.loaded && visible.is_empty() {
+        return empty_state(
+            k,
+            "no-match",
+            "No matches",
+            &format!("Nothing matches “{}”.", s.search.text.trim()),
+            Some(
+                Button::new("Clear search")
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Regular)
+                    .on_press(|s: &mut App| s.clear_search())
+                    .build(k)
+                    .key("clear-search"),
+            ),
+        );
+    }
+    let sidebar_tint = if k.dark {
+        k.dark_a(0.18)
+    } else {
+        k.dark_a(0.016)
+    };
     row()
         .key("split")
         .w_full()
         .h_full()
         .items_stretch()
-        .child(crate::vault::item_list(s, k, &visible).w(LIST_W).h_full())
+        .child(
+            col()
+                .key("list-col")
+                .w(LIST_W)
+                .h_full()
+                .fill(sidebar_tint)
+                .child(crate::vault::item_list(s, k, &visible).w_full().h_full()),
+        )
         .child(el().key("rule-side").w(1.0).h_full().fill(k.c.border_weak))
         .child(super::item::view(s, k))
 }
 
-fn locked(s: &App, k: &Kit) -> El {
-    let about = match (device_name(s), s.touch_id_ready()) {
-        (Some(name), true) => format!("Use Touch ID or enter your passphrase to unlock {name}."),
-        (None, true) => "Use Touch ID or enter your passphrase to unlock this device.".into(),
-        (Some(name), false) => format!("Enter your passphrase to unlock {name}."),
-        (None, false) => "Enter your passphrase to unlock this device.".into(),
-    };
+fn empty_state(k: &Kit, key: &str, heading: &str, detail: &str, action: Option<El>) -> El {
     col()
-        .key("unlock")
+        .key(key)
         .w_full()
-        .px(18.0)
-        .py(20.0)
-        .gap(12.0)
-        .items_start()
+        .h_full()
+        .center()
+        .pb(12.0)
+        .transition(instant())
         .child(
-            text(about)
-                .key("about")
-                .font(k.ty.text_small)
-                .color(k.c.text_muted)
-                .wrap()
-                .w_full(),
+            col()
+                .w(320.0)
+                .items_start()
+                .gap(6.0)
+                .child(
+                    text(heading.to_owned())
+                        .font(k.ty.body_medium)
+                        .color(k.c.text_strong),
+                )
+                .child(
+                    text(detail.to_owned())
+                        .font(k.ty.text_small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full(),
+                )
+                .children(action.map(|a| a.mt(6.0))),
         )
-        .child(passphrase_field(s, k))
-        .children(unlock_error(s, k))
-        .children(touch_id_button(s, k).map(|b| b.mt(4.0)))
+}
+
+fn lock_about(s: &App) -> String {
+    match device_name(s) {
+        Some(name) => format!("Enter your passphrase for {name}."),
+        None => "Enter your passphrase to unlock.".into(),
+    }
+}
+
+/// Standalone lock body inside the full-height Quick Panel card, optically centred.
+fn locked_screen(s: &App, k: &Kit) -> El {
+    let mut inner = col().key("unlock").w(360.0).gap(12.0).items_start();
+    if s.quick_unlock_ready() && s.passphrase.text.is_empty() {
+        inner = inner
+            .children(touch_id_button(s, k))
+            .children(unlock_error(s, k));
+    } else {
+        inner = inner
+            .child(
+                text(lock_about(s))
+                    .key("about")
+                    .font(k.ty.text_small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full(),
+            )
+            .child(passphrase_field(s, k))
+            .children(unlock_error(s, k));
+    }
+    col()
+        .key("unlock-wrap")
+        .w_full()
+        .h_full()
+        .center()
+        .pb(12.0)
+        .child(inner)
 }
 
 fn message(k: &Kit, key: &str, body: &str, action: Option<El>) -> El {
     col()
-        .key(format!("{key}-body"))
+        .key(format!("{key}-wrap"))
         .w_full()
-        .px(18.0)
-        .py(20.0)
-        .gap(16.0)
-        .items_start()
+        .h_full()
+        .center()
+        .pb(12.0)
         .child(
-            text(body.to_owned())
-                .key("message")
-                .font(k.ty.text_small)
-                .color(k.c.text_muted)
-                .wrap()
-                .w_full(),
+            col()
+                .key(format!("{key}-body"))
+                .w(380.0)
+                .gap(14.0)
+                .items_start()
+                .child(
+                    text(body.to_owned())
+                        .key("message")
+                        .font(k.ty.text_small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full(),
+                )
+                .children(action.map(|a| a.key("action"))),
         )
-        .children(action.map(|a| a.key("action")))
+}
+
+/// The grounded footer tray at the bottom of the card.
+pub(super) fn bar(k: &Kit) -> El {
+    row()
+        .key("footer")
+        .w_full()
+        .h(FOOTER_H)
+        .px(16.0)
+        .gap(10.0)
+        .center_y()
+        .corners([0.0, 0.0, CARD_RADIUS, CARD_RADIUS])
+        .continuous_corners()
+        .fill(if k.dark { k.c.bg_deep } else { k.dark_a(0.028) })
 }
 
 /// What ⏎ does, rolling into the copy's line (as in the vault's copy notice)
 /// once it lands or if it failed; a notice replaces it. The other keys sit on
 /// the right.
 fn footer(s: &App, k: &Kit, footer_w: f32) -> El {
+    if let Some(ask) = s.shown_ask() {
+        return super::ask::footer(s, k, ask);
+    }
     let copied = matches!(s.panel_phase(), Some(Phase::Copied { .. }));
     let copy = s
         .copy
         .as_ref()
         .filter(|copy| copied || copy.error.is_some());
+    let mut bar = bar(k);
     let pad = 12.0;
     let gap = 6.0;
-    let mut bar = row()
-        .key("footer")
-        .w_full()
-        .h(FOOTER_H)
-        .px(pad)
-        .gap(gap)
-        .center_y();
+    // The fork's tighter padding and gap keep the Linux keycaps inside the
+    // footer's hint budget below.
+    bar = bar.px(pad).gap(gap);
     let enter = enter_does(s);
     if let (None, Some(notice)) = (copy, &s.notice) {
         bar = bar.child(
@@ -327,10 +511,16 @@ fn footer(s: &App, k: &Kit, footer_w: f32) -> El {
     bar.child(tools.child(hint(k, "h-close", &[crate::keys::cap("Esc")], "Close")))
 }
 
-fn enter_does(s: &App) -> &'static str {
+pub(super) fn enter_does(s: &App) -> &'static str {
     match &s.screen {
         Screen::Vault => s.enter_hint().unwrap_or_default(),
-        Screen::Locked if s.touch_id_ready() && s.passphrase.text.is_empty() => "Touch ID",
+        Screen::Locked if s.quick_unlock_ready() && s.passphrase.text.is_empty() => {
+            if s.unlock_method() == deadbolt_proto::daemon::UnlockMethod::DeviceSession {
+                "Unlock"
+            } else {
+                "Touch ID"
+            }
+        }
         Screen::Locked => "Unlock",
         Screen::Onboarding => "Open Shuvbolt",
         Screen::Failed(_) => "Try again",

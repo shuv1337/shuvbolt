@@ -10,7 +10,7 @@ use crate::disk::{KdfParams, Unlocked};
 use anyhow::Result;
 use deadbolt_core::v2::{DeviceKeys, EpochId, EpochKey, Frame, NetPublic, Pack};
 use deadbolt_core::{Author, DeviceId, PackSite, Vault, VaultId, VaultWrite};
-use deadbolt_engine::{Engine, VaultStore};
+use deadbolt_engine::{Engine, PackStore, VaultStore};
 use deadbolt_net::application;
 pub use deadbolt_net::application::{Addr, Hint, clean_name};
 use deadbolt_net::{Node, PeerAddr};
@@ -59,10 +59,12 @@ impl VaultStore for NativeStore {
             .and_then(crate::disk::Error::append_diagnostic)
     }
 
-    fn keeps_packs(&self) -> bool {
-        true
+    fn packs(&self) -> Option<&dyn PackStore> {
+        Some(self)
     }
+}
 
+impl PackStore for NativeStore {
     fn seal_pack(&self, pack: &Pack, site: &PackSite) -> Result<Vec<u8>> {
         Ok(self.0.seal_pack(pack, site)?)
     }
@@ -172,7 +174,7 @@ impl Loaded {
         let net = self.net_of(id)?;
         let addr = self
             .peer(id)
-            .and_then(|p| p.addr.clone())
+            .and_then(|p| p.hint.addr.clone())
             .unwrap_or_default();
         Some(PeerAddr::of(*net.as_bytes(), &addr))
     }
@@ -240,6 +242,9 @@ impl application::State for Loaded {
 
 pub struct Session {
     state: Loaded,
+    /// This session's place in the daemon's monotonic sequence, so an event
+    /// from an older session can never act on a newer one.
+    pub epoch: u64,
     pub node: Node,
     pub(super) sync_task: Option<super::AbortOnDrop>,
     pub(super) health_task: Option<super::AbortOnDrop>,
@@ -263,9 +268,10 @@ impl std::ops::DerefMut for Session {
 }
 
 impl Session {
-    pub fn new(loaded: Loaded, node: Node) -> Self {
+    pub fn new(loaded: Loaded, node: Node, epoch: u64) -> Self {
         Self {
             state: loaded,
+            epoch,
             node,
             sync_task: None,
             health_task: None,

@@ -63,14 +63,25 @@ pub fn view(
         toolbar = toolbar.trailing(page::toolbar(s, k).transition(instant()));
     }
     layer.extend(crate::palette::view(s, k).map(|card| over("palette-over", card, 72.0)));
-    SplitView::new(main)
+    let view = SplitView::new(main)
         .sidebar(&s.sidebar, |s: &mut App| &mut s.sidebar, sidebar(s, k))
         .toolbar(toolbar)
         .toolbar_in_panel()
         .hide_sidebar_toggle()
         .titlebar_inset(inset)
         .reduced_motion(reduced_motion)
-        .build(k)
+        .build(k);
+    if s.settings_open() {
+        view.on_key(|s: &mut App, ev, tx| {
+            if s.hotkey.recorder.is_recording() && tx.focused() == Some("recorder") {
+                false
+            } else {
+                s.on_key(ev, tx)
+            }
+        })
+    } else {
+        view
+    }
 }
 
 /// A card over the whole window, `top` from its top; appears and leaves at
@@ -157,12 +168,33 @@ fn search(s: &App, k: &Kit) -> El {
     if s.search.text.is_empty() && !s.search.focused {
         input = input.trailing(Keybind::new(&Bind::Search.keycaps()).build(k));
     }
-    el().key("search-box")
+    let mut box_el = el()
+        .key("search-box")
         .w_full()
         .radius(8.0)
         .continuous_corners()
         .fill(if k.dark { k.c.layer_01 } else { k.c.layer_02 })
-        .child(input.build(k).key("search").label("Search items"))
+        .child(input.build(k).key("search").label("Search items"));
+    if s.pane.blocks_search() {
+        // Settings, Recently Deleted, Security and the install page own the
+        // keys. A press on the search asks for it: the pane makes way, so a
+        // Space meant for typing can never flip a setting behind it.
+        box_el = box_el.child(
+            el().key("search-guard")
+                .role("button")
+                .label("Search items")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .radius(8.0)
+                .hit()
+                .on_press_tx(|s: &mut App, tx| {
+                    tx.instant();
+                    s.set_pane(VaultPane::Item);
+                    s.search.focused = true;
+                    tx.focus("search", false);
+                }),
+        );
+    }
+    box_el
 }
 
 /// The visible items (positions in `s.items`) as virtual rows, or why there
@@ -428,6 +460,7 @@ fn foot(s: &App, k: &Kit) -> El {
                 s.close_settings();
                 s.search.focused = true;
             } else {
+                tx.blur();
                 s.open_settings();
             }
         })

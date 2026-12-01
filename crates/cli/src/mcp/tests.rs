@@ -208,6 +208,61 @@ async fn speaks_json_rpc_and_refuses_unknown_tools() {
     assert_eq!(replies[9]["error"]["code"], INVALID_PARAMS);
 }
 
+/// The hint's command is a shell command: an argument with shell syntax
+/// in it is refused rather than suggested.
+#[tokio::test]
+async fn a_hint_refuses_a_command_with_shell_syntax() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = nowhere(dir.path());
+    let reply = exchange(
+        &paths,
+        &[request(
+            1,
+            "tools/call",
+            json!({
+                "name": "deadbolt_broker_hint",
+                "arguments": {"item": "OpenAI", "service": "openai", "command": "curl; rm -rf ~"},
+            }),
+        )],
+    )
+    .await;
+    assert_eq!(reply[0]["error"]["code"], INVALID_PARAMS, "{reply:?}");
+    for command in [
+        "a | b",
+        "a && b",
+        "$(x)",
+        "`x`",
+        "a > b",
+        "a < b",
+        "a\nb",
+        "a b",
+        "a\tb",
+        "(curl x)",
+        "{ curl x; }",
+        "curl *(.N)",
+        "curl -x?",
+        "curl a[0]",
+        "~/curl",
+        "a#b",
+        "curl\\ x",
+        "it's",
+        "say \"hi\"",
+        "a\u{7f}b",
+        "a\u{85}b",
+        "\u{202E}curl",
+        "a\u{2066}b",
+        "\u{200E}curl",
+        "\u{061C}curl",
+    ] {
+        assert!(
+            crate::mcp::hint::shell_metacharacter(command).is_some(),
+            "{command:?}"
+        );
+    }
+    assert!(crate::mcp::hint::shell_metacharacter("curl").is_none());
+    assert!(crate::mcp::hint::shell_metacharacter("/usr/bin/curl").is_none());
+}
+
 #[tokio::test]
 async fn a_stopped_daemon_is_a_tool_result() {
     let dir = tempfile::tempdir().unwrap();
@@ -253,7 +308,7 @@ async fn a_stopped_daemon_is_a_tool_result() {
                 assert_eq!(result["isError"], false, "{reply}");
                 let command = structured["command"].as_str().unwrap();
                 assert!(
-                    command.starts_with("shuvbolt run --broker --route 'openai=https://api.openai.com/v1,bearer=deadbolt://OpenAI/credential,env=OPENAI_API_KEY,base-env=OPENAI_BASE_URL' -- "),
+                    command.starts_with("shuvbolt ask --route 'openai=https://api.openai.com/v1,bearer=deadbolt://OpenAI/credential,env=OPENAI_API_KEY,base-env=OPENAI_BASE_URL' -- "),
                     "{command}"
                 );
                 assert!(!structured["warnings"].as_array().unwrap().is_empty());

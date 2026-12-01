@@ -15,10 +15,10 @@ use zeroize::Zeroizing;
 
 use deadbolt_proto::daemon::{
     Answer, Change, Command, ErrorCode, Event, MAX_LINE, Message, PROTOCOL_VERSION, Reply, Request,
-    Status,
+    Status, TraceParent,
 };
 
-use crate::{Paths, append, encode_json, peer};
+use crate::{Paths, append, log, peer, telemetry};
 
 const STATUS_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -42,6 +42,12 @@ pub fn set_daemon_check(check: DaemonCheck) {
 fn request(command: Command) -> Request {
     Request {
         v: PROTOCOL_VERSION,
+        // Where this client's span sits, so the daemon's joins its trace.
+        // Absent when telemetry is off: nothing then has a span to join.
+        trace: telemetry::current().map(|ctx| {
+            let (trace, span) = ctx.parts();
+            TraceParent::new(trace, span)
+        }),
         command,
     }
 }
@@ -103,8 +109,13 @@ pub use deadbolt_proto::daemon::DaemonError;
 pub enum Error {
     #[error(transparent)]
     Daemon(#[from] DaemonError),
-    #[error("connecting to the daemon")]
-    Connect(#[source] std::io::Error),
+    #[error(
+        "connecting to the daemon at {} (its log is {}): {}",
+        .0.display(),
+        .1.display(),
+        .2
+    )]
+    Connect(PathBuf, PathBuf, #[source] std::io::Error),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -120,8 +131,6 @@ pub enum Error {
     UnexpectedEvent(Event),
     #[error("unexpected change {0:?}")]
     UnexpectedChange(Change),
-    #[error("creating {}", .0.display())]
-    CreateDir(PathBuf, #[source] std::io::Error),
     #[error("opening {}", .0.display())]
     OpenLog(PathBuf, #[source] std::io::Error),
     #[error("starting the daemon from {}", .0.display())]
@@ -130,8 +139,8 @@ pub enum Error {
     NotStarted(PathBuf),
     #[error("the daemon did not stop")]
     NotStopped,
-    /// The daemon failed the [`DaemonCheck`], so the passphrase wasn't sent.
-    #[error("not sending the passphrase: {0}")]
+    /// The daemon failed the [`DaemonCheck`], so the secret wasn't sent.
+    #[error("not sending a secret to an unverified daemon: {0}")]
     UncheckedDaemon(String),
     /// The daemon failed the [`DaemonCheck`], so nothing was sent to it.
     #[error("not talking to the daemon: {0}")]
@@ -186,6 +195,14 @@ pub struct Launch {
     pub program: PathBuf,
 }
 
+/// Connects to the daemon's socket, naming the socket and the log a person
+/// can read when nothing is there to answer.
+async fn connect(paths: &Paths) -> Result<UnixStream, Error> {
+    UnixStream::connect(&paths.socket)
+        .await
+        .map_err(|error| Error::Connect(paths.socket.clone(), paths.log.clone(), error))
+}
+
 /// Sends one request. `on_event` handles interactive events and returns the
 /// answer to send back, if the event asks for one.
 pub async fn call<E>(
@@ -206,15 +223,36 @@ where
 pub async fn converse<E, F>(
     paths: &Paths,
     command: Command,
+    on_event: impl FnMut(Event) -> F,
+) -> Result<Reply, Error>
+where
+    E: Into<Box<dyn std::error::Error + Send + Sync>>,
+    F: Future<Output = Result<Option<Answer>, E>>,
+{
+    // One span per request, under whatever the caller runs in, and that
+    // span's place on the wire: a trace runs from the CLI or the app
+    // through the daemon's own spans, not one trace per process.
+    let mut span = telemetry::child("client.request").attr("command", command.name());
+    let result = telemetry::scope(span.ctx(), converse_body(paths, command, on_event)).await;
+    match &result {
+        Ok(_) => span.ok(),
+        Err(error) => span.fail(Some(error.code().map_or("failed", ErrorCode::name))),
+    }
+    span.end();
+    result
+}
+
+/// [`converse`]'s traffic, under its span.
+async fn converse_body<E, F>(
+    paths: &Paths,
+    command: Command,
     mut on_event: impl FnMut(Event) -> F,
 ) -> Result<Reply, Error>
 where
     E: Into<Box<dyn std::error::Error + Send + Sync>>,
     F: Future<Output = Result<Option<Answer>, E>>,
 {
-    let stream = UnixStream::connect(&paths.socket)
-        .await
-        .map_err(Error::Connect)?;
+    let stream = connect(paths).await?;
     check_for(&stream, &command).await?;
     let (read, mut write) = stream.into_split();
     let mut lines = LineReader::new(BufReader::new(read));
@@ -350,7 +388,7 @@ impl<R: AsyncBufRead + Unpin> LineReader<R> {
 
 /// `value` as one JSON line. Requests can carry a passphrase.
 fn encode_line(value: &impl serde::Serialize) -> Result<Zeroizing<Vec<u8>>, Error> {
-    encode_json(b"", value, b"\n").map_err(Error::Encode)
+    crate::encode_line(value).map_err(Error::Encode)
 }
 
 /// Sends a request that expects no events.
@@ -386,9 +424,7 @@ impl Watch {
 /// marks the desktop app's main window, which alone gets
 /// [`Change::Activate`].
 pub async fn watch(paths: &Paths, app: bool) -> Result<Watch, Error> {
-    let stream = UnixStream::connect(&paths.socket)
-        .await
-        .map_err(Error::Connect)?;
+    let stream = connect(paths).await?;
     let command = Command::Watch { app };
     check_for(&stream, &command).await?;
     let (read, mut write) = stream.into_split();
@@ -449,9 +485,7 @@ async fn probe(paths: &Paths) -> Option<Probe> {
 }
 
 async fn status_line(paths: &Paths) -> Result<(Zeroizing<Vec<u8>>, Result<(), String>), Error> {
-    let stream = UnixStream::connect(&paths.socket)
-        .await
-        .map_err(Error::Connect)?;
+    let stream = connect(paths).await?;
     // A status carries nothing secret either way, and naming a daemon that
     // fails the check is how a client says which one to stop.
     let checked = check_daemon(&stream, false).await;
@@ -521,15 +555,11 @@ pub async fn start(paths: &Paths, launch: &Launch) -> Result<DaemonId, Error> {
 }
 
 /// Runs `<launch.program> daemon` in its own process group, logging to
-/// `paths.log`.
+/// `paths.log`: one file this user can read (`0600`, in a `0700`
+/// directory), rotated at 8 MiB so a daemon that has run for months leaves a
+/// log a person can tail.
 fn spawn(paths: &Paths, launch: &Launch) -> Result<(), Error> {
-    if let Some(dir) = paths.log.parent() {
-        fs::create_dir_all(dir).map_err(|e| Error::CreateDir(dir.into(), e))?;
-    }
-    let log = fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&paths.log)
+    let log = log::open_rotating_log(&paths.log, log::MAX_BYTES)
         .map_err(|e| Error::OpenLog(paths.log.clone(), e))?;
     Process::new(&launch.program)
         .arg("daemon")
@@ -542,15 +572,18 @@ fn spawn(paths: &Paths, launch: &Launch) -> Result<(), Error> {
     Ok(())
 }
 
-/// True when no process holds the daemon lock file.
+/// True when no process holds the daemon lock file. A runtime directory
+/// that has gone (a logout clearing `/run/user/…`) took the lock with it,
+/// so there is nothing to wait for.
 fn lock_free(paths: &Paths) -> bool {
     match fs::File::options()
-        .create(true)
+        .create(false)
         .truncate(false)
         .write(true)
         .open(&paths.lock)
     {
         Ok(file) => file.try_lock().is_ok(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
         Err(_) => false,
     }
 }
@@ -606,6 +639,24 @@ mod tests {
             lock: dir.join("daemon.lock"),
             log: dir.join("daemon.log"),
         }
+    }
+
+    /// A request carries the span this task sits under, so the daemon's span
+    /// joins the same trace; with telemetry off it carries nothing.
+    #[test]
+    fn a_request_carries_the_task_s_span() {
+        assert!(request(Command::Status).trace.is_none());
+        let ctx = crate::telemetry::Ctx::from_parts(0x0af7651916cd43dd8448eb211c80319c, 7);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(crate::telemetry::scope(Some(ctx), async {
+            assert_eq!(
+                request(Command::Status).trace,
+                Some(TraceParent::new(0x0af7651916cd43dd8448eb211c80319c, 7))
+            );
+        }));
+        assert!(request(Command::Status).trace.is_none());
     }
 
     /// A request for the fake daemons below. Not `join`, which carries a
@@ -671,17 +722,29 @@ mod tests {
             initialized: true,
             unlocked: false,
             locks_in_secs: None,
+            unlock_timeout_secs: None,
+            lock_on_sleep: true,
+            breach_checks_enabled: false,
+            clipboard_clear_secs: 30,
+            auto_approve_vaults: vec![],
             device: None,
             vaults: vec![],
             peers_online: 0,
             peers: 0,
             touch_id_available: false,
+            enclave_available: false,
+            unlock_method: deadbolt_proto::daemon::UnlockMethod::Passphrase,
+            passphrase_after_secs: None,
             touch_id_enabled: false,
             touch_id_ready: false,
             touch_id_reset: false,
+            quick_unlock_ready: false,
+            quick_unlock_reset: false,
             v1_store: false,
             caller: CallerInfo::unverified("test"),
             update: None,
+            telemetry_endpoint: None,
+            telemetry_dropped: 0,
         }
     }
 
@@ -741,6 +804,23 @@ mod tests {
         Launch {
             program: dir.join("our-deadbolt"),
         }
+    }
+
+    /// A runtime directory that has gone is free: `stop` must not wait out
+    /// its 15 seconds for a lock file nothing can hold.
+    #[test]
+    fn a_vanished_runtime_dir_is_lock_free() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(lock_free(&paths(&dir.path().join("gone"))));
+    }
+
+    #[test]
+    fn a_held_lock_is_not_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        let held = fs::File::create(&paths.lock).unwrap();
+        held.lock().unwrap();
+        assert!(!lock_free(&paths));
     }
 
     #[test]
@@ -871,7 +951,7 @@ mod tests {
             let paths = paths(dir.path());
             let listener = UnixListener::bind(&paths.socket).unwrap();
             let unlock = || Command::Unlock {
-                passphrase: Zeroizing::new("hunter22".into()),
+                passphrase: "hunter22".to_string().into(),
                 timeout_secs: None,
             };
             // No check set yet: nothing is sent.

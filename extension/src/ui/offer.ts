@@ -2,10 +2,8 @@
 // page can't see it. The native popup and the browser-only vault show it.
 
 import type { ChooseReply, OfferChoice, SaveOffer, SaveWhat } from "../messages"
-import { h, icon } from "./dom"
+import { h, icon, send } from "./dom"
 import { reducedMotion, rollLabel, timing } from "./motion"
-
-const send = <T>(message: unknown): Promise<T | null> => chrome.runtime.sendMessage(message).catch(() => null) as Promise<T | null>
 
 /** The words for each kind of form offer: the title's noun, and what its one line names. */
 const FORM_WORDS: Record<SaveWhat, { noun: string; line: string }> = {
@@ -56,7 +54,7 @@ export function offerCard(offer: SaveOffer, tabId: number | undefined, render: (
     if (choice !== "save" && choice !== "new") return void render(true)
     const doneEl = h("div", { class: "done" }, h("span", { class: "done-mark" }, icon("check")), h("span", {}, reply.message))
     card.replaceChildren(doneEl)
-    doneEl.animate(reducedMotion() ? [{ opacity: 0 }, { opacity: 1 }] : [{ opacity: 0, filter: "blur(4px)", transform: "scale(0.96)" }, { opacity: 1, filter: "none", transform: "none" }], timing(0.3))
+    doneEl.animate(reducedMotion() ? [{ opacity: 0 }, { opacity: 1 }] : [{ opacity: 0, transform: "scale(0.96)" }, { opacity: 1, transform: "none" }], timing(0.3))
     setTimeout(() => void render(true), 1200)
   }
   const never = h("button", { class: "link", type: "button" }, "Never for this site")

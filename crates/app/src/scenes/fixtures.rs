@@ -76,6 +76,7 @@ pub(super) fn settings_touch_id(s: &mut App) {
     if let Some(st) = &mut s.status {
         st.touch_id_available = true;
         st.touch_id_enabled = true;
+        st.locks_in_secs = Some(28_799);
     }
     s.hotkey = shortcut::Hotkey::new(Some(shortcut::default()), Vec::new());
     s.start_shortcut(false);
@@ -201,6 +202,11 @@ pub(super) fn status(unlocked: bool) -> Status {
         initialized: true,
         unlocked,
         locks_in_secs: None,
+        unlock_timeout_secs: Some(8 * 3600),
+        lock_on_sleep: true,
+        breach_checks_enabled: false,
+        clipboard_clear_secs: 30,
+        auto_approve_vaults: vec![],
         caller: deadbolt_proto::daemon::CallerInfo::unverified("fixture"),
         device: Some(DeviceInfo {
             id: "d1".into(),
@@ -218,11 +224,18 @@ pub(super) fn status(unlocked: bool) -> Status {
             error: None,
         }],
         peers_online: 1,
+        telemetry_endpoint: None,
+        telemetry_dropped: 0,
         peers: 1,
         touch_id_available: false,
+        enclave_available: false,
+        unlock_method: deadbolt_proto::daemon::UnlockMethod::Passphrase,
+        passphrase_after_secs: None,
         touch_id_enabled: false,
         touch_id_ready: false,
         touch_id_reset: false,
+        quick_unlock_ready: false,
+        quick_unlock_reset: false,
         v1_store: false,
         update: None,
     }
@@ -428,10 +441,7 @@ fn many_answer(job: Job) -> Option<daemon::Done> {
         ];
         Some(daemon::Values::new(ItemInfo { fields, ..item }))
     };
-    let missing = || daemon::Failure {
-        code: None,
-        message: "no such item".into(),
-    };
+    let missing = || daemon::Failure::new("no such item");
     Some(match job {
         Job::Get { id, seq, .. } => daemon::Done::Item {
             seq,
@@ -622,6 +632,9 @@ fn fixture_code() -> Code {
 
 pub(super) fn vault_with_health(s: &mut App) {
     vault(s);
+    if let Some(status) = &mut s.status {
+        status.breach_checks_enabled = true;
+    }
     let full_id =
         |short: &str| format!("{short}0000000000000000000000000000000000000000000000000000000000");
     let github = full_id("3f9a1c");
@@ -733,7 +746,7 @@ pub(super) fn vault_with_health(s: &mut App) {
         },
     ];
 
-    s.health.report = Some(HealthReport {
+    s.health.set_report(HealthReport {
         vault: Some("v1".into()),
         counts: HealthCounts {
             risk_items: 4,

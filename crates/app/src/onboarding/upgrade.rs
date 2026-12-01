@@ -30,10 +30,7 @@ pub(crate) async fn unlock(paths: &Paths, launch: &Launch, command: Command) -> 
             status: status.map(Box::new),
             migrated,
         },
-        Ok((_, None)) => Done::Unlocked(Err(Failure {
-            code: None,
-            message: "The daemon stopped.".into(),
-        })),
+        Ok((_, None)) => Done::Unlocked(Err(Failure::new("The daemon stopped."))),
         Ok((_, Some(status))) => Done::Unlocked(Ok(status)),
     }
 }
@@ -71,6 +68,7 @@ impl App {
             id: super::short(&moved.vault.id).to_owned(),
             vault: moved.vault.name,
             kit: RecoveryKit::new(moved.recovery_kit.expose()),
+            confirmed: false,
             then: Vec::new(),
             moved: Some((i + 1, of)),
         });
@@ -83,6 +81,7 @@ impl App {
         };
         first.then = kits.collect();
         self.unlocking = false;
+        self.recovery_lost = false;
         self.forget_onboarding();
         if let Some(status) = status {
             self.status = Some(status);

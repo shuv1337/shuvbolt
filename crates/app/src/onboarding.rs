@@ -471,6 +471,12 @@ impl App {
         }
         o.cancelled = true;
         o.worker.cancel();
+        // Nothing was ever shown or shared at this step: go back now rather
+        // than leaving a dead card up until the worker's reply.
+        if o.step == Step::Code && o.code.is_none() && o.pairing.is_none() {
+            o.cancelled = false;
+            o.step = Step::Join;
+        }
     }
 
     /// Copies `shuvbolt approve <code>`, the command to run on the other device.
@@ -776,10 +782,7 @@ mod tests {
 
     #[test]
     fn a_device_set_up_meanwhile_is_a_caution_not_a_failure() {
-        let failure = Failure {
-            code: None,
-            message: worker::ALREADY_SET_UP.into(),
-        };
+        let failure = Failure::new(worker::ALREADY_SET_UP);
         let notice = failure_notice(Flow::Join, &failure);
         assert_eq!(notice.severity, Severity::Caution);
         assert_eq!(notice.title, "This device is already set up");

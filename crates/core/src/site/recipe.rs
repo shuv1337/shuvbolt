@@ -130,7 +130,6 @@ impl SiteRecipe {
         }
         if canonical_origin(&self.origin).as_deref() != Some(self.origin.as_str())
             || Site::from_origin(&self.origin).as_ref() != Ok(expected_site)
-            || !expected_site.owns_url(&self.origin)
         {
             return Err(RecipeError::Origin);
         }
@@ -168,9 +167,11 @@ impl SiteRecipe {
         Ok(())
     }
 
-    /// The recipe as it's stored: compact JSON.
-    pub fn to_json(&self) -> String {
-        serde_json::to_string(self).unwrap_or_default()
+    /// The recipe as it's stored: compact JSON. Fails closed, as a
+    /// `RecipeError`, rather than storing an empty string: a recipe whose
+    /// own fields won't serialize is a defect, not an empty recipe.
+    pub fn to_json(&self) -> Result<String, RecipeError> {
+        serde_json::to_string(self).map_err(|e| RecipeError::Malformed(e.to_string()))
     }
 }
 
@@ -233,7 +234,7 @@ mod tests {
             recipe.slots[1].autocomplete.as_deref(),
             Some("current-password")
         );
-        assert_eq!(recipe.to_json(), BANK);
+        assert_eq!(recipe.to_json().unwrap(), BANK);
         assert!(BANK.len() < MAX_RECIPE_BYTES);
     }
 

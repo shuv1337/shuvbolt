@@ -53,8 +53,16 @@ pub struct App {
     /// Shuvbolt opens and closes the panel (`panel::window::is_shortcut`).
     pub shortcut_fallback: bool,
     pub daemon: Daemon,
-    /// How long a copied secret stays on the clipboard.
+    /// How long a copied secret stays on the clipboard, mirrored from the
+    /// daemon's status (its `config.toml` is the one source of truth).
     pub clear_after: f64,
+    /// Why the last Auto-lock, Lock on sleep or clipboard change failed: the
+    /// row it belongs to, and the message, shown under its description.
+    pub settings_error: Option<(&'static str, String)>,
+    /// The daemon locked while a new vault's 24 words were showing: they
+    /// were wiped before they were saved, and the lock screen says so rather
+    /// than leaving the person to wonder where they went.
+    pub recovery_lost: bool,
     pub screen: Screen,
     pub status: Option<Status>,
     pub passphrase: TextEdit,
@@ -108,6 +116,11 @@ pub struct App {
     pub reduced_motion: bool,
     /// Set in the quick panel's `App` only.
     pub panel: Option<crate::panel::Panel>,
+    /// An agent's request waiting on an answer, in the quick panel's card.
+    pub ask: Option<crate::panel::ask::Ask>,
+    /// Most recently decided or dismissed Ask id so an in-flight unlock update
+    /// from the daemon cannot reopen a card the person already closed.
+    pub(crate) closed_ask_id: Option<String>,
     /// Handles to both windows, when the app runs both (not headless or in tests).
     pub windows: Option<crate::panel::window::Windows>,
     /// Seconds on Rune's clock (virtual when headless).
@@ -135,6 +148,8 @@ impl App {
             shortcut_fallback: true,
             daemon,
             clear_after: CLEAR_AFTER,
+            settings_error: None,
+            recovery_lost: false,
             screen: Screen::Connecting,
             status: None,
             passphrase: TextEdit::new("").secure(),
@@ -171,6 +186,8 @@ impl App {
             sidebar: rune_kit::shell::PaneState::new(272.0).range(200.0, 312.0),
             reduced_motion: false,
             panel: None,
+            ask: None,
+            closed_ask_id: None,
             windows: None,
             clock: 0.0,
             generation: 0,
@@ -179,9 +196,6 @@ impl App {
             pending_copy: None,
         }
     }
-
-    // ---------------------------------------------------------------------------------------
-    // Daemon replies
 
     /// Applies what the daemon sent back. True when anything changed.
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
@@ -214,11 +228,18 @@ impl App {
             self.set_pane(VaultPane::Item);
             changed = true;
         }
+        changed |= self.tick_ask(now, tx);
         changed |= self.poll_panel(now, tx);
         changed
     }
 
     pub fn apply(&mut self, done: Done, tx: &mut Tx) {
+        if self.panel.is_some()
+            && !self.loaded
+            && matches!(done, Done::Connected(Ok(_)) | Done::Status(Some(_)))
+        {
+            tx.instant();
+        }
         match done {
             Done::Connected(Ok(status)) => {
                 self.on_status(status, tx);
@@ -288,12 +309,13 @@ impl App {
             Done::Activity { seq, result } => self.on_activity(seq, result, tx),
             Done::Trash { seq, result } => self.on_trash(seq, result, tx),
             Done::TrashItem { seq, result } => self.on_trash_item(seq, result, tx),
-            Done::Health { seq, result } => self.on_health(seq, result, tx),
+            Done::Health { ask, seq, result } => self.on_health(ask, seq, result, tx),
             Done::BreachChecksSet {
                 seq,
                 enabled,
                 result,
             } => self.on_breach_checks_set(seq, enabled, result, tx),
+            Done::SettingsSet { key, result } => self.on_settings_set(key, result, tx),
             Done::Reported => {}
             Done::Changed(change) => self.on_change(change, tx),
             Done::WatchLost => self.on_daemon_gone(tx),
@@ -302,9 +324,7 @@ impl App {
 
     /// A change the daemon streamed. It says what changed; this refetches.
     fn on_change(&mut self, change: Change, tx: &mut Tx) {
-        // A panel that's confirming a copy or going only follows the vault
-        // closing; its summon fetches the rest.
-        if self.panel_inert() && !matches!(change, Change::Locked | Change::Stopping) {
+        if !self.panel_accepts_change(&change) {
             return;
         }
         match change {
@@ -339,6 +359,24 @@ impl App {
             Change::Activate { token } => {
                 if let Some(windows) = &self.windows {
                     windows.activate_main(token);
+                }
+            }
+            Change::Ask { prompt } => {
+                if let Some(windows) = &self.windows {
+                    windows.summon_ask(*prompt);
+                }
+            }
+            Change::AskGone { id } => {
+                if let Some(windows) = &self.windows {
+                    windows.dismiss_ask(id);
+                }
+            }
+            Change::ScreenUnlocked => {
+                if self.screen == Screen::Locked && self.window_focused && self.panel.is_none() {
+                    self.touch_id_prompted = false;
+                    if self.should_auto_prompt_touch_id() {
+                        self.unlock_touch_id();
+                    }
                 }
             }
             Change::Locked | Change::Unlocked | Change::Items { .. } => {}
@@ -429,20 +467,47 @@ impl App {
     /// The daemon stopped, which locked the store. The watch thread finds the
     /// next daemon; unlocking starts one.
     fn on_daemon_gone(&mut self, tx: &mut Tx) {
-        // Recovery words showing go with it too.
-        if self.screen == Screen::Vault
-            || matches!(self.onboarding.step, crate::onboarding::Step::Recovery(_))
-        {
+        // Recovery words showing (or held for the save step) go with it too.
+        let holding_words = matches!(
+            self.onboarding.step,
+            crate::onboarding::Step::Recovery(_)
+                | crate::onboarding::Step::Done { kit: Some(_), .. }
+        );
+        if self.screen == Screen::Vault || holding_words {
             self.on_locked(tx);
         }
     }
 
     pub(crate) fn on_status(&mut self, mut status: Status, tx: &mut Tx) {
+        let previous = self.status.as_ref().map(|prev| prev.touch_id_enabled);
         if self.touch_id_busy
-            && let Some(prev) = &self.status
+            && let Some(prev) = previous
         {
-            status.touch_id_enabled = prev.touch_id_enabled;
+            status.touch_id_enabled = prev;
         }
+        // A status that disagrees with what the last one said means the
+        // daemon moved the switch itself: the failure nobody is waiting on
+        // any more is answered.
+        if !self.touch_id_busy
+            && self.touch_id_error.is_some()
+            && previous.is_some_and(|prev| prev != status.touch_id_enabled)
+        {
+            self.touch_id_error = None;
+        }
+        let previous_breach = self.status.as_ref().map(|prev| prev.breach_checks_enabled);
+        if self.health.setting_busy
+            && let Some(prev) = previous_breach
+        {
+            status.breach_checks_enabled = prev;
+        }
+        if !self.health.setting_busy
+            && self.health.setting_error.is_some()
+            && previous_breach.is_some_and(|prev| prev != status.breach_checks_enabled)
+        {
+            self.health.setting_error = None;
+        }
+        // The clipboard time is the daemon's, in either window.
+        self.clear_after = status.clipboard_clear_secs as f64;
         let ready = status.initialized;
         let screen = if !status.initialized {
             Screen::Onboarding
@@ -456,9 +521,14 @@ impl App {
         let was = self.screen.clone();
         self.status = Some(status);
         if was == Screen::Onboarding && self.onboarding.busy() {
-            // Recovery words never outlive a lock.
+            // Recovery words never outlive a lock, nor does the moment that
+            // shows the kit after creating a vault.
             if !self.status.as_ref().is_some_and(|s| s.unlocked)
-                && matches!(self.onboarding.step, crate::onboarding::Step::Recovery(_))
+                && matches!(
+                    self.onboarding.step,
+                    crate::onboarding::Step::Recovery(_)
+                        | crate::onboarding::Step::Done { kit: Some(_), .. }
+                )
             {
                 self.on_locked(tx);
                 return;
@@ -479,10 +549,14 @@ impl App {
                 self.enter_vault(tx);
             }
             (Screen::Vault, Screen::Locked) => self.on_locked(tx),
+            // Already locked: a status refresh must not take the keys back
+            // from "Use Touch ID" on every tick. Entering Locked focuses the
+            // passphrase once.
+            (Screen::Locked, Screen::Locked) => {}
             (_, Screen::Locked) => {
                 self.forget_onboarding();
                 self.show(Screen::Locked);
-                self.passphrase.focused = true;
+                self.passphrase.focused = !self.panel_hidden();
             }
             _ => self.show(screen),
         }
@@ -506,9 +580,10 @@ impl App {
     }
 
     pub(crate) fn enter_vault(&mut self, _tx: &mut Tx) {
+        self.recovery_lost = false;
         self.forget_onboarding();
         self.show(Screen::Vault);
-        self.search.focused = true;
+        self.search.focused = self.ask.is_none() && !self.panel_hidden();
     }
 
     pub(super) fn on_failure(&mut self, failure: Failure, tx: &mut Tx) {
@@ -520,13 +595,32 @@ impl App {
     }
 
     fn fail(&mut self, message: String, tx: &mut Tx) {
+        self.note_recovery_loss();
+        // Nothing on this screen is waiting for a daemon thread that died.
+        self.unlocking = false;
+        self.touch_id_unlocking = false;
+        self.touch_id_busy = false;
         self.forget_vault(tx);
         self.forget_onboarding();
         self.show(Screen::Failed(message));
     }
 
+    /// A lock (or a worker that died) is about to wipe the 24 words on
+    /// screen. If they were showing, remember it: the next screen says they
+    /// weren't saved, rather than dropping to Welcome without a word.
+    fn note_recovery_loss(&mut self) {
+        if matches!(
+            self.onboarding.step,
+            crate::onboarding::Step::Recovery(_)
+                | crate::onboarding::Step::Done { kit: Some(_), .. }
+        ) {
+            self.recovery_lost = true;
+        }
+    }
+
     /// The store is locked: drop everything read from it.
     pub(crate) fn on_locked(&mut self, tx: &mut Tx) {
+        self.note_recovery_loss();
         self.forget_vault(tx);
         // A recovery kit still showing goes with the rest.
         self.forget_onboarding();
@@ -539,6 +633,11 @@ impl App {
         self.unlocking = false;
         self.unlock_error = None;
         self.touch_id_unlocking = false;
+        // A lock drops the replies these switches waited on: a busy switch
+        // left set would never take another change.
+        self.touch_id_busy = false;
+        self.health.setting_busy = false;
+        self.settings_error = None;
         // A lock while the main window is frontmost (⌘L, Lock button, or idle
         // timeout) stays at rest until the user asks for Touch ID or leaves and
         // returns; a lock while in the background waits to auto-prompt on focus.
@@ -551,6 +650,7 @@ impl App {
     /// The window is closing: clear our clipboard copies, wipe what we read
     /// and typed, and hang up a join.
     pub fn close(&mut self, tx: &mut Tx) {
+        self.cancel_pending_ask();
         self.forget_vault(tx);
         self.passphrase.clear();
         self.forget_onboarding();
@@ -560,6 +660,11 @@ impl App {
     fn forget_vault(&mut self, tx: &mut Tx) {
         self.clear_clipboard(tx);
         self.forget_items();
+        // Any setting reply on its way is for a vault that's gone.
+        self.touch_id_busy = false;
+        self.touch_id_error = None;
+        self.health.setting_busy = false;
+        self.settings_error = None;
     }
 
     /// Forgets what was read from the store and the search, and drops any

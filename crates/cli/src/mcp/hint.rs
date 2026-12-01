@@ -1,55 +1,23 @@
-//! `deadbolt_broker_hint`: the `shuvbolt run --broker` command that gives a
-//! program an API credential it never holds (docs/broker.md). The route it
-//! builds is checked by the same parser `shuvbolt run` uses.
+//! `deadbolt_broker_hint`: builds the `shuvbolt ask` command that gives a program an
+//! API credential it never holds (docs/broker.md). The route it builds is
+//! checked by the same parser `shuvbolt ask` uses.
 
 use serde_json::{Value, json};
 
 use super::tools::{Args, Failure, item_list, reference, reference_name, reference_vault};
-use crate::broker::launch::RouteSpec;
+use crate::broker::launch::{RouteSpec, bearer_route, find_service, upstream_alias};
 use crate::paths::Paths;
 use crate::protocol::ItemInfo;
 use deadbolt_core::listing::primary_field;
-
-/// An API whose route Shuvbolt knows.
-struct Service {
-    name: &'static str,
-    upstream: &'static str,
-    env: &'static str,
-    base_env: &'static str,
-    header: Option<&'static str>,
-}
-
-const SERVICES: [Service; 2] = [
-    Service {
-        name: "openai",
-        upstream: "https://api.openai.com/v1",
-        env: "OPENAI_API_KEY",
-        base_env: "OPENAI_BASE_URL",
-        header: None,
-    },
-    Service {
-        name: "anthropic",
-        upstream: "https://api.anthropic.com",
-        env: "ANTHROPIC_API_KEY",
-        base_env: "ANTHROPIC_BASE_URL",
-        header: Some("x-api-key"),
-    },
-];
-
 pub(super) async fn broker_hint(paths: &Paths, args: &Args<'_>) -> Result<Value, Failure> {
     let asked = args.string("item").unwrap_or_default();
     let vault = args.string("vault");
     let service = match args.string("service") {
-        Some(name) => Some(
-            SERVICES
-                .iter()
-                .find(|s| s.name.eq_ignore_ascii_case(&name))
-                .ok_or_else(|| {
-                    Failure::Params(format!(
-                        "no service {name:?}: give openai or anthropic, or upstream with the API's https URL"
-                    ))
-                })?,
-        ),
+        Some(name) => Some(find_service(&name).ok_or_else(|| {
+            Failure::Params(format!(
+                "no service {name:?}: give openai or anthropic, or upstream with the API's https URL"
+            ))
+        })?),
         None => None,
     };
     let upstream = match (args.string("upstream"), service) {
@@ -63,7 +31,7 @@ pub(super) async fn broker_hint(paths: &Paths, args: &Args<'_>) -> Result<Value,
     };
     let alias = match service {
         Some(service) => service.name.to_string(),
-        None => alias(&upstream),
+        None => upstream_alias(&upstream),
     };
     let upper = alias.to_ascii_uppercase().replace('-', "_");
     let env = args
@@ -132,14 +100,35 @@ pub(super) async fn broker_hint(paths: &Paths, args: &Args<'_>) -> Result<Value,
     let in_vault = reference_vault(paths, vault.as_deref()).await.or(vault);
     let reference = reference(in_vault.as_deref(), &name, &field);
 
-    let mut route = format!("{alias}={upstream},bearer={reference},env={env},base-env={base_env}");
-    if let Some(header) = &header {
-        route.push_str(&format!(",header={header}"));
-    }
+    let route = bearer_route(
+        &alias,
+        &upstream,
+        &reference,
+        &env,
+        &base_env,
+        header.as_deref(),
+    );
     RouteSpec::parse(&route).map_err(|e| Failure::Params(format!("{e:#}")))?;
-    let program = args.string("command").unwrap_or_else(|| "<command>".into());
+    let program = match args.string("command") {
+        Some(program) => {
+            // The hint is a shell command: a program name with shell
+            // syntax in it would run that instead of the program.
+            if let Some(bad) = shell_metacharacter(&program) {
+                return Err(Failure::Params(format!(
+                    "command {program:?} contains {bad:?}: give the program's name alone, without shell syntax"
+                )));
+            }
+            program
+        }
+        None => "<command>".into(),
+    };
+    let purpose = args.string("purpose");
+    let for_flag = match &purpose {
+        Some(p) => format!(" --for {}", quote(p)),
+        None => String::new(),
+    };
     let command = format!(
-        "shuvbolt run --broker --route {} -- {program}",
+        "shuvbolt ask --route {}{for_flag} -- {program}",
         quote(&route)
     );
     Ok(json!({
@@ -152,9 +141,10 @@ pub(super) async fn broker_hint(paths: &Paths, args: &Args<'_>) -> Result<Value,
         "candidates": candidates,
         "warnings": warnings,
         "how": format!(
-            "Ask the person to run this command. The program gets a placeholder in ${env} and \
-    the broker's local URL in ${base_env}, and must send its requests there; the broker adds the \
-    real credential, which never enters the program's environment or this conversation."
+            "Run this command directly. Shuvbolt asks the person to approve in its Quick Panel \
+    (or auto-approves items in an auto-approve vault). The program gets a placeholder in ${env} \
+    and the broker's local URL in ${base_env}, and must send its requests there; the broker adds \
+    the real credential, which never enters the program's environment or this conversation."
         ),
     }))
 }
@@ -183,32 +173,28 @@ fn summary(item: &ItemInfo) -> Value {
     })
 }
 
-/// A route alias from an upstream URL's host: `api.example.com` is
-/// `example`.
-fn alias(upstream: &str) -> String {
-    let host = upstream
-        .split_once("://")
-        .map_or(upstream, |(_, rest)| rest)
-        .split(['/', ':', '?'])
-        .next()
-        .unwrap_or_default();
-    let labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).collect();
-    let label = match labels.as_slice() {
-        [.., name, "co" | "com", _cc] => name,
-        [.., name, _tld] => name,
-        [only] => only,
-        _ => "api",
-    };
-    let alias: String = label
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-        .collect::<String>()
-        .to_ascii_lowercase();
-    if alias.is_empty() {
-        "api".into()
-    } else {
-        alias
-    }
+/// The first shell metacharacter in `command`, if any: the suggested
+/// command must run the program it names, not what the name says to a shell.
+pub(super) fn shell_metacharacter(command: &str) -> Option<char> {
+    command.chars().find(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(
+                c,
+                ';' | '|' | '&' | '$' | '`' | '>' | '<' | '(' | ')' | '{' | '}' | '\\' | '\''
+                    | '"' | '*' | '?' | '[' | ']' | '~' | '#'
+            )
+            // Bidi overrides and marks: a name must read in the direction it
+            // is printed.
+            || matches!(
+                c,
+                '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{061C}'
+            )
+    })
 }
 
 /// `text` in single quotes for a POSIX shell.
@@ -222,10 +208,10 @@ mod tests {
 
     #[test]
     fn aliases_name_the_host() {
-        assert_eq!(alias("https://api.example.com/v1"), "example");
-        assert_eq!(alias("https://api.example.co.uk"), "example");
-        assert_eq!(alias("http://localhost:8080/x"), "localhost");
-        assert_eq!(alias("https://"), "api");
+        assert_eq!(upstream_alias("https://api.example.com/v1"), "example");
+        assert_eq!(upstream_alias("https://api.example.co.uk"), "example");
+        assert_eq!(upstream_alias("http://localhost:8080/x"), "localhost");
+        assert_eq!(upstream_alias("https://"), "api");
     }
 
     #[test]

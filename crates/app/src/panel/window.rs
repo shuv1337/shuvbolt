@@ -13,6 +13,7 @@ use rune_kit::{IconButton, IconButtonVariant, Kit};
 
 use crate::appearance::Theme;
 use crate::model::App;
+use deadbolt_proto::daemon::AskPrompt;
 
 /// Where the panel opens: centred near the top of the display under the
 /// pointer, the window's top this many points down. Rune falls back to the
@@ -29,6 +30,9 @@ pub const PLACE: (DisplayTarget, OverlayPlacement) = (
 
 /// `deadbolt-ui --panel` starts with the panel instead of the main window.
 pub const FLAG: &str = "--panel";
+/// `deadbolt-ui --ask-host` starts hidden as a macOS accessory waiting for
+/// an incoming `Change::Ask` without flashing the main window or search bar.
+pub const ASK_HOST_FLAG: &str = "--ask-host";
 
 /// The default shortcut pressed inside Shuvbolt: ⇧⌘Space (Ctrl+Shift+Space
 /// off macOS). Only while it isn't registered globally (`App::shortcut_fallback`).
@@ -60,8 +64,21 @@ impl Windows {
 
     /// Brings the panel up fresh (see `App::summon`), placed under the pointer and in front.
     pub fn summon_panel(&self) {
-        self.panel.update(|s, tx| s.summon(tx));
+        self.panel.update(|s, tx| {
+            s.cancel_pending_ask();
+            s.summon(tx);
+        });
         self.present_panel();
+    }
+
+    /// Opens (or updates) the Quick Panel for an incoming `deadbolt ask` prompt.
+    pub fn summon_ask(&self, prompt: AskPrompt) {
+        self.panel.update(move |s, tx| s.summon_ask(prompt, tx));
+    }
+
+    /// Closes the Quick Panel if it is showing the pending `ask` with `id`.
+    pub fn dismiss_ask(&self, id: String) {
+        self.panel.update(move |s, tx| s.dismiss_ask(&id, tx));
     }
 
     /// Places the panel under the pointer and puts it in front.
@@ -130,6 +147,12 @@ impl Windows {
         self.open_main();
     }
 
+    /// "Settings…": the main window, in front, on Settings.
+    pub fn show_settings(&self) {
+        self.main.update(|s, _| s.open_settings());
+        self.open_main();
+    }
+
     /// "New Item": the main window, in front, with a form for a new login.
     pub fn new_item(&self) {
         self.main.update(|s, _| s.from_menu(App::new_item));
@@ -192,7 +215,18 @@ pub fn menu(shortcut: Option<&Shortcut>) -> Vec<MenuItem<App>> {
         windows(s, Windows::delete_item)
     })
     .menu("File");
-    vec![item, dock, new, edit, delete, import]
+    // No .menu(): the app menu, after About, where a Mac puts Settings.
+    let settings = MenuItem::new(crate::settings::SETTINGS, |s: &mut App, _| {
+        windows(s, Windows::show_settings)
+    })
+    .key_equivalent(settings_shortcut());
+    vec![item, dock, settings, new, edit, delete, import]
+}
+
+/// ⌘,, "Settings…": the same chord the window takes (App::nav_key).
+#[expect(clippy::expect_used, reason = "a constant")]
+fn settings_shortcut() -> Shortcut {
+    "super+comma".parse().expect("parses")
 }
 
 /// An item menu's action, on the windows. Nothing while the quick panel is

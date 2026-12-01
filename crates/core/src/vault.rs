@@ -55,6 +55,10 @@ pub struct Vault {
     me: DeviceId,
     members: BTreeMap<FrameId, Frame>,
     data: BTreeMap<FrameId, Frame>,
+    /// The lowest frame id at each log's stream position, so a new frame's
+    /// twin (an equivocation) is found in one lookup instead of a scan of
+    /// the whole log.
+    slots: BTreeMap<(LogKind, DeviceId, u64), FrameId>,
     opened: BTreeMap<FrameId, DataFrame>,
     /// Header-only stand-ins for frames sealed under an epoch the membership
     /// placed but doesn't authorize, which this device can't open: they count
@@ -88,6 +92,7 @@ impl Vault {
             me,
             members: BTreeMap::new(),
             data: BTreeMap::new(),
+            slots: BTreeMap::new(),
             opened: BTreeMap::new(),
             unreadable: BTreeMap::new(),
             proofs: Vec::new(),
@@ -118,6 +123,28 @@ impl Vault {
         kem: &KemSecret,
         frames: impl IntoIterator<Item = Frame>,
     ) -> Result<Self, Error> {
+        Self::open_as_prepared(me, kem, frames, |_| {})
+    }
+
+    /// Rebuilds a vault as the device `me`, letting `prepare` install a
+    /// local checkpoint pack as the fold's base before the fold runs: it then
+    /// reads the log once, from that pack, instead of folding from genesis
+    /// and again from the pack. `prepare` sees a vault whose epoch keys are
+    /// unlocked and whose data is opened, which is what opening a pack needs.
+    pub fn open_prepared(
+        me: &DeviceKeys,
+        frames: impl IntoIterator<Item = Frame>,
+        prepare: impl FnOnce(&mut Vault),
+    ) -> Result<Self, Error> {
+        Self::open_as_prepared(me.device_id(), me.kem_key(), frames, prepare)
+    }
+
+    fn open_as_prepared(
+        me: DeviceId,
+        kem: &KemSecret,
+        frames: impl IntoIterator<Item = Frame>,
+        prepare: impl FnOnce(&mut Vault),
+    ) -> Result<Self, Error> {
         let frames: Vec<Frame> = frames.into_iter().collect();
         let genesis = frames
             .iter()
@@ -132,7 +159,7 @@ impl Vault {
             .ok_or(Error::InvalidGenesis)?;
         let mut vault = Self::empty(genesis.header().vault, me);
         vault.insert(frames)?;
-        vault.refresh(Some(kem));
+        vault.refresh_prepared(Some(kem), prepare);
         if vault.resolved.recovery_lineage.is_empty() {
             return Err(Error::InvalidGenesis);
         }
@@ -141,8 +168,11 @@ impl Vault {
 
     /// Adds frames without refreshing. Returns the ids that were new.
     fn insert(&mut self, frames: impl IntoIterator<Item = Frame>) -> Result<Vec<FrameId>, Error> {
-        let mut new = Vec::new();
-        for frame in frames {
+        let frames: Vec<Frame> = frames.into_iter().collect();
+        // Refuse the whole slice before touching a log: a frame from another
+        // vault, or one past `MAX_FRAMES`, must leave this vault as it was.
+        let mut incoming = BTreeSet::new();
+        for frame in &frames {
             let h = frame.header();
             if h.vault != self.id {
                 return Err(Error::WrongVault {
@@ -151,6 +181,17 @@ impl Vault {
                 });
             }
             let id = frame.id();
+            if !self.members.contains_key(&id) && !self.data.contains_key(&id) {
+                incoming.insert(id);
+            }
+        }
+        if self.members.len() + self.data.len() + incoming.len() > MAX_FRAMES {
+            return Err(Error::TooManyFrames);
+        }
+        let mut new = Vec::new();
+        for frame in frames {
+            let h = frame.header();
+            let id = frame.id();
             let log = match h.kind.log_kind() {
                 LogKind::Member => &mut self.members,
                 LogKind::Data => &mut self.data,
@@ -158,21 +199,20 @@ impl Vault {
             if log.contains_key(&id) {
                 continue;
             }
-            if self.members.len() + self.data.len() >= MAX_FRAMES {
-                return Err(Error::TooManyFrames);
-            }
-            let twin = match h.kind.log_kind() {
-                LogKind::Member => &self.members,
-                LogKind::Data => &self.data,
-            }
-            .values()
-            .find(|f| f.header().author == h.author && f.header().seq == h.seq);
+            let kind = h.kind.log_kind();
+            let slot = (kind, h.author, h.seq);
+            let twin = self.slots.get(&slot).and_then(|first| match kind {
+                LogKind::Member => self.members.get(first),
+                LogKind::Data => self.data.get(first),
+            });
             if let Some(twin) = twin
                 && let Ok(proof) = FraudProof::from_frames(twin, &frame)
             {
                 self.proofs.push(proof);
             }
-            match h.kind.log_kind() {
+            let first = self.slots.entry(slot).or_insert(id);
+            *first = (*first).min(id);
+            match kind {
                 LogKind::Member => self.members.insert(id, frame),
                 LogKind::Data => self.data.insert(id, frame),
             };
@@ -181,14 +221,40 @@ impl Vault {
         Ok(new)
     }
 
-    /// Takes frames back out (a failed transaction), restores the keys held
-    /// before it, and refreshes.
-    fn remove_frames(&mut self, ids: &[FrameId], keyring: EpochKeyring) {
+    /// Takes frames back out (a failed transaction), drops the fraud proofs
+    /// and keys they brought, and refreshes.
+    fn remove_frames(&mut self, ids: &[FrameId], keyring: EpochKeyring, proofs_len: usize) {
         for id in ids {
+            let slot = self.members.get(id).or_else(|| self.data.get(id)).map(|f| {
+                (
+                    f.header().kind.log_kind(),
+                    f.header().author,
+                    f.header().seq,
+                )
+            });
             self.members.remove(id);
             self.data.remove(id);
             self.opened.remove(id);
+            // The forgetting frame may have been its stream's lowest id: the
+            // next lowest remaining at that position takes the slot back.
+            if let Some(slot) = slot
+                && self.slots.get(&slot) == Some(id)
+            {
+                let next = match slot.0 {
+                    LogKind::Member => &self.members,
+                    LogKind::Data => &self.data,
+                }
+                .values()
+                .filter(|f| f.header().author == slot.1 && f.header().seq == slot.2)
+                .map(|f| f.id())
+                .min();
+                match next {
+                    Some(next) => self.slots.insert(slot, next),
+                    None => self.slots.remove(&slot),
+                };
+            }
         }
+        self.proofs.truncate(proofs_len);
         self.keyring = keyring;
         self.refresh(None);
     }
@@ -198,6 +264,13 @@ impl Vault {
     /// writes, which wrap nothing new to it) only back-links are walked; the
     /// KEM secret is never kept between calls.
     fn refresh(&mut self, kem: Option<&KemSecret>) {
+        self.refresh_prepared(kem, |_| {});
+    }
+
+    /// [`refresh`] with a hook between unlocking (when a pack's key is
+    /// known) and the one fold: opening reads a stored pack there, so the
+    /// fold starts from it.
+    fn refresh_prepared(&mut self, kem: Option<&KemSecret>, prepare: impl FnOnce(&mut Self)) {
         let frames = self.members.values().chain(self.data.values());
         self.resolved = v2::resolve(&self.id, frames, &self.proofs);
         let graph = EpochGraph::build(self.id, self.members.values(), &self.resolved);
@@ -230,26 +303,35 @@ impl Vault {
             .collect();
         self.graph = Some(graph);
         self.adders = v2::adders_from_frames(&self.resolved, self.members.values());
-        let ctx = FoldContext {
+        prepare(self);
+        self.fold();
+        self.note_removed();
+    }
+
+    /// What a fold needs from this vault's membership: the context every
+    /// membership-aware fold and checkpoint check takes.
+    fn fold_ctx(&self) -> FoldContext<'_> {
+        FoldContext {
             membership: &self.resolved,
             adders: &self.adders,
-        };
+        }
+    }
+
+    /// Folds the data log, from the installed base when there is one, then
+    /// drops a base the fold itself found disputed (which may be the very
+    /// fold it fed) and folds from genesis instead.
+    fn fold(&mut self) {
+        let ctx = self.fold_ctx();
         self.state = match &self.base {
             // A base the membership no longer counts falls back to genesis.
             Some(base) => v2::fold_from_checkpoint(&ctx, base, self.fold_inputs())
                 .unwrap_or_else(|_| v2::fold_from_scratch(&ctx, self.fold_inputs())),
             None => v2::fold_from_scratch(&ctx, self.fold_inputs()),
         };
-        // A base whose checkpoint was disputed (the dispute may be in the
-        // fold it fed) is never folded from again.
         if self.drop_untrusted_base() {
-            let ctx = FoldContext {
-                membership: &self.resolved,
-                adders: &self.adders,
-            };
+            let ctx = self.fold_ctx();
             self.state = v2::fold_from_scratch(&ctx, self.fold_inputs());
         }
-        self.note_removed();
     }
 
     /// True iff `epoch`'s `Rotate` is placed in the membership DAG but not
@@ -291,7 +373,7 @@ impl Vault {
         self.me
     }
 
-    /// The vault's name: its latest `VaultMeta`, or its id while none
+    /// The vault's name: its latest `VaultMeta`, or `"vault"` while none
     /// has been read.
     pub fn name(&self) -> &str {
         match self.state.vault_name() {
@@ -443,6 +525,14 @@ impl Vault {
         Some(view::item(*id, state))
     }
 
+    /// One item, including deleted ones, with every file field's contents
+    /// left out: the same projection [`Vault::items_without_files`] makes,
+    /// for a caller that has the id already.
+    pub fn item_without_files(&self, id: &ItemId) -> Option<Item> {
+        let state = self.state.items.get(id).filter(|s| view::known(s))?;
+        Some(view::item_without_files(*id, state))
+    }
+
     /// Closest live item ids on either side of `id`, for unique display prefixes.
     pub fn live_neighbors(&self, id: ItemId) -> [Option<ItemId>; 2] {
         use std::ops::Bound::{Excluded, Unbounded};
@@ -471,9 +561,35 @@ impl Vault {
             .map(|(id, s)| view::item(*id, s))
     }
 
+    /// Live items in id order with every file field's contents left out: a
+    /// listing, tag, health or autofill read wants a document's name and
+    /// size, never its ten megabytes. Materialized one at a time, as
+    /// [`Vault::iter_items`]; [`Vault::item`] gives one item whole.
+    pub fn iter_items_without_files(&self) -> impl Iterator<Item = Item> + '_ {
+        self.state
+            .items
+            .iter()
+            .filter(|(_, s)| view::known(s) && !s.deleted())
+            .map(|(id, s)| view::item_without_files(*id, s))
+    }
+
+    /// Live items of one kind in id order, without file contents: the kind
+    /// is checked before anything is materialized, so every other kind's
+    /// attachments are never cloned at all.
+    pub fn iter_items_of_kind<'a>(&'a self, kind: &'a str) -> impl Iterator<Item = Item> + 'a {
+        self.state
+            .items
+            .iter()
+            .filter(move |(_, s)| {
+                view::known(s) && !s.deleted() && s.kind.winner().is_some_and(|w| w.value == kind)
+            })
+            .map(|(id, s)| view::item_without_files(*id, s))
+    }
+
     /// Live logins for a page's registrable domain or a site sharing its
     /// credentials ([`crate::site::shared`]), in item-id order. Checks
-    /// the URL fields before materializing anything else.
+    /// the URL fields before materializing anything else, and keeps no file
+    /// contents: a fill reads a login's password, username or code.
     pub fn site_logins<'a>(
         &'a self,
         site: &'a crate::site::Site,
@@ -485,14 +601,9 @@ impl Vault {
                 view::known(s)
                     && !s.deleted()
                     && s.kind.winner().is_some_and(|w| w.value == "login")
-                    && site.matches(crate::autofill::field_urls(
-                        view::fields(s)
-                            .map(|(_, v)| view::field(v))
-                            .collect::<Vec<_>>()
-                            .iter(),
-                    ))
+                    && site.matches(view::url_values(s))
             })
-            .map(|(id, s)| view::item(*id, s))
+            .map(|(id, s)| view::item_without_files(*id, s))
     }
 
     /// All items that are not deleted, ordered by id.
@@ -500,15 +611,44 @@ impl Vault {
         self.iter_items().collect()
     }
 
+    /// All live items without file contents, ordered by id.
+    pub fn items_without_files(&self) -> Vec<Item> {
+        self.iter_items_without_files().collect()
+    }
+
+    /// The tags of every live item, in id order: a tag list needs no field,
+    /// no label and no item.
+    pub fn iter_tags(&self) -> impl Iterator<Item = BTreeSet<String>> + '_ {
+        self.state
+            .items
+            .iter()
+            .filter(|(_, s)| view::known(s) && !s.deleted())
+            .map(|(_, s)| view::tags(s))
+    }
+
     /// Deleted items, newest first, then by id.
     pub fn deleted(&self) -> Vec<Deleted> {
+        self.deleted_with(true)
+    }
+
+    /// Deleted items without file contents, newest first, then by id: what a
+    /// trash listing shows, and what a restore finds by.
+    pub fn deleted_without_files(&self) -> Vec<Deleted> {
+        self.deleted_with(false)
+    }
+
+    fn deleted_with(&self, files: bool) -> Vec<Deleted> {
         let mut deleted: Vec<Deleted> = self
             .state
             .items
             .iter()
             .filter(|(_, s)| view::known(s) && s.deleted())
             .map(|(id, s)| Deleted {
-                item: view::item(*id, s),
+                item: if files {
+                    view::item(*id, s)
+                } else {
+                    view::item_without_files(*id, s)
+                },
                 at: view::deleted_at(s),
             })
             .collect();
@@ -525,25 +665,38 @@ impl Vault {
     ) -> Result<T, E> {
         self.staged.clear();
         let keyring = self.keyring.clone();
-        let result = change(&mut VaultWrite::new(self));
+        let (result, proofs_len, judged) = {
+            let mut write = VaultWrite::new(self);
+            let proofs_len = write.proofs_len;
+            let result = change(&mut write);
+            (
+                result,
+                proofs_len,
+                std::mem::take(&mut write.pending_judged),
+            )
+        };
         let staged = std::mem::take(&mut self.staged);
         let value = match result {
             Ok(value) => value,
             Err(error) => {
-                if !staged.is_empty() {
-                    self.remove_frames(&staged, keyring);
+                if !staged.is_empty() || self.proofs.len() > proofs_len {
+                    self.remove_frames(&staged, keyring, proofs_len);
                 }
                 return Err(error);
             }
         };
         if staged.is_empty() {
+            self.judged.extend(judged);
             return Ok(value);
         }
         let frames: Vec<&Frame> = staged.iter().filter_map(|id| self.frame(id)).collect();
         match commit(self, &frames) {
-            Ok(()) => Ok(value),
+            Ok(()) => {
+                self.judged.extend(judged);
+                Ok(value)
+            }
             Err(error) => {
-                self.remove_frames(&staged, keyring);
+                self.remove_frames(&staged, keyring, proofs_len);
                 Err(error)
             }
         }

@@ -20,10 +20,10 @@ mod unlock;
 mod watch;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
+use deadbolt_client::telemetry::{self, Span};
 use deadbolt_core::site::recipe::MAX_RECIPE_BYTES;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -43,7 +43,7 @@ use protocol::{
     Head, MAX_PASSWORD, MAX_TITLE, MAX_URL, MAX_USERNAME, Request, field_rules, form_fields,
     form_kinds, generated_id, invalid, refuse, site, write_frames,
 };
-use watch::{RECONNECT, hello, watch};
+use watch::{Announce, EXTENSION_POLL, RECONNECT, hello, watch};
 
 /// Checks are a password oracle and fills hand out secrets, so a runaway
 /// or hostile caller gets them slowly: a burst, then one per interval.
@@ -70,16 +70,30 @@ pub async fn run(paths: Paths, origin: &str) -> Result<()> {
         frames.clone(),
         host.serial.announce.clone(),
         RECONNECT,
+        EXTENSION_POLL,
     ));
+    // One span for this browser session, and the trace every daemon command
+    // it makes hangs from: the extension's work reads as one trace end to end.
+    let mut span = Span::root("browser_host.request").attr("extension", true);
+    let ctx = span.ctx();
     // The browser hanging up closes stdout as well as stdin: stop on either.
     let served = tokio::select! {
-        served = host.serve(input, &frames) => served,
+        served = telemetry::scope(ctx, host.serve(input, &frames)) => served,
         written = &mut writer => {
             watcher.abort();
+            span.end();
             return written?;
         }
     };
+    match &served {
+        Ok(()) => span.ok(),
+        Err(error) => span.fail(Some(crate::daemon::error_code(error))),
+    }
+    span.end();
     watcher.abort();
+    // Stdin EOF ends every ceremony this connection had going: Touch ID
+    // mustn't stay up for a browser that has gone.
+    drop(host);
     drop(frames);
     let written = writer.await?;
     served.and(written)
@@ -128,17 +142,20 @@ pub(super) async fn call(paths: &Paths, command: Command) -> Result<Reply, Refus
         .map_err(anyhow::Error::from)?)
 }
 
-fn done(reply: Reply) -> Result<(), Refusal> {
+/// The daemon answered `request`, so it must have said `done`.
+fn done(reply: Reply, request: &'static str) -> Result<(), Refusal> {
     match reply {
         Reply::Done => Ok(()),
-        _ => Err(unexpected()),
+        _ => Err(unexpected(request)),
     }
 }
 
-pub(super) fn unexpected() -> Refusal {
+/// The daemon's answer to `request` was not the reply it owes: naming the
+/// request is what makes this line worth reading, never the reply's content.
+pub(super) fn unexpected(request: &'static str) -> Refusal {
     Refusal {
         code: Code::Failed,
-        message: "unexpected reply from the daemon".into(),
+        message: format!("unexpected reply from the daemon to {request}"),
     }
 }
 
@@ -155,8 +172,9 @@ struct Serial {
     paths: Paths,
     /// Whether the watcher says `started` when it next finds a daemon: set
     /// when a watched daemon goes away or hello couldn't reach one, cleared
-    /// when hello did.
-    announce: Arc<AtomicBool>,
+    /// when hello did. Its lock is held across a hello, so the watcher never
+    /// reads a half-answered hello.
+    announce: Arc<Announce>,
     checks: Bucket,
     fills: Bucket,
     passkey_lists: Bucket,
@@ -185,13 +203,13 @@ impl Host {
         Self {
             serial: Serial {
                 paths,
-                announce: Arc::new(AtomicBool::new(false)),
+                announce: Arc::new(Announce::new(false)),
                 checks: Bucket::new(CHECKS, now),
                 fills: Bucket::new(FILLS, now),
                 passkey_lists: Bucket::new(passkeys::LISTS, now),
                 learns: Bucket::new(LEARNS, now),
                 unlocks: Bucket::new(UNLOCKS, now),
-                open_app: unlock::open_app,
+                open_app: None,
             },
             ceremonies: Ceremonies::new(now),
         }
@@ -332,11 +350,13 @@ impl Serial {
     async fn handle(&mut self, request: Request) -> Result<Body, Refusal> {
         match request {
             Request::Hello => {
-                // Cleared first: the daemon this hello may start must not be
-                // announced if the watcher reconnects before hello returns.
-                self.announce.store(false, Ordering::SeqCst);
+                // Held across the call: the daemon this hello may start is
+                // announced only once hello knows whether one answered, and
+                // the watcher can't read the answer mid-flight.
+                let mut announce = self.announce.lock().await;
+                *announce = false;
                 let (body, reached) = hello(&self.paths).await;
-                self.announce.store(!reached, Ordering::SeqCst);
+                *announce = !reached;
                 Ok(body)
             }
             Request::List { origin } => {
@@ -344,7 +364,7 @@ impl Serial {
                 let Reply::SiteLogins { site, logins } =
                     call(&self.paths, Command::SiteLogins { origin }).await?
                 else {
-                    return Err(unexpected());
+                    return Err(unexpected("list"));
                 };
                 Ok(Body::List {
                     site,
@@ -376,7 +396,7 @@ impl Serial {
                 )
                 .await?
                 else {
-                    return Err(unexpected());
+                    return Err(unexpected("fill"));
                 };
                 Ok(Body::Fill { values })
             }
@@ -389,7 +409,7 @@ impl Serial {
                 let Reply::SiteGenerated { password, id } =
                     call(&self.paths, Command::SiteGenerate { origin, field }).await?
                 else {
-                    return Err(unexpected());
+                    return Err(unexpected("generate"));
                 };
                 Ok(Body::Generate {
                     password,
@@ -402,19 +422,22 @@ impl Serial {
                 if !self.checks.take(Instant::now()) {
                     return Err(Refusal::slow_down());
                 }
-                done(call(&self.paths, Command::SiteGenerateCheck { origin, field }).await?)?;
+                let reply = call(&self.paths, Command::SiteGenerateCheck { origin, field }).await?;
+                done(reply, "generate-check")?;
                 Ok(Body::GenerateCheck)
             }
             Request::GenerateKeep { origin, generated } => {
                 site(&origin)?;
                 let id = generated_id(&generated)?;
-                done(call(&self.paths, Command::SiteGenerateKeep { origin, id }).await?)?;
+                let reply = call(&self.paths, Command::SiteGenerateKeep { origin, id }).await?;
+                done(reply, "generate-keep")?;
                 Ok(Body::GenerateKeep)
             }
             Request::GenerateDrop { origin, generated } => {
                 site(&origin)?;
                 let id = generated_id(&generated)?;
-                done(call(&self.paths, Command::SiteGenerateDrop { origin, id }).await?)?;
+                let reply = call(&self.paths, Command::SiteGenerateDrop { origin, id }).await?;
+                done(reply, "generate-drop")?;
                 Ok(Body::GenerateDrop)
             }
             Request::Check {
@@ -440,7 +463,7 @@ impl Serial {
                 )
                 .await?
                 else {
-                    return Err(unexpected());
+                    return Err(unexpected("check"));
                 };
                 Ok(Body::Check {
                     status,
@@ -453,6 +476,9 @@ impl Serial {
                 login,
             } => {
                 site(&origin)?;
+                if !self.fills.take(Instant::now()) {
+                    return Err(Refusal::slow_down());
+                }
                 let login = login.as_deref().map(parse_ref).transpose()?;
                 let title = entry.title.trim();
                 if let Some(link) = entry.sign_in {
@@ -487,7 +513,7 @@ impl Serial {
                     )
                     .await?
                     else {
-                        return Err(unexpected());
+                        return Err(unexpected("save"));
                     };
                     return Ok(Body::Save {
                         login: format_ref(&login),
@@ -520,7 +546,7 @@ impl Serial {
                 )
                 .await?
                 else {
-                    return Err(unexpected());
+                    return Err(unexpected("save"));
                 };
                 Ok(Body::Save {
                     login: format_ref(&login),
@@ -536,7 +562,7 @@ impl Serial {
                     can_verify,
                 } = call(&self.paths, Command::FormItems { origin, kinds }).await?
                 else {
-                    return Err(unexpected());
+                    return Err(unexpected("forms"));
                 };
                 Ok(Body::Forms {
                     identities: identities.into_iter().map(Into::into).collect(),
@@ -569,7 +595,7 @@ impl Serial {
                 )
                 .await?
                 else {
-                    return Err(unexpected());
+                    return Err(unexpected("fill-form"));
                 };
                 Ok(Body::FillForm { values, verified })
             }
@@ -600,7 +626,7 @@ impl Serial {
                     .map(|(name, field)| FieldInput {
                         name,
                         kind: None,
-                        value: field.value.clone(),
+                        value: field.value.to_string(),
                     })
                     .collect();
                 if let Some(target) = target {
@@ -631,10 +657,10 @@ impl Serial {
                     )
                     .await?
                     else {
-                        return Err(unexpected());
+                        return Err(unexpected("save-form"));
                     };
                     if item.id != target.item {
-                        return Err(unexpected());
+                        return Err(unexpected("save-form"));
                     }
                     return Ok(Body::SaveForm {
                         item: format_ref(&target),
@@ -654,14 +680,14 @@ impl Serial {
                 )
                 .await?
                 else {
-                    return Err(unexpected());
+                    return Err(unexpected("save-form"));
                 };
                 // Its vault, as `forms` names the new item.
                 let created = form_refs(&self.paths, &origin, kind)
                     .await?
                     .into_iter()
                     .find(|r| r.item == item.id)
-                    .ok_or_else(unexpected)?;
+                    .ok_or_else(|| unexpected("save-form"))?;
                 Ok(Body::SaveForm {
                     item: format_ref(&created),
                     created: true,
@@ -674,7 +700,7 @@ impl Serial {
                 passkeys::list(&self.paths, list).await
             }
             Request::PasskeyCreate(_) | Request::PasskeyGet(_) | Request::PasskeyCancel(_) => {
-                Err(unexpected())
+                Err(unexpected("passkey-list"))
             }
             Request::Learn { session, line } => {
                 if !self.learns.take(Instant::now()) {
@@ -705,6 +731,14 @@ impl Serial {
                 }
                 unlock::prompt(&self.paths, self.open_app).await
             }
+            // Starting the app takes as long as an unlock prompt: same burst.
+            Request::OpenApp => {
+                if !self.unlocks.take(Instant::now()) {
+                    return Err(Refusal::slow_down());
+                }
+                unlock::open(&self.paths, self.open_app).await?;
+                Ok(Body::OpenApp)
+            }
             Request::SaveRecipe {
                 origin,
                 login,
@@ -730,6 +764,7 @@ impl Serial {
                         },
                     )
                     .await?,
+                    "save-recipe",
                 )?;
                 Ok(Body::SaveRecipe)
             }
@@ -750,7 +785,7 @@ async fn form_refs(paths: &Paths, origin: &str, kind: FormKind) -> Result<Vec<Lo
     )
     .await?
     else {
-        return Err(unexpected());
+        return Err(unexpected("form-items"));
     };
     Ok(identities
         .into_iter()

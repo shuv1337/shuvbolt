@@ -47,6 +47,25 @@ pub struct Item {
     pub ignored: BTreeMap<String, Hash>,
     /// Tombstone. Fields are kept so the item can be restored.
     pub deleted: bool,
+    /// The decoded size of each file field a projection kept without its
+    /// contents, by field name (`Vault::items_without_files`). Empty for an
+    /// item that holds its files.
+    pub file_sizes: BTreeMap<String, usize>,
+}
+
+impl Item {
+    /// The decoded size of file field `field`, from its contents or from the
+    /// size a projection kept in their place.
+    pub fn file_size(&self, field: &str) -> Option<usize> {
+        let value = self
+            .fields
+            .get(field)
+            .filter(|f| f.kind == FieldType::File)?;
+        crate::item::file_parts(&value.value)
+            .1
+            .and_then(crate::item::file_size)
+            .or_else(|| self.file_sizes.get(field).copied())
+    }
 }
 
 /// A deleted item and when it was deleted.
@@ -95,8 +114,40 @@ pub(crate) fn field(value: &FieldValue) -> Field {
     Field::new(FieldType::parse(&value.kind), value.value.clone())
 }
 
+/// The item's own URL field values, before projecting anything else: what
+/// `site_logins` filters on, with no field or attachment cloned.
+pub(crate) fn url_values(state: &ItemState) -> impl Iterator<Item = &str> {
+    fields(state)
+        .filter(|(_, value)| value.kind == FieldType::Url.as_str())
+        .map(|(_, value)| value.value.as_str())
+}
+
+/// The item's tags: what a tag list needs, from the tag registers only.
+pub(crate) fn tags(state: &ItemState) -> BTreeSet<String> {
+    let mut tags = BTreeSet::new();
+    for (name, reg) in &state.fields {
+        // Add wins: any standing add keeps the tag; the latest add spells it.
+        if name.starts_with(TAG)
+            && let Some(spelling) = reg.writes().iter().rev().find_map(|w| w.value.as_ref())
+        {
+            tags.insert(spelling.value.clone());
+        }
+    }
+    tags
+}
+
 /// Projects one item from its registers.
 pub(crate) fn item(id: ItemId, state: &ItemState) -> Item {
+    project(id, state, true)
+}
+
+/// Projects one item with every file field's contents left out: its name,
+/// its size in [`Item::file_sizes`], and nothing of its megabytes.
+pub(crate) fn item_without_files(id: ItemId, state: &ItemState) -> Item {
+    project(id, state, false)
+}
+
+fn project(id: ItemId, state: &ItemState, files: bool) -> Item {
     let mut out = Item {
         id,
         kind: kind(state).to_owned(),
@@ -104,20 +155,16 @@ pub(crate) fn item(id: ItemId, state: &ItemState) -> Item {
         fields: BTreeMap::new(),
         source: None,
         favorite: false,
-        tags: BTreeSet::new(),
+        tags: tags(state),
         password_entry: None,
         password_changed: None,
         ignored: BTreeMap::new(),
         deleted: state.deleted(),
+        file_sizes: BTreeMap::new(),
     };
     let password = password_field(state);
     for (name, reg) in &state.fields {
-        if let Some(tag) = name.strip_prefix(TAG) {
-            // Add wins: any standing add keeps the tag; the latest add spells it.
-            let _ = tag;
-            if let Some(spelling) = reg.writes().iter().rev().find_map(|w| w.value.as_ref()) {
-                out.tags.insert(spelling.value.clone());
-            }
+        if name.starts_with(TAG) {
             continue;
         }
         let Some(v) = value(reg) else { continue };
@@ -144,7 +191,16 @@ pub(crate) fn item(id: ItemId, state: &ItemState) -> Item {
                         .winner()
                         .map(|w| Hash::from_bytes(*w.dot.frame.as_bytes()));
                 }
-                out.fields.insert(name.clone(), field(v));
+                let projected = if files || v.kind != FieldType::File.as_str() {
+                    field(v)
+                } else {
+                    let (file_name, contents) = crate::item::file_parts(&v.value);
+                    if let Some(size) = contents.and_then(crate::item::file_size) {
+                        out.file_sizes.insert(name.clone(), size);
+                    }
+                    Field::new(FieldType::File, file_name)
+                };
+                out.fields.insert(name.clone(), projected);
             }
         }
     }
@@ -190,7 +246,7 @@ fn clear(item: ItemId, field: impl Into<String>) -> v2::DataOp {
 /// The v2 ops for one change to `item`.
 pub(crate) fn translate_change(item: ItemId, change: &Change, out: &mut Vec<v2::DataOp>) {
     out.push(match change {
-        Change::Set { field, value } => set(item, field, value.kind.as_str(), value.value.clone()),
+        Change::Set { field, value } => set(item, field, value.kind.as_str(), value.value.as_str()),
         Change::Remove { field } => clear(item, field),
         Change::Name(Some(name)) => set(item, NAME, "name", name.clone()),
         Change::Name(None) => clear(item, NAME),

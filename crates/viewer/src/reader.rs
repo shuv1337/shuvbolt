@@ -15,6 +15,7 @@
 
 use std::path::Path;
 
+use deadbolt_core::ItemId;
 use deadbolt_core::site;
 use deadbolt_pack::names::{GEN_PREFIX, GEN_SUFFIX, parse_numbered};
 use deadbolt_pack::pack::{ItemRef, PackIndex};
@@ -24,7 +25,7 @@ use crate::bundle::ViewerKeyBundle;
 use crate::error::{Result, ViewerError};
 use deadbolt_core::v2::pack::{ItemHead, ItemSecret};
 
-use crate::item::{ViewerHit, ViewerSecret, item_key, parse_item_id, rp_key, site_key, sites_of};
+use crate::item::{ViewerHit, ViewerSecret, item_key, rp_key, site_key, sites_of};
 
 /// One pack generation, open for lookups and fills.
 pub struct PackViewer<R> {
@@ -33,6 +34,13 @@ pub struct PackViewer<R> {
     index: PackIndex,
     vault: [u8; 32],
     device_kem: [u8; 32],
+    /// Unix seconds the key bundle expires. Opening refuses an expired one,
+    /// and every read checks again: a handle the extension holds can't keep
+    /// showing or filling after its keys should have been replaced.
+    expires_unix: u64,
+    /// The clock those checks read: the extension's wall clock, unless a
+    /// test installs a fixed one ([`PackViewer::with_clock`]).
+    clock: fn() -> u64,
 }
 
 impl PackViewer<deadbolt_pack::blocks::FsReader> {
@@ -75,7 +83,28 @@ impl<R: BlockReader> PackViewer<R> {
             index,
             vault: bundle.vault,
             device_kem: bundle.device_kem,
+            expires_unix: bundle.expires_unix,
+            clock: wall_clock,
         })
+    }
+
+    /// Reads the bundle's expiry against `now` instead of the wall clock:
+    /// what tests fixing `now_unix` at open install, so an expiry can be
+    /// checked without sleeping.
+    #[cfg(test)]
+    pub(crate) fn with_clock(mut self, now: fn() -> u64) -> Self {
+        self.clock = now;
+        self
+    }
+
+    /// Refuses a handle whose key bundle has expired since it was opened.
+    fn ensure_live(&self) -> Result<()> {
+        match (self.clock)() >= self.expires_unix {
+            true => Err(ViewerError::Expired {
+                expires_unix: self.expires_unix,
+            }),
+            false => Ok(()),
+        }
     }
 
     pub fn vault(&self) -> &[u8; 32] {
@@ -95,12 +124,13 @@ impl<R: BlockReader> PackViewer<R> {
         self.index.items().len()
     }
 
-    /// The logins and passkeys on the site of `query` (a URL, a host or a
-    /// domain), closest match first, then by title.
+    /// The logins and passkeys on the site of `query` (a page URL, a host or
+    /// a domain; https, or http on a local host), closest match first, then
+    /// by title. A login saved on a site that shares this one's credentials
+    /// is offered here too (`x.com` gets `twitter.com`'s, core's rule).
     pub fn lookup_site(&self, query: &str) -> Result<Vec<ViewerHit>> {
-        let host =
-            site::url_host(query).ok_or_else(|| ViewerError::invalid("not a URL or host"))?;
-        let host = host.strip_suffix('.').unwrap_or(&host).to_owned();
+        self.ensure_live()?;
+        let host = query_host(query)?;
         let domain = site::registrable_domain(&host);
         let mut refs = self.refs(&site_key(&domain));
         refs.extend(self.refs(&rp_key(&host)));
@@ -141,6 +171,7 @@ impl<R: BlockReader> PackViewer<R> {
 
     /// The passkeys for relying party `rp_id` exactly.
     pub fn lookup_rp(&self, rp_id: &str) -> Result<Vec<ViewerHit>> {
+        self.ensure_live()?;
         let rp_id = rp_id.to_ascii_lowercase();
         let mut hits = Vec::new();
         for item in self.refs(&rp_key(&rp_id)) {
@@ -157,31 +188,42 @@ impl<R: BlockReader> PackViewer<R> {
 
     /// One item's Head, by its 32-hex-digit id.
     pub fn lookup_item(&self, item_id: &str) -> Result<Option<ViewerHit>> {
-        let id = parse_item_id(item_id)?;
-        for item in self.refs(&item_key(&id)) {
-            let head = self.read_head(&item)?;
-            if *head.id.as_bytes() == id {
-                return Ok(ViewerHit::from_head(&head));
-            }
-        }
-        Ok(None)
+        self.ensure_live()?;
+        let id = ItemId::from_hex(&item_id.to_ascii_lowercase())
+            .ok_or_else(|| ViewerError::invalid("an item id is 32 hex digits"))?;
+        Ok(self.live_head(id)?.map(|(_, hit)| hit))
     }
 
     /// One item's Secret, after checking its Head is live and autofillable.
     pub fn fill_secret(&self, item_id: &str) -> Result<ViewerSecret> {
-        let id = parse_item_id(item_id)?;
-        for item in self.refs(&item_key(&id)) {
-            let hit = self.head(&item)?.ok_or(ViewerError::NotFound)?;
-            if hit.item_id != crate::item::hex_id(&id) {
-                continue;
-            }
-            let plain = self.reader.read_secret(&self.keys, &item)?;
-            let secret = ItemSecret::decode(&plain).map_err(corrupt)?;
-            if *secret.id.as_bytes() == id {
-                return Ok(ViewerSecret::from_record(&secret));
-            }
+        self.ensure_live()?;
+        let id = ItemId::from_hex(&item_id.to_ascii_lowercase())
+            .ok_or_else(|| ViewerError::invalid("an item id is 32 hex digits"))?;
+        let Some((item, _)) = self.live_head(id)? else {
+            return Err(ViewerError::NotFound);
+        };
+        let plain = self.reader.read_secret(&self.keys, &item)?;
+        let secret = ItemSecret::decode(&plain).map_err(corrupt)?;
+        if *secret.id.as_bytes() == *id.as_bytes() {
+            return Ok(ViewerSecret::from_record(&secret));
         }
         Err(ViewerError::NotFound)
+    }
+
+    /// The live Head that names the item `id`, with the index entry holding
+    /// it. A deleted Head (or one that is no autofill item) is no hit:
+    /// another entry filed under the same key may still be.
+    fn live_head(&self, id: ItemId) -> Result<Option<(ItemRef, ViewerHit)>> {
+        let hex = id.to_string();
+        for item in self.refs(&item_key(id.as_bytes())) {
+            let Some(hit) = self.head(&item)? else {
+                continue;
+            };
+            if hit.item_id == hex {
+                return Ok(Some((item, hit)));
+            }
+        }
+        Ok(None)
     }
 
     fn refs(&self, key: &[u8]) -> Vec<ItemRef> {
@@ -200,6 +242,32 @@ impl<R: BlockReader> PackViewer<R> {
 
 fn corrupt(err: impl std::fmt::Display) -> ViewerError {
     ViewerError::corrupt(err.to_string())
+}
+
+/// The host of a lookup query: a page URL Deadbolt fills (https, or http on
+/// a local host, [`site::Site::from_origin`]'s rule), or a bare host or
+/// domain read as https.
+fn query_host(query: &str) -> Result<String> {
+    let raw = query.trim();
+    let origin = match raw.contains("://") {
+        true => raw.to_owned(),
+        false => format!("https://{raw}"),
+    };
+    site::Site::from_origin(&origin)
+        .map_err(|_| ViewerError::invalid("not a secure page or site"))?;
+    let host = site::url_host(&origin).ok_or_else(|| ViewerError::invalid("not a URL or host"))?;
+    Ok(host.strip_suffix('.').unwrap_or(&host).to_owned())
+}
+
+/// Unix seconds now: the extension's clock for the key bundle's expiry.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the extension's default clock; tests install their own"
+)]
+fn wall_clock() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// The newest `gen-<n>.pack` whose header hashes to `pack_id`. Reads 136

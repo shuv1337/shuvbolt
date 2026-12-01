@@ -135,6 +135,23 @@ fn centred(key: &str, k: &Kit, glyph: &'static Icon, title: &str, body: El) -> E
     )
 }
 
+/// A lock, or a worker that died, took a new vault's 24 words before they
+/// were saved. Say so wherever the person lands, rather than leaving the
+/// words gone without a word.
+pub(crate) fn recovery_lost(s: &App, k: &Kit) -> Option<El> {
+    s.recovery_lost.then(|| {
+        banner(
+            k,
+            &Notice::new(
+                Severity::Caution,
+                "Your recovery words weren’t saved",
+                "Deadbolt locked before you saved them, and it can’t show them again. If you \
+                 wrote them down, keep them safe; if not, this vault has no recovery kit.",
+            ),
+        )
+    })
+}
+
 fn muted(k: &Kit, key: &str, s: impl Into<String>) -> El {
     text(s.into())
         .key(key)
@@ -188,6 +205,7 @@ fn unlock(s: &App, k: &Kit) -> El {
         .w_full()
         .gap(12.0)
         .child(muted(k, "about", about))
+        .children(recovery_lost(s, k))
         .child(passphrase_field(s, k))
         .children(unlock_error(s, k));
     let label = if s.unlocking {
@@ -231,6 +249,7 @@ fn unlock(s: &App, k: &Kit) -> El {
 /// In the quick panel, Escape closes the panel rather than blurring the field.
 pub(crate) fn passphrase_field(s: &App, k: &Kit) -> El {
     TextInput::new(&s.passphrase)
+        .label("Passphrase")
         .placeholder("Passphrase")
         .large()
         .width(None)
@@ -244,13 +263,14 @@ pub(crate) fn passphrase_field(s: &App, k: &Kit) -> El {
         .key("passphrase")
 }
 
-/// Use Touch ID when a biometric slot is ready on this lock screen.
+/// Quick-unlock button when Touch ID or `With this Mac` is ready on this lock screen.
 pub(crate) fn touch_id_button(s: &App, k: &Kit) -> Option<El> {
-    s.touch_id_ready().then(|| {
-        let label = if s.touch_id_unlocking {
-            "Touch ID…"
-        } else {
-            "Use Touch ID"
+    s.quick_unlock_ready().then(|| {
+        let label = match (s.unlock_method(), s.touch_id_unlocking) {
+            (deadbolt_proto::daemon::UnlockMethod::DeviceSession, true) => "Unlocking…",
+            (deadbolt_proto::daemon::UnlockMethod::DeviceSession, false) => "Unlock with this Mac",
+            (_, true) => "Touch ID…",
+            (_, false) => "Use Touch ID",
         };
         Button::new(label)
             .variant(ButtonVariant::Neutral)
@@ -266,17 +286,42 @@ pub(crate) fn touch_id_button(s: &App, k: &Kit) -> Option<El> {
 /// changed, or passphrase changed).
 pub const TOUCH_ID_RESET: &str = "Touch ID was reset; enter your passphrase.";
 
+/// Shown when `With this Mac` expired or the Mac restarted.
+pub const SESSION_RESET: &str =
+    "Quick unlock expired or this Mac restarted; enter your passphrase.";
+
 /// Shown when Touch ID is enabled in `config.toml` before a biometric slot has
 /// ever been enrolled.
 pub const TOUCH_ID_FINISH_SETUP: &str = "Enter your passphrase once to finish turning on Touch ID.";
 
+/// Shown when `With this Mac` is enabled before a slot has been enrolled.
+pub const SESSION_FINISH_SETUP: &str =
+    "Enter your passphrase once to finish setting up quick unlock.";
+
 pub(crate) fn unlock_error(s: &App, k: &Kit) -> Option<El> {
+    let is_session = s.unlock_method() == deadbolt_proto::daemon::UnlockMethod::DeviceSession;
     let (key, msg, ink) = if let Some(e) = &s.unlock_error {
         ("error", e.as_str(), k.c.danger.fg)
-    } else if s.touch_id_reset() {
-        ("touch-id-reset", TOUCH_ID_RESET, k.c.text_muted)
-    } else if s.touch_id_enabled() && !s.touch_id_ready() {
-        ("touch-id-finish", TOUCH_ID_FINISH_SETUP, k.c.text_muted)
+    } else if s.quick_unlock_reset() {
+        (
+            "touch-id-reset",
+            if is_session {
+                SESSION_RESET
+            } else {
+                TOUCH_ID_RESET
+            },
+            k.c.text_muted,
+        )
+    } else if s.quick_unlock_enabled() && !s.quick_unlock_ready() {
+        (
+            "touch-id-finish",
+            if is_session {
+                SESSION_FINISH_SETUP
+            } else {
+                TOUCH_ID_FINISH_SETUP
+            },
+            k.c.text_muted,
+        )
     } else {
         return None;
     };
@@ -353,6 +398,25 @@ pub(crate) fn reveal_button(k: &Kit, noun: &str, revealed: bool) -> IconButton {
         } else {
             format!("Show {noun}")
         })
+}
+
+/// The wide button that copies something: `label` says what, and a copy
+/// taken (`copied`) puts a check beside it.
+pub(crate) fn copy_button(
+    k: &Kit,
+    copied: bool,
+    label: &str,
+    press: impl Fn(&mut App, &mut rune::Tx) + 'static,
+) -> Button {
+    Button::new(label)
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Large)
+        .icon(if copied {
+            k.glyph.check_small
+        } else {
+            k.glyph.copy
+        })
+        .on_press_tx(press)
 }
 
 /// Shown fields of `full`, each paired with whether it's the item's active one-time code field.

@@ -45,7 +45,7 @@ if [[ $mode == check ]]; then
   echo "invariants against $(git rev-parse --short=10 "$up")"
   git merge-base --is-ancestor "$RETRY_FIX" HEAD && ok "$RETRY_FIX in ancestry" || bad "$RETRY_FIX missing from ancestry"
   git merge-base --is-ancestor "$up" HEAD && ok "upstream target merged" || bad "upstream target not merged"
-  [[ -z $(git diff "$up" HEAD -- crates/proto) ]] && ok "crates/proto matches upstream" || bad "crates/proto differs from upstream"
+  [[ -z $(git diff "$up" -- crates/proto) ]] && ok "crates/proto matches upstream" || bad "crates/proto differs from upstream"
   grep -q 'fn should_retry' crates/net/src/node.rs && grep -q 'if should_retry(' crates/net/src/node.rs &&
     ok "node.rs keeps the Retry-under-pressure fix" || bad "node.rs lost the Retry fix"
   revs=$(git grep -h -o 'anomalyco/rune[^}]*rev = "[0-9a-f]*"' HEAD -- '*Cargo.toml' | grep -o '[0-9a-f]\{40\}' | sort -u)

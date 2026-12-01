@@ -52,6 +52,7 @@ export type ErrorCode =
   | "exists"
   | "cancelled"
   | "weak"
+  | "wrong_passphrase"
   | "failed"
 
 /**
@@ -124,6 +125,11 @@ export type PasskeyCreate = {
   /** Credential ids already registered, which must not be registered again. */
   exclude: string[]
   userVerification: UserVerification
+  /**
+   * The vault passphrase, when the daemon can't verify with Touch ID
+   * (`canVerifyPassphrase` on its `passkeys` reply).
+   */
+  passphrase?: Secret
 }
 
 export type PasskeyGet = {
@@ -132,6 +138,8 @@ export type PasskeyGet = {
   ref: string
   challenge: string
   userVerification: UserVerification
+  /** The vault passphrase, as for `PasskeyCreate`. */
+  passphrase?: Secret
 }
 
 export type PasskeyCancel = {
@@ -228,6 +236,7 @@ export type RequestBody =
       session: string
     }
   | { type: "unlock-prompt" }
+  | { type: "open-app" }
   | {
       type: "save-recipe"
       origin: string
@@ -303,6 +312,11 @@ export type Passkey = {
 export type Passkeys = {
   rpId: string
   canVerify: boolean
+  /**
+   * Whether a ceremony could verify the user with the vault passphrase
+   * instead: this Mac has no Touch ID to offer.
+   */
+  canVerifyPassphrase?: boolean
   passkeys: Passkey[]
 }
 
@@ -342,6 +356,15 @@ export type Body =
       capabilities: string[]
       /** Locked, and Touch ID can unlock it now (`unlock-prompt` asks for it). */
       touchIdReady?: boolean
+      /**
+       * The version of the unpacked extension `deadbolt update` keeps
+       * current, from the manifest of a directory registered with
+       * `deadbolt browser install --extension-dir`. Left out when none is
+       * registered or its manifest can't be read. An unpacked copy that
+       * isn't this version reloads itself to load what Deadbolt put there;
+       * a Chrome Web Store install ignores it.
+       */
+      extensionVersion?: string
     }
   | {
       type: "list"
@@ -427,4 +450,5 @@ export type Body =
       type: "unlock-prompt"
       app: boolean
     }
+  | { type: "open-app" }
   | { type: "save-recipe" }

@@ -44,7 +44,7 @@ use tracing::{debug, warn};
 use zeroize::Zeroizing;
 
 use crate::{
-    Blob, Node, PAIR_ALPN, PairingCode, PeerAddr, PeerId,
+    Blob, Node, PAIR_ALPN, PAIR_EXPORTER_LABEL, PAIR_LABEL, PairingCode, PeerAddr, PeerId,
     error::{Error, HandlerError, Result, close, from_conn},
     frame::{self, tag},
     rendezvous::{Client, Lookup, Record, current_bucket},
@@ -67,8 +67,6 @@ const FIND_INTERVAL: Duration = Duration::from_millis(500);
 const RECORD_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 const REPUBLISH_INTERVAL: Duration = Duration::from_secs(2);
 const FINAL_PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
-const EXPORTER_LABEL: &[u8] = b"EXPORTER-deadbolt-pair-v3";
-const TRANSCRIPT_LABEL: &[u8] = b"deadbolt/pair/3";
 const DIALER_LABEL: &[u8] = b"dialer-confirm";
 const LISTENER_LABEL: &[u8] = b"listener-confirm";
 /// A frame carrying the rendezvous key and a SPAKE2 message.
@@ -172,7 +170,7 @@ impl fmt::Debug for PairingListener {
 
 impl Drop for PairingListener {
     fn drop(&mut self) {
-        self.node.inner.gate.close_pairing(self.slot);
+        self.node.inner.gate.close_pairing(self.slot, false);
         self.publication.finish(Record::Closed);
     }
 }
@@ -256,7 +254,7 @@ pub struct PairingStream {
     listener: bool,
     password: Zeroizing<String>,
     lookup: PeerId,
-    transcript: Vec<u8>,
+    transcript: Zeroizing<Vec<u8>>,
     seed: Zeroizing<[u8; 32]>,
 }
 
@@ -324,7 +322,7 @@ impl PairingStream {
         send: &mut (impl AsyncWrite + Unpin),
         recv: &mut (impl AsyncRead + Unpin),
     ) -> Result<ProvenPairing> {
-        let first = frame::expect(recv, tag::PAKE, MAX_PAKE_FRAME).await?;
+        let first = frame::expect_or_refuse(recv, tag::PAKE, MAX_PAKE_FRAME).await?;
         if first.len() < 32 {
             return Err(Error::Protocol("short pake frame".into()));
         }
@@ -335,7 +333,7 @@ impl PairingStream {
         let (spake, reply) = self.start();
         frame::write(send, tag::PAKE, &reply).await?;
         let key = session_key(spake, message, &self.transcript)?;
-        let confirm = frame::expect(recv, tag::CONFIRM, 64).await?;
+        let confirm = frame::expect_or_refuse(recv, tag::CONFIRM, 64).await?;
         if !verify(&key, DIALER_LABEL, &confirm) {
             return Err(Error::PairingCodeMismatch);
         }
@@ -355,19 +353,27 @@ impl PairingStream {
         let mut first = self.lookup.to_vec();
         first.extend_from_slice(&message);
         frame::write(send, tag::PAKE, &first).await?;
-        let reply = frame::expect(recv, tag::PAKE, MAX_PAKE_FRAME).await?;
+        let reply = frame::expect_or_refuse(recv, tag::PAKE, MAX_PAKE_FRAME).await?;
         let key = session_key(spake, &reply, &self.transcript)?;
         frame::write(send, tag::CONFIRM, &mac(&key, DIALER_LABEL)).await?;
-        let confirm = frame::expect(recv, tag::CONFIRM, 64).await?;
+        let confirm = frame::expect_or_refuse(recv, tag::CONFIRM, 64).await?;
         if !verify(&key, LISTENER_LABEL, &confirm) {
             return Err(Error::PairingCodeMismatch);
         }
         let ctx = self.context();
-        let offer = inviter.offer(&ctx).await.map_err(Error::Handler)?;
+        // A handler's refusal goes back as RESULT, in place of the step it
+        // won't take: the joiner reads why, and only then closes (see refuse).
+        let offer = match inviter.offer(&ctx).await {
+            Ok(offer) => offer,
+            Err(error) => return Err(frame::refuse(send, error).await),
+        };
         frame::write(send, tag::OFFER, &offer).await?;
-        let mut join = frame::expect(recv, tag::JOIN, max).await?;
+        let mut join = frame::expect_or_refuse(recv, tag::JOIN, max).await?;
         let join = std::mem::take(&mut *join);
-        let welcome = inviter.welcome(&ctx, join).await.map_err(Error::Handler)?;
+        let welcome = match inviter.welcome(&ctx, join).await {
+            Ok(welcome) => welcome,
+            Err(error) => return Err(frame::refuse(send, error).await),
+        };
         frame::write_entries(send, welcome).await?;
         if let Err(error) = send.shutdown().await {
             debug!(%error, "pairing send closed; peer result determines success");
@@ -394,9 +400,13 @@ impl ProvenPairing {
     ) -> Result<PairingOutcome> {
         let ctx = self.stream.context();
         frame::write(send, tag::CONFIRM, &mac(&self.key, LISTENER_LABEL)).await?;
-        let mut offer = frame::expect(recv, tag::OFFER, max).await?;
+        let mut offer = frame::expect_or_refuse(recv, tag::OFFER, max).await?;
         let offer = std::mem::take(&mut *offer);
-        let join = joiner.join(&ctx, offer).await.map_err(Error::Handler)?;
+        let join = match joiner.join(&ctx, offer).await {
+            Ok(join) => join,
+            // In place of JOIN, so the inviter reads why (see refuse).
+            Err(error) => return Err(frame::refuse(send, error).await),
+        };
         frame::write(send, tag::JOIN, &join).await?;
         let mut replay = Ok(J::Welcome::default());
         while let Some(frame) = frame::read_entry(recv, max).await? {
@@ -457,7 +467,7 @@ impl PairingListener {
                         return Err(Error::PairingExpired);
                     }
                     Ok(Err(Error::PairingCodeMismatch)) => {
-                        self.node.inner.gate.consume_pairing(self.slot);
+                        self.node.inner.gate.close_pairing(self.slot, true);
                         self.publication.finish(Record::Used);
                         return Err(Error::PairingCodeMismatch);
                     }
@@ -467,7 +477,7 @@ impl PairingListener {
             }
         };
         // Single use: nobody else can reach the pairing protocol from here on.
-        self.node.inner.gate.consume_pairing(self.slot);
+        self.node.inner.gate.close_pairing(self.slot, true);
         self.publication.finish(Record::Used);
         drop(proving);
 
@@ -486,11 +496,7 @@ impl PairingListener {
         match result {
             Ok(outcome) => {
                 // Let the dialer read RESULT; it closes the connection once it has.
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort linger ends on either peer close or its deadline"
-                )]
-                let _ = n0_future::time::timeout(LINGER_TIMEOUT, conn.closed()).await;
+                linger(&conn).await;
                 debug!(peer = %crate::fmt_id(&remote), "paired");
                 Ok(outcome)
             }
@@ -643,6 +649,14 @@ impl Node {
                         Err(Error::Rejected(reason)) if reason == "not pairing" => {
                             return Err(Error::PairingNotFound);
                         }
+                        // The new device has every proof slot taken (a
+                        // dialer ahead of this one, or one still timing
+                        // out): keep trying until the deadline.
+                        Err(Error::Rejected(reason))
+                            if reason == "busy" && Instant::now() < deadline =>
+                        {
+                            debug!("the new device is busy; retrying");
+                        }
                         other => return other,
                     }
                 }
@@ -711,23 +725,49 @@ async fn fail_pairing(conn: &Connection, err: Error) -> Error {
         Error::PairingCodeMismatch => conn.close(close::PAIRING_PROOF_FAILED, b"wrong code"),
         Error::PairingCodeUsed => conn.close(close::PAIRING_USED, b"code already used"),
         Error::Remote(m) => conn.close(close::ABORTED, truncate(m)),
+        // This side's refusal went out as RESULT (see frame::refuse): let the
+        // peer read it and close first, rather than closing over it.
+        Error::Handler(_) => {
+            linger(conn).await;
+            return fail(conn, err).await;
+        }
         _ => return fail(conn, err).await,
     }
     err
 }
 
+/// Waits for the peer to close after it read a refusal: a closed connection
+/// retransmits nothing, so closing first can abandon the `RESULT` that says why,
+/// and a peer that already dropped this connection answers a later packet with a
+/// stateless reset, which loses it entirely. Ends on the peer's own close or at
+/// [`LINGER_TIMEOUT`].
+async fn linger(conn: &Connection) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "best-effort settling ends on either peer close or its deadline"
+    )]
+    let _ = n0_future::time::timeout(LINGER_TIMEOUT, conn.closed()).await;
+}
+
 /// `"deadbolt/pair/3" || listener id || dialer id || TLS exporter(32)`. The exporter value
-/// is unique to this QUIC connection, binding the confirmations to it.
-fn transcript(conn: &Connection, listener: &PeerId, dialer: &PeerId) -> Result<Vec<u8>> {
-    let mut ekm = Zeroizing::new([0u8; 32]);
-    conn.export_keying_material(ekm.as_mut(), EXPORTER_LABEL, b"")
-        .map_err(|_| Error::Protocol("keying material export failed".into()))?;
+/// is unique to this QUIC connection, binding the confirmations to it. Wiped when dropped.
+fn transcript(conn: &Connection, listener: &PeerId, dialer: &PeerId) -> Result<Zeroizing<Vec<u8>>> {
+    let ekm = exporter(conn)?;
     Ok(transcript_bytes(listener, dialer, &ekm))
 }
 
-fn transcript_bytes(listener: &PeerId, dialer: &PeerId, ekm: &[u8; 32]) -> Vec<u8> {
-    let mut t = Vec::with_capacity(TRANSCRIPT_LABEL.len() + 96);
-    t.extend_from_slice(TRANSCRIPT_LABEL);
+/// The connection's TLS exporter value, which no other connection shares. Wiped when
+/// dropped, like the transcript it goes into.
+fn exporter(conn: &Connection) -> Result<Zeroizing<[u8; 32]>> {
+    let mut ekm = Zeroizing::new([0u8; 32]);
+    conn.export_keying_material(ekm.as_mut(), PAIR_EXPORTER_LABEL, b"")
+        .map_err(|_| Error::Protocol("keying material export failed".into()))?;
+    Ok(ekm)
+}
+
+fn transcript_bytes(listener: &PeerId, dialer: &PeerId, ekm: &[u8; 32]) -> Zeroizing<Vec<u8>> {
+    let mut t = Zeroizing::new(Vec::with_capacity(PAIR_LABEL.len() + 96));
+    t.extend_from_slice(PAIR_LABEL.as_bytes());
     t.extend_from_slice(listener);
     t.extend_from_slice(dialer);
     t.extend_from_slice(ekm);
@@ -834,6 +874,17 @@ mod tests {
 
     fn code() -> PairingCode {
         "violin-garden-tiger-lamp-zoo".parse().unwrap()
+    }
+
+    /// The wire labels every version shares, spelled out: bumping
+    /// [`crate::PAIR_VERSION`] changes all of them together, deliberately.
+    #[test]
+    fn the_pairing_labels_are_the_version_three_wire_labels() {
+        assert_eq!(crate::PAIR_VERSION, "3");
+        assert_eq!(PAIR_LABEL, "deadbolt/pair/3");
+        assert_eq!(PAIR_ALPN, b"deadbolt/pair/3");
+        assert_eq!(PAIR_EXPORTER_LABEL, b"EXPORTER-deadbolt-pair-v3");
+        assert_eq!(crate::PAIR_SALT, b"deadbolt/pair/3 rendezvous");
     }
 
     fn stream(code: &PairingCode, exporter: [u8; 32], listener: bool) -> PairingStream {
@@ -1131,5 +1182,46 @@ mod tests {
         let open = conns.iter().filter(|c| c.close_reason().is_none()).count();
         assert_eq!(open, 2 * MAX_PROVING);
         waiting.abort();
+    }
+
+    /// A dialer refused because the new device's proof slots are full keeps
+    /// looking until its deadline, and pairs once a slot frees.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_busy_listener_is_retried_until_a_proof_slot_frees() {
+        let dir = tempfile::tempdir().unwrap();
+        let new = spawn(dir.path()).await;
+        let existing = spawn(dir.path()).await;
+        let dialer = spawn(dir.path()).await;
+        let code = code();
+        let options = PairingOptions {
+            find_timeout: Duration::from_secs(15),
+            ..PairingOptions::default()
+        };
+        let listener = new.start_pairing(&code, options).await.unwrap();
+        let waiting = tokio::spawn(async move { listener.complete(&Joins).await });
+        let addr = new.addr().to_endpoint_addr().unwrap();
+
+        // Hold every proof slot and queue slot with dialers that never run
+        // the PAKE.
+        let mut conns = Vec::new();
+        for _ in 0..=2 * MAX_PROVING {
+            let conn = dialer.inner.endpoint.connect(addr.clone(), PAIR_ALPN);
+            let conn = tokio::time::timeout(Duration::from_secs(10), conn).await;
+            conns.push(conn.unwrap().unwrap());
+        }
+
+        let existing_id = existing.id();
+        let pairing = tokio::spawn(async move { existing.pair(&code, options, &Invites).await });
+        tokio::time::sleep(Duration::from_millis(750)).await;
+        assert!(
+            !pairing.is_finished(),
+            "a busy refusal is retried, not returned"
+        );
+        for conn in &conns {
+            conn.close(close::PAIRING_UNAVAILABLE, b"bye");
+        }
+        let invited = within(pairing).await.unwrap();
+        assert_eq!(invited.unwrap().peer, new.id());
+        assert_eq!(within(waiting).await.unwrap().unwrap().peer, existing_id);
     }
 }

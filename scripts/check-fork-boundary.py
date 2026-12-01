@@ -192,7 +192,8 @@ def compatibility(c):
             f'{field} must use {directory}.join("{filename}")',
         )
     c.tokens("crates/cli/tests/cli/migrate_v1.rs", r'b"deadbolt join consent v2\0"')
-    c.tokens("crates/net/src/lib.rs", 'b"deadbolt/sync/1"', 'b"deadbolt/pair/3"')
+    c.tokens("crates/net/src/lib.rs", 'b"deadbolt/sync/1"', 'concat!("deadbolt/pair/", pair_version!())')
+    c.tokens("crates/net/src/pair.rs", 'assert_eq!(PAIR_ALPN, b"deadbolt/pair/3");')
     c.tokens("crates/send/src/lib.rs", 'b"deadbolt/send/1"')
     c.tokens("crates/proto/src/browser.rs", 'NATIVE_HOST: &str = "anomaly.deadbolt.browser"')
     c.tokens("crates/cli/src/browser.rs", f'EXTENSION_ID: &str = "{EXTENSION_ID}"')

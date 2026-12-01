@@ -11,6 +11,36 @@ fn human_health(device: &Device, args: &[&str]) -> String {
     out
 }
 
+/// A vault and a set of vaults are different scopes, and breach checks are
+/// the device's: each is refused rather than silently dropped. A bad
+/// `--only` is a usage error before the daemon is started or asked.
+#[test]
+fn health_refuses_a_vault_it_would_drop() {
+    let a = Device::new();
+    let err = a.fail(&["--vault", "personal", "health", "--all-vaults"]);
+    assert!(err.contains("--all-vaults checks every vault"), "{err}");
+    let err = a.fail(&["--vault", "personal", "health", "breaches", "on"]);
+    assert!(err.contains("--vault does not apply"), "{err}");
+    let err = a.fail(&["health", "--only", "bogus"]);
+    assert!(err.contains("unknown finding kind"), "{err}");
+}
+
+/// `breaches` prints a value, so `--json` shapes its answer; a report-only
+/// flag is still refused where it would be dropped.
+#[test]
+fn breach_checks_read_as_json() {
+    let a = Device::new();
+    a.run(&["init", "--device-name", "alpha"]);
+    let out = human_health(&a, &["health", "breaches", "status", "--json"]);
+    let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(value["breach_checks"], "off", "{out}");
+    let out = human_health(&a, &["health", "breaches", "on", "--json"]);
+    let value: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(value["breach_checks"], "on", "{out}");
+    let err = a.fail(&["health", "--json", "ignore", "GitHub", "weak"]);
+    assert!(err.contains("--json only applies"), "{err}");
+}
+
 #[test]
 fn offline_health_flags_risks_skips_pins_syncs_and_ignores() {
     let a = Device::new();
@@ -84,6 +114,50 @@ fn offline_health_flags_risks_skips_pins_syncs_and_ignores() {
     let after = human_health(&b, &["health", "--json"]);
     let r: deadbolt_proto::daemon::HealthReport = serde_json::from_str(&after).unwrap();
     assert_eq!(r.counts.weak, 1, "ignore lapsed on password change");
+}
+
+/// Attachments are never part of health: adding a document that holds a
+/// megabyte changes no count, finding or item, and the document itself is
+/// never flagged.
+#[test]
+fn attachments_never_change_the_health_report() {
+    let a = Device::new();
+    a.run(&["init", "--device-name", "alpha"]);
+    let shared = "Vq7#mRz2!pKx9@wLt4&nBe8";
+    for (name, url) in [
+        ("GitHub", "https://github.com"),
+        ("GitLab", "https://gitlab.com"),
+    ] {
+        a.run(&[
+            "new",
+            "login",
+            "--name",
+            name,
+            &format!("url={url}"),
+            "username=alex",
+            &format!("password={shared}"),
+        ]);
+    }
+    let before: deadbolt_proto::daemon::HealthReport =
+        serde_json::from_str(&human_health(&a, &["health", "--json"])).unwrap();
+    assert_eq!(before.counts.reused, 2);
+
+    let scan = a.path("scan.bin");
+    std::fs::write(&scan, vec![7u8; 1024 * 1024]).unwrap();
+    a.run(&[
+        "new",
+        "document",
+        "--name",
+        "Scan",
+        &format!("file={}", scan.display()),
+    ]);
+
+    let json = human_health(&a, &["health", "--json"]);
+    assert!(!json.contains(shared), "never leak secrets");
+    let after: deadbolt_proto::daemon::HealthReport = serde_json::from_str(&json).unwrap();
+    assert_eq!(after.counts, before.counts);
+    assert_eq!(after.items, before.items);
+    assert!(after.items.iter().all(|i| i.label != "Scan"), "{json}");
 }
 
 #[test]

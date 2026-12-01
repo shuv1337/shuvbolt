@@ -2,6 +2,7 @@
 //! the fields and back, O, ⌘K's actions, the ? sheet, ⌘, Settings and the
 //! new item's type, all without a mouse.
 
+use deadbolt_app::daemon::{Daemon, Job};
 use deadbolt_app::model::App;
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
@@ -107,7 +108,11 @@ fn tab_moves_into_the_fields_and_back() {
     assert_eq!(fields[0], "password");
 
     tap(&mut rt, Key::Tab);
-    assert_eq!(rt.state.nav.field, Some(0), "⇥ into the first field");
+    assert_eq!(
+        rt.state.nav.field.as_deref(),
+        Some(fields[0].as_str()),
+        "⇥ into the first field"
+    );
     assert!(!rt.state.search.focused);
     assert!(
         rt.find("h-field-copy").is_some(),
@@ -122,15 +127,21 @@ fn tab_moves_into_the_fields_and_back() {
 
     // ↓ and J move between fields, stopping at the last; ⏎ copies the one it's on.
     tap(&mut rt, Key::Down);
-    assert_eq!(rt.state.nav.field, Some(1));
+    assert_eq!(rt.state.nav.field.as_deref(), Some(fields[1].as_str()));
     tap(&mut rt, Key::Enter);
     assert_eq!(copied(&rt), Some(fields[1].as_str()));
     for _ in 0..fields.len() + 2 {
         text(&mut rt, "j");
     }
-    assert_eq!(rt.state.nav.field, Some(fields.len() - 1));
+    assert_eq!(
+        rt.state.nav.field.as_deref(),
+        Some(fields[fields.len() - 1].as_str())
+    );
     text(&mut rt, "k");
-    assert_eq!(rt.state.nav.field, Some(fields.len() - 2));
+    assert_eq!(
+        rt.state.nav.field.as_deref(),
+        Some(fields[fields.len() - 2].as_str())
+    );
 
     // ⇥ (or Esc) goes back to the search, and the list keys work again.
     tap(&mut rt, Key::Tab);
@@ -143,7 +154,7 @@ fn tab_moves_into_the_fields_and_back() {
 
     // Typing from a field goes straight into the search without dropping the first letter.
     tap(&mut rt, Key::Tab);
-    assert_eq!(rt.state.nav.field, Some(0));
+    assert_eq!(rt.state.nav.field.as_deref(), Some(fields[0].as_str()));
     text(&mut rt, "g");
     assert_eq!(rt.state.nav.field, None);
     assert!(rt.state.search.focused);
@@ -171,6 +182,75 @@ fn tab_moves_into_the_fields_and_back() {
     tap(&mut rt, Key::Tab);
     command(&mut rt, '1');
     assert_eq!(rt.state.nav.field, None);
+}
+
+/// ⇥ remembers the field by name. A sync or an edit that inserts a field
+/// before it (or removes it) must never make ⏎ copy a different secret.
+#[test]
+fn a_field_the_keys_are_on_is_remembered_by_name_not_position() {
+    let mut rt = scene("vault");
+    tap(&mut rt, Key::Tab);
+    assert_eq!(rt.state.nav.field.as_deref(), Some("password"));
+
+    // A field lands above it: the keys stay on the password.
+    rt.update(|s, _| {
+        let detail = s.detail.as_mut().expect("the item's values");
+        detail.fields.insert(
+            0,
+            deadbolt_proto::daemon::FieldInfo {
+                name: "custom".into(),
+                kind: "text".into(),
+                value: "not the secret".into(),
+            },
+        );
+    });
+    rt.frame(FRAME);
+    tap(&mut rt, Key::Enter);
+    assert_eq!(copied(&rt), Some("password"));
+
+    // The field goes: ⏎ does nothing rather than copying whatever took its place.
+    rt.update(|s, _| {
+        s.copy = None;
+        s.detail
+            .as_mut()
+            .expect("the item's values")
+            .fields
+            .retain(|f| f.name != "password");
+    });
+    rt.frame(FRAME);
+    tap(&mut rt, Key::Enter);
+    assert_eq!(copied(&rt), None, "no other field is copied");
+    assert_eq!(rt.state.nav.field, None);
+}
+
+/// A field that went away must not swallow the vault's shortcuts: ⌘L still
+/// locks, and ⌘F, ⌘N, ⌘E and typing still reach the vault.
+#[test]
+fn cmd_l_still_locks_from_a_field_that_went_away() {
+    let mut rt = scene("vault");
+    let (daemon, jobs, _replies) = Daemon::scripted();
+    rt.state.daemon = daemon;
+    rt.frame(FRAME);
+    while jobs.try_recv().is_ok() {}
+
+    tap(&mut rt, Key::Tab);
+    assert_eq!(rt.state.nav.field.as_deref(), Some("password"));
+    rt.update(|s, _| {
+        s.detail
+            .as_mut()
+            .expect("the item's values")
+            .fields
+            .retain(|f| f.name != "password");
+    });
+    rt.frame(FRAME);
+    while jobs.try_recv().is_ok() {}
+
+    command(&mut rt, 'l');
+    assert_eq!(rt.state.nav.field, None, "the vanished field is forgotten");
+    assert!(
+        matches!(jobs.try_recv(), Ok(Job::Lock)),
+        "⌘L locks from a field that went away"
+    );
 }
 
 #[test]
@@ -368,14 +448,28 @@ fn command_comma_opens_settings_and_its_rows_take_the_keys() {
     assert!(!rt.state.hotkey.recorder.is_recording());
     assert!(rt.state.settings_open(), "Esc stopped the recording first");
 
-    // ↵ on the last row, Activity, shows the daemon's entries, and again hides them.
-    rt.update(move |s, _| s.nav.row = 99);
-    tap(&mut rt, Key::Down);
-    assert_eq!(rows.last(), Some(&deadbolt_app::settings::Row::Activity));
+    // ↵ on Activity shows the daemon's entries, and again hides them.
+    let activity = rows
+        .iter()
+        .position(|r| *r == deadbolt_app::settings::Row::Activity)
+        .unwrap();
+    rt.update(move |s, _| s.nav.row = activity);
     tap(&mut rt, Key::Enter);
     assert!(rt.state.activity.open);
     tap(&mut rt, Key::Enter);
     assert!(!rt.state.activity.open);
+
+    // The last row opens the ? sheet, and Esc leaves the sheet, not Settings.
+    let keyboard = rows
+        .iter()
+        .position(|r| *r == deadbolt_app::settings::Row::Keyboard)
+        .unwrap();
+    rt.update(move |s, _| s.nav.row = keyboard);
+    tap(&mut rt, Key::Enter);
+    assert!(rt.state.nav.sheet);
+    tap(&mut rt, Key::Escape);
+    assert!(!rt.state.nav.sheet);
+    assert!(rt.state.settings_open());
 
     // Esc leaves, back to the search; ⌘, toggles too.
     tap(&mut rt, Key::Escape);
@@ -384,6 +478,304 @@ fn command_comma_opens_settings_and_its_rows_take_the_keys() {
     command(&mut rt, ',');
     command(&mut rt, ',');
     assert!(!rt.state.settings_open());
+}
+
+/// The Keyboard row opens the ? sheet by a click, and ? opens it wherever
+/// the keys are in Settings; the row the keys were on stays the keyboard's.
+#[test]
+fn the_keyboard_row_and_question_mark_open_the_sheet() {
+    let mut rt = scene("vault");
+    command(&mut rt, ',');
+    let rows = deadbolt_app::settings::rows(&rt.state);
+    let keyboard = rows
+        .iter()
+        .position(|r| *r == deadbolt_app::settings::Row::Keyboard)
+        .unwrap();
+
+    // A click on the row itself, wherever it sits in the page.
+    rt.update(|_, tx| tx.scroll_into_view("set-keyboard-row"));
+    settle(&mut rt, 0.2);
+    let (x, y) = rt.find("set-keyboard-row").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    settle(&mut rt, 0.1);
+    assert!(rt.state.nav.sheet, "a click on Keyboard opens the ? sheet");
+    assert_eq!(rt.state.nav.row, keyboard, "and the keys are on its row");
+    tap(&mut rt, Key::Escape);
+    assert!(!rt.state.nav.sheet);
+    assert!(rt.state.settings_open(), "Esc left only the sheet");
+
+    // ? anywhere in Settings opens it too.
+    text(&mut rt, "?");
+    assert!(rt.state.nav.sheet, "? opens the sheet");
+    tap(&mut rt, Key::Escape);
+    assert!(!rt.state.nav.sheet);
+    assert!(rt.state.settings_open());
+}
+
+/// Auto-lock and Lock on sleep read the daemon's status, step through
+/// sensible values without wrapping, and change through the daemon.
+#[test]
+fn auto_lock_and_lock_on_sleep_follow_the_status() {
+    let mut rt = scene("vault");
+    command(&mut rt, ',');
+    let rows = deadbolt_app::settings::rows(&rt.state);
+    let auto = rows
+        .iter()
+        .position(|r| *r == deadbolt_app::settings::Row::AutoLock)
+        .unwrap();
+    rt.update(move |s, _| s.nav.row = auto);
+    let eight_hours = rt.state.unlock_timeout_secs();
+    assert_eq!(eight_hours, Some(8 * 3600));
+    tap(&mut rt, Key::Right);
+    assert_eq!(rt.state.unlock_timeout_secs(), Some(24 * 3600));
+    tap(&mut rt, Key::Left);
+    assert_eq!(rt.state.unlock_timeout_secs(), eight_hours);
+
+    // Past the last step it stays at Never, rather than wrapping round.
+    for _ in 0..4 {
+        tap(&mut rt, Key::Right);
+    }
+    assert_eq!(rt.state.unlock_timeout_secs(), None);
+    tap(&mut rt, Key::Left);
+    assert_eq!(rt.state.unlock_timeout_secs(), Some(24 * 3600));
+
+    let sleep = rows
+        .iter()
+        .position(|r| *r == deadbolt_app::settings::Row::LockOnSleep)
+        .unwrap();
+    rt.update(move |s, _| s.nav.row = sleep);
+    let before = rt.state.lock_on_sleep();
+    tap(&mut rt, Key::Enter);
+    assert_eq!(rt.state.lock_on_sleep(), !before);
+}
+
+#[test]
+fn quick_unlock_rows_disclose_passphrase_cadence_and_lock_sleep_for_device_session() {
+    let mut rt = scene("vault");
+    // Mac Studio: Secure Enclave present, no Touch ID sensor.
+    rt.update(|s, _| {
+        if let Some(st) = &mut s.status {
+            st.touch_id_available = false;
+            st.touch_id_enabled = false;
+            st.enclave_available = true;
+            st.unlock_method = deadbolt_proto::daemon::UnlockMethod::Passphrase;
+            st.lock_on_sleep = false;
+        }
+    });
+    command(&mut rt, ',');
+    let rows = deadbolt_app::settings::rows(&rt.state);
+    assert_eq!(rows[0], deadbolt_app::settings::Row::QuickUnlock);
+    assert!(
+        !rows.contains(&deadbolt_app::settings::Row::PassphraseAfter),
+        "Require passphrase stays hidden when Quick unlock is Off"
+    );
+
+    // Stepping right turns on With this Mac, reveals Require passphrase (8h default),
+    // and enforces Lock on sleep = On.
+    rt.update(|s, _| s.nav.row = 0);
+    tap(&mut rt, Key::Right);
+    assert_eq!(
+        rt.state.unlock_method(),
+        deadbolt_proto::daemon::UnlockMethod::DeviceSession
+    );
+    assert_eq!(rt.state.passphrase_after_secs(), Some(8 * 3600));
+    assert!(rt.state.lock_on_sleep());
+    let rows = deadbolt_app::settings::rows(&rt.state);
+    assert_eq!(rows[1], deadbolt_app::settings::Row::PassphraseAfter);
+
+    // Step Require passphrase: 8h -> 24h -> Until restart (None).
+    rt.update(|s, _| s.nav.row = 1);
+    tap(&mut rt, Key::Right);
+    assert_eq!(rt.state.passphrase_after_secs(), Some(24 * 3600));
+    tap(&mut rt, Key::Right);
+    assert_eq!(rt.state.passphrase_after_secs(), None);
+
+    // Lock on sleep cannot be toggled off while With this Mac is active.
+    let sleep_idx = rows
+        .iter()
+        .position(|r| *r == deadbolt_app::settings::Row::LockOnSleep)
+        .unwrap();
+    rt.update(move |s, _| s.nav.row = sleep_idx);
+    tap(&mut rt, Key::Enter);
+    assert!(rt.state.lock_on_sleep());
+}
+
+/// The breach switch's own failure shows under it; a failed Security report
+/// never does, and never replaces the switch's description.
+#[test]
+fn a_security_report_failure_is_not_the_breach_switch_problem() {
+    let mut rt = scene("settings");
+    rt.update(|s, _| s.health.error = Some("The report failed.".into()));
+    rt.frame(FRAME);
+    assert!(rt.find("breach-error").is_none());
+    assert!(rt.find("set-breaches").is_some());
+    rt.update(|s, _| s.health.setting_error = Some("The switch failed.".into()));
+    rt.frame(FRAME);
+    assert!(rt.find("breach-error").is_some());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref().is_some_and(|t| t.contains("SHA-1 hash"))),
+        "the description stays above the problem"
+    );
+}
+
+/// The sidebar's search is the item list's. With Settings, Recently Deleted
+/// or Security in the item's place it is no field at all: a click makes way
+/// for the search rather than leaving a caret behind a pane whose Space
+/// would flip a setting the person thought they were typing into.
+#[test]
+fn the_sidebar_search_makes_way_instead_of_taking_a_caret_behind_a_pane() {
+    let mut rt = scene("vault");
+    command(&mut rt, ',');
+    assert!(rt.state.settings_open());
+    assert!(!rt.state.search.focused);
+    let breaches = rt.state.breach_checks_enabled();
+    let touch_id = rt.state.touch_id_enabled();
+
+    // A click on the search means search: Settings closes, the caret goes in.
+    let (x, y) = rt.find("search-box").expect("the search box");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(FRAME);
+    assert!(!rt.state.settings_open(), "the pane makes way");
+    assert!(rt.state.search.focused);
+
+    // So the Space that follows types, and flips nothing.
+    text(&mut rt, " ");
+    assert_eq!(rt.state.search.text, " ");
+    assert_eq!(rt.state.breach_checks_enabled(), breaches);
+    assert_eq!(rt.state.touch_id_enabled(), touch_id);
+
+    // Keys never reach a search behind a pane it isn't showing in: Settings
+    // keeps them, and its toggles stay where they were.
+    command(&mut rt, ',');
+    assert!(rt.state.settings_open());
+    // Tab can't hand the keys to the search either.
+    tap(&mut rt, Key::Tab);
+    assert!(rt.state.settings_open());
+    assert!(!rt.state.search.focused);
+    text(&mut rt, "x");
+    assert!(rt.state.settings_open());
+    assert_eq!(rt.state.search.text, " ");
+    assert_eq!(rt.state.breach_checks_enabled(), breaches);
+    assert_eq!(rt.state.touch_id_enabled(), touch_id);
+}
+
+/// Clicking the shortcut recorder moves row selection to Shortcut, keeps it
+/// there after Escape cancels recording, and clears focus on the next step so
+/// Space acts on the highlighted row instead of re-opening or toggling row 0.
+#[test]
+fn clicking_the_shortcut_recorder_syncs_row_selection_and_clears_focus() {
+    let mut rt = scene("vault");
+    command(&mut rt, ',');
+    assert!(rt.state.settings_open());
+    assert_eq!(rt.state.nav.row, 0);
+
+    let (x, y) = rt.find("recorder").expect("the shortcut recorder");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(FRAME);
+    assert!(rt.state.hotkey.recorder.is_recording());
+
+    tap(&mut rt, Key::Escape);
+    assert!(!rt.state.hotkey.recorder.is_recording());
+    assert!(
+        rt.state.settings_open(),
+        "Escape cancels recording without closing Settings"
+    );
+
+    // Next Down steps from Row::Shortcut (not row 0) and blurs "recorder".
+    let before = rt.state.nav.row;
+    assert!(
+        before > 0,
+        "nav.row synced to Row::Shortcut after recorder cancel"
+    );
+    tap(&mut rt, Key::Down);
+    assert_eq!(rt.state.nav.row, before + 1);
+}
+
+/// The Security view has the item's place. ⌘K must not open a palette whose
+/// item actions would only no-op there, and ⌘D must not act on the item
+/// behind the pane; ⇧⌘H closes it, and the palette is back.
+#[test]
+fn security_keeps_the_item_actions_to_the_items_place() {
+    use deadbolt_app::palette::{self, Action};
+    let mut rt = scene("vault-risk");
+    rt.update(|s, _| s.open_security());
+    settle(&mut rt, 0.1);
+    assert!(rt.state.security_open());
+    let favorite = rt.state.selected_item().unwrap().favorite;
+
+    command(&mut rt, 'k');
+    assert!(rt.state.nav.palette.is_none(), "no palette over Security");
+    command(&mut rt, 'd');
+    assert_eq!(
+        rt.state.selected_item().unwrap().favorite,
+        favorite,
+        "⌘D does nothing behind the Security view"
+    );
+
+    let actions = palette::actions(&rt.state);
+    for gone in [Action::Favorite, Action::Edit, Action::Delete] {
+        assert!(
+            !actions.contains(&gone),
+            "{gone:?} isn't offered over Security: {actions:?}"
+        );
+    }
+    assert!(actions.contains(&Action::Security));
+
+    let shift_cmd = Mods {
+        cmd: true,
+        shift: true,
+        ..Mods::default()
+    };
+    press(&mut rt, Key::Command('h'), shift_cmd);
+    assert!(!rt.state.security_open(), "⇧⌘H closes it");
+    command(&mut rt, 'k');
+    assert!(
+        rt.state.nav.palette.is_some(),
+        "the palette is back in the item's place"
+    );
+}
+
+/// The rows change with the daemon (Touch ID, the installer). When one goes
+/// under the keys, the highlight moves to the last row that still shows
+/// rather than drawing on nothing.
+#[test]
+fn a_shorter_settings_page_keeps_its_highlight() {
+    let mut rt = scene("settings-touch-id");
+    assert!(rt.state.settings_open(), "the scene opens Settings");
+    let rows = deadbolt_app::settings::rows(&rt.state);
+    let last = rows.len() - 1;
+    rt.update(move |s, _| s.nav.row = last);
+    settle(&mut rt, 0.1);
+    let lit = |rt: &Runtime<App>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .rfind(|e| e.key.as_deref() == Some(key))
+            .map(|e| e.fill.a)
+            .unwrap_or(0.0)
+    };
+    assert!(lit(&rt, "set-keyboard-row") > 0.0, "the last row is lit");
+
+    // Quick unlock leaves the list (both Quick unlock and Require passphrase):
+    // the keys' row is past the end and stays clamped on the last row.
+    rt.update(|s, _| {
+        if let Some(status) = &mut s.status {
+            status.touch_id_available = false;
+            status.enclave_available = false;
+        }
+    });
+    settle(&mut rt, 0.2);
+    let shorter = deadbolt_app::settings::rows(&rt.state);
+    assert!(shorter.len() < rows.len());
+    assert!(rt.state.nav.row >= shorter.len(), "the keys' row went");
+    assert!(
+        lit(&rt, "set-keyboard-row") > 0.0,
+        "the highlight stays on a row that shows"
+    );
 }
 
 #[test]

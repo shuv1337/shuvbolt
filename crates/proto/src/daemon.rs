@@ -37,6 +37,7 @@
 //! exchanged between different builds, so `Request` and `Status` must stay
 //! readable by older and newer ones.
 
+mod ask;
 mod caller;
 mod command;
 mod health;
@@ -53,11 +54,12 @@ mod wire;
 #[cfg(test)]
 mod tests;
 
+pub use ask::{AskBroker, AskDecision, AskPrompt};
 pub use caller::{
     ActivityEntry, ActivityItem, Ancestor, AppAction, CallerClass, CallerInfo, Check, Outcome,
     Signature, Tier, UNVERIFIED_LINUX,
 };
-pub use command::{Command, Policy, Request};
+pub use command::{Command, Policy, Request, TraceParent};
 pub use health::{
     Finding, FindingKind, HealthCounts, HealthPeer, HealthReport, ItemHealth, PassphraseStrength,
     RiskLevel, WeakReason, audited_password_field, passphrase_strength,
@@ -77,14 +79,18 @@ pub use site::{
     PasskeyIdentity, PasswordIdentity, SignIn, SiteField, SiteLogin, SitePasskey, SiteStatus,
     SiteValues, Verify,
 };
-pub use status::{DeviceInfo, PeerSync, Status, UpdateInfo, VaultInfo};
+pub use status::{
+    DEFAULT_CLIPBOARD_CLEAR_SECS, DEFAULT_SESSION_PASSPHRASE_AFTER_SECS,
+    DEFAULT_TOUCH_ID_PASSPHRASE_AFTER_SECS, DEFAULT_UNLOCK_TIMEOUT_SECS, DeviceInfo,
+    MAX_SESSION_PASSPHRASE_AFTER_SECS, PeerSync, Status, UnlockMethod, UpdateInfo, VaultInfo,
+};
 pub use wire::{Answer, Change, ErrorCode, Event, Message, MigratedVault, Reply, Secret};
 
 // `tests.rs` reads these through `super::*`.
 #[cfg(test)]
 use std::collections::BTreeMap;
 #[cfg(test)]
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub use crate::DAEMON_PROTOCOL_VERSION as PROTOCOL_VERSION;
 

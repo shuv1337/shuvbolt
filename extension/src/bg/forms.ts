@@ -10,13 +10,14 @@
 // too, and into a payment provider's cross-origin frame (src/payments.ts) on
 // an https page. Every other frame gets nothing.
 
-import { FORM_ROLES, fieldsFor, fillsWords, VERIFIED_FIELDS, type Box, type FormRole, type FormsAck, type FormsApproved, type MenuLoadReply, type PickReply, type QueryReply } from "../messages"
+import { cleanRoles, FORM_ROLES, fieldsFor, fillsWords, VERIFIED_FIELDS, type Box, type FormRole, type FormsAck, type FormsApproved, type MenuLoadReply, type MenuRefresh, type PickReply, type QueryReply, type UnlockReply } from "../messages"
 import type { FormCard, FormIdentity, FormKind, FormsReply } from "../protocol"
 import { paymentProvider, securePage } from "../payments"
 import { boxesInTop, cleanBox, isBoxes, menuFrameOf, newToken, sendToFrame, topTarget, type FrameTarget } from "./frames"
 import { fillError, resizeMessage } from "./autofill"
 import { HostError, type VaultBackend } from "./backend"
 import { fillableOrigin, sameSite, senderOrigin, siteOf } from "./site"
+import { Unlocker, type PendingUnlock } from "./unlock"
 
 const TOKEN_TTL_MS = 2 * 60_000
 /** How long a fill's item is remembered for a save after it. */
@@ -81,12 +82,10 @@ export async function formsTargetFor(sender: chrome.runtime.MessageSender, kind:
   return provider ? { ...target, provider: provider.name } : null
 }
 
-const cleanRoles = (roles: unknown): FormRole[] => (Array.isArray(roles) ? roles.filter((r): r is FormRole => FORM_ROLES.includes(r)) : [])
-
 function cleanApproved(reply: unknown): FormsApproved | null {
   const a = reply as Partial<FormsApproved> | null
   if (!a || typeof a.approval !== "string" || !a.approval) return null
-  const roles = cleanRoles(a.roles)
+  const roles = cleanRoles<FormRole>(a.roles, FORM_ROLES)
   if (!roles.length || (a.boxes !== undefined && !isBoxes(a.boxes))) return null
   return { approval: a.approval, roles, boxes: a.boxes }
 }
@@ -98,24 +97,82 @@ export class Forms {
   private pages = new Map<number, Map<number, FormsReport>>()
   /** Sites whose fields already showed the locked row on focus since Deadbolt last locked or unlocked. */
   private lockedShown = new Set<string>()
+  private lastState: string
   /** The card and identity each tab last had filled, and when: a save may write their unchanged values back to them (bg/save.ts). */
   private filled = new Map<number, { card?: string; identity?: string; at: number }>()
+  /** The locked form menu waiting on an unlock it asked for (see bg/unlock.ts). */
+  readonly unlocker: Unlocker
 
   constructor(private host: VaultBackend) {
+    this.lastState = host.status.state
     host.onChange((status) => {
       this.lists.clear()
-      this.lockedShown.clear()
-      // Locked or gone: no menu may still pick, and no fill is remembered for a save.
+      if (status.state !== this.lastState) this.lockedShown.clear()
+      this.lastState = status.state
+      // Locked or gone: no unlocked menu may still pick, and no fill is remembered for a save.
+      // Keep a locked menu waiting on an unlock it triggered open until ready.
       if (status.state !== "ready") {
-        for (const [token, t] of this.tokens) void sendToFrame(t.owner, { type: "db:close-menu", token })
-        this.tokens.clear()
+        for (const [token, t] of this.tokens) {
+          if (status.state === "locked" && this.unlocker.pending?.token === token) continue
+          void sendToFrame(t.owner, { type: "db:close-menu", token })
+          this.tokens.delete(token)
+        }
         this.filled.clear()
       }
     })
+    // After the listener above, so a menu that unlocked lists afresh.
+    this.unlocker = new Unlocker(host, (p) => this.resumeUnlock(p))
+  }
+
+  /** The user picked "Unlock Deadbolt" in a locked form menu: quick unlock, or Deadbolt's window (see bg/unlock.ts). */
+  async menuUnlock(token: string, sender: chrome.runtime.MessageSender): Promise<UnlockReply> {
+    const t = await this.token(token, sender)
+    if (!t || t.picked) return { ok: false, message: "This menu has expired." }
+    t.createdAt = Date.now()
+    const pending = { tabId: t.owner.tabId, token }
+    if (this.host.status.state !== "ready") return this.unlocker.prompt(pending)
+    await this.resumeUnlock({ ...pending, at: Date.now() })
+    return { ok: true, app: false }
+  }
+
+  /** The vault unlocked while this form menu waited on it: refresh in place and focus if items fit. */
+  private async resumeUnlock(p: PendingUnlock) {
+    const t = this.tokens.get(p.token)
+    if (!t || t.picked || t.owner.tabId !== p.tabId || Date.now() - t.createdAt > TOKEN_TTL_MS) return
+    t.createdAt = Date.now()
+    const reply = await this.list(t.source.origin).catch(() => null)
+    await chrome.runtime.sendMessage({ type: "db:menu-refresh", token: p.token } satisfies MenuRefresh).catch(() => {})
+    if (reply && usable(reply, t.kind, t.needs).length > 0) {
+      await sendToFrame(t.owner, { type: "db:menu-resumed", token: p.token })
+    }
   }
 
   owns(token: unknown): boolean {
     return typeof token === "string" && this.tokens.has(token)
+  }
+
+  /** Picks on their way: a reload waits for them (bg/reload.ts). */
+  private picking = 0
+
+  /**
+   * Whether a menu waits on the user, or a pick's fill is in flight: a
+   * reload waits for it (bg/reload.ts).
+   */
+  busy(): boolean {
+    if (this.picking > 0) return true
+    const now = Date.now()
+    for (const t of this.tokens.values()) if (!t.picked && now - t.createdAt <= TOKEN_TTL_MS) return true
+    return false
+  }
+
+  /** Runs `work` counted as a pick on its way. */
+  private async duringPick<T>(work: () => Promise<T>): Promise<T> {
+    this.picking++
+    try {
+      return await work()
+    } finally {
+      this.picking--
+    }
   }
 
   private async list(origin: string): Promise<FormsReply> {
@@ -186,7 +243,7 @@ export class Forms {
     if (!this.host.capabilities.includes("forms")) return { rows: 0 }
     const state = this.host.status.state
     const site = siteOf(new URL(owner.origin).hostname) ?? owner.origin
-    const sectionRoles = cleanRoles(roles)
+    const sectionRoles = cleanRoles<FormRole>(roles, FORM_ROLES)
     const needs: string[] = fieldsFor(sectionRoles)
     let rows = 0
     if (state === "locked") {
@@ -201,7 +258,7 @@ export class Forms {
     const token = newToken()
     this.tokens.set(token, { owner, source, kind, form: form as number, section, needs, roles: sectionRoles, createdAt: Date.now() })
     if (!at) return { token, rows }
-    const opened = await sendToFrame<boolean>(owner, { type: "db:open-at", token, rows, box: at, captioned: true })
+    const opened = await sendToFrame<boolean>(owner, { type: "db:open-at", token, rows, box: at })
     if (!opened) this.tokens.delete(token)
     return { rows: opened ? rows : 0 }
   }
@@ -227,7 +284,12 @@ export class Forms {
   async menuLoad(token: string, sender: chrome.runtime.MessageSender, parent: string): Promise<MenuLoadReply | null> {
     const t = await this.token(token, sender, parent)
     if (!t || t.picked) return null
-    if (this.host.status.state !== "ready") return { kind: "status", status: this.host.status }
+    if (this.host.status.state !== "ready")
+      return {
+        kind: "status",
+        status: this.host.status,
+        ...(this.host.status.state === "locked" && this.host.capabilities.includes("unlock-prompt") ? { unlock: true } : {}),
+      }
     try {
       const reply = await this.list(t.source.origin)
       const site = siteOf(new URL(t.owner.origin).hostname) ?? new URL(t.owner.origin).hostname
@@ -258,6 +320,10 @@ export class Forms {
    * hand, and each frame gets the values for its own fields.
    */
   async menuPick(token: string, ref: string, sender: chrome.runtime.MessageSender): Promise<PickReply> {
+    return this.duringPick(() => this.pickIdentity(token, ref, sender))
+  }
+
+  private async pickIdentity(token: string, ref: string, sender: chrome.runtime.MessageSender): Promise<PickReply> {
     const t = await this.token(token, sender)
     if (!t || t.picked) return { ok: false, message: "This menu has expired." }
     t.picked = true
@@ -304,7 +370,7 @@ export class Forms {
       const mine = fieldsFor(a.approved.roles)
       const own = Object.fromEntries(Object.entries(values).filter(([k]) => (mine as string[]).includes(k)))
       const ack = await sendToFrame<FormsAck>(a.target, { type: "db:forms-fill", values: own, form: a.form, approval: a.approved.approval })
-      filled += cleanRoles(ack?.filled).length
+      filled += cleanRoles<FormRole>(ack?.filled, FORM_ROLES).length
     }
     if (!filled) return { ok: false, message: "The page changed. Try again." }
     this.filled.set(t.owner.tabId, { ...this.filled.get(t.owner.tabId), [t.kind]: ref, at: Date.now() })

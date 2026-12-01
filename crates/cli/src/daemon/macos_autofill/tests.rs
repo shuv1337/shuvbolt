@@ -47,6 +47,7 @@ async fn send_on(
     };
     let mut raw = serde_json::to_vec(&Request {
         v: PROTOCOL_VERSION,
+        trace: None,
         command,
     })
     .unwrap();
@@ -107,6 +108,7 @@ async fn app_group_socket_checks_permissions_and_rejects_other_callers() {
     let mut client = UnixStream::connect(&sock_path).await.unwrap();
     let mut req = serde_json::to_vec(&Request {
         v: PROTOCOL_VERSION,
+        trace: None,
         command: Command::Status,
     })
     .unwrap();
@@ -216,7 +218,7 @@ async fn autofill_extension_is_confined_to_its_narrow_command_set() {
         Command::Watch { app: false },
         Command::Watch { app: true },
         Command::Unlock {
-            passphrase: Zeroizing::new("test".into()),
+            passphrase: "test".to_string().into(),
             timeout_secs: Some(0),
         },
         Command::UnlockBiometric {
@@ -257,7 +259,7 @@ async fn passphrase_unlock_without_pending_kits_returns_done_to_autofill() {
             socket,
             Some((CallerClass::AutoFill, "macOS AutoFill")),
             Command::Unlock {
-                passphrase: Zeroizing::new("test".into()),
+                passphrase: "test".to_string().into(),
                 timeout_secs: None,
             },
         )
@@ -291,7 +293,7 @@ async fn pending_migration_kits_require_a_caller_that_can_display_them() {
     f.daemon.lock().await;
     let changes = f.daemon.watchers.subscribe(false);
     let unlock = || Command::Unlock {
-        passphrase: Zeroizing::new("test".into()),
+        passphrase: "test".to_string().into(),
         timeout_secs: None,
     };
     let reply = send_on(
@@ -863,6 +865,7 @@ async fn passkey_hash_ceremonies_verify_signatures_coalesce_locked_touch_id_and_
     mark_peer_as(&f.daemon, &server, CallerClass::AutoFill, "macOS AutoFill");
     let mut raw = serde_json::to_vec(&Request {
         v: PROTOCOL_VERSION,
+        trace: None,
         command: Command::AutofillPasskeyGet {
             rp_id: "example.com".into(),
             passkey,
@@ -916,6 +919,7 @@ async fn passkey_hash_ceremonies_verify_signatures_coalesce_locked_touch_id_and_
     mark_peer_as(&f.daemon, &server, CallerClass::AutoFill, "macOS AutoFill");
     let mut raw = serde_json::to_vec(&Request {
         v: PROTOCOL_VERSION,
+        trace: None,
         command: Command::UnlockBiometric { timeout_secs: None },
     })
     .unwrap();
@@ -941,6 +945,89 @@ async fn passkey_hash_ceremonies_verify_signatures_coalesce_locked_touch_id_and_
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert_eq!(cancelled_ub.load(Ordering::SeqCst), 1);
+}
+
+/// Attachments change nothing AutoFill reads: the picker's logins and the
+/// identities snapshot (hash included) ignore every file's contents, on the
+/// login itself and on unrelated documents alike.
+#[tokio::test]
+async fn large_attachments_change_no_autofill_list_or_identity_hash() {
+    let f = unlocked().await;
+    f.daemon
+        .with(|s| {
+            let file = |name: &str, bytes: usize| FieldInput {
+                name: "file".into(),
+                kind: Some("file".into()),
+                value: deadbolt_core::item::file_value(name, &vec![1u8; bytes]).to_string(),
+            };
+            let inputs = vec![
+                FieldInput {
+                    name: "url".into(),
+                    kind: Some("url".into()),
+                    value: "https://github.com/login".into(),
+                },
+                FieldInput {
+                    name: "username".into(),
+                    kind: None,
+                    value: "octocat".into(),
+                },
+                FieldInput {
+                    name: "password".into(),
+                    kind: None,
+                    value: "hunter2-collector".into(),
+                },
+                file("codes.pdf", 1024 * 1024),
+            ];
+            create(s, None, "login", Some("GitHub".into()), inputs).unwrap();
+            Ok(())
+        })
+        .unwrap();
+
+    let list = |daemon| {
+        let daemon = daemon;
+        async move {
+            send_on(
+                &daemon,
+                SocketKind::AutoFill,
+                Some((CallerClass::AutoFill, "macOS AutoFill")),
+                Command::AutofillList {
+                    services: vec![AutofillService {
+                        identifier: "github.com".into(),
+                        kind: AutofillServiceKind::Domain,
+                    }],
+                    rp_id: None,
+                    allowed_credentials: Vec::new(),
+                    for_otp: false,
+                },
+            )
+            .await
+        }
+    };
+    let before = serde_json::to_string(&list(f.daemon.clone()).await).unwrap();
+    let hash_before = f.daemon.with(|s| Ok(identities(s).hash)).unwrap();
+
+    // A document holding two megabytes, and a second one for good measure.
+    f.daemon
+        .with(|s| {
+            for (name, file) in [("Scan", "scan.png"), ("Receipt", "receipt.pdf")] {
+                let inputs = vec![FieldInput {
+                    name: "file".into(),
+                    kind: Some("file".into()),
+                    value: deadbolt_core::item::file_value(file, &vec![7u8; 2 * 1024 * 1024])
+                        .to_string(),
+                }];
+                create(s, None, "document", Some(name.into()), inputs).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let after = serde_json::to_string(&list(f.daemon.clone()).await).unwrap();
+    assert_eq!(after, before);
+    assert_eq!(
+        f.daemon.with(|s| Ok(identities(s).hash)).unwrap(),
+        hash_before
+    );
 }
 
 #[tokio::test]

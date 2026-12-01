@@ -40,13 +40,13 @@ impl Peer {
         Ok(Self::from_token(token))
     }
 
-    /// An audit token's fields: euid at 1, pid at 5, pid version at 7.
+    /// An audit token's fields, read through [`deadbolt_os`]'s accessors.
     pub fn from_token(token: [u32; 8]) -> Peer {
         Peer {
-            pid: token[5],
-            uid: token[1],
+            pid: deadbolt_os::net::audit_token_pid(&token),
+            uid: deadbolt_os::net::audit_token_euid(&token),
             token: Some(token),
-            pid_version: Some(u64::from(token[7])),
+            pid_version: Some(u64::from(deadbolt_os::net::audit_token_pidver(&token))),
         }
     }
 
@@ -182,12 +182,12 @@ pub fn app_group() -> Option<String> {
 /// Which daemon [`check`] accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Accepted {
-    /// The daemon at `expected` itself, or any daemon off macOS, where
-    /// nothing tells.
+    /// The daemon at `expected` itself.
     Expected,
     /// Another daemon this build's team signed: a Homebrew or npm
-    /// `shuvbolt`'s, or Shuvbolt.app's. It checks its own `deadbolt-enclave`
-    /// against its own pin.
+    /// `shuvbolt`'s, or Shuvbolt.app's (macOS; elsewhere only `expected`
+    /// itself is accepted). It checks its own `deadbolt-enclave` against its
+    /// own pin.
     Elsewhere,
 }
 
@@ -198,9 +198,8 @@ pub enum Accepted {
 /// On macOS the peer's code is looked up by its audit token and must be
 /// Shuvbolt's daemon by signature (`daemon_is`): any daemon its team signed,
 /// for a Developer ID build, else `expected` itself, not a copy elsewhere.
-/// On Linux nothing tells two processes of one user apart, so this checks
-/// only that the peer runs as this user; the socket's 0700 directory is what
-/// keeps others out.
+/// On Linux the peer must be `expected` itself, by `/proc/<pid>/exe`: no
+/// signature says a copy elsewhere isn't Shuvbolt's.
 pub fn check(socket: &impl AsFd, expected: &Path) -> Result<Accepted, String> {
     let peer = Peer::of(socket).map_err(|e| format!("reading the daemon's credentials: {e}"))?;
     if peer.uid != rustix::process::getuid().as_raw() {
@@ -230,10 +229,56 @@ pub fn check(socket: &impl AsFd, expected: &Path) -> Result<Accepted, String> {
             Accepted::Elsewhere
         })
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        // Nothing here tells two processes of one user apart by signature,
+        // so when `/proc/<pid>/exe` is readable the daemon must be this very
+        // file (a binary replaced while running keeps its path with a
+        // " (deleted)" suffix). A hardened daemon calls `PR_SET_DUMPABLE = 0`,
+        // which makes Linux return `EACCES` on `/proc/<pid>/exe` for same-UID
+        // non-root peers; in that case verify the process is still live via
+        // `/proc/<pid>/stat` and rely on the same-UID + 0700 socket directory
+        // checks.
+        let expected = expected
+            .canonicalize()
+            .map_err(|e| format!("locating {}: {e}", expected.display()))?;
+        match std::fs::read_link(format!("/proc/{}/exe", peer.pid)) {
+            Ok(running) => {
+                let running = without_deleted(&running);
+                if running != expected {
+                    return Err(format!(
+                        "the daemon (pid {}) runs {}, not {}: stop that daemon and start Shuvbolt from {} again",
+                        peer.pid,
+                        running.display(),
+                        expected.display(),
+                        expected.display()
+                    ));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                if linux::stat(peer.pid).is_none() {
+                    return Err(format!("the daemon (pid {}) exited", peer.pid));
+                }
+            }
+            Err(_) => return Err(format!("the daemon (pid {}) exited", peer.pid)),
+        }
+        Ok(Accepted::Expected)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = expected;
         Ok(Accepted::Expected)
+    }
+}
+
+/// `path` without the " (deleted)" `/proc/<pid>/exe` adds when the running
+/// binary was replaced or removed under it.
+#[cfg(target_os = "linux")]
+fn without_deleted(path: &Path) -> std::path::PathBuf {
+    let text = path.to_string_lossy();
+    match text.strip_suffix(" (deleted)") {
+        Some(trimmed) => std::path::PathBuf::from(trimmed),
+        None => path.to_path_buf(),
     }
 }
 
@@ -274,6 +319,7 @@ pub mod linux {
     //! `/proc`, for what macOS reads with `proc_pidinfo`.
 
     use std::{
+        ffi::c_int,
         fs, io,
         path::{Path, PathBuf},
     };
@@ -292,21 +338,86 @@ pub mod linux {
         pub start_ticks: u64,
     }
 
+    /// What `/proc` says about a pid.
+    pub(super) enum State {
+        Alive(Stat),
+        /// A pid that exists but can't be used as proof: an unreadable
+        /// `stat` (`EACCES` under `hidepid`, or a torn read), or every
+        /// thread a zombie. Never "gone", so a caller that forgets entries
+        /// fails closed.
+        Unreadable,
+        /// No `/proc/<pid>/stat`: the process was reaped.
+        Gone,
+    }
+
+    impl State {
+        /// The stat of a live process.
+        pub(super) fn alive(self) -> Option<Stat> {
+            match self {
+                Self::Alive(stat) => Some(stat),
+                Self::Unreadable | Self::Gone => None,
+            }
+        }
+    }
+
     /// A live process's stat, `None` once it is dead. A thread-group leader
     /// that called `pthread_exit` shows `Z` while its other threads run:
     /// the process is alive, keeps its pid, parent and start time, and its
     /// children still name it, so it reads as alive.
     pub fn stat(pid: u32) -> Option<Stat> {
-        stat_in(Path::new("/proc"), pid)
+        state(pid).alive()
     }
 
+    /// What `/proc` says about `pid`.
+    pub(super) fn state(pid: u32) -> State {
+        match state_in(Path::new("/proc"), pid) {
+            State::Gone => gone_or_hidden(pid),
+            state => state,
+        }
+    }
+
+    /// A missing `/proc/<pid>/stat` on the real `/proc`: a `hidepid=2` mount
+    /// hides another user's process entirely, so a pid that still answers to
+    /// `kill` (anything but `ESRCH`) exists and is merely unreadable, never
+    /// gone. It is only checked against the real `/proc`: a test's own tree
+    /// says nothing about this machine's pids.
+    fn gone_or_hidden(pid: u32) -> State {
+        let p = c_int::try_from(pid)
+            .ok()
+            .and_then(rustix::process::Pid::from_raw);
+        match p {
+            Some(p)
+                if !matches!(
+                    rustix::process::test_kill_process(p),
+                    Err(rustix::io::Errno::SRCH)
+                ) =>
+            {
+                State::Unreadable
+            }
+            _ => State::Gone,
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn stat_in(proc: &Path, pid: u32) -> Option<Stat> {
-        let text = fs::read_to_string(proc.join(format!("{pid}/stat"))).ok()?;
-        let (state, stat) = parse_stat(&text)?;
+        state_in(proc, pid).alive()
+    }
+
+    pub(super) fn state_in(proc: &Path, pid: u32) -> State {
+        let text = match fs::read_to_string(proc.join(format!("{pid}/stat"))) {
+            Ok(text) => text,
+            // Only a missing entry proves the process was reaped; `EACCES`
+            // (a `hidepid` mount) or a torn read proves nothing.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return State::Gone,
+            Err(_) => return State::Unreadable,
+        };
+        let Some((state, stat)) = parse_stat(&text) else {
+            return State::Unreadable;
+        };
         match state {
-            "X" => None,
-            "Z" if !live_thread(proc, pid) => None,
-            _ => Some(stat),
+            "X" => State::Gone,
+            "Z" if !live_thread(proc, pid) => State::Unreadable,
+            _ => State::Alive(stat),
         }
     }
 
@@ -596,6 +707,21 @@ mod tests {
         assert!(super::linux::stat_in(proc, 50).is_none(), "dead is dead");
         write("60/stat".into(), line(60, "R"));
         assert_eq!(super::linux::stat_in(proc, 60).unwrap().ppid, 20);
+
+        // Only a missing `stat` proves the process was reaped: a zombie, a
+        // dead thread, and a line that doesn't parse are all no answer.
+        use super::linux::State;
+        assert!(matches!(super::linux::state_in(proc, 99), State::Gone));
+        assert!(matches!(
+            super::linux::state_in(proc, 40),
+            State::Unreadable
+        ));
+        assert!(matches!(super::linux::state_in(proc, 50), State::Gone));
+        write("70/stat".into(), "not a stat line".into());
+        assert!(matches!(
+            super::linux::state_in(proc, 70),
+            State::Unreadable
+        ));
     }
 
     #[cfg(target_os = "linux")]
@@ -670,6 +796,28 @@ mod tests {
         ));
         fs::remove_file(root.join("thread-self/children")).unwrap();
         assert!(!run().1, "no children interface is not a system boundary");
+    }
+
+    /// On Linux, a daemon at another path is refused: the check is the
+    /// binary's own path, and `/proc`'s "(deleted)" suffix doesn't hide it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_daemon_must_be_that_very_binary() {
+        use std::os::unix::net::UnixStream;
+        use std::path::PathBuf;
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        let me = std::env::current_exe().unwrap().canonicalize().unwrap();
+        assert_eq!(super::check(&ours, &me).unwrap(), super::Accepted::Expected);
+        let other = std::fs::canonicalize("/bin/sh").unwrap();
+        let refused = super::check(&ours, &other).unwrap_err();
+        assert!(
+            refused.contains(&format!("runs {}, not {}", me.display(), other.display())),
+            "{refused}"
+        );
+        // A binary replaced under the running daemon keeps its path.
+        let deleted = PathBuf::from(format!("{} (deleted)", me.display()));
+        assert_eq!(super::without_deleted(&deleted), me);
+        assert_eq!(super::without_deleted(&me), me);
     }
 
     #[test]

@@ -1,4 +1,5 @@
-//! A shortcut reference shared by the overlay and Settings.
+//! ?: every shortcut, in a card over the page. Esc, ↵ or ? again close it.
+//! Settings opens it from its Keyboard row.
 
 use rune::{El, col, row, text};
 use rune_kit::{Keybind, Kit};
@@ -7,6 +8,8 @@ use crate::keys::{Bind, cap};
 use crate::model::App;
 use crate::view::scroll_col;
 
+/// Two columns of what each key does and its keycaps. The Quick panel row
+/// shows the shortcut as it's set now, not the default.
 pub fn columns(s: &App, k: &Kit) -> El {
     let mut jump = Bind::Jump(1).keycaps();
     if let Some(key) = jump.last_mut() {
