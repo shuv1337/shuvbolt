@@ -415,7 +415,8 @@ fn foot(s: &App, k: &Kit) -> El {
                         .children(hints),
                 )
                 .child(spacer())
-                .child(crate::view::shortcut_hints(k)),
+                // Security keeps ⌘K's actions off, so only the `?` shows.
+                .child(crate::view::help_hint(k)),
         )
 }
 

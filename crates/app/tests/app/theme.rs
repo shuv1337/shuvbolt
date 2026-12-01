@@ -384,3 +384,32 @@ fn sheet_columns_fit_above_the_fold_at_default_window_size() {
             .any(|el| el.text.as_deref() == Some("Copy selected secret"))
     );
 }
+
+#[test]
+fn a_pressed_theme_segment_leaves_the_keys_with_the_rows() {
+    use deadbolt_app::settings::{Row, rows};
+    let mut rt = scene("settings-appearance", (820.0, 540.0), true);
+    rt.update(|_, tx| tx.scroll_into_view("set-theme"));
+    rt.frame(1.0 / 60.0);
+    let (x, y) = rt.find("segment1").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.theme, Theme::OpenCode);
+
+    for _ in 0..20 {
+        if rows(&rt.state).get(rt.state.nav.row) == Some(&Row::Clear) {
+            break;
+        }
+        tap(&mut rt, Key::Up);
+    }
+    assert_eq!(rows(&rt.state).get(rt.state.nav.row), Some(&Row::Clear));
+    let before = rt.state.clear_after;
+    tap(&mut rt, Key::Right);
+    assert_eq!(
+        rt.state.theme,
+        Theme::OpenCode,
+        "← → follow the row, not the segment"
+    );
+    assert_ne!(rt.state.clear_after, before);
+}

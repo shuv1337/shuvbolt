@@ -145,7 +145,7 @@ pub(crate) fn recovery_lost(s: &App, k: &Kit) -> Option<El> {
             &Notice::new(
                 Severity::Caution,
                 "Your recovery words weren’t saved",
-                "Deadbolt locked before you saved them, and it can’t show them again. If you \
+                "Shuvbolt locked before you saved them, and it can’t show them again. If you \
                  wrote them down, keep them safe; if not, this vault has no recovery kit.",
             ),
         )
@@ -472,19 +472,22 @@ pub(crate) fn shortcut_hints(k: &Kit) -> El {
         .gap(4.0)
         .center_y()
         .child(actions_hint(k))
-        .child(
-            row()
-                .key("h-help")
-                .role("button")
-                .label("Keyboard shortcuts")
-                .help("Keyboard shortcuts")
-                .radius(k.radius.sm)
-                .px(4.0)
-                .py(3.0)
-                .hover_fill(k.c.hover)
-                .on_press(|s: &mut App| s.toggle_shortcuts())
-                .child(Keybind::new(&["?"]).build(k)),
-        )
+        .child(help_hint(k))
+}
+
+/// The footer's clickable `?`, which opens the shortcut sheet.
+pub(crate) fn help_hint(k: &Kit) -> El {
+    row()
+        .key("h-help")
+        .role("button")
+        .label("Keyboard shortcuts")
+        .help("Keyboard shortcuts")
+        .radius(k.radius.sm)
+        .px(4.0)
+        .py(3.0)
+        .hover_fill(k.c.hover)
+        .on_press(|s: &mut App| s.toggle_shortcuts())
+        .child(Keybind::new(&["?"]).build(k))
 }
 
 /// Username and one-time code hints for the selected item, omitting whole

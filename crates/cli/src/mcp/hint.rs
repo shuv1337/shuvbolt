@@ -1,4 +1,4 @@
-//! `deadbolt_broker_hint`: builds the `shuvbolt ask` command that gives a program an
+//! `deadbolt_ask`: builds the `shuvbolt ask` command that gives a program an
 //! API credential it never holds (docs/broker.md). The route it builds is
 //! checked by the same parser `shuvbolt ask` uses.
 

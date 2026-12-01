@@ -312,12 +312,12 @@ pub(crate) fn telemetry(paths: &Paths, command: Option<TelemetryCommand>) -> Res
             if setting.is_some() {
                 println!("OTEL_EXPORTER_OTLP_ENDPOINT is set and wins over config.toml");
             }
-            println!("restart the daemon to apply it: deadbolt debug daemon stop");
+            println!("restart the daemon to apply it: shuvbolt debug daemon stop");
         }
         TelemetryCommand::Off => {
             config::set_telemetry(&paths.config, false)?;
             println!("telemetry off");
-            println!("a running daemon stops at its next start: deadbolt debug daemon stop");
+            println!("a running daemon stops at its next start: shuvbolt debug daemon stop");
         }
         TelemetryCommand::Status => {
             let source = match (&setting, config.telemetry()) {
@@ -333,7 +333,7 @@ pub(crate) fn telemetry(paths: &Paths, command: Option<TelemetryCommand>) -> Res
                 telemetry::dropped(),
                 if telemetry::dropped() == 1 { "" } else { "s" }
             );
-            println!("a running daemon: deadbolt debug daemon status");
+            println!("a running daemon: shuvbolt debug daemon status");
         }
     }
     Ok(())

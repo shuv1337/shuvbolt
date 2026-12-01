@@ -19,7 +19,7 @@ use crate::{client, request};
 #[derive(Args)]
 pub struct AskArgs {
     /// Route spec: ALIAS=URL[,KEY=VALUE…], repeatable (same syntax as
-    /// `deadbolt run --broker --route`).
+    /// `shuvbolt run --broker --route`).
     #[arg(long, value_name = "ALIAS=URL[,…]")]
     route: Vec<String>,
     /// Shorthand for a known HTTP API: `openai` or `anthropic`. Requires

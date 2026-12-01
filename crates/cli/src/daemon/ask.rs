@@ -8,7 +8,7 @@
 //!   while unlocked, still never revealing values and still writing Activity.
 //! - `⌘⏎ Allow 15m` caches an in-memory lease keyed by caller session, daemon
 //!   session epoch, and daemon-computed canonical scope + resolved item ids,
-//!   wiped immediately when Deadbolt locks.
+//!   wiped immediately when Shuvbolt locks.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -286,7 +286,7 @@ impl Drop for AskGuard<'_> {
 /// - `CallerClass::App` (signed macOS bundle) always qualifies.
 /// - Debug/test builds allow local dev/integration binaries.
 /// - Release macOS (`Check::Signature` / `Check::None`) requires `CallerClass::App`.
-/// - Release Linux (`Check::Unverified`) matches `deadbolt-ui` / `Deadbolt`.
+/// - Release Linux (`Check::Unverified`) matches the fork's `shuvbolt-ui` / `Shuvbolt`.
 pub(super) fn may_decide_ask(caller: &CallerInfo) -> bool {
     if matches!(
         caller.class,
@@ -307,14 +307,22 @@ pub(super) fn may_decide_ask(caller: &CallerInfo) -> bool {
             .as_deref()
             .and_then(|p| Path::new(p).file_name())
             .and_then(|n| n.to_str())
-            .is_some_and(|name| name == "deadbolt-ui" || name == "Deadbolt"),
+            .is_some_and(is_desktop_app),
     }
 }
 
+/// The desktop app's program name on Linux: `shuvbolt-ui`, or `Shuvbolt` as
+/// launched from the bundle layout.
+fn is_desktop_app(name: &str) -> bool {
+    name == "shuvbolt-ui" || name == "Shuvbolt"
+}
+
+/// Transient processes between an agent and the daemon. Both CLI names count:
+/// an upstream `deadbolt` can still reach a Shuvbolt daemon.
 fn is_wrapper_process(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
-        "deadbolt" | "sh" | "zsh" | "bash" | "dash" | "fish" | "nu" | "env"
+        "shuvbolt" | "deadbolt" | "sh" | "zsh" | "bash" | "dash" | "fish" | "nu" | "env"
     )
 }
 
@@ -332,8 +340,8 @@ fn app_bundle_name(path: &str) -> Option<&str> {
 }
 
 /// Human-readable caller label for the Quick Panel card: since the direct peer
-/// is always the `deadbolt` CLI binary, walk kernel-reported ancestry past
-/// `deadbolt` and transient wrapper shells to name the actual app or agent
+/// is always the `shuvbolt` CLI binary, walk kernel-reported ancestry past
+/// `shuvbolt` (or an upstream `deadbolt`) and transient wrapper shells to name the actual app or agent
 /// (e.g. `OpenCode`, `Ghostty`, `Cursor`), preserving `· unverified` on Linux.
 fn caller_display(caller: &CallerInfo) -> String {
     let primary = caller
@@ -341,10 +349,11 @@ fn caller_display(caller: &CallerInfo) -> String {
         .iter()
         .find(|a| !is_wrapper_process(&a.name) && !is_system_root(&a.name))
         .or_else(|| {
-            caller
-                .ancestry
-                .iter()
-                .find(|a| !a.name.eq_ignore_ascii_case("deadbolt") && !is_system_root(&a.name))
+            caller.ancestry.iter().find(|a| {
+                !a.name.eq_ignore_ascii_case("shuvbolt")
+                    && !a.name.eq_ignore_ascii_case("deadbolt")
+                    && !is_system_root(&a.name)
+            })
         });
     let raw = match primary {
         Some(a) => {
@@ -370,7 +379,7 @@ fn caller_display(caller: &CallerInfo) -> String {
 }
 
 /// Stable session key for coalescing and 15-minute in-memory leases: skips
-/// transient wrapper shells (`deadbolt`, `sh`, `zsh`, `bash`) so consecutive
+/// transient wrapper shells (`shuvbolt`, `deadbolt`, `sh`, `zsh`, `bash`) so consecutive
 /// shell invocations from the same session share a lease, while separating
 /// headless processes without a TTY by their non-shell ancestor PID.
 fn caller_session_key(caller: &CallerInfo) -> String {
@@ -694,7 +703,7 @@ impl Daemon {
                 self.watchers.clear_ask(id.clone());
                 return Err(fail(
                     ErrorCode::InteractionRequired,
-                    "Deadbolt's desktop app isn't running to approve this request; start Deadbolt or configure auto_approve_vaults in config.toml",
+                    "Shuvbolt's desktop app isn't running to approve this request; start Shuvbolt or configure auto_approve_vaults in config.toml",
                 ));
             }
         }
@@ -822,7 +831,7 @@ impl Daemon {
         if !may_decide_ask(caller) {
             return Err(fail(
                 ErrorCode::Forbidden,
-                "only Deadbolt's desktop app may answer approval prompts",
+                "only Shuvbolt's desktop app may answer approval prompts",
             ));
         }
         let outcome = match decision {
@@ -1025,6 +1034,27 @@ mod tests {
 
         caller.check = Check::Unverified;
         assert_eq!(caller_display(&caller), "Ghostty · unverified");
+
+        // The fork's CLI is a wrapper too, so the agent is named and the
+        // lease anchors on it, not on the per-call `shuvbolt` process.
+        caller.ancestry[0] = Ancestor {
+            pid: 11,
+            name: "shuvbolt".into(),
+            path: Some("/home/kit/.local/bin/shuvbolt".into()),
+        };
+        assert_eq!(caller_display(&caller), "Ghostty · unverified");
+        let key = caller_session_key(&caller);
+        assert!(key.contains("Ghostty.app"), "{key}");
+        caller.ancestry[0].pid = 12;
+        assert_eq!(caller_session_key(&caller), key);
+    }
+
+    #[test]
+    fn the_fork_desktop_app_answers_asks_on_linux() {
+        assert!(is_desktop_app("shuvbolt-ui"));
+        assert!(is_desktop_app("Shuvbolt"));
+        assert!(!is_desktop_app("deadbolt-ui"));
+        assert!(!is_desktop_app("shuvbolt"));
     }
 
     #[test]

@@ -578,7 +578,7 @@ fn run_main() -> ExitCode {
     // The daemon also says what each sync session did (`deadbolt_net=info`):
     // peers, outcomes and counts, never a value anyone stored.
     install_subscriber(if daemon {
-        concat!("warn,shuvbolt=info", ",deadbolt_net=info")
+        "warn,shuvbolt=info,deadbolt_net=info"
     } else {
         "warn"
     });

@@ -129,6 +129,10 @@ impl App {
         if tx.focused() == Some("recorder") {
             self.focus_row(Row::Shortcut);
             tx.blur();
+        } else if tx.focused().is_some() {
+            // No control here keeps focus (the rows own the keys); drop any
+            // a press left behind so it can't take ←→ or Space from the row.
+            tx.blur();
         }
         let rows = rows(self);
         let last = rows.len().saturating_sub(1);
@@ -725,27 +729,15 @@ pub fn page(s: &App, k: &Kit) -> El {
         .label("Dark theme")
         .fit()
         .on_pick(|s: &mut App, index, tx| {
+            // As every other row: a press puts the keys on the row and leaves
+            // no widget focused, so ←→ and Space keep following the row.
             tx.instant();
-            if let Some(index) = self::rows(s).iter().position(|r| *r == Row::Theme) {
-                s.nav.row = index;
-            }
+            s.focus_row(Row::Theme);
+            tx.blur();
             s.set_theme(Theme::ALL[index]);
         })
         .build(k)
-        .key("theme-picker")
-        .on_key_preview(|s: &mut App, ev, tx| {
-            if !plain(ev) {
-                return false;
-            }
-            let delta = match &ev.key {
-                Key::Left => -1,
-                Key::Right => 1,
-                _ => return false,
-            };
-            tx.instant();
-            s.step_theme(delta);
-            true
-        }),
+        .key("theme-picker"),
     );
     let (show, entries) = crate::activity::setting(s, k);
     let mut activity = vec![row_el(
@@ -1082,9 +1074,9 @@ fn foot(k: &Kit) -> El {
                 .gap(16.0)
                 .center_y()
                 .child(hint(k, "h-move", &["↑", "↓"], "Move"))
-                .child(hint(k, "h-change", &["⏎"], "Change"))
+                .child(hint(k, "h-change", &[crate::keys::cap("Enter")], "Change"))
                 .child(hint(k, "h-adjust", &["←", "→"], "Adjust"))
-                .child(hint(k, "h-back", &["esc"], "Back")),
+                .child(hint(k, "h-back", &[crate::keys::cap("Esc")], "Back")),
         )
         .child(spacer())
         .child(

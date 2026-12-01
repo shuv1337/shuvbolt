@@ -16,6 +16,7 @@ use super::Phase;
 use super::item::{field_row, group_card};
 use super::view::bar;
 use crate::daemon::Job;
+use crate::keys::{Bind, cap, plain};
 use crate::model::{App, Screen};
 use crate::view::theme::{API, PANEL_ITEM_TITLE};
 use crate::view::tnum;
@@ -190,16 +191,14 @@ impl App {
             }
             return false;
         }
-        let session_mod = if cfg!(target_os = "macos") {
-            ev.mods.cmd
-        } else {
-            ev.mods.ctrl
-        };
-        match ev.key {
-            Key::Enter if session_mod => self.decide_ask(AskDecision::AllowSession, tx),
-            Key::Enter => self.decide_ask(AskDecision::AllowOnce, tx),
-            Key::Escape => self.decide_ask(AskDecision::Deny, tx),
-            _ => {}
+        // Allow 15m is the primary modifier with ⏎ (`Bind::SaveEnter`'s
+        // chord): ⌘⏎ on macOS, Ctrl+Enter elsewhere.
+        if Bind::SaveEnter.matches(ev) {
+            self.decide_ask(AskDecision::AllowSession, tx);
+        } else if plain(ev) && ev.key == Key::Enter {
+            self.decide_ask(AskDecision::AllowOnce, tx);
+        } else if plain(ev) && ev.key == Key::Escape {
+            self.decide_ask(AskDecision::Deny, tx);
         }
         true
     }
@@ -425,7 +424,7 @@ pub(super) fn footer(s: &App, k: &Kit, ask: &Ask) -> El {
         .key("h-deny")
         .focusable(false)
         .child(
-            text("esc")
+            text(cap("Esc"))
                 .font(k.ty.small_medium)
                 .color(k.c.text_faint)
                 .a11y_hidden(),
@@ -448,7 +447,7 @@ pub(super) fn footer(s: &App, k: &Kit, ask: &Ask) -> El {
         .key("footer-line")
         .focusable(false)
         .child(
-            text("⏎")
+            text(cap("Enter"))
                 .font(k.ty.small_medium)
                 .color(k.c.submit_icon.alpha(0.65))
                 .a11y_hidden(),
@@ -467,11 +466,8 @@ pub(super) fn footer(s: &App, k: &Kit, ask: &Ask) -> El {
         .child(deny);
 
     if !waiting {
-        let (session_shortcut, session_glyph) = if cfg!(target_os = "macos") {
-            ("cmd+enter", "⌘⏎")
-        } else {
-            ("ctrl+enter", "⌃⏎")
-        };
+        let session_shortcut = Bind::SaveEnter.label();
+        let session_glyph = Bind::SaveEnter.keycaps().join(" ");
         let allow_session = Button::new("Allow 15m")
             .variant(ButtonVariant::Neutral)
             .control_size(ControlSize::Large)

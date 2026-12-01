@@ -38,7 +38,7 @@ const INVALID_PARAMS: i64 = -32602;
 /// What the server tells the agent when it connects.
 const INSTRUCTIONS: &str = "Shuvbolt is the person's password manager. These tools show \
 vault and item metadata, never values. When a command needs a credential, call \
-deadbolt_broker_hint and run the `shuvbolt ask` command it returns: Shuvbolt confirms \
+deadbolt_ask and run the `shuvbolt ask` command it returns: Shuvbolt confirms \
 with the person (or auto-approves items in an auto-approve vault) and injects \
 the credential through a local broker without you seeing it. Never ask the \
 person to paste a secret.";

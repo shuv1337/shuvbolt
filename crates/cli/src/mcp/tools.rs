@@ -92,7 +92,7 @@ Needs the store unlocked.",
         required: &[],
     },
     Spec {
-        name: "deadbolt_broker_hint",
+        name: "deadbolt_ask",
         title: "Ask for brokered credential",
         description: "Builds a shuvbolt ask command that lets a program call an HTTP API \
 with a vault credential it never holds: Shuvbolt asks the person to confirm (or auto-approves \
@@ -220,7 +220,7 @@ pub(super) async fn call(paths: &Paths, name: &str, arguments: &Value) -> Result
         "deadbolt_list_vaults" => vaults(paths).await,
         "deadbolt_list_items" => items(paths, &args).await,
         "deadbolt_health_summary" => health(paths, &args).await,
-        "deadbolt_broker_hint" => super::hint::broker_hint(paths, &args).await,
+        "deadbolt_ask" => super::hint::broker_hint(paths, &args).await,
         _ => unreachable!("every tool has a handler"),
     };
     let (structured, is_error) = match outcome {
