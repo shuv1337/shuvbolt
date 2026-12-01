@@ -12,10 +12,11 @@
 //! ones push it out or the daemon locks (the session holding it is dropped
 //! and the values wiped). Candidates never push out a pending password.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 use std::time::Duration;
 
+use crate::bundled::load_table;
 use crate::password_rules::{self, CharSet, Refused, Rules};
 use serde::Deserialize;
 use zeroize::Zeroizing;
@@ -39,16 +40,18 @@ struct Quirk {
     rules: String,
 }
 
-static QUIRKS: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
-    serde_json::from_str::<HashMap<String, Quirk>>(include_str!(
+static QUIRKS: LazyLock<BTreeMap<String, String>> = LazyLock::new(|| {
+    load_table::<BTreeMap<String, Quirk>>(include_str!(
         "../data/password-rules/password-rules.json"
     ))
-    .map(|quirks| quirks.into_iter().map(|(k, v)| (k, v.rules)).collect())
-    .unwrap_or_default()
+    .into_iter()
+    .map(|(k, v)| (k, v.rules))
+    .collect()
 });
 
 /// The quirk for `host`, or for the nearest parent of it on its site.
 fn quirk(host: &str) -> Option<&'static str> {
+    let host = host.strip_suffix('.').unwrap_or(host);
     let site = registrable_domain(host);
     let mut name = host;
     loop {
@@ -427,5 +430,13 @@ mod tests {
         assert!(pending.keep("https://other.example", &last, t0).is_err());
         // Candidates expire sooner than pending passwords.
         assert!(pending.keep(origin, &last, t0 + CANDIDATE_TTL).is_err());
+    }
+
+    #[test]
+    fn trailing_dot_host_matches_quirk() {
+        let Some((host, _)) = QUIRKS.iter().next() else {
+            return;
+        };
+        assert_eq!(quirk(&format!("{host}.")), quirk(host));
     }
 }

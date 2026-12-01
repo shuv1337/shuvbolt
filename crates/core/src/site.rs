@@ -95,6 +95,24 @@ impl Site {
     }
 }
 
+/// The other sites a login saved at `url` is offered on by Apple's
+/// shared-credentials list (see [`shared`]): https only, never its own
+/// site, so a login saved on `twitter.com` is offered on `x.com` and not
+/// the other way round. Empty for a URL the list knows nothing about.
+pub fn shared_sites(url: &str) -> Vec<String> {
+    let Some(saved) = parse_url(url).filter(|saved| saved.scheme() == "https") else {
+        return Vec::new();
+    };
+    let Some(host) = host_of(&saved) else {
+        return Vec::new();
+    };
+    let domain = registrable_domain(&host);
+    shared::offered_on(&domain)
+        .into_iter()
+        .filter(|page| *page != domain)
+        .collect()
+}
+
 /// Whether the login saved at `saved` is offered on the site `domain` by a
 /// shared-credentials group: only for https, never another scheme.
 fn shares(domain: &str, saved: &Url) -> bool {
@@ -239,6 +257,25 @@ pub(crate) fn valid_domain(domain: &str) -> bool {
     registrable_domain(&probe) != probe
 }
 
+/// The host of `url` if it is a site of its own: an IPv4 address,
+/// `localhost`, or a valid domain that is not a public suffix.
+fn bare_site_host(host: &str) -> Option<&str> {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let own =
+        is_dotted_quad(host) || (valid_domain(&registrable_domain(host)) && valid_domain(host));
+    own.then_some(host)
+}
+
+/// The site `url` is on: its host's registrable domain, if that is a site
+/// of its own ([`Site::from_origin`]'s rule). `None` for a URL with no host,
+/// or one on a public suffix or single non-local label.
+pub fn url_site(url: &str) -> Option<String> {
+    url_host(url)
+        .as_deref()
+        .and_then(bare_site_host)
+        .map(registrable_domain)
+}
+
 /// Normalized domain identifiers for `ASCredentialIdentityStore` from a
 /// login's saved URLs, in order without duplicates. Public suffixes, single
 /// labels other than `localhost`, IPv6 addresses and malformed URLs are
@@ -249,11 +286,11 @@ pub fn login_domains<'a>(urls: impl IntoIterator<Item = &'a str>) -> Vec<String>
         let Some(host) = url_host(url) else {
             continue;
         };
-        let bare = host.strip_suffix('.').unwrap_or(&host);
-        let ok =
-            is_dotted_quad(bare) || (valid_domain(&registrable_domain(bare)) && valid_domain(bare));
-        if ok && !out.iter().any(|d| d == bare) {
-            out.push(bare.to_string());
+        let Some(host) = bare_site_host(&host) else {
+            continue;
+        };
+        if !out.iter().any(|d| d == host) {
+            out.push(host.to_string());
         }
     }
     out
@@ -756,6 +793,33 @@ mod tests {
     }
 
     #[test]
+    fn a_url_names_its_site_of_origin() {
+        assert_eq!(
+            url_site("https://gist.github.com/login").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(url_site("github.com").as_deref(), Some("github.com"));
+        assert_eq!(
+            url_site("http://localhost:3000").as_deref(),
+            Some("localhost")
+        );
+        assert_eq!(
+            url_site("https://192.168.1.10/login").as_deref(),
+            Some("192.168.1.10")
+        );
+        for bad in [
+            "https://github.io",
+            "https://co.uk",
+            "https://intranet",
+            "https://[::1]",
+            "not a url",
+            "",
+        ] {
+            assert_eq!(url_site(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
     fn sites_sharing_credentials_match_each_others_logins() {
         // {"shared": ["3docean.net", ..., "envato.com", ..., "themeforest.net", ...]}
         let themeforest = site("https://www.themeforest.net/login");
@@ -804,6 +868,19 @@ mod tests {
         assert!(!site("https://hbo.com").matches_url("https://hbomax.com"));
         assert!(!site("https://hbomax.com").matches_url("https://hbonow.com"));
         assert!(!site("https://hbomax.com").matches_url("https://max.com"));
+    }
+
+    #[test]
+    fn shared_sites_are_the_pages_a_saved_login_is_offered_on() {
+        // The list's from/to direction: twitter.com's logins go to x.com, not back.
+        let twitter = shared_sites("https://twitter.com/login");
+        assert!(twitter.contains(&"x.com".to_string()), "{twitter:?}");
+        assert!(!twitter.contains(&"twitter.com".to_string()));
+        assert!(!shared_sites("https://x.com").contains(&"twitter.com".to_string()));
+        // https only, and only what the list names.
+        assert!(shared_sites("http://twitter.com").is_empty());
+        assert!(shared_sites("https://example.com").is_empty());
+        assert!(shared_sites("not a url").is_empty());
     }
 
     #[test]

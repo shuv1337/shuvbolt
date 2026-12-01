@@ -1,6 +1,7 @@
 //! Replacing what is installed: staging a download beside its destination,
 //! checking its signature, unpacking it and moving it into place.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -107,43 +108,147 @@ pub(super) fn refuse_foreign_root(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Moves each `(new, dest)` into place, first moving every existing `dest`
-/// into `aside`. On any failure every `dest` gets its old file back (or
-/// none, if it had none), so the pair never ends half replaced.
+/// Moves each `(new, dest)` into place, backing up every existing `dest` in
+/// `aside` without ever taking it away first: the old file gets a second
+/// name (a hard link to the same inode), then one rename puts the new file
+/// there. A crash between two files of the same update therefore never finds
+/// a destination missing, only some of them new. A symlink, whose name a
+/// rename replaces (not its target), and a file system that can't link
+/// (`EXDEV`, `ENOTSUP`, `EPERM`) fall back to moving that one entry aside.
+///
+/// On any failure every `dest` gets its old file back by renaming its backup
+/// over the new one, or none if it had none, so the set never ends half
+/// replaced; if putting one back fails too, the error says which and why, so
+/// it is never a silent half swap. Once every file is in place each
+/// destination's directory is synced, so a crash right after doesn't find the
+/// old names back.
 pub(super) fn swap(files: &[(PathBuf, PathBuf)], aside: &Path) -> Result<()> {
     std::fs::create_dir_all(aside)?;
     let mut moved: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
-    let restore = |moved: &[(PathBuf, Option<PathBuf>)]| {
+    // Every file the rollback could not put back, for the error.
+    let restore = |moved: &[(PathBuf, Option<PathBuf>)]| -> Vec<String> {
+        let mut failed = Vec::new();
         for (dest, old) in moved.iter().rev() {
-            match old {
-                Some(old) => {
-                    std::fs::rename(old, dest).ok();
-                }
-                None => {
-                    std::fs::remove_file(dest).ok();
-                }
+            let put_back = match old {
+                Some(old) => std::fs::rename(old, dest).map(|()| {
+                    // A rename whose two names are one inode does nothing, so
+                    // drop the spare link a failed install left behind.
+                    std::fs::remove_file(old).ok();
+                }),
+                // A newly introduced file the failed swap never put in place
+                // has nothing to put back.
+                None => match std::fs::remove_file(dest) {
+                    Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+                    _ => Ok(()),
+                },
+            };
+            if let Err(error) = put_back {
+                failed.push(format!("{}: {error}", dest.display()));
             }
         }
+        failed
     };
-    for (i, (_, dest)) in files.iter().enumerate() {
+    for (i, (new, dest)) in files.iter().enumerate() {
         let old = aside.join(i.to_string());
-        match std::fs::symlink_metadata(dest) {
-            Ok(_) => {
-                if let Err(error) = std::fs::rename(dest, &old) {
-                    restore(&moved);
-                    return Err(error).with_context(|| format!("moving {} aside", dest.display()));
-                }
-                moved.push((dest.clone(), Some(old)));
+        let backup = match std::fs::symlink_metadata(dest) {
+            Ok(meta) => {
+                back_up(dest, &old, meta.is_symlink()).map_err(|error| {
+                    failure(
+                        format!("moving {} aside", dest.display()),
+                        &restore(&moved),
+                        error.into(),
+                    )
+                })?;
+                Some(old)
             }
-            Err(_) => moved.push((dest.clone(), None)),
-        }
-    }
-    for (new, dest) in files {
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(failure(
+                    format!("reading {}", dest.display()),
+                    &restore(&moved),
+                    error.into(),
+                ));
+            }
+        };
+        moved.push((dest.clone(), backup));
+        // The one rename that matters: before it `dest` still holds the old
+        // file (under two names), after it the new one, never neither.
         if let Err(error) = std::fs::rename(new, dest) {
-            restore(&moved);
-            return Err(error).with_context(|| format!("replacing {}", dest.display()));
+            return Err(failure(
+                format!("replacing {}", dest.display()),
+                &restore(&moved),
+                error.into(),
+            ));
         }
     }
+    let mut dirs: Vec<&Path> = files.iter().filter_map(|(_, dest)| dest.parent()).collect();
+    dirs.sort_unstable();
+    dirs.dedup();
+    for dir in dirs {
+        sync_dir(dir)?;
+    }
+    Ok(())
+}
+
+/// Gives the existing `dest` a second name at `old` for [`swap`]'s rollback:
+/// a hard link when it's a file (the same inode, so `dest` keeps its file
+/// until one rename replaces it), a copied symlink when it's a link (whose
+/// name, not target, is what a rename replaces), or a move where the file
+/// system can't link at all.
+fn back_up(dest: &Path, old: &Path, symlink: bool) -> std::io::Result<()> {
+    if symlink {
+        let target = std::fs::read_link(dest)?;
+        return std::os::unix::fs::symlink(target, old);
+    }
+    if std::fs::hard_link(dest, old).is_ok() {
+        return Ok(());
+    }
+    std::fs::rename(dest, old)
+}
+
+/// A failed swap or install whose rollback could not put every old file
+/// back: they are still where they were moved aside, so the caller must keep
+/// the stage directory for the user.
+#[derive(Debug)]
+struct RollbackFailed(String);
+
+impl std::fmt::Display for RollbackFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// `what` failed, with `rollback` naming every file that could not be put
+/// back. The error is marked when it names one, so the caller knows the old
+/// files are still there.
+fn failure(what: String, rollback: &[String], error: anyhow::Error) -> anyhow::Error {
+    match rollback {
+        [] => error.context(what),
+        failed => error.context(RollbackFailed(format!(
+            "{what}; rolling back failed for {}",
+            failed.join("; ")
+        ))),
+    }
+}
+
+/// Whether a failed swap or install could not put every old file back.
+fn rollback_failed(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<RollbackFailed>().is_some()
+}
+
+/// Keeps the stage directory a failed rollback left the old files in, and
+/// says where they are, so dropping it never deletes what the user still has.
+fn keep_old(error: anyhow::Error, stage: tempfile::TempDir) -> anyhow::Error {
+    let kept = stage.keep();
+    error.context(format!(
+        "the old files could not be put back; they are still in {}",
+        kept.display()
+    ))
+}
+
+/// Makes a directory's entries (a rename's new name) durable.
+fn sync_dir(dir: &Path) -> Result<()> {
+    deadbolt_os::fs::sync_dir(dir)?;
     Ok(())
 }
 
@@ -242,6 +347,9 @@ pub(super) fn unpack_cli(archive: &Path, out: &Path) -> Result<Vec<PathBuf>> {
                     .with_context(|| format!("the release has {name} twice"))?;
                 std::io::copy(&mut (&mut data).take(size), &mut file)?;
                 std::io::copy(&mut data, &mut std::io::sink())?;
+                // Durable before the rename: the swap's fsync covers the
+                // name, not bytes the kernel still holds in cache.
+                deadbolt_os::fs::sync_file(&file)?;
                 written.push(path);
             }
             other => bail!(
@@ -338,7 +446,15 @@ pub(super) async fn update_cli(
         files.push((ui.clone(), dir.join("shuvbolt-ui")));
     }
     files.push((new, exe.to_path_buf()));
-    swap(&files, &stage.path().join("old"))?;
+    if let Err(error) = swap(&files, &stage.path().join("old")) {
+        // A rollback that couldn't put everything back leaves the old files
+        // in the stage directory: keep it, and say where they are.
+        return Err(if rollback_failed(&error) {
+            keep_old(error, stage)
+        } else {
+            error
+        });
+    }
     if !quiet {
         println!("Updated {}", exe.display());
     }
@@ -499,26 +615,30 @@ pub(super) async fn update_app(
     let app_ran = quit_app()?;
     let stopped = stop_daemon(paths).await;
     let old = stage.path().join("old.app");
-    let swapped = std::fs::rename(bundle, &old)
-        .with_context(|| format!("moving {} aside", bundle.display()))
-        .and_then(|()| {
-            std::fs::rename(&new, bundle).or_else(|error| {
-                std::fs::rename(&old, bundle).ok();
-                Err(error).with_context(|| format!("installing {}", bundle.display()))
-            })
-        });
-    // Restart only if the old daemon stopped, as for a CLI update.
-    if stopped {
+    let swapped = swap_app(&new, bundle, &old);
+    // Restart only if the old daemon stopped, as for a CLI update, and only
+    // when there is an app to run: a failed swap may have taken the bundle
+    // away, and a daemon is never started from a missing helper.
+    if stopped && bundle.exists() {
         restart_daemon(paths, bundle.join("Contents/Helpers/shuvbolt"), quiet).await;
     }
     let reopen = || {
-        if app_ran && let Err(error) = Command::new(OPEN).arg(bundle).status() {
+        if app_ran
+            && bundle.exists()
+            && let Err(error) = Command::new(OPEN).arg(bundle).status()
+        {
             eprintln!("warning: couldn't reopen {}: {error}", bundle.display());
         }
     };
     if let Err(error) = swapped {
         reopen();
-        return Err(error);
+        // A rollback that couldn't put the old app back leaves it in the stage
+        // directory: keep it, and say where it is.
+        return Err(if rollback_failed(&error) {
+            keep_old(error, stage)
+        } else {
+            error
+        });
     }
     let trashed = trash(&old, &format!("Shuvbolt-{VERSION}"));
     if !quiet {
@@ -532,6 +652,54 @@ pub(super) async fn update_app(
         }
     }
     reopen();
+    Ok(())
+}
+
+/// Puts the verified `new` bundle at `bundle`, leaving the old one at
+/// `old`. On macOS the two names are exchanged in one `renamex_np` call, so
+/// `Deadbolt.app` is never absent for even an instant; where the file system
+/// has no exchange (or not one that answers) the old bundle moves aside and
+/// the new one takes its name, put back if that fails, so it is never a
+/// silent half swap. Either way the bundle's directory is synced once the new
+/// name is in place.
+fn swap_app(new: &Path, bundle: &Path, old: &Path) -> Result<()> {
+    match deadbolt_os::fs::rename_swap(new, bundle) {
+        Ok(()) => {
+            // The two names traded places in one call, so `new` holds the
+            // old bundle now. Moving it out of the unpacked directory is a
+            // plain rename inside the stage: if that fails, the old app goes
+            // with the stage, which is what trashing it does anyway.
+            std::fs::rename(new, old).ok();
+        }
+        // Only a file system with no exchange to offer gets the move-aside
+        // fallback. Any other failure left both names as they were: moving
+        // the bundle away now would be a second, unrelated change.
+        Err(err) if deadbolt_os::fs::is_unsupported_swap(&err) => {
+            std::fs::rename(bundle, old)
+                .with_context(|| format!("moving {} aside", bundle.display()))
+                .and_then(|()| {
+                    std::fs::rename(new, bundle).map_err(|error| {
+                        match std::fs::rename(old, bundle) {
+                            Ok(()) => anyhow::Error::new(error)
+                                .context(format!("installing {}", bundle.display())),
+                            // Never a silent half swap: say the old app is still aside.
+                            Err(back) => {
+                                anyhow::Error::new(error).context(RollbackFailed(format!(
+                                    "installing {}, and putting the old app back failed: {back}",
+                                    bundle.display()
+                                )))
+                            }
+                        }
+                    })
+                })?;
+        }
+        // The exchange itself failed, with both names as they were: say so
+        // and leave the bundle where it is.
+        Err(err) => return Err(err).with_context(|| format!("installing {}", bundle.display())),
+    }
+    if let Some(parent) = bundle.parent() {
+        sync_dir(parent)?;
+    }
     Ok(())
 }
 
@@ -565,4 +733,157 @@ fn trash(path: &Path, name: &str) -> Option<PathBuf> {
         })
         .find(|p| !p.exists())?;
     std::fs::rename(path, &dest).ok().map(|()| dest)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+
+    use super::*;
+
+    fn write(path: &Path, body: &str) {
+        fs::write(path, body).unwrap();
+    }
+
+    fn body(path: &Path) -> String {
+        fs::read_to_string(path).unwrap()
+    }
+
+    fn files(dir: &Path, names: &[&str]) -> Vec<(PathBuf, PathBuf)> {
+        names
+            .iter()
+            .map(|name| (dir.join(format!("new-{name}")), dir.join(name)))
+            .collect()
+    }
+
+    /// Every destination holds its new file, and the old one is kept under
+    /// `aside` as a hard link to the same inode: it was never moved out from
+    /// under the destination before the new file replaced it.
+    #[test]
+    fn a_swap_links_each_old_file_before_replacing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = files(dir.path(), &["deadbolt", "deadbolt-enclave"]);
+        for (new, dest) in &files {
+            write(new, &format!("new {}", dest.display()));
+            write(dest, "old");
+        }
+        let old_inode = fs::metadata(&files[0].1).unwrap().ino();
+        let aside = dir.path().join("aside");
+        swap(&files, &aside).unwrap();
+        for (new, dest) in &files {
+            assert_eq!(body(dest), format!("new {}", dest.display()));
+            assert!(!new.exists(), "the new file moved, not copied");
+        }
+        assert_eq!(
+            fs::metadata(aside.join("0")).unwrap().ino(),
+            old_inode,
+            "the old file was linked, so the destination never lost it"
+        );
+    }
+
+    /// The second file's rename fails after the first landed: both get their
+    /// old bytes back, and nothing is left in `aside`.
+    #[test]
+    fn a_failed_swap_puts_every_old_file_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (dest1, dest2) = (dir.path().join("one"), dir.path().join("two"));
+        let new1 = dir.path().join("new-one");
+        write(&new1, "new one");
+        write(&dest1, "old one");
+        write(&dest2, "old two");
+        let aside = dir.path().join("aside");
+        let error = swap(
+            &[
+                (new1, dest1.clone()),
+                (dir.path().join("missing"), dest2.clone()),
+            ],
+            &aside,
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("replacing"), "{error:#}");
+        assert_eq!(body(&dest1), "old one");
+        assert_eq!(body(&dest2), "old two");
+        assert_eq!(fs::read_dir(&aside).unwrap().count(), 0);
+    }
+
+    /// A destination this update introduced has nothing to put back: after a
+    /// failure it is gone again, not left as a half install.
+    #[test]
+    fn a_failed_swap_removes_a_file_it_introduced() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("one");
+        let introduced = dir.path().join("introduced");
+        write(&dir.path().join("new-one"), "new one");
+        write(&dest, "old one");
+        let aside = dir.path().join("aside");
+        swap(
+            &[
+                (dir.path().join("new-one"), dest.clone()),
+                (dir.path().join("new-introduced"), introduced.clone()),
+            ],
+            &aside,
+        )
+        .unwrap_err();
+        assert_eq!(body(&dest), "old one");
+        assert!(!introduced.exists());
+    }
+
+    /// A symlink is backed up as a link: a rename replaces its name, not what
+    /// it points at, and the rollback must restore the link itself.
+    #[test]
+    fn a_failed_swap_puts_a_symlink_destination_back_as_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        write(&target, "target");
+        let link = dir.path().join("one");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write(&dir.path().join("new-one"), "new one");
+        let aside = dir.path().join("aside");
+        swap(
+            &[
+                (dir.path().join("new-one"), link.clone()),
+                (dir.path().join("missing"), dir.path().join("two")),
+            ],
+            &aside,
+        )
+        .unwrap_err();
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+        assert_eq!(body(&target), "target");
+    }
+
+    /// The app's two bundles trade names: the installed one is never absent,
+    /// and the old one is left for the Trash.
+    #[test]
+    fn an_app_swap_exchanges_the_bundles() {
+        let dir = tempfile::tempdir().unwrap();
+        let new = dir.path().join("stage/unpacked/Deadbolt.app");
+        let bundle = dir.path().join("Applications/Deadbolt.app");
+        let old = dir.path().join("stage/old.app");
+        for (path, marker) in [(&new, "new"), (&bundle, "old")] {
+            fs::create_dir_all(path).unwrap();
+            write(&path.join("marker"), marker);
+        }
+        swap_app(&new, &bundle, &old).unwrap();
+        assert_eq!(body(&bundle.join("marker")), "new");
+        assert_eq!(body(&old.join("marker")), "old");
+        assert!(!new.exists());
+    }
+
+    /// A swap that can't install leaves the app that is there untouched.
+    #[test]
+    fn an_app_swap_that_fails_keeps_the_installed_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let new = dir.path().join("stage/unpacked/Deadbolt.app");
+        let bundle = dir.path().join("Applications/Deadbolt.app");
+        let old = dir.path().join("stage/old.app");
+        fs::create_dir_all(&new).unwrap();
+        write(&new.join("marker"), "new");
+        fs::create_dir_all(&bundle).unwrap();
+        write(&bundle.join("marker"), "old");
+        let missing = dir.path().join("stage/unpacked/Missing.app");
+        swap_app(&missing, &bundle, &old).unwrap_err();
+        assert_eq!(body(&bundle.join("marker")), "old");
+        assert!(!old.exists(), "the old app went back, not aside");
+    }
 }

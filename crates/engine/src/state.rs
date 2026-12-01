@@ -13,10 +13,11 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::cap::{CapAudit, CapCheck, CapError, CapId, CapTable};
+use crate::cap::{CapAudit, CapError, CapId, CapTable, CapVerb};
+use crate::checkpoint::open_local_pack;
 use crate::clock::{Clock, utc_date};
+use crate::fail;
 use crate::store::{VaultStore, get_json, set_json};
-use crate::{fail, unhex};
 
 const META_DEVICE_NAME: &str = "cli/device-name";
 const META_DEFAULT_VAULT: &str = "cli/default-vault";
@@ -37,13 +38,10 @@ pub const ONLINE_WINDOW_SECS: u64 = 90;
 /// not part of the signed vault log.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Peer {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub addr: Option<Addr>,
-    /// Unix seconds when the address was last heard from the device itself.
-    #[serde(default)]
-    pub addr_seen: u64,
+    /// Its name, address and when that address was last heard, exactly as
+    /// a peer shares them.
+    #[serde(flatten)]
+    pub hint: Hint,
     /// Unix seconds of the last completed sync session with this device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen: Option<u64>,
@@ -97,7 +95,6 @@ impl Changes {
 /// A history retained on disk but excluded from reads, writes and sync.
 /// Its name is signed into frames that don't open, so it goes by its id.
 pub struct UnavailableVault {
-    name: String,
     error: String,
 }
 
@@ -141,7 +138,7 @@ impl Engine {
         engine.meta = Meta {
             device_name: get_json(engine.store(), META_DEVICE_NAME)?.unwrap_or_default(),
             default_vault: default
-                .map(|id| unhex(&id).map(VaultId::from_bytes))
+                .map(|id| VaultId::from_hex(&id).ok_or_else(|| anyhow!("invalid vault id {id}")))
                 .transpose()?,
             peers: get_json(engine.store(), META_PEERS)?.unwrap_or_default(),
         };
@@ -164,23 +161,38 @@ impl Engine {
         }
         let keys = engine.keys();
         for (id, frames) in grouped {
-            // Never publish a partial vault for use or sync.
-            let result = frames.and_then(|frames| Ok(Vault::open(&keys, frames)?));
+            // Never publish a partial vault for use or sync. The local pack,
+            // when there is one, goes in before the fold so it runs once: from
+            // the checkpoint's frontier, not from genesis and the pack after.
+            let store = engine.store();
+            let result = frames.and_then(|frames| {
+                Ok(Vault::open_prepared(&keys, frames, |vault| {
+                    match open_local_pack(store, id, vault) {
+                        Err(error) => tracing::warn!(
+                            vault = %id,
+                            %error,
+                            "local pack unusable; folding from genesis"
+                        ),
+                        Ok(None) => {}
+                        Ok(Some(pack)) => {
+                            if !vault.install_base(pack) {
+                                tracing::warn!(
+                                    vault = %id,
+                                    "no counted, undisputed checkpoint holds the local pack; folding from genesis"
+                                );
+                            }
+                        }
+                    }
+                })?)
+            });
             match result {
                 Ok(mut vault) => {
                     let removed: Vec<String> =
                         get_json(engine.store(), &meta_removed(&id))?.unwrap_or_default();
-                    vault.remember_removed(
-                        removed
-                            .iter()
-                            .filter_map(|d| unhex(d).ok().map(DeviceId::from_bytes)),
-                    );
+                    vault.remember_removed(removed.iter().filter_map(|d| DeviceId::from_hex(d)));
                     engine.vaults.insert(id, vault);
                     if let Err(error) = engine.load_proofs(&id) {
                         tracing::warn!(vault = %id, %error, "stored fraud proofs unreadable");
-                    }
-                    if let Err(error) = engine.load_base(id) {
-                        tracing::warn!(vault = %id, %error, "local pack unusable; folding from genesis");
                     }
                 }
                 Err(error) => {
@@ -188,7 +200,6 @@ impl Engine {
                     engine.unavailable.insert(
                         id,
                         UnavailableVault {
-                            name: id.to_string(),
                             error: error.to_string(),
                         },
                     );
@@ -236,7 +247,7 @@ impl Engine {
     }
 
     /// [`CapTable::authorize`] at this engine's now.
-    pub fn authorize_cap(&mut self, id: &CapId, required: &CapCheck) -> Result<CapAudit, CapError> {
+    pub fn authorize_cap(&mut self, id: &CapId, required: &CapVerb) -> Result<CapAudit, CapError> {
         self.caps.authorize(self.clock.as_ref(), id, required)
     }
 
@@ -448,14 +459,7 @@ impl Engine {
             .filter(|id| id != peer && *id != self.id)
             .filter_map(|id| {
                 let p = self.peer(&id)?;
-                Some((
-                    id.to_string(),
-                    Hint {
-                        name: p.name.clone(),
-                        addr: p.addr.clone(),
-                        addr_seen: p.addr_seen,
-                    },
-                ))
+                Some((id.to_string(), p.hint.clone()))
             })
             .collect()
     }
@@ -486,30 +490,25 @@ impl Engine {
         let now = self.now();
         let peer = self.peer_mut(from);
         if let Some(name) = name.map(clean_name).filter(|n| !n.is_empty()) {
-            peer.name = Some(name);
+            peer.hint.name = Some(name);
         }
         if let Some(addr) = addr {
-            peer.addr = Some(bounded(addr));
-            peer.addr_seen = now;
+            peer.hint.addr = Some(bounded(addr));
+            peer.hint.addr_seen = now;
         }
         let from = from.to_string();
         for (id, hint) in hints.into_iter().take(256) {
-            if id == from
-                || !unhex::<32>(&id)
-                    .ok()
-                    .map(DeviceId::from_bytes)
-                    .is_some_and(|id| allowed.contains(&id))
-            {
+            if id == from || !DeviceId::from_hex(&id).is_some_and(|id| allowed.contains(&id)) {
                 continue;
             }
             let peer = self.meta.peers.entry(id).or_default();
-            if peer.name.is_none() {
-                peer.name = hint.name.map(|n| clean_name(&n)).filter(|n| !n.is_empty());
+            if peer.hint.name.is_none() {
+                peer.hint.name = hint.name.map(|n| clean_name(&n)).filter(|n| !n.is_empty());
             }
             let seen = hint.addr_seen.min(now);
-            if hint.addr.is_some() && seen > peer.addr_seen {
-                peer.addr = hint.addr.map(bounded);
-                peer.addr_seen = seen;
+            if hint.addr.is_some() && seen > peer.hint.addr_seen {
+                peer.hint.addr = hint.addr.map(bounded);
+                peer.hint.addr_seen = seen;
             }
         }
     }
@@ -518,8 +517,7 @@ impl Engine {
         self.ensure_usable()?;
         if let Some(vault) = self.unavailable.get(&id) {
             bail!(
-                "vault {} ({id}) is unavailable: {}; its stored entries are retained",
-                vault.name,
+                "vault {id} is unavailable: {}; its stored entries are retained",
                 vault.error
             );
         }
@@ -565,11 +563,7 @@ impl Engine {
             self.vaults
                 .iter()
                 .map(|(id, vault)| (*id, Some(vault.name())))
-                .chain(
-                    self.unavailable
-                        .iter()
-                        .map(|(id, vault)| (*id, Some(vault.name.as_str()))),
-                ),
+                .chain(self.unavailable.keys().map(|id| (*id, None))),
             query,
         );
         match matches.as_slice() {
@@ -586,6 +580,12 @@ impl Engine {
     /// The vault, if still held.
     pub fn held(&self, id: &VaultId) -> Option<&Vault> {
         self.vaults.get(id)
+    }
+
+    /// The vault, or the error a step gets when it has gone since the step
+    /// before: a vault may be locked or dropped across an `await`.
+    pub fn held_vault(&self, id: &VaultId) -> Result<&Vault> {
+        self.held(id).context("vault not held")
     }
 
     /// Whether a held vault other than `except` is named `name`. An
@@ -668,7 +668,7 @@ impl Engine {
             .map(|id| self.vault_info(id))
             .chain(self.unavailable.iter().map(|(id, vault)| VaultInfo {
                 id: id.to_string(),
-                name: vault.name.clone(),
+                name: id.to_string(),
                 default: self.meta.default_vault == Some(*id),
                 members: 0,
                 member: false,
@@ -691,7 +691,7 @@ impl Engine {
         DeviceInfo {
             id: id.to_string(),
             name: peer
-                .and_then(|p| p.name.clone())
+                .and_then(|p| p.hint.name.clone())
                 .or_else(|| self.card_label(id).map(str::to_owned)),
             this: false,
             connected: connected.contains(id),
@@ -723,7 +723,7 @@ impl Engine {
                     Some(self.meta.device_name.as_str())
                 } else {
                     self.peer(&id)
-                        .and_then(|p| p.name.as_deref())
+                        .and_then(|p| p.hint.name.as_deref())
                         .or_else(|| self.card_label(&id))
                 };
                 (id, name)

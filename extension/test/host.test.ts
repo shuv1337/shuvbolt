@@ -77,6 +77,26 @@ describe("Host", () => {
     expect(host.status).toEqual({ state: "ready", version: "0.4.0" })
   })
 
+  test("every hello is heard, with the extension version Deadbolt put in its directory", async () => {
+    const heard: Array<string | undefined> = []
+    const stop = host.onHello((reply) => heard.push(reply.extensionVersion))
+    const ready = host.connect()
+    ports[0].push(hello(1))
+    await ready
+    // A changed push asks hello again: each answer is heard, not only a status change.
+    ports[0].push({ type: "changed", change: "unlocked" })
+    ports[0].push(hello(2, "ready", { extensionVersion: "0.0.0.253" }))
+    await tick()
+    expect(heard).toEqual([undefined, "0.0.0.253"])
+    stop()
+    ports[0].push({ type: "changed", change: "locked" })
+    void host.hello()
+    await tick()
+    ports[0].push(hello(3))
+    await tick()
+    expect(heard).toHaveLength(2)
+  })
+
   test("locked, not set up and unavailable come straight from hello", async () => {
     const ready = host.connect()
     ports[0].push(hello(1, "locked", { detail: "Unlock Shuvbolt" }))
@@ -103,6 +123,47 @@ describe("Host", () => {
     ports[0].push({ type: "changed", change: "locked" })
     expect(host.status).toEqual({ state: "locked", detail: "Unlock Shuvbolt to fill passwords" })
     expect(ports[0].sent.map((m) => m.type)).toEqual(["hello", "hello"])
+  })
+
+  test("a slow hello never undoes a newer locked push", async () => {
+    const ready = host.connect()
+    ports[0].push(hello(1))
+    await ready
+    // A hello goes out (a locked error asked for one) and, before it answers,
+    // the vault locks: the push is the newer word.
+    void host.hello()
+    ports[0].push({ type: "changed", change: "locked", touchIdReady: true })
+    ports[0].push(hello(2))
+    await tick()
+    expect(host.status).toEqual({ state: "locked", detail: "Unlock Shuvbolt to fill passwords", touchId: true })
+    // A push that only says the vault's items changed speaks for no status: the hello answers as usual.
+    ports[0].push({ type: "changed", change: "unlocked" })
+    ports[0].push({ type: "changed", change: "items" })
+    ports[0].push(hello(3))
+    await tick()
+    expect(host.status).toEqual({ state: "ready", version: "0.4.0" })
+  })
+
+  test("overlapping started and unlocked hellos settle at ready, whatever order they answer in", async () => {
+    // The vault starts and unlocks before either hello is answered: two hellos
+    // are out at once, and only the newer one's status counts.
+    const overlapping = async (order: [number, number]) => {
+      const port = new FakePort()
+      const h = new Host(() => port as unknown as chrome.runtime.Port)
+      const ready = h.connect()
+      port.push(hello(1))
+      await ready
+      port.push({ type: "changed", change: "started" })
+      port.push({ type: "changed", change: "unlocked" })
+      expect(port.sent.map((m) => m.type)).toEqual(["hello", "hello", "hello"])
+      for (const id of order) port.push(id === 2 ? hello(2, "locked", { detail: "Unlock Deadbolt" }) : hello(3))
+      await tick()
+      return h.status
+    }
+    // The older hello (started, locked) answers first, then the newer.
+    expect(await overlapping([2, 3])).toEqual({ state: "ready", version: "0.4.0" })
+    // The newer answers first: the older one landing after must not undo it.
+    expect(await overlapping([3, 2])).toEqual({ state: "ready", version: "0.4.0" })
   })
 
   test("unlock-prompt that unlocked with no push asks hello, so a waiting menu sees ready", async () => {
@@ -267,6 +328,26 @@ describe("Host", () => {
     ports[1].push(hello(2))
     await tick()
     expect(host.status.state).toBe("ready")
+  })
+
+  test("a connectNative that throws on its first try doesn't wedge the next connect", async () => {
+    let tries = 0
+    host = new Host((name) => {
+      expect(name).toBe("anomaly.deadbolt.browser")
+      if (++tries === 1) throw new Error("No such native application anomaly.deadbolt.browser")
+      const port = new FakePort()
+      ports.push(port)
+      return port as unknown as chrome.runtime.Port
+    })
+    await host.connect()
+    expect(host.status.state).toBe("disconnected")
+    // After installing Deadbolt, opening the popup connects at once: the failed promise is never left as `ready`.
+    const again = host.reconnectNow()
+    expect(ports).toHaveLength(1)
+    expect(ports[0].sent).toEqual([{ type: "hello", id: 1 }])
+    ports[0].push(hello(1))
+    await again
+    expect(host.status).toEqual({ state: "ready", version: "0.4.0" })
   })
 
   test("the host exiting rejects pending requests and reports why", async () => {

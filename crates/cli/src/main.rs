@@ -5,12 +5,14 @@ compile_error!("shuvbolt currently supports Unix platforms only");
 compile_error!("upstream-update-fixtures is debug-only");
 
 mod app;
+mod ask;
 mod broker;
 mod browser;
 mod caller;
 mod client;
 mod config;
 mod daemon;
+mod debug;
 mod desktop;
 mod disk;
 mod health;
@@ -23,8 +25,10 @@ mod prompt;
 mod receive;
 mod recovery;
 mod remote;
+mod reply;
 mod secrets;
 mod send;
+mod streaming;
 use deadbolt_core::site;
 mod update;
 use deadbolt_core::webauthn;
@@ -32,6 +36,7 @@ use deadbolt_core::webauthn;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand};
@@ -40,9 +45,8 @@ use deadbolt_net::PairingCode;
 use deadbolt_proto::daemon as protocol;
 
 use crate::paths::Paths;
-use crate::protocol::{
-    Answer, Command, DeviceInfo, ErrorCode, Event, Reply, Secret, Status, VaultInfo,
-};
+use crate::protocol::{Answer, Command, DeviceInfo, ErrorCode, Event, Reply, Secret, VaultInfo};
+use crate::reply::ReplyExt;
 use deadbolt_client::telemetry;
 
 /// Counts the heap in dev builds, so `procwatch`'s lines say how much of
@@ -73,6 +77,13 @@ struct Cli {
     vault: Option<String>,
     #[command(subcommand)]
     command: Commands,
+}
+
+/// A mutex's guard, even if a panic poisoned it: a locked vault that
+/// outlives one bad request must still answer, and every use below is
+/// written to leave what it guards consistent.
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Exit code when the store is locked.
@@ -202,6 +213,13 @@ enum Commands {
     /// command that means to show a value.
     #[command(verbatim_doc_comment)]
     Run(secrets::RunArgs),
+    /// Ask for one brokered credential use (or auto-approve via
+    /// `auto_approve_vaults` / 15-minute session lease) and run COMMAND with
+    /// placeholders only, never exposing the raw secret.
+    ///
+    ///   shuvbolt ask --service openai --item "OpenAI API" --for "run eval" -- python eval.py
+    #[command(verbatim_doc_comment)]
+    Ask(ask::AskArgs),
     /// Fill a template's {{ deadbolt://… }} references and write it 0600.
     ///
     ///   shuvbolt inject -i config.tpl -o config.json
@@ -315,7 +333,7 @@ enum Commands {
     /// Self-update is disabled in Shuvbolt; rebuild from the fork source.
     Update(update::UpdateArgs),
     /// Serve AI coding agents over MCP (stdin/stdout): vault and item
-    /// metadata, status, a health summary and `shuvbolt run --broker`
+    /// metadata, status, a health summary and `shuvbolt ask`
     /// commands, never a secret value.
     ///
     /// Add it to an agent as a stdio server running `shuvbolt mcp`. It
@@ -324,7 +342,7 @@ enum Commands {
     #[command(verbatim_doc_comment)]
     Mcp,
     /// Diagnostics: how the daemon sees you, its live change stream, the
-    /// daemon itself.
+    /// daemon itself, its log and where its traces go.
     #[command(subcommand)]
     Debug(DebugCommand),
     /// Serve the browser extension at ORIGIN over stdin/stdout. Browsers
@@ -350,6 +368,29 @@ enum DebugCommand {
         #[command(subcommand)]
         command: Option<DaemonCommand>,
     },
+    /// Print the end of the daemon's log: its path, size, and the last
+    /// lines. Never a value anyone stored.
+    Logs {
+        /// How many trailing lines to print.
+        #[arg(long, default_value_t = 80, value_name = "N")]
+        lines: usize,
+    },
+    /// Local OTLP traces for a Motel collector: show, turn on or turn off.
+    Telemetry {
+        /// Nothing to show, or `on` or `off` to change `config.toml`.
+        #[command(subcommand)]
+        command: Option<TelemetryCommand>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum TelemetryCommand {
+    /// Post traces to the loopback Motel collector (default 127.0.0.1:27686).
+    On,
+    /// Stop posting traces.
+    Off,
+    /// Show where traces would go and what this process dropped.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -418,8 +459,13 @@ enum VaultCommand {
 
 #[derive(Subcommand)]
 enum DaemonCommand {
-    /// Show whether the daemon is running, and whether it's locked.
-    Status,
+    /// Show whether the daemon is running, and whether it's locked: its
+    /// pid, version, vaults, peers, Touch ID, sockets, log and telemetry.
+    Status {
+        /// Print one JSON object instead of lines.
+        #[arg(long)]
+        json: bool,
+    },
     /// Stop the daemon (locks the store).
     Stop,
 }
@@ -447,15 +493,49 @@ fn main() -> ExitCode {
     code
 }
 
+/// The filter this process's subscriber took, for the daemon's startup
+/// breadcrumb. Empty until [`install_subscriber`] runs.
+static FILTER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The active tracing filter, as the daemon's log line reports it.
+pub fn active_filter() -> &'static str {
+    FILTER.get().map_or("", String::as_str)
+}
+
+/// Prints spans to stderr with `filter` (or, for nothing said,
+/// `default`), and records what it took.
+fn install_subscriber(default: &'static str) {
+    let asked = config::env("RUST_LOG")
+        .ok()
+        .filter(|filter| !filter.is_empty())
+        .unwrap_or_else(|| default.to_owned());
+    // A filter this build can't parse falls back to the default rather than
+    // leaving the process with no subscriber at all.
+    let (taken, filter) = match tracing_subscriber::EnvFilter::try_new(&asked) {
+        Ok(filter) => (asked, filter),
+        Err(_) => (default.to_owned(), default.into()),
+    };
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::stderr().is_terminal())
+        .init();
+    drop(FILTER.set(taken));
+}
+
 fn run_main() -> ExitCode {
-    // Traces to a local OpenTelemetry collector, only when asked for.
+    // Traces to a local OpenTelemetry collector, only when asked for: the
+    // environment, else `config.toml`'s `telemetry = true` (so the app's
+    // Finder-launched daemon needs no terminal).
+    let paths = Paths::get();
+    let (setting, config) = (
+        config::env("OTEL_EXPORTER_OTLP_ENDPOINT").ok(),
+        config::Config::load(&paths.config).unwrap_or_default(),
+    );
     telemetry::start(
         "shuvbolt",
         &client::version(),
-        config::env("OTEL_EXPORTER_OTLP_ENDPOINT")
-            .ok()
-            .as_deref()
-            .and_then(telemetry::endpoint),
+        config::telemetry_endpoint(&config, setting.as_deref()),
     );
     let mut args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     // `shuvbolt ui [flags]` is `shuvbolt-ui [flags]`, the app's own program.
@@ -495,14 +575,13 @@ fn run_main() -> ExitCode {
     if !daemon && !matches!(cli.command, Commands::BrowserHost { .. }) {
         sigpipe::reset();
     }
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| if daemon { "warn,shuvbolt=info" } else { "warn" }.into()),
-        )
-        .with_writer(std::io::stderr)
-        .with_ansi(std::io::stderr().is_terminal())
-        .init();
+    // The daemon also says what each sync session did (`deadbolt_net=info`):
+    // peers, outcomes and counts, never a value anyone stored.
+    install_subscriber(if daemon {
+        "warn,shuvbolt=info,deadbolt_net=info"
+    } else {
+        "warn"
+    });
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -523,10 +602,31 @@ fn run_main() -> ExitCode {
             eprintln!("error: {error:#}");
             match client::code(&error) {
                 Some(ErrorCode::Locked) => ExitCode::from(EXIT_LOCKED),
-                Some(ErrorCode::Forbidden) => ExitCode::from(EXIT_DENIED),
+                Some(ErrorCode::Forbidden | ErrorCode::Denied) => ExitCode::from(EXIT_DENIED),
                 _ => ExitCode::FAILURE,
             }
         }
+    }
+}
+
+/// Whether `--vault` names what `command` acts on. Every other command
+/// refuses it, so a vault given by mistake is an error rather than silently
+/// dropped.
+fn takes_vault(command: &Commands) -> bool {
+    match command {
+        Commands::Item(_)
+        | Commands::Import { .. }
+        | Commands::Status { .. }
+        | Commands::Remote(_)
+        | Commands::Recovery(_)
+        | Commands::Sync
+        | Commands::Approve { .. }
+        | Commands::Devices(_)
+        | Commands::Health(_)
+        | Commands::Ask(_)
+        | Commands::Vault(VaultCommand::ConfirmReinstated { .. }) => true,
+        Commands::Send(args) => !args.manages(),
+        _ => false,
     }
 }
 
@@ -544,6 +644,7 @@ fn notices_updates(command: &Commands) -> bool {
             | Commands::Debug(DebugCommand::Watch)
             | Commands::App
             | Commands::Run(_)
+            | Commands::Ask(_)
             | Commands::Mcp
     )
 }
@@ -560,44 +661,14 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     let paths = Paths::get();
     let from_stdin = cli.passphrase_stdin;
     let vault = cli.vault;
-    if vault.is_some()
-        && (matches!(
-            cli.command,
-            Commands::Init { .. }
-                | Commands::Join { .. }
-                | Commands::Recover(_)
-                | Commands::Unlock { .. }
-                | Commands::Lock
-                | Commands::Debug(_)
-                | Commands::Activity { .. }
-                | Commands::Daemon
-                | Commands::OldDaemon
-                | Commands::TouchId { .. }
-                | Commands::Run(_)
-                | Commands::Inject(_)
-                | Commands::Read(_)
-                | Commands::Vault(_)
-                | Commands::App
-                | Commands::Desktop(_)
-                | Commands::Browser(_)
-                | Commands::BrowserHost { .. }
-                | Commands::Update(_)
-                | Commands::Receive(_)
-                | Commands::Mcp
-        ) || matches!(&cli.command, Commands::Send(args) if args.manages()))
-    {
+    if vault.is_some() && !takes_vault(&cli.command) {
         bail!("--vault does not apply to this command");
     }
     caller::install();
     match cli.command {
         // DELETABLE(v1-migrate)
         #[cfg(feature = "v1-migrate")]
-        Commands::Migrate { json } => {
-            if vault.is_some() {
-                bail!("--vault does not apply to this command");
-            }
-            migrate::run(&paths, json, from_stdin).await?;
-        }
+        Commands::Migrate { json } => migrate::run(&paths, json, from_stdin).await?,
         Commands::Send(args) => return send::send(&paths, args, vault, from_stdin).await,
         Commands::Receive(args) => return receive::run(args).await,
         Commands::Mcp => mcp::run(&paths).await?,
@@ -621,13 +692,11 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             client::ensure_running(&paths).await?;
             let command = Command::Import {
                 vault,
-                export: export.text,
+                export: export.text.into(),
                 files: export.files,
                 apply: !dry_run,
             };
-            let Reply::Import { report } = request(&paths, command, from_stdin).await? else {
-                bail!("unexpected reply");
-            };
+            let report = request(&paths, command, from_stdin).await?.import()?;
             for line in report.lines(!dry_run) {
                 println!("{line}");
             }
@@ -635,6 +704,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Daemon => daemon::serve(paths, false).await?,
         Commands::OldDaemon => daemon::serve(paths, true).await?,
         Commands::Run(args) => return secrets::run(&paths, args, from_stdin).await,
+        Commands::Ask(args) => return ask::run(&paths, args, vault, from_stdin).await,
         Commands::Inject(args) => secrets::inject(&paths, args, from_stdin).await?,
         Commands::Read(args) => secrets::read(&paths, args, from_stdin).await?,
         Commands::Health(args) => return health::run(&paths, vault, from_stdin, args).await,
@@ -662,19 +732,15 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             println!("{}", if stopped { "stopped" } else { "not running" });
         }
         Commands::Debug(DebugCommand::Daemon {
-            command: None | Some(DaemonCommand::Status),
-        }) => match client::running(&paths).await {
-            Some(daemon) => {
-                println!("running pid {} version {}", daemon.pid, daemon.version);
-                if let Some(status) = client::status(&paths).await {
-                    println!("{}", lock_state(&status));
-                }
-            }
-            None => {
-                println!("not running");
-                return Ok(ExitCode::FAILURE);
-            }
-        },
+            command: None | Some(DaemonCommand::Status { json: false }),
+        }) => return debug::daemon_status(&paths, false).await,
+        Commands::Debug(DebugCommand::Daemon {
+            command: Some(DaemonCommand::Status { json: true }),
+        }) => return debug::daemon_status(&paths, true).await,
+        Commands::Debug(DebugCommand::Telemetry { command }) => {
+            debug::telemetry(&paths, command)?;
+        }
+        Commands::Debug(DebugCommand::Logs { lines }) => debug::logs(&paths, lines)?,
         Commands::TouchId { command } => {
             let status = client::ensure_running(&paths).await?;
             match command.unwrap_or(TouchIdCommand::Status) {
@@ -682,15 +748,13 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     if !status.initialized {
                         bail!("this device is not set up; run `shuvbolt init` or `shuvbolt join`");
                     }
-                    let Reply::Done =
-                        request(&paths, Command::TouchIdSet { enabled: true }, from_stdin).await?
-                    else {
-                        bail!("unexpected reply");
-                    };
+                    let reply =
+                        request(&paths, Command::TouchIdSet { enabled: true }, from_stdin).await?;
+                    reply::done(reply)?;
                     println!("Touch ID unlock enabled");
                 }
                 TouchIdCommand::Off => {
-                    client::simple(&paths, Command::TouchIdSet { enabled: false }).await?;
+                    request(&paths, Command::TouchIdSet { enabled: false }, from_stdin).await?;
                     println!("Touch ID unlock disabled");
                 }
                 TouchIdCommand::Status => {
@@ -725,13 +789,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             if !status.initialized {
                 setup(&paths, device_name, from_stdin).await?;
             }
-            let Reply::VaultCreated {
-                vault,
-                recovery_kit,
-            } = request(&paths, Command::VaultCreate { name }, from_stdin).await?
-            else {
-                bail!("unexpected reply");
-            };
+            let (vault, recovery_kit) = request(&paths, Command::VaultCreate { name }, from_stdin)
+                .await?
+                .vault_created()?;
             if json {
                 let line = recovery::kit_json(
                     &vault.id,
@@ -769,9 +829,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 device_name: Some(prompt::device_name(device_name)),
                 passphrase,
             };
-            let Reply::Vault { .. } = join(&paths, command, from_stdin).await? else {
-                bail!("unexpected reply");
-            };
+            join(&paths, command, from_stdin).await?.vault()?;
         }
         Commands::Approve { code } => {
             let code = code.join(" ");
@@ -781,20 +839,18 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 Some(vault) => Some(vault),
                 None => choose_vault(&paths, from_stdin).await?,
             };
-            let reply = request(&paths, Command::Pair { code, vault }, from_stdin).await?;
-            let Reply::Device { vault, device } = reply else {
-                bail!("unexpected reply");
-            };
+            let (vault, device) = request(&paths, Command::Pair { code, vault }, from_stdin)
+                .await?
+                .device()?;
             println!("✓ added \"{}\" to {}", device_name(&device), vault.name);
         }
         Commands::Devices(args) => {
             client::ensure_running(&paths).await?;
             match args.command {
                 None => {
-                    let reply = request(&paths, Command::Devices { vault }, from_stdin).await?;
-                    let Reply::Devices { devices } = reply else {
-                        bail!("unexpected reply");
-                    };
+                    let devices = request(&paths, Command::Devices { vault }, from_stdin)
+                        .await?
+                        .devices()?;
                     for device in &devices {
                         println!(
                             "{}\t{}\t{}",
@@ -818,11 +874,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     } else {
                         Command::DeviceRemove { vault, device }
                     };
-                    let Reply::Device { vault, device } =
-                        request(&paths, command, from_stdin).await?
-                    else {
-                        bail!("unexpected reply");
-                    };
+                    let (vault, device) = request(&paths, command, from_stdin).await?.device()?;
                     println!("removed {} from {}", device_name(&device), vault.name);
                 }
             }
@@ -831,11 +883,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             client::ensure_running(&paths).await?;
             match command {
                 VaultCommand::Ls => {
-                    let Reply::Vaults { vaults } =
-                        request(&paths, Command::VaultList, from_stdin).await?
-                    else {
-                        bail!("unexpected reply");
-                    };
+                    let vaults = request(&paths, Command::VaultList, from_stdin)
+                        .await?
+                        .vaults()?;
                     for vault in &vaults {
                         println!("{}", vault_line(vault));
                     }
@@ -845,23 +895,17 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                         vault: old.clone(),
                         name: new,
                     };
-                    let Reply::Vault { vault } = request(&paths, command, from_stdin).await? else {
-                        bail!("unexpected reply");
-                    };
+                    let vault = request(&paths, command, from_stdin).await?.vault()?;
                     println!("renamed {old} to {}", vault.name);
                 }
                 VaultCommand::ConfirmReinstated { device } => {
                     let command = Command::VaultConfirmReinstated { vault, device };
-                    let Reply::Vault { vault } = request(&paths, command, from_stdin).await? else {
-                        bail!("unexpected reply");
-                    };
+                    let vault = request(&paths, command, from_stdin).await?.vault()?;
                     println!("{} is no longer parked", vault.name);
                 }
                 VaultCommand::Default { name } => {
                     let command = Command::VaultDefault { vault: name };
-                    let Reply::Vault { vault } = request(&paths, command, from_stdin).await? else {
-                        bail!("unexpected reply");
-                    };
+                    let vault = request(&paths, command, from_stdin).await?.vault()?;
                     println!("default vault {}", vault.name);
                 }
             }
@@ -906,11 +950,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         }
         Commands::Sync => {
             client::ensure_running(&paths).await?;
-            let Reply::Sync { peers } =
-                request(&paths, Command::Sync { vault }, from_stdin).await?
-            else {
-                bail!("unexpected reply");
-            };
+            let peers = request(&paths, Command::Sync { vault }, from_stdin)
+                .await?
+                .sync()?;
             if peers.is_empty() {
                 eprintln!("no other devices");
                 return Ok(ExitCode::SUCCESS);
@@ -940,7 +982,7 @@ async fn setup(paths: &Paths, device_name: Option<String>, from_stdin: bool) -> 
     client::simple(
         paths,
         Command::Setup {
-            passphrase,
+            passphrase: passphrase.into(),
             device_name,
         },
     )
@@ -955,39 +997,40 @@ async fn unlock(
     timeout_secs: Option<u64>,
     from_stdin: bool,
 ) -> Result<Vec<crate::protocol::MigratedVault>> {
-    if can_try_touch_id(from_stdin)
+    if can_try_quick_unlock(from_stdin)
         && let Some(status) = client::status(paths).await
-        && !status.unlocked
+        && (!status.unlocked || timeout_secs.is_some())
     {
-        if status.touch_id_ready {
+        if status.quick_unlock_ready {
             match client::simple(paths, Command::UnlockBiometric { timeout_secs }).await {
                 Ok(_) => return Ok(Vec::new()),
                 Err(err) => {
                     if std::io::stderr().is_terminal() {
                         if let Some(after) = client::status(paths).await
-                            && after.touch_id_reset
+                            && after.quick_unlock_reset
                         {
-                            eprintln!("Touch ID was reset; enter your passphrase.");
-                        } else {
-                            let msg = format!("{err:#}");
-                            if !msg.contains("cancelled") {
-                                eprintln!("{msg}");
-                            }
+                            eprintln!("{}", quick_unlock_reset_line(&after));
+                        } else if err.code() != Some(ErrorCode::Cancelled) {
+                            eprintln!("{err:#}");
                         }
                     }
                 }
             }
-        } else if status.touch_id_reset && std::io::stderr().is_terminal() {
-            eprintln!("Touch ID was reset; enter your passphrase.");
-        } else if status.touch_id_enabled && std::io::stderr().is_terminal() {
-            eprintln!("Enter your passphrase once to finish turning on Touch ID.");
+        } else if !status.unlocked && std::io::stderr().is_terminal() {
+            if status.quick_unlock_reset {
+                eprintln!("{}", quick_unlock_reset_line(&status));
+            } else if status.unlock_method != crate::protocol::UnlockMethod::Passphrase
+                && (status.touch_id_enabled || status.enclave_available)
+            {
+                eprintln!("Enter your passphrase once to finish setting up quick unlock.");
+            }
         }
     }
     let passphrase = prompt::passphrase(from_stdin, false)?;
     let reply = client::simple(
         paths,
         Command::Unlock {
-            passphrase,
+            passphrase: passphrase.into(),
             timeout_secs,
         },
     )
@@ -995,17 +1038,25 @@ async fn unlock(
     Ok(migrate::migrated(reply))
 }
 
-/// Touch ID is tried on interactive terminals when the user did not supply a
-/// passphrase via flags/env and is not connected over SSH.
-fn can_try_touch_id(from_stdin: bool) -> bool {
+fn quick_unlock_reset_line(status: &crate::protocol::Status) -> &'static str {
+    match status.unlock_method {
+        crate::protocol::UnlockMethod::DeviceSession => {
+            "Quick unlock expired or this Mac restarted; enter your passphrase."
+        }
+        _ => "Touch ID was reset; enter your passphrase.",
+    }
+}
+
+/// Quick unlock (Touch ID or With this Mac) is tried locally when the user did
+/// not supply a passphrase via flags/env and is not connected over SSH.
+fn can_try_quick_unlock(from_stdin: bool) -> bool {
     !from_stdin
         && config::env("DEADBOLT_PASSPHRASE").is_err()
         && config::env("SSH_CONNECTION").is_err()
-        && std::io::stdin().is_terminal()
 }
 
 /// Sends a request. If the store is locked, unlocks inline when it may
-/// prompt; otherwise fails with [`ErrorCode::Locked`].
+/// prompt or quick-unlock; otherwise fails with [`ErrorCode::Locked`].
 pub async fn request(paths: &Paths, command: Command, from_stdin: bool) -> Result<Reply> {
     request_with(paths, command, from_stdin, &mut |event| {
         bail!("unexpected event {event:?}")
@@ -1020,11 +1071,22 @@ async fn request_with(
     on_event: &mut impl FnMut(Event) -> Result<Option<Answer>>,
 ) -> Result<Reply> {
     match client::call(paths, command.clone(), &mut *on_event).await {
-        Err(error) if client::code(&error) == Some(ErrorCode::Locked) && prompt::interactive() => {
-            let migrated = unlock(paths, None, from_stdin).await?;
-            // DELETABLE(v1-migrate): on stderr, beside this command's output.
-            migrate::print(&migrated, true)?;
-            client::call(paths, command, on_event).await
+        Err(error) if client::code(&error) == Some(ErrorCode::Locked) => {
+            if prompt::interactive() {
+                let migrated = unlock(paths, None, from_stdin).await?;
+                // DELETABLE(v1-migrate): on stderr, beside this command's output.
+                migrate::print(&migrated, true)?;
+                client::call(paths, command, on_event).await
+            } else if can_try_quick_unlock(from_stdin)
+                && client::status(paths)
+                    .await
+                    .is_some_and(|s| !s.unlocked && s.quick_unlock_ready)
+            {
+                client::simple(paths, Command::UnlockBiometric { timeout_secs: None }).await?;
+                client::call(paths, command, on_event).await
+            } else {
+                Err(error)
+            }
         }
         result => result,
     }
@@ -1063,10 +1125,12 @@ async fn join(paths: &Paths, command: Command, from_stdin: bool) -> Result<Reply
 /// The vault `approve` adds to when `--vault` isn't given: the only one, else
 /// asked on a terminal (the default first), else an error.
 async fn choose_vault(paths: &Paths, from_stdin: bool) -> Result<Option<String>> {
-    let Reply::Vaults { vaults } = request(paths, Command::VaultList, from_stdin).await? else {
-        bail!("unexpected reply");
-    };
-    let mut vaults: Vec<VaultInfo> = vaults.into_iter().filter(|v| v.member).collect();
+    let mut vaults: Vec<VaultInfo> = request(paths, Command::VaultList, from_stdin)
+        .await?
+        .vaults()?
+        .into_iter()
+        .filter(|v| v.member)
+        .collect();
     if vaults.len() < 2 {
         return Ok(None);
     }
@@ -1132,14 +1196,14 @@ fn vault_line(vault: &VaultInfo) -> String {
     line
 }
 
-fn lock_state(status: &Status) -> String {
-    if !status.initialized {
-        "not set up".into()
-    } else if !status.unlocked {
-        "locked".into()
-    } else if let Some(secs) = status.locks_in_secs {
-        format!("unlocked (locks in {secs}s)")
-    } else {
-        "unlocked".into()
+/// A countdown a person reads: `28799` is `7h 58m`, not `28799s`.
+pub(crate) fn duration_words(secs: u64) -> String {
+    let (hours, minutes, seconds) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    match (hours, minutes, seconds) {
+        (0, 0, s) => format!("{s}s"),
+        (0, m, 0) => format!("{m}m"),
+        (0, m, s) => format!("{m}m {s}s"),
+        (h, 0, _) => format!("{h}h"),
+        (h, m, _) => format!("{h}h {m}m"),
     }
 }

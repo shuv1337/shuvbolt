@@ -1,19 +1,59 @@
 //! Passkey ceremonies for clients: verifying the user, then the engine's
 //! authenticator ([`deadbolt_engine::passkeys`]).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow};
+use deadbolt_client::telemetry;
 #[cfg(test)]
 use zeroize::Zeroizing;
 
 pub use deadbolt_engine::passkeys::*;
 
+use super::commands::finish;
 use super::session;
 use super::{Conversation, Daemon, biometric};
 use crate::config::Config;
-use crate::protocol::{Command, Reply, Verify};
+use crate::lock;
+use crate::protocol::{Command, Reply, Secret, Verify};
 use crate::webauthn;
+
+/// Owns `passkey_prompt` for one ceremony: however the task ends, aborted
+/// included, the slot is cleared and the prompt cancelled, so Touch ID never
+/// stays wedged on a caller that went away.
+struct PasskeyPromptGuard<'a> {
+    slot: &'a Mutex<Option<Arc<biometric::CancelHandle>>>,
+    cancel: Arc<biometric::CancelHandle>,
+}
+
+impl<'a> PasskeyPromptGuard<'a> {
+    /// Takes the slot, or `None` when another ceremony already holds it.
+    fn claim(
+        slot: &'a Mutex<Option<Arc<biometric::CancelHandle>>>,
+        cancel: Arc<biometric::CancelHandle>,
+    ) -> Option<Self> {
+        let mut prompt = lock(slot);
+        if prompt.is_some() {
+            return None;
+        }
+        *prompt = Some(cancel.clone());
+        drop(prompt);
+        Some(Self { slot, cancel })
+    }
+}
+
+impl Drop for PasskeyPromptGuard<'_> {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        let mut prompt = lock(self.slot);
+        if prompt
+            .as_ref()
+            .is_some_and(|existing| Arc::ptr_eq(existing, &self.cancel))
+        {
+            *prompt = None;
+        }
+    }
+}
 
 impl Daemon {
     pub(super) async fn passkey(
@@ -24,10 +64,14 @@ impl Daemon {
         match command {
             Command::PasskeyList { origin, rp_id } => {
                 let (rp_id, passkeys) = self.with(|s| list(s, &origin, rp_id.as_deref()))?;
+                let can_verify = self.can_verify();
                 Ok(Reply::Passkeys {
                     rp_id,
                     passkeys,
-                    can_verify: self.can_verify(),
+                    can_verify,
+                    // Without Touch ID to offer, the vault's passphrase is
+                    // how a site that requires verification still gets it.
+                    can_verify_passphrase: !can_verify,
                 })
             }
             Command::PasskeyCreate {
@@ -39,6 +83,7 @@ impl Daemon {
                 user_display_name,
                 exclude,
                 verify,
+                passphrase,
             } => {
                 let mut new = self.with(|s| {
                     check_create(
@@ -53,9 +98,13 @@ impl Daemon {
                 })?;
                 new.display_name = user_text(&user_display_name);
                 let reason = format!("save a passkey for {}", new.rp_id);
-                let verified = self.verify_user(conv, verify, &reason).await?;
+                let verified = self.verify_user(conv, verify, &reason, passphrase).await?;
                 let now = i64::try_from(session::now()).unwrap_or(i64::MAX);
-                let made = self.with(|s| create_passkey(s, &new, verified, now))?;
+                let mut sign = telemetry::child("daemon.passkey.sign");
+                let made = self.with(|s| create_passkey(s, &new, verified, now));
+                finish(&mut sign, &made);
+                sign.end();
+                let made = made?;
                 self.sync_now.notify_one();
                 Ok(Reply::PasskeyCreated {
                     passkey: made.passkey,
@@ -73,14 +122,18 @@ impl Daemon {
                 passkey,
                 challenge,
                 verify,
+                passphrase,
             } => {
                 let rp = self::rp_id(&origin, rp_id.as_deref())?;
                 webauthn::challenge(&challenge)?;
                 self.with(|s| find(s, &passkey, &rp).map(drop))?;
                 let reason = format!("sign in to {rp} with a passkey");
-                let verified = self.verify_user(conv, verify, &reason).await?;
-                let signed =
-                    self.with(|s| sign(s, &origin, &rp, &passkey, &challenge, verified))?;
+                let verified = self.verify_user(conv, verify, &reason, passphrase).await?;
+                let mut span = telemetry::child("daemon.passkey.sign");
+                let signed = self.with(|s| sign(s, &origin, &rp, &passkey, &challenge, verified));
+                finish(&mut span, &signed);
+                span.end();
+                let signed = signed?;
                 Ok(Reply::PasskeyAssertion {
                     credential_id: signed.credential_id,
                     client_data_json: signed.client_data_json,
@@ -97,72 +150,118 @@ impl Daemon {
     /// Whether a ceremony now can verify the user: Touch ID is on, the
     /// Mac has it, and this store has a current enrollment.
     pub(super) fn can_verify(&self) -> bool {
-        self.touch_id_on()
-            && self
-                .with(|s| Ok(s.store.biometric_token()?))
-                .ok()
-                .flatten()
-                .is_some_and(|t| biometric::validate_token(&t, true, session::now()).is_ok())
+        let Ok(config) = Config::load(&self.paths.config) else {
+            return false;
+        };
+        if !self.is_touch_id_available() || !config.touch_id() {
+            return false;
+        }
+        let Ok(max_age) = config.passphrase_after() else {
+            return false;
+        };
+        self.with(|s| Ok(s.store.biometric_token()?))
+            .ok()
+            .flatten()
+            .is_some_and(|t| {
+                biometric::validate_token_for(
+                    &t,
+                    biometric::SlotMode::Biometry,
+                    true,
+                    max_age.map(|d| d.as_secs()),
+                    None,
+                    session::now(),
+                )
+                .is_ok()
+            })
     }
 
-    fn touch_id_on(&self) -> bool {
-        self.is_touch_id_available() && Config::load(&self.paths.config).is_ok_and(|c| c.touch_id())
-    }
-
-    /// Verifies the user for a passkey ceremony with Touch ID, as unlock
-    /// does: `true` once the Secure Enclave released this store's
-    /// biometric key, which it does only for an enrolled finger, and the
-    /// key opened the store's biometric key set. `false`, without asking,
-    /// when the site discourages it or Touch ID can't verify; an error if
-    /// the site requires it then, or the user cancels, or the client hangs
-    /// up (which cancels the prompt).
+    /// Verifies the user for a passkey ceremony, as unlock does: with Touch
+    /// ID when it's on and set up for this store, else with `passphrase`,
+    /// the vault's, checked against the same rate-limited KDF and guess
+    /// backoff as unlock. `true` only then, which is what sets the WebAuthn
+    /// UV flag. `false`, without asking, when the site discourages it, or
+    /// when it merely prefers it and there is no Touch ID or passphrase to
+    /// offer; an error if the site requires it then, if the passphrase is
+    /// wrong, if the user cancels, or if the client hangs up.
     pub(super) async fn verify_user(
         &self,
         conv: &Conversation,
         verify: Verify,
         reason: &str,
+        passphrase: Option<Secret>,
+    ) -> Result<bool> {
+        // The user's wait (Touch ID, or the passphrase's KDF) has its own
+        // span under the command's, and never names the site.
+        let mut span = telemetry::child("daemon.passkey.verify");
+        let result = self
+            .verify_user_inner(conv, verify, reason, passphrase)
+            .await;
+        finish(&mut span, &result);
+        span.end();
+        result
+    }
+
+    async fn verify_user_inner(
+        &self,
+        conv: &Conversation,
+        verify: Verify,
+        reason: &str,
+        passphrase: Option<Secret>,
     ) -> Result<bool> {
         if verify == Verify::Discouraged {
             return Ok(false);
         }
         if !self.can_verify() {
-            if verify == Verify::Required {
-                return Err(anyhow!(
-                    "this site requires user verification, and Touch ID is off or not set up"
-                ));
+            let Some(passphrase) = passphrase else {
+                if verify == Verify::Required {
+                    return Err(anyhow!(
+                        "this site requires user verification: enter your passphrase or enable Touch ID"
+                    ));
+                }
+                return Ok(false);
+            };
+            let check = self.with(|s| Ok(s.store.passphrase_check()?))?;
+            let turn = self.guesses.turn()?;
+            // The KDF runs to completion under this turn: dropping it midway
+            // would refund a guess the backoff has already counted.
+            let right =
+                tokio::task::spawn_blocking(move || check.matches(passphrase.expose().as_bytes()))
+                    .await?;
+            turn.settle(right);
+            if *conv.closed.borrow() {
+                return Err(anyhow!("the request was cancelled"));
             }
-            return Ok(false);
+            if !right {
+                return Err(crate::disk::Error::WrongPassphrase.into());
+            }
+            return Ok(true);
         }
+        let max_age_secs = Config::load(&self.paths.config)
+            .ok()
+            .and_then(|c| c.passphrase_after().ok())
+            .flatten()
+            .map(|d| d.as_secs());
         let Some(token) = self.with(|s| Ok(s.store.biometric_token()?))? else {
             return Err(anyhow!("Touch ID is not set up"));
         };
         let cancel = biometric::CancelHandle::new();
-        {
-            let mut prompt = self
-                .passkey_prompt
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if prompt.is_some() {
-                return Err(anyhow!("a passkey is already waiting for Touch ID"));
-            }
-            *prompt = Some(cancel.clone());
-        }
+        let prompt = PasskeyPromptGuard::claim(&self.passkey_prompt, cancel.clone())
+            .ok_or_else(|| anyhow!("a passkey is already waiting for Touch ID"))?;
         let unseal = {
             let cancel = cancel.clone();
             let reason = reason.to_string();
             #[cfg(test)]
-            let hook = self
-                .biometric_hook
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
+            let hook = lock(&self.biometric_hook).clone();
             tokio::task::spawn_blocking(move || {
                 #[cfg(test)]
                 if let Some(hook) = hook {
                     return hook(&cancel);
                 }
-                biometric::unseal_token(
+                biometric::unseal_token_for(
                     &token,
+                    biometric::SlotMode::Biometry,
+                    max_age_secs,
+                    None,
                     session::now(),
                     &reason,
                     &cancel,
@@ -173,18 +272,14 @@ impl Daemon {
         let unsealed = tokio::select! {
             unsealed = unseal => unsealed,
             () = conv.closed() => {
-                cancel.cancel();
-                *self.passkey_prompt.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 return Err(anyhow!("the request was cancelled"));
             }
         };
-        *self
-            .passkey_prompt
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+        drop(prompt);
         let key = match unsealed? {
             Ok(key) => key,
-            Err(biometric::UnlockError::Cancelled) => {
+            // A cancel and a prompt nobody answered end the same way here.
+            Err(biometric::UnlockError::Cancelled | biometric::UnlockError::TimedOut) => {
                 return Err(anyhow!("Touch ID was cancelled"));
             }
             Err(error) => return Err(anyhow!("Touch ID failed: {error}")),
@@ -206,6 +301,7 @@ pub(super) mod tests {
 
     use deadbolt_core::passkeys as shared;
 
+    use super::super::commands::ReqCtx;
     use super::super::session::{Loaded, hex, unhex};
     use super::*;
     use crate::protocol::ErrorCode;
@@ -518,7 +614,7 @@ pub(super) mod tests {
             )
             .await
             .unwrap();
-            *daemon.session.lock().unwrap() = Some(Session::new(loaded, node));
+            *daemon.session.lock().unwrap() = Some(Session::new(loaded, node, daemon.next_epoch()));
             Fixture {
                 daemon,
                 key: *key,
@@ -539,6 +635,10 @@ pub(super) mod tests {
         }
 
         fn create(verify: Verify, user: &str) -> Command {
+            passphrase_create(verify, user, None)
+        }
+
+        fn passphrase_create(verify: Verify, user: &str, passphrase: Option<&str>) -> Command {
             Command::PasskeyCreate {
                 origin: "https://example.com".into(),
                 rp_id: None,
@@ -548,6 +648,22 @@ pub(super) mod tests {
                 user_display_name: String::new(),
                 exclude: Vec::new(),
                 verify,
+                passphrase: passphrase.map(Secret::new),
+            }
+        }
+
+        fn passphrase_get(
+            passkey: &crate::protocol::LoginRef,
+            verify: Verify,
+            passphrase: Option<&str>,
+        ) -> Command {
+            Command::PasskeyGet {
+                origin: "https://example.com".into(),
+                rp_id: Some("example.com".into()),
+                passkey: passkey.clone(),
+                challenge: webauthn::b64(&[4; 32]),
+                verify,
+                passphrase: passphrase.map(Secret::new),
             }
         }
 
@@ -603,6 +719,7 @@ pub(super) mod tests {
                 passkey: passkey.clone(),
                 challenge: webauthn::b64(&[4; 32]),
                 verify,
+                passphrase: None,
             };
             let signed = f
                 .daemon
@@ -677,6 +794,167 @@ pub(super) mod tests {
             assert_eq!(count(&f.daemon), 2);
         }
 
+        /// A Mac without Touch ID (a Studio, Linux, a clamshell): the
+        /// vault's passphrase is how a site that requires verification gets
+        /// a real one.
+        #[tokio::test]
+        async fn required_verification_without_touch_id_takes_the_passphrase() {
+            let f = unlocked().await;
+            let (conv, _closed) = conversation();
+            crate::config::set_touch_id(&f.daemon.paths.config, false).unwrap();
+            // The listing says so, so the extension knows to ask.
+            let listed = f
+                .daemon
+                .clone()
+                .passkey(
+                    Command::PasskeyList {
+                        origin: "https://example.com".into(),
+                        rp_id: None,
+                    },
+                    &conv,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                listed,
+                Reply::Passkeys {
+                    can_verify: false,
+                    can_verify_passphrase: true,
+                    ..
+                }
+            ));
+
+            // The right passphrase verifies, so UV=1, to register and to sign.
+            let made = f
+                .daemon
+                .clone()
+                .passkey(
+                    passphrase_create(Verify::Required, "alex", Some("test")),
+                    &conv,
+                )
+                .await
+                .unwrap();
+            assert_eq!(flags(&made), (0x5d, true), "UV after the passphrase");
+            let Reply::PasskeyCreated { passkey, .. } = made else {
+                unreachable!()
+            };
+            let signed = f
+                .daemon
+                .clone()
+                .passkey(
+                    passphrase_get(&passkey, Verify::Required, Some("test")),
+                    &conv,
+                )
+                .await
+                .unwrap();
+            assert_eq!(flags(&signed), (0x1d, true));
+
+            // Required with no passphrase fails before anything is stored or
+            // signed, and says what to do.
+            let error = f
+                .daemon
+                .clone()
+                .passkey(passphrase_create(Verify::Required, "bob", None), &conv)
+                .await
+                .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("enter your passphrase or enable Touch ID"),
+                "{error}"
+            );
+            assert_eq!(count(&f.daemon), 1, "nothing stored");
+            assert!(
+                f.daemon
+                    .clone()
+                    .passkey(passphrase_get(&passkey, Verify::Required, None), &conv)
+                    .await
+                    .is_err()
+            );
+
+            // Preferred still asks nothing: UV=0, as it was.
+            let made = f
+                .daemon
+                .clone()
+                .passkey(passphrase_create(Verify::Preferred, "bob", None), &conv)
+                .await
+                .unwrap();
+            assert_eq!(flags(&made), (0x59, false));
+            assert_eq!(count(&f.daemon), 2);
+            let signed = f
+                .daemon
+                .clone()
+                .passkey(passphrase_get(&passkey, Verify::Preferred, None), &conv)
+                .await
+                .unwrap();
+            assert_eq!(flags(&signed), (0x19, false));
+        }
+
+        /// A wrong passphrase is wrong here too: it stores and signs nothing,
+        /// and counts against the same guess backoff as unlock.
+        #[tokio::test]
+        async fn a_wrong_passphrase_counts_and_stores_nothing() {
+            use crate::daemon::guesses::FREE_FAILURES;
+
+            let f = unlocked().await;
+            let (conv, _closed) = conversation();
+            crate::config::set_touch_id(&f.daemon.paths.config, false).unwrap();
+            let made = f
+                .daemon
+                .clone()
+                .passkey(
+                    passphrase_create(Verify::Required, "alex", Some("test")),
+                    &conv,
+                )
+                .await
+                .unwrap();
+            let Reply::PasskeyCreated { passkey, .. } = made else {
+                unreachable!()
+            };
+
+            let error = f
+                .daemon
+                .clone()
+                .passkey(
+                    passphrase_create(Verify::Required, "bob", Some("nope")),
+                    &conv,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "wrong passphrase");
+            assert_eq!(count(&f.daemon), 1, "nothing stored");
+            assert!(
+                f.daemon
+                    .clone()
+                    .passkey(
+                        passphrase_get(&passkey, Verify::Required, Some("nope")),
+                        &conv
+                    )
+                    .await
+                    .is_err()
+            );
+
+            // Two have gone: the free ones run out, then checks wait.
+            let mut limited = false;
+            for _ in 1..FREE_FAILURES {
+                let error = f
+                    .daemon
+                    .clone()
+                    .passkey(
+                        passphrase_get(&passkey, Verify::Required, Some("nope")),
+                        &conv,
+                    )
+                    .await
+                    .unwrap_err();
+                if code(&error) == Some(ErrorCode::RateLimited) {
+                    limited = true;
+                    break;
+                }
+                assert_eq!(error.to_string(), "wrong passphrase");
+            }
+            assert!(limited, "the guesses back off as unlock's do");
+        }
+
         #[tokio::test]
         async fn deleting_a_passkey_requires_native_consent_when_available() {
             let f = unlocked().await;
@@ -691,7 +969,13 @@ pub(super) mod tests {
             };
             *f.daemon.biometric_hook.lock().unwrap() =
                 Some(Arc::new(|_| Err(biometric::UnlockError::Cancelled)));
-            assert!(f.daemon.clone().run(remove(), &conv, true).await.is_err());
+            assert!(
+                f.daemon
+                    .clone()
+                    .run(remove(), &ReqCtx::for_tests(&conv))
+                    .await
+                    .is_err()
+            );
             assert_eq!(count(&f.daemon), 1);
             let key = f.key;
             let calls = Arc::new(AtomicUsize::new(0));
@@ -700,7 +984,11 @@ pub(super) mod tests {
                 seen.fetch_add(1, Ordering::SeqCst);
                 Ok(Zeroizing::new(key))
             }));
-            f.daemon.clone().run(remove(), &conv, true).await.unwrap();
+            f.daemon
+                .clone()
+                .run(remove(), &ReqCtx::for_tests(&conv))
+                .await
+                .unwrap();
             assert_eq!(calls.load(Ordering::SeqCst), 1);
             assert_eq!(count(&f.daemon), 0);
         }
@@ -746,8 +1034,7 @@ pub(super) mod tests {
                             vault: Some(made.passkey.vault),
                             query: vec![made.passkey.item],
                         },
-                        &conv,
-                        true,
+                        &ReqCtx::for_tests(&conv),
                     )
                     .await;
                 assert_eq!(removed.is_err(), vanished);

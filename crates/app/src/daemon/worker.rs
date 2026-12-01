@@ -99,40 +99,48 @@ pub(super) fn work(paths: Paths, launch: Launch, requests: Receiver<Job>, main: 
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            let failure = Failure {
-                code: None,
-                message: format!("starting the daemon thread: {error}"),
-            };
+            let failure = Failure::new(format!("starting the daemon thread: {error}"));
             main.send(Done::Connected(Err(failure)));
             return;
         }
     };
     let mut queue = VecDeque::new();
     loop {
-        if queue.is_empty() {
-            match requests.recv() {
-                Ok(job) => queue.push_back(job),
-                Err(_) => return,
+        // A panicking job must never leave the window waiting forever on a
+        // reply (a frozen "Touch ID…", a stale page). Catch it, tell the
+        // inbox the daemon went away, drop what was queued, and take the
+        // next request: unlocking starts a fresh connection.
+        let next = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if queue.is_empty() {
+                match requests.recv() {
+                    Ok(job) => queue.push_back(job),
+                    Err(_) => return false,
+                }
             }
-        }
-        queue.extend(requests.try_iter());
-        let mut jobs = next_jobs(&mut queue);
-        if jobs.len() > 1 {
-            if !all(
-                &runtime,
-                jobs,
-                |job| run(&paths, &launch, job),
-                |done| main.send(done),
-            ) {
-                return;
+            queue.extend(requests.try_iter());
+            let mut jobs = next_jobs(&mut queue);
+            if jobs.len() > 1 {
+                return all(
+                    &runtime,
+                    jobs,
+                    |job| run(&paths, &launch, job),
+                    |done| main.send(done),
+                );
             }
-            continue;
-        }
-        let Some(job) = jobs.pop() else {
-            continue;
-        };
-        if !main.send(runtime.block_on(run(&paths, &launch, job))) {
-            return;
+            let Some(job) = jobs.pop() else {
+                return true;
+            };
+            main.send(runtime.block_on(run(&paths, &launch, job)))
+        }));
+        match next {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(_) => {
+                queue.clear();
+                if !main.send(Done::Status(None)) {
+                    return;
+                }
+            }
         }
     }
 }
@@ -175,7 +183,7 @@ async fn run(paths: &Paths, launch: &Launch, job: Job) -> Done {
         // The daemon may have stopped while the unlock screen was up.
         Job::Unlock(passphrase) => {
             let command = Command::Unlock {
-                passphrase,
+                passphrase: passphrase.into(),
                 timeout_secs: None,
             };
             // DELETABLE(v1-migrate): back to `status_after`, as Touch ID.
@@ -240,6 +248,10 @@ async fn run(paths: &Paths, launch: &Launch, job: Job) -> Done {
             title,
             field,
         } => crate::activity::report(paths, action, item, title, field).await,
+        Job::AskDecide { id, decision } => {
+            drop(deadbolt_client::simple(paths, Command::AskDecide { id, decision }).await);
+            Done::Reported
+        }
         Job::Trash { seq, restore } => crate::trash::run(paths, seq, restore).await,
         Job::TrashItem { id, seq } => crate::trash::item(paths, id, seq).await,
         Job::Health { seq, online } => crate::health::load(paths, seq, online).await,
@@ -252,6 +264,30 @@ async fn run(paths: &Paths, launch: &Launch, job: Job) -> Done {
         Job::BreachChecksSet { enabled, seq } => {
             crate::health::set_breach_checks(paths, enabled, seq).await
         }
+        Job::SettingsSet {
+            key,
+            unlock_timeout_secs,
+            lock_on_sleep,
+            clipboard_clear_secs,
+            unlock_method,
+            passphrase_after_secs,
+        } => Done::SettingsSet {
+            key,
+            result: status_after(
+                paths,
+                None,
+                Command::SettingsSet {
+                    unlock_timeout_secs,
+                    lock_on_sleep,
+                    clipboard_clear_secs,
+                    unlock_method,
+                    passphrase_after_secs,
+                },
+                false,
+            )
+            .await
+            .map_err(|(failure, _)| failure),
+        },
         Job::Create {
             kind,
             name,
@@ -347,49 +383,20 @@ async fn run(paths: &Paths, launch: &Launch, job: Job) -> Done {
         }
         Job::SshGenerate { kind, comment, seq } => {
             let command = Command::SshGenerate { kind, comment };
-            let result = call(paths, command, |r| match r {
-                Reply::SshGenerated {
-                    private_key,
-                    public_key,
-                    fingerprint,
-                    comment,
-                } => Some(crate::ssh::SshGeneratedKey {
-                    private_key: Zeroizing::new(private_key.expose().to_owned()),
-                    public_key,
-                    fingerprint,
-                    comment,
-                }),
-                _ => None,
-            })
-            .await;
+            let result = call(paths, command, ssh_key).await;
             Done::SshGenerated { seq, result }
         }
         Job::SshImportFile { path, comment, seq } => {
             let result = async {
-                let raw = Zeroizing::new(std::fs::read_to_string(&path).map_err(|e| Failure {
-                    code: None,
-                    message: e.to_string(),
-                })?);
+                let raw = Zeroizing::new(
+                    std::fs::read_to_string(&path).map_err(|e| Failure::new(e.to_string()))?,
+                );
                 let command = Command::SshInspect {
                     private_key: Secret::new(raw.as_str()),
                     passphrase: None,
                     comment,
                 };
-                call(paths, command, |r| match r {
-                    Reply::SshGenerated {
-                        private_key,
-                        public_key,
-                        fingerprint,
-                        comment,
-                    } => Some(crate::ssh::SshGeneratedKey {
-                        private_key: Zeroizing::new(private_key.expose().to_owned()),
-                        public_key,
-                        fingerprint,
-                        comment,
-                    }),
-                    _ => None,
-                })
-                .await
+                call(paths, command, ssh_key).await
             }
             .await;
             Done::SshGenerated { seq, result }
@@ -415,12 +422,7 @@ async fn status_after(
     }
     .await
     .map_err(Failure::from)
-    .and_then(|status| {
-        status.ok_or_else(|| Failure {
-            code: None,
-            message: "The daemon stopped.".into(),
-        })
-    });
+    .and_then(|status| status.ok_or_else(|| Failure::new("The daemon stopped.")));
     match result {
         Ok(status) => Ok(status),
         Err(failure) => {
@@ -442,6 +444,26 @@ pub(crate) async fn call<T>(
 ) -> Result<T, Failure> {
     let reply = deadbolt_client::simple(paths, command).await?;
     take(reply).ok_or_else(unexpected)
+}
+
+/// The key a `SshGenerated` reply carries: generated, or inspected from a
+/// file the person picked.
+fn ssh_key(reply: Reply) -> Option<crate::ssh::SshGeneratedKey> {
+    let Reply::SshGenerated {
+        private_key,
+        public_key,
+        fingerprint,
+        comment,
+    } = reply
+    else {
+        return None;
+    };
+    Some(crate::ssh::SshGeneratedKey {
+        private_key: Zeroizing::new(private_key.expose().to_owned()),
+        public_key,
+        fingerprint,
+        comment,
+    })
 }
 
 /// One item with its values, and its one-time code if it has one.
@@ -477,14 +499,9 @@ async fn save_file(paths: &Paths, id: String, field: &str, path: &Path) -> Resul
         .fields
         .iter()
         .find(|f| f.name == field && f.kind == "file")
-        .ok_or_else(|| Failure {
-            code: None,
-            message: format!("{} has no file {field}", got.label),
-        })?;
-    let written = deadbolt_client::file::write(&file.value, path).map_err(|e| Failure {
-        code: None,
-        message: crate::daemon::error_chain(&e),
-    });
+        .ok_or_else(|| Failure::new(format!("{} has no file {field}", got.label)))?;
+    let written = deadbolt_client::file::write(&file.value, path)
+        .map_err(|e| Failure::new(crate::daemon::error_chain(&e)));
     let name = deadbolt_client::file::name(&file.value).to_owned();
     crate::model::forget(&mut got);
     written.map(|()| name)
@@ -514,7 +531,7 @@ async fn import(
     *applied = apply.is_some() && !changed;
     let command = Command::Import {
         vault: None,
-        export: export.text,
+        export: export.text.into(),
         files: export.files,
         apply: *applied,
     };
@@ -548,8 +565,5 @@ async fn code(paths: &Paths, id: String) -> Result<Code, Failure> {
 }
 
 fn unexpected() -> Failure {
-    Failure {
-        code: None,
-        message: "unexpected reply from the daemon".into(),
-    }
+    Failure::new("unexpected reply from the daemon")
 }

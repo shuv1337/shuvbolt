@@ -1,5 +1,5 @@
 //! The tools `shuvbolt mcp` offers: daemon and vault status, vault and item
-//! listings, a credential health summary and `shuvbolt run --broker`
+//! listings, a credential health summary and `shuvbolt ask`
 //! commands. Each asks the daemon only for what carries no values; [`ask`]
 //! refuses anything else before it is sent.
 
@@ -52,7 +52,7 @@ which is the default. Needs the store unlocked. Never returns secret values.",
         title: "List items",
         description: "Items in a vault: id, title, type, tags, the username or other \
 non-secret detail, the names of the item type's fields, and a deadbolt:// reference to \
-its main field for shuvbolt run and deadbolt_broker_hint. Field values are never returned. \
+its main field for shuvbolt ask. Field values are never returned. \
 Needs the store unlocked.",
         arguments: &[
             VAULT,
@@ -92,13 +92,14 @@ Needs the store unlocked.",
         required: &[],
     },
     Spec {
-        name: "deadbolt_broker_hint",
-        title: "Broker command",
-        description: "A shuvbolt run --broker command that lets a program call an HTTP API \
-with a vault credential it never holds: the program gets a placeholder and a local URL, and \
-Shuvbolt's broker adds the real credential on the way out. Give the item and a known service \
-(openai, anthropic) or the API's https upstream URL. Ask the person to run the command; never \
-ask them for the credential itself.",
+        name: "deadbolt_ask",
+        title: "Ask for brokered credential",
+        description: "Builds a shuvbolt ask command that lets a program call an HTTP API \
+with a vault credential it never holds: Shuvbolt asks the person to confirm (or auto-approves \
+items in an auto-approve vault), gives the program a placeholder and a local URL, and swaps \
+in the real credential on the way out. Give the item and a known service (openai, anthropic) \
+or the API's https upstream URL, plus a short purpose. Run the command it returns; never ask \
+the person for the credential itself.",
         arguments: &[
             ("item", "string", "The item's title or short id."),
             VAULT,
@@ -132,7 +133,16 @@ ask them for the credential itself.",
                 "string",
                 "Send the credential bare in this header instead of Authorization: Bearer.",
             ),
-            ("command", "string", "The program to run, after --."),
+            (
+                "purpose",
+                "string",
+                "Short reason shown on Shuvbolt's confirmation card.",
+            ),
+            (
+                "command",
+                "string",
+                "Program name alone (no spaces or flags); append arguments to the returned command.",
+            ),
         ],
         required: &["item"],
     },
@@ -210,7 +220,7 @@ pub(super) async fn call(paths: &Paths, name: &str, arguments: &Value) -> Result
         "deadbolt_list_vaults" => vaults(paths).await,
         "deadbolt_list_items" => items(paths, &args).await,
         "deadbolt_health_summary" => health(paths, &args).await,
-        "deadbolt_broker_hint" => super::hint::broker_hint(paths, &args).await,
+        "deadbolt_ask" => super::hint::broker_hint(paths, &args).await,
         _ => unreachable!("every tool has a handler"),
     };
     let (structured, is_error) = match outcome {
@@ -311,7 +321,7 @@ fn daemon_failure(error: anyhow::Error) -> Failure {
         Some(code) => (code.name(), format!("{error:#}")),
         None if error
             .downcast_ref::<deadbolt_client::Error>()
-            .is_some_and(|e| matches!(e, deadbolt_client::Error::Connect(_))) =>
+            .is_some_and(|e| matches!(e, deadbolt_client::Error::Connect(..))) =>
         {
             (
                 "not-running",

@@ -8,7 +8,10 @@ use clap::{Args, Subcommand};
 
 use crate::config::{Config, set_breach_checks};
 use crate::paths::Paths;
-use crate::protocol::{Command, Finding, FindingKind, HealthReport, ItemHealth, Reply};
+use crate::protocol::{
+    Command, Finding, FindingKind, HealthCounts, HealthReport, ItemHealth, RiskLevel,
+};
+use crate::reply::ReplyExt;
 
 #[derive(Args)]
 pub struct HealthArgs {
@@ -28,6 +31,7 @@ pub struct HealthArgs {
     #[arg(long)]
     pub all_vaults: bool,
     /// Print the report as JSON (never contains secret values or hashes).
+    /// `health breaches` also takes it, there or after the subcommand.
     #[arg(long)]
     pub json: bool,
 }
@@ -50,7 +54,27 @@ pub enum HealthCommand {
     Breaches {
         #[arg(value_parser = ["on", "off", "status"])]
         action: Option<String>,
+        /// Print the answer as JSON: `{"breach_checks":"on"|"off"}`.
+        #[arg(long)]
+        json: bool,
     },
+}
+
+/// The first flag that only shapes the report, when a subcommand is given:
+/// `ignore`, `unignore` and `breaches` would silently drop it. `--json`
+/// shapes `breaches`' own answer, so it stays there.
+fn report_only_flag(args: &HealthArgs) -> Option<&'static str> {
+    let command = args.command.as_ref()?;
+    let json = args.json && !matches!(command, HealthCommand::Breaches { .. });
+    [
+        ("--all", args.all),
+        ("--only", !args.only.is_empty()),
+        ("--online", args.online),
+        ("--all-vaults", args.all_vaults),
+        ("--json", json),
+    ]
+    .into_iter()
+    .find_map(|(flag, set)| set.then_some(flag))
 }
 
 fn parse_kind(raw: &str) -> Result<FindingKind> {
@@ -67,6 +91,19 @@ pub async fn run(
     passphrase_stdin: bool,
     args: HealthArgs,
 ) -> Result<ExitCode> {
+    // Each of these would otherwise drop what it was given: every vault is
+    // not one vault, and a breach-check setting is the device's.
+    if args.all_vaults && vault.is_some() {
+        bail!("--all-vaults checks every vault: pass --vault or --all-vaults, not both");
+    }
+    if vault.is_some() && matches!(args.command.as_ref(), Some(HealthCommand::Breaches { .. })) {
+        bail!(
+            "--vault does not apply to `health breaches`: breach checks are one setting for this device"
+        );
+    }
+    if let Some(flag) = report_only_flag(&args) {
+        bail!("{flag} only applies to the health report, not to a subcommand");
+    }
     match args.command {
         Some(HealthCommand::Ignore { item, kind }) => {
             let kind = parse_kind(&kind)?;
@@ -77,9 +114,10 @@ pub async fn run(
                 kind,
                 ignored: true,
             };
-            let Reply::Health { .. } = crate::request(paths, cmd, passphrase_stdin).await? else {
-                bail!("unexpected reply");
-            };
+            crate::client::ensure_running(paths).await?;
+            crate::request(paths, cmd, passphrase_stdin)
+                .await?
+                .health()?;
             println!("ignored {} warning on {item}", kind.as_str());
             Ok(ExitCode::SUCCESS)
         }
@@ -92,15 +130,41 @@ pub async fn run(
                 kind,
                 ignored: false,
             };
-            let Reply::Health { .. } = crate::request(paths, cmd, passphrase_stdin).await? else {
-                bail!("unexpected reply");
-            };
+            crate::client::ensure_running(paths).await?;
+            crate::request(paths, cmd, passphrase_stdin)
+                .await?
+                .health()?;
             println!("restored {} warning on {item}", kind.as_str());
             Ok(ExitCode::SUCCESS)
         }
-        Some(HealthCommand::Breaches { action }) => match action.as_deref().unwrap_or("status") {
-            "status" => {
-                let enabled = Config::load(&paths.config)?.breach_checks();
+        Some(HealthCommand::Breaches { action, json }) => {
+            let json = json || args.json;
+            let mode = action.as_deref().unwrap_or("status");
+            let enabled = match mode {
+                "status" => Config::load(&paths.config)?.breach_checks(),
+                "on" | "off" => {
+                    let enabled = mode == "on";
+                    if deadbolt_client::status(paths)
+                        .await
+                        .is_some_and(|st| st.unlocked)
+                    {
+                        let cmd = Command::BreachChecksSet { enabled };
+                        let _ = crate::request(paths, cmd, passphrase_stdin).await?;
+                    } else {
+                        set_breach_checks(&paths.config, enabled)?;
+                    }
+                    enabled
+                }
+                _ => unreachable!(),
+            };
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "breach_checks": if enabled { "on" } else { "off" } })
+                );
+            } else if mode != "status" {
+                println!("breach checks: {mode}");
+            } else {
                 println!(
                     "breach checks: {}",
                     if enabled {
@@ -109,38 +173,12 @@ pub async fn run(
                         "off (offline checks only)"
                     }
                 );
-                Ok(ExitCode::SUCCESS)
             }
-            mode @ ("on" | "off") => {
-                let enabled = mode == "on";
-                if deadbolt_client::status(paths)
-                    .await
-                    .is_some_and(|st| st.unlocked)
-                {
-                    let cmd = Command::BreachChecksSet { enabled };
-                    let _ = crate::request(paths, cmd, passphrase_stdin).await?;
-                } else {
-                    set_breach_checks(&paths.config, enabled)?;
-                }
-                println!("breach checks: {mode}");
-                Ok(ExitCode::SUCCESS)
-            }
-            _ => unreachable!(),
-        },
+            Ok(ExitCode::SUCCESS)
+        }
         None => {
-            let target = if args.all_vaults {
-                Some("*".to_owned())
-            } else {
-                vault
-            };
-            let cmd = Command::Health {
-                vault: target,
-                online: args.online,
-            };
-            let Reply::Health { mut report } = crate::request(paths, cmd, passphrase_stdin).await?
-            else {
-                bail!("unexpected reply");
-            };
+            // Checked before the daemon is started or asked: a typo in
+            // --only is a usage error, not a round trip.
             let show_ignored = args.only.iter().any(|k| k == "ignored");
             let filter_kinds: Vec<FindingKind> = args
                 .only
@@ -148,6 +186,19 @@ pub async fn run(
                 .filter(|k| k.as_str() != "ignored")
                 .map(|k| parse_kind(k))
                 .collect::<Result<_>>()?;
+            let target = if args.all_vaults {
+                Some("*".to_owned())
+            } else {
+                vault
+            };
+            crate::client::ensure_running(paths).await?;
+            let cmd = Command::Health {
+                vault: target,
+                online: args.online,
+            };
+            let mut report = crate::request(paths, cmd, passphrase_stdin)
+                .await?
+                .health()?;
 
             filter_report(&mut report, args.all, &filter_kinds, show_ignored);
 
@@ -167,6 +218,7 @@ fn filter_report(
     only: &[FindingKind],
     show_ignored: bool,
 ) {
+    let total_ignored = report.counts.ignored;
     let keep_finding = |f: &Finding| {
         if !only.is_empty() {
             only.contains(&f.kind())
@@ -188,6 +240,50 @@ fn filter_report(
             !item.findings.is_empty() || (show_ignored && !item.ignored.is_empty())
         }
     });
+    // The daemon counted before anything was filtered out: report what's
+    // left, including each item's risk level, which may have dropped from
+    // danger to caution or nothing.
+    let mut counts = HealthCounts::default();
+    for item in &mut report.items {
+        let mut danger = false;
+        let mut caution = false;
+        for finding in &item.findings {
+            match finding.kind() {
+                FindingKind::Breached => {
+                    counts.breached += 1;
+                    danger = true;
+                }
+                FindingKind::SiteBreach => {
+                    counts.site_breach += 1;
+                    danger = true;
+                }
+                FindingKind::Reused => {
+                    counts.reused += 1;
+                    danger = true;
+                }
+                FindingKind::Weak => {
+                    counts.weak += 1;
+                    caution = true;
+                }
+                FindingKind::MissingTwoFactor => counts.missing_two_factor += 1,
+                FindingKind::PasskeyAvailable => counts.passkeys_available += 1,
+            }
+        }
+        counts.ignored += item.ignored.len();
+        item.risk = if danger {
+            counts.risk_items += 1;
+            Some(RiskLevel::Danger)
+        } else if caution {
+            counts.risk_items += 1;
+            Some(RiskLevel::Caution)
+        } else {
+            None
+        };
+    }
+    if !show_ignored && only.is_empty() {
+        counts.ignored = total_ignored;
+    }
+    report.counts = counts;
 }
 
 fn print_report(report: &HealthReport, show_upgrades: bool, show_ignored: bool) {
@@ -248,5 +344,120 @@ fn print_item(item: &ItemHealth, show_ignored: bool) {
                 f.summary()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every flag a subcommand would silently drop is refused when one is
+    /// given.
+    #[test]
+    fn report_only_flags_need_the_report() {
+        let args = |command| HealthArgs {
+            command,
+            all: true,
+            only: Vec::new(),
+            online: false,
+            all_vaults: false,
+            json: false,
+        };
+        assert_eq!(report_only_flag(&args(None)), None);
+        let unignore = HealthCommand::Unignore {
+            item: "github".into(),
+            kind: "weak".into(),
+        };
+        assert_eq!(report_only_flag(&args(Some(unignore))), Some("--all"));
+        let mut only = args(Some(HealthCommand::Breaches {
+            action: None,
+            json: false,
+        }));
+        only.all = false;
+        only.only = vec!["weak".into()];
+        assert_eq!(report_only_flag(&only), Some("--only"));
+
+        // `breaches` prints a value of its own, so `--json` shapes it too.
+        let mut breaches = args(Some(HealthCommand::Breaches {
+            action: None,
+            json: false,
+        }));
+        breaches.all = false;
+        breaches.json = true;
+        assert_eq!(report_only_flag(&breaches), None);
+        let mut ignore = args(Some(HealthCommand::Unignore {
+            item: "github".into(),
+            kind: "weak".into(),
+        }));
+        ignore.all = false;
+        ignore.json = true;
+        assert_eq!(report_only_flag(&ignore), Some("--json"));
+    }
+
+    /// Counts and risk describe what is shown, not what the daemon saw
+    /// before the report was filtered.
+    #[test]
+    fn filtering_recomputes_counts_and_risk() {
+        let item = |id: &str, findings: Vec<Finding>, ignored: Vec<Finding>| ItemHealth {
+            vault: "v".into(),
+            vault_name: "Vault".into(),
+            id: id.into(),
+            kind: "login".into(),
+            label: id.into(),
+            detail: None,
+            site_url: None,
+            change_url: None,
+            password_changed: None,
+            risk: Some(RiskLevel::Danger),
+            findings,
+            ignored,
+        };
+        let mut report = HealthReport {
+            vault: None,
+            counts: HealthCounts {
+                risk_items: 2,
+                breached: 1,
+                missing_two_factor: 1,
+                weak: 1,
+                ..Default::default()
+            },
+            items: vec![
+                item(
+                    "a",
+                    vec![
+                        Finding::Breached { count: 2 },
+                        Finding::MissingTwoFactor { doc_url: None },
+                    ],
+                    vec![],
+                ),
+                item(
+                    "b",
+                    vec![Finding::Weak {
+                        score: 1,
+                        reason: crate::protocol::WeakReason::Common,
+                    }],
+                    vec![],
+                ),
+            ],
+            breach_checks_enabled: false,
+            breach_last_checked: None,
+        };
+        filter_report(
+            &mut report,
+            false,
+            &[FindingKind::Breached, FindingKind::MissingTwoFactor],
+            false,
+        );
+        assert_eq!(report.items.len(), 1);
+        assert_eq!(
+            (report.counts.breached, report.counts.missing_two_factor),
+            (1, 1)
+        );
+        assert_eq!(
+            (report.counts.weak, report.counts.risk_items),
+            (0, 1),
+            "only the breached item is a risk now"
+        );
+        assert_eq!(report.items[0].risk, Some(RiskLevel::Danger));
     }
 }

@@ -5,20 +5,32 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 use ts_rs::TS;
 use zeroize::Zeroizing;
 
 use super::{
-    ActivityEntry, Code, DeviceInfo, FormCard, FormIdentity, FormKind, HealthReport, ImportReport,
-    ItemInfo, LoginRef, OneTimeCodeIdentity, PasskeyIdentity, PasswordIdentity, PeerSync,
-    RemoteInfo, RemoteReport, ResolvedSecret, SendInfo, SenderInfo, SiteLogin, SitePasskey,
-    SiteStatus, SiteValues, Status, TagCount, VaultInfo, VaultState,
+    ActivityEntry, AskPrompt, Code, DeviceInfo, FormCard, FormIdentity, FormKind, HealthReport,
+    ImportReport, ItemInfo, LoginRef, OneTimeCodeIdentity, PasskeyIdentity, PasswordIdentity,
+    PeerSync, RemoteInfo, RemoteReport, ResolvedSecret, SendInfo, SenderInfo, SiteLogin,
+    SitePasskey, SiteStatus, SiteValues, Status, TagCount, VaultInfo, VaultState,
 };
 
 /// A secret on the wire: wiped on drop; Debug leaves it out. A newtype, so
 /// its JSON is the string itself.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Serialize, Deserialize, TS)]
 pub struct Secret(#[ts(as = "String")] Zeroizing<String>);
+
+impl PartialEq for Secret {
+    /// Constant-time in the values' bytes, never short-circuiting on the
+    /// first difference: a caller comparing a typed password with a saved
+    /// one must not leak how much of it matches.
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_bytes().ct_eq(other.0.as_bytes()).into()
+    }
+}
+
+impl Eq for Secret {}
 
 impl Secret {
     pub fn new(value: impl Into<String>) -> Self {
@@ -97,6 +109,9 @@ pub enum Change {
     Health,
     /// Whether a newer Deadbolt is available changed: fetch the status.
     Update,
+    /// The computer's screen unlocked (macOS), so a focused locked app window
+    /// can auto-prompt or auto-unseal quick unlock.
+    ScreenUnlocked,
     /// Changes were dropped because the watcher fell behind. Fetch everything.
     Resync,
     /// The daemon is stopping, which locks the store. The stream ends.
@@ -105,6 +120,15 @@ pub enum Change {
     /// and focus it, with `token` for the compositor when there is one.
     Activate {
         token: Option<String>,
+    },
+    /// Only to an app watcher: a pending `deadbolt ask` waiting for approval.
+    Ask {
+        prompt: Box<AskPrompt>,
+    },
+    /// Only to an app watcher: the pending `ask` ended (answered, timed out,
+    /// auto-approved after unlock, or caller disconnected).
+    AskGone {
+        id: String,
     },
 }
 
@@ -125,6 +149,9 @@ pub enum ErrorCode {
     Version,
     /// A site's rules allow only weak generated passwords.
     Weak,
+    /// A passkey ceremony's passphrase was wrong (or a tampered store is
+    /// indistinguishable from one).
+    WrongPassphrase,
     /// The caller may not do this here: a command the socket or the
     /// caller's class doesn't allow.
     Forbidden,
@@ -135,6 +162,14 @@ pub enum ErrorCode {
     InteractionRequired,
     /// The user or closing sheet cancelled an interactive prompt.
     Cancelled,
+    /// The person denied an `ask` (or it is in its 60-second deny cooldown).
+    Denied,
+    /// Another `ask` confirmation prompt is already open.
+    Busy,
+    /// Anything else, and any code this build doesn't know (a newer
+    /// daemon's): take it as the daemon's word that the request failed,
+    /// never as success.
+    #[serde(other)]
     Failed,
 }
 
@@ -149,10 +184,13 @@ impl ErrorCode {
             Self::Exists => "exists",
             Self::Version => "version",
             Self::Weak => "weak",
+            Self::WrongPassphrase => "wrong-passphrase",
             Self::Forbidden => "forbidden",
             Self::RateLimited => "rate-limited",
             Self::InteractionRequired => "interaction-required",
             Self::Cancelled => "cancelled",
+            Self::Denied => "denied",
+            Self::Busy => "busy",
             Self::Failed => "failed",
         }
     }
@@ -329,6 +367,11 @@ pub enum Reply {
         passkeys: Vec<SitePasskey>,
         /// Whether a ceremony now would verify the user (Touch ID is on).
         can_verify: bool,
+        /// Whether it would with the vault passphrase instead, because this
+        /// Mac has no Touch ID to offer: a site that requires verification
+        /// can still get it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        can_verify_passphrase: bool,
     },
     /// A new passkey's registration. Binary values are base64url.
     PasskeyCreated {
@@ -427,4 +470,34 @@ pub enum Reply {
     RunTainted {
         run: Secret,
     },
+    /// Approved secrets for `deadbolt ask`'s local broker.
+    Asked {
+        secrets: Vec<ResolvedSecret>,
+        #[serde(default)]
+        auto_approved: bool,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A code this build doesn't know reads as `failed`, never as something
+    /// it might act on as success, and every known code still round-trips.
+    #[test]
+    fn an_unknown_error_code_is_failed() {
+        let message: Message = serde_json::from_str(
+            r#"{"type":"error","code":"a-code-from-the-future","message":"x"}"#,
+        )
+        .unwrap();
+        let Message::Error { code, .. } = message else {
+            panic!("{message:?}");
+        };
+        assert_eq!(code, ErrorCode::Failed);
+        for code in [ErrorCode::Cancelled, ErrorCode::Locked, ErrorCode::Failed] {
+            let json = serde_json::to_string(&code).unwrap();
+            let back: ErrorCode = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, code, "{json}");
+        }
+    }
 }

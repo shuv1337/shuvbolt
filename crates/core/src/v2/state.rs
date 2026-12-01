@@ -12,6 +12,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use zeroize::Zeroize;
+
 use crate::id::{DeviceId, ItemId};
 
 use super::causal::Book;
@@ -64,6 +66,21 @@ impl<V> Default for Register<V> {
     }
 }
 
+/// Wipes every standing write's value, for a register of secrets.
+impl<V: Zeroize> Zeroize for Register<V> {
+    fn zeroize(&mut self) {
+        for write in &mut self.writes {
+            write.zeroize();
+        }
+    }
+}
+
+impl<V: Zeroize> Zeroize for Write<V> {
+    fn zeroize(&mut self) {
+        self.value.zeroize();
+    }
+}
+
 impl<V> Register<V> {
     /// Every concurrent write still standing, in canonical order.
     pub fn writes(&self) -> &[Write<V>] {
@@ -73,11 +90,6 @@ impl<V> Register<V> {
     /// The current value's write: the highest `(author, seq, frame_id, index)`.
     pub fn winner(&self) -> Option<&Write<V>> {
         self.writes.last()
-    }
-
-    /// True iff concurrent writes disagree about who won.
-    pub fn is_conflicted(&self) -> bool {
-        self.writes.len() > 1
     }
 
     pub fn is_empty(&self) -> bool {
@@ -203,19 +215,6 @@ impl ItemState {
             })
             .max()
             .map(|(at_ms, dot)| Tombstone { dot, at_ms })
-    }
-
-    /// Created, not deleted, with its current field values.
-    pub fn live_fields(&self) -> Option<BTreeMap<&str, &FieldValue>> {
-        if self.kind.is_empty() || self.deleted() {
-            return None;
-        }
-        Some(
-            self.fields
-                .iter()
-                .filter_map(|(name, reg)| Some((name.as_str(), reg.winner()?.value.as_ref()?)))
-                .collect(),
-        )
     }
 }
 

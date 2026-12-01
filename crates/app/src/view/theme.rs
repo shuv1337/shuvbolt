@@ -23,7 +23,7 @@ pub(crate) const TITLE: TextStyle = TextStyle::new(22.0, 600.0).lh(28.0);
 pub(crate) const SUBHEADING: TextStyle = TextStyle::new(20.0, 500.0).lh(26.0);
 pub(crate) const CARD_TITLE: TextStyle = TextStyle::new(17.0, 500.0).lh(22.0);
 pub(crate) const PANEL_HEADER: TextStyle = TextStyle::new(17.0, 400.0).lh(24.0);
-pub(crate) const PANEL_ITEM_TITLE: TextStyle = TextStyle::new(15.0, 600.0).lh(20.0);
+pub(crate) const PANEL_ITEM_TITLE: TextStyle = TextStyle::new(15.5, 600.0).lh(20.0);
 /// The 11.5/440 second line Seer's rows use.
 pub(crate) const FACT: TextStyle = TextStyle::new(11.5, 440.0).lh(14.0);
 
@@ -88,7 +88,7 @@ glyph!(
     r#"<circle cx="6" cy="5.5" r="2.25" stroke="currentColor" stroke-width="1.25"/><path d="M2.5 12.75c.4-2 1.8-3.25 3.5-3.25.8 0 1.5.25 2.1.7" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/><circle cx="11.25" cy="9" r="1.75" stroke="currentColor" stroke-width="1.25"/><path d="M11.25 10.75v2.75M11.25 12.25h1.25" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>"#
 );
 glyph!(
-    API,
+    pub(crate) API,
     "kind-api",
     r#"<path d="M6 3c-1.5 0-1.75.75-1.75 1.75v1.5c0 .9-.5 1.5-1.5 1.75.98.25 1.5.85 1.5 1.75v1.5C4.25 12.25 4.5 13 6 13M10 3c1.5 0 1.75.75 1.75 1.75v1.5c0 .9.5 1.5 1.5 1.75-1 .25-1.5.85-1.5 1.75v1.5c0 1-.25 1.75-1.75 1.75" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>"#
 );

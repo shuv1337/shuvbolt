@@ -22,11 +22,12 @@
 //! that break the item rules in [`item`] are rejected when written.
 
 pub mod autofill;
+mod bundled;
 mod error;
 pub mod forms;
 #[cfg(feature = "health")]
 pub mod health;
-mod id;
+pub mod id;
 pub mod item;
 pub mod listing;
 pub mod ops;
@@ -39,13 +40,14 @@ pub mod rng;
 pub mod site;
 pub mod site_password;
 pub mod tag;
+pub mod time;
 pub mod totp;
 pub mod v2;
 mod vault;
 pub mod webauthn;
 
 pub use error::{DecodeError, Error};
-pub use id::{DeviceId, DeviceSecret, Hash, ItemId, Signature, VaultId};
+pub use id::{DeviceId, DeviceSecret, Hash, HexError, ItemId, Signature, VaultId, hex, unhex};
 pub use item::{Field, FieldType, ItemError, Schema, SchemaField, schema, schemas};
 pub use ops::{Change, DataOp, Source, valid_name};
 pub use vault::{

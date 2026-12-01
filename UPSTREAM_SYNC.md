@@ -5,10 +5,29 @@ security fixes). Keep `dev` an exact mirror of `upstream/dev`; never develop on
 it. The fork base was `anomalyco/deadbolt` at `9e76cf2`; preserve `74b0257` in
 fork ancestry even if upstream later takes an equivalent fix.
 
-Latest synced upstream `dev`: `961e92159112c3991fa51c1785f4bc5f1f15ab5f`
-(#324–#328).
+Latest synced upstream `dev`: `962883e6daeff71dd73b426213b03b651e95051b`
+(#329–#358).
 
-Start clean with ordinary Git. `upstream` points to `anomalyco/deadbolt`,
+Start with the pre-flight, which fetches, checks the `dev` mirror can
+fast-forward (`--push-mirror` pushes it), forecasts conflicts with
+`git merge-tree` and tiers the run, writing `.sync/report.md`:
+
+```sh
+scripts/sync-preflight.sh --push-mirror
+```
+
+| Tier | Meaning | Who resolves | Review |
+| --- | --- | --- | --- |
+| T0 | No conflicts; no updater, workflow, proto or Retry-path changes | the script; merge as is | none: `check:sync` and CI |
+| T1 | Only manifests, tests, README or rename hunks conflict | a fast model (DeepSeek Flash) | one quick read |
+| T2 | Logic conflicts outside the app UI | Sol | one cross-family review |
+| T3 | Conflicts in the panel, keys, sheet, settings or view code | Sol, with Opus for UI semantics | Opus and Neon, with `snap.sh` stills |
+
+Give resolvers `.sync/report.md` and `weave explain <file>` for their own
+files, not the whole upstream diff. After the merge, `bun run check:sync`
+checks the invariants that need no build.
+
+Then, with ordinary Git. `upstream` points to `anomalyco/deadbolt`,
 `origin` to `shuv1337/shuvbolt`:
 
 ```sh

@@ -2,7 +2,7 @@
 
 use std::cmp::Reverse;
 
-use crate::site::{Closeness, closeness, url_host};
+use crate::site::{Closeness, closeness};
 use crate::{DataOp, Field, FieldType, Item, ItemId};
 
 /// How a submitted login compares with the site's saved logins, in priority order.
@@ -45,15 +45,7 @@ pub fn check(
 pub fn login_title(item: &Item) -> String {
     item.name.clone().unwrap_or_else(|| {
         value(item, "url")
-            .and_then(url_host)
-            .map(|host| {
-                let host = host.strip_prefix("www.").unwrap_or(&host);
-                if host.contains(':') {
-                    format!("[{host}]")
-                } else {
-                    host.to_owned()
-                }
-            })
+            .map(crate::listing::host)
             .filter(|host| !host.is_empty())
             .or_else(|| value(item, "username").map(str::to_owned))
             .unwrap_or_else(|| "login".into())
@@ -98,9 +90,12 @@ pub fn password_update_at(id: ItemId, password: &str, date: &str) -> Vec<DataOp>
     ]
 }
 
+/// A plain field by name: never a file field, whose value a projection
+/// without file contents keeps as the file's name rather than its payload.
 pub fn value<'a>(item: &'a Item, field: &str) -> Option<&'a str> {
     item.fields
         .get(field)
+        .filter(|f| f.kind != FieldType::File)
         .map(|f| f.value.as_str())
         .filter(|v| !v.is_empty())
 }

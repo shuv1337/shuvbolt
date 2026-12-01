@@ -10,13 +10,13 @@
 // can't reach: the toolbar popup for a modal call, the inline menu for an
 // autofill one.
 
-import type { FieldRole, HookReply, MenuPasskey, PasskeyChoice, PasskeyPrompt, PickReply, ToBackground } from "../messages"
+import type { FieldRole, HookReply, MenuPasskey, PasskeyChoice, PasskeyPrompt, PasskeyReply, PickReply, ToBackground } from "../messages"
 import { IDENTIFIER_ROLES } from "../messages"
 import { isB64url, isRef, type Passkey, type PasskeysReply, type UserVerification, type ReplyFor, type RequestBody } from "../protocol"
 import { frameChain, fromExtensionPage, newToken, sameSiteTop, type FrameTarget } from "./frames"
 import { HostError, type VaultBackend } from "./backend"
 import { openPopupFor } from "./save"
-import { fillableOrigin, senderOrigin, siteOf } from "./site"
+import { fillableOrigin, namesHost, noRpId, senderOrigin, siteOf } from "./site"
 
 /** ES256, the only algorithm the daemon signs with. */
 const ES256 = -7
@@ -33,6 +33,8 @@ const MAX_USER_ID = 86
 const MAX_USER_NAME = 1024
 const MAX_CREDENTIAL_ID = 1364
 const MAX_LISTED = 64
+/** The vault passphrase a prompt typed here; the host refuses more. */
+const MAX_PASSPHRASE = 1024
 const BADGE = "#f02e29"
 
 const NOT_ALLOWED = "The operation either timed out or was not allowed."
@@ -41,26 +43,27 @@ const FALLBACK: HookReply = { fallback: true }
 /** Thrown once a call has ended (aborted, navigated, closed) to stop its work. */
 const GONE = new Error("the call ended")
 
-interface GetOptions {
-  kind: "get"
+interface CommonOptions {
   challenge: string
   rpId?: string
-  allow: string[]
   userVerification: UserVerification
-  mediation?: string
   timeout: number
+  /** The page asked for client extension outputs Deadbolt doesn't make. */
+  hasUnsupportedExtensions: boolean
 }
 
-interface CreateOptions {
+interface GetOptions extends CommonOptions {
+  kind: "get"
+  allow: string[]
+  mediation?: string
+}
+
+interface CreateOptions extends CommonOptions {
   kind: "create"
-  challenge: string
-  rpId?: string
   user: { id: string; name: string }
   algorithms: number[]
   exclude: string[]
-  userVerification: UserVerification
   attachment?: string
-  timeout: number
 }
 
 /** A page's call, from the moment it arrives until it's answered. */
@@ -78,8 +81,25 @@ interface Pending extends FrameTarget {
   /** Shown in the popup, answered by `choose`. */
   prompt?: PasskeyPrompt
   choose?: (choice: PasskeyChoice) => void
+  /**
+   * A passphrase prompt's answer: runs the call with what the user typed,
+   * so a wrong passphrase keeps the prompt up and the page waiting.
+   */
+  attempt?: (choice: PasskeyChoice) => Promise<PasskeyReply>
+  /** A passphrase check is at the daemon: a second answer waits for it. */
+  attempting?: boolean
   /** An autofill sign-in: the passkeys the inline menu may offer. */
-  conditional?: { passkeys: Passkey[]; challenge: string; rpId?: string; userVerification: UserVerification; canVerify: boolean }
+  conditional?: {
+    passkeys: Passkey[]
+    challenge: string
+    rpId?: string
+    userVerification: UserVerification
+    /** Touch ID can verify the user (never a passphrase: that asks in the popup). */
+    canVerify: boolean
+    /** Only the vault's passphrase can verify here (no Touch ID). */
+    passphrase: boolean
+    timeout: number
+  }
   /** An autofill sign-in held in a login frame on another origin of the top page's site (see conditional). */
   framed?: boolean
   automaticSignal?: AbortSignal
@@ -99,7 +119,9 @@ const DOMAIN = /^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9]([a
 export function rpIdFor(page: URL, rpId?: string): string | null {
   if (!fillableOrigin(page)) return null
   const host = page.hostname.toLowerCase().replace(/\.$/, "")
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.startsWith("[")) return null
+  // No rpId of its own: an IP, or a single label that isn't localhost (the
+  // daemon names no site for one either, crates/cli/src/site.rs).
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.startsWith("[") || (host !== "localhost" && !host.includes("."))) return null
   const site = siteOf(host)
   if (!site || !DOMAIN.test(site)) return null
   if (rpId === undefined) return host
@@ -124,7 +146,9 @@ export function parseOptions(kind: "get" | "create", raw: unknown): GetOptions |
   const o = raw as Record<string, any>
   if (!isB64url(o.challenge, MAX_CHALLENGE)) return null
   if (o.rpId !== undefined && typeof o.rpId !== "string") return null
-  const common = { challenge: o.challenge, rpId: optional(o.rpId), userVerification: verification(o.userVerification), timeout: timeout(o.timeout) }
+  // Only the hook's own `true` counts (passkey-options.ts): a payload that
+  // doesn't say is a call that asked for nothing it can't read.
+  const common = { challenge: o.challenge, rpId: optional(o.rpId), userVerification: verification(o.userVerification), timeout: timeout(o.timeout), hasUnsupportedExtensions: o.hasUnsupportedExtensions === true }
   if (kind === "get") {
     const allow = ids(o.allow)
     return allow && { kind, ...common, allow, mediation: optional(o.mediation) }
@@ -251,18 +275,33 @@ export class Passkeys {
   private async start(p: Pending, kind: "get" | "create", raw: unknown): Promise<HookReply> {
     const options = parseOptions(kind, raw)
     if (!options) return FALLBACK
+    // A call asking for client extension outputs Deadbolt doesn't make (`prf`,
+    // `appid`, `largeBlob`, ...) would get empty results it can't use: the
+    // browser's own authenticator answers those.
+    if (options.hasUnsupportedExtensions) return FALLBACK
     const conditional = options.kind === "get" && options.mediation === "conditional"
     p.automaticOptional = conditional
     const automatic = !conditional && this.automaticSession?.(p)
     if (automatic) this.bindAutomatic(p, automatic)
     const same = await this.sameOrigin(p)
     this.live(p)
-    if (p.automaticSignal && options.kind === "create") return fail("NotAllowedError")
+    // A provider's own "create a passkey?" step after signing in isn't the
+    // chain's call: it's the browser's, unbound so its end doesn't end the chain.
+    if (p.automaticSignal && options.kind === "create") {
+      p.automaticCleanup?.()
+      p.automaticSignal = p.automaticCleanup = undefined
+      return FALLBACK
+    }
     // Off one origin all the way up, only a login frame's autofill sign-in is Deadbolt's (see conditional).
     if (!same && !(conditional && (await sameSiteTop(p)))) return FALLBACK
     this.live(p)
     p.framed = !same
-    if (!rpIdFor(new URL(p.origin), options.rpId)) return fail("SecurityError", "This relying party ID isn't this site's.")
+    // Another site's rpId is a SecurityError, as the browser refuses it. A page
+    // Deadbolt has no rpId for at all (an IP address, a host with no site),
+    // its rpId left out or its own host, is the browser's to handle.
+    const page = new URL(p.origin)
+    if (!rpIdFor(page, options.rpId))
+      return noRpId(page.hostname) && namesHost(page.hostname, options.rpId) ? FALLBACK : fail("SecurityError", "This relying party ID isn't this site's.")
     if (options.kind === "create") {
       // The daemon makes ES256 passkeys only, and is a platform authenticator.
       if ((options.algorithms.length && !options.algorithms.includes(ES256)) || options.attachment === "cross-platform") return FALLBACK
@@ -276,8 +315,10 @@ export class Passkeys {
     if (!this.host.capabilities.includes("passkeys")) return FALLBACK
     const listed = await this.passkeysFor(p, options.rpId)
     if (!("passkeys" in listed)) return listed
-    // Without Touch ID the daemon can't verify the user; the browser may.
-    if (options.userVerification === "required" && !listed.canVerify) {
+    // Without Touch ID the daemon can't verify the user, unless the vault's
+    // passphrase can: then the popup asks for it. Only neither is the
+    // browser's to handle.
+    if (options.userVerification === "required" && !listed.canVerify && !listed.canVerifyPassphrase) {
       // A chain must hand off, not open an unsolicited browser-device fallback.
       if (options.kind === "get" && await this.automatic?.(p, []) !== undefined) return fail("NotAllowedError")
       return FALLBACK
@@ -328,20 +369,22 @@ export class Passkeys {
   private async conditional(p: Pending, o: GetOptions): Promise<HookReply> {
     let passkeys: Passkey[] = []
     let canVerify = false
+    let passphrase = false
     if (!p.framed && this.host.capabilities.includes("passkeys")) {
       const listed = await this.passkeysFor(p, o.rpId)
       if (!("passkeys" in listed)) return listed
       p.rpId = listed.rpId
       canVerify = listed.canVerify
-      // Without Touch ID the daemon can't verify the user. A nonempty allow list names the only passkeys the site takes.
-      if (o.userVerification !== "required" || listed.canVerify) passkeys = o.allow.length ? listed.passkeys.filter((k) => o.allow.includes(k.credentialId)) : listed.passkeys
+      passphrase = passphraseNeeded(listed, o.userVerification)
+      // Without Touch ID the daemon can't verify the user, unless the passphrase can. A nonempty allow list names the only passkeys the site takes.
+      if (o.userVerification !== "required" || canVerify || passphrase) passkeys = o.allow.length ? listed.passkeys.filter((k) => o.allow.includes(k.credentialId)) : listed.passkeys
     }
     const automatic = await this.automaticGet(p, passkeys, o, canVerify, true)
     if (automatic !== undefined) return automatic
     if (!passkeys.length && !(await this.hasLogins(p))) return FALLBACK
     // One autofill sign-in per document; a newer one replaces it.
     for (const other of this.pending.values()) if (other !== p && other.conditional && other.documentId === p.documentId) this.finish(other, fail("NotAllowedError"))
-    p.conditional = { passkeys, challenge: o.challenge, rpId: o.rpId, userVerification: o.userVerification, canVerify }
+    p.conditional = { passkeys, challenge: o.challenge, rpId: o.rpId, userVerification: o.userVerification, canVerify, passphrase, timeout: o.timeout }
     // Answered by menuPick, or ended by a cancel or navigation.
     return new Promise<HookReply>(() => {})
   }
@@ -396,14 +439,26 @@ export class Passkeys {
 
   private async create(p: Pending, o: CreateOptions, listed: PasskeysReply): Promise<HookReply> {
     const registered = listed.passkeys.some((k) => o.exclude.includes(k.credentialId))
-    const choice = await this.ask(p, { id: newToken(), kind: "create", rpId: p.rpId, verify: listed.canVerify && o.userVerification !== "discouraged", username: o.user.name, registered }, o.timeout)
+    // An excluded passkey ends the ceremony before any check: no box to ask in.
+    const passphrase = !registered && passphraseNeeded(listed, o.userVerification)
+    const prompt: PasskeyPrompt = { id: newToken(), kind: "create", rpId: p.rpId, verify: listed.canVerify && o.userVerification !== "discouraged", username: o.user.name, registered, ...(passphrase ? { passphrase: true } : {}) }
+    const run = (choice: PasskeyChoice) =>
+      registered ? Promise.resolve(fail("InvalidStateError", "A passkey for this account is already saved.")) : this.make(p, o, choice.action === "save" ? choice.passphrase : undefined)
+    const choice = await this.ask(p, prompt, o.timeout, passphrase ? run : undefined)
     if (choice.action === "fallback") return FALLBACK
     if (registered && choice.action !== "cancel") return fail("InvalidStateError", "A passkey for this account is already saved.")
     if (choice.action !== "save") return fail(registered ? "InvalidStateError" : "NotAllowedError")
+    return this.make(p, o, undefined)
+  }
+
+  /** A registration, the call readied: `passphrase`, when the popup typed one. */
+  private async make(p: Pending, o: CreateOptions, passphrase: string | undefined): Promise<HookReply> {
     await this.ready(p)
-    const made = await this.ceremony(p,
-      { type: "passkey-create", origin: p.origin, rpId: o.rpId, challenge: o.challenge, user: o.user, exclude: o.exclude, userVerification: o.userVerification },
-    )
+    const made = await this.ceremony(p, {
+      type: "passkey-create", origin: p.origin, rpId: o.rpId, challenge: o.challenge,
+      user: o.user, exclude: o.exclude, userVerification: o.userVerification,
+      ...(passphrase ? { passphrase } : {}),
+    })
     const { credentialId, clientDataJSON, attestationObject, authenticatorData, publicKey } = made
     return { credential: { credentialId, clientDataJSON, attestationObject, authenticatorData, publicKey } }
   }
@@ -413,18 +468,26 @@ export class Passkeys {
     const passkeys = o.allow.length ? listed.passkeys.filter((k) => o.allow.includes(k.credentialId)) : listed.passkeys
     if (!passkeys.length) return FALLBACK
     const verify = listed.canVerify && o.userVerification !== "discouraged"
-    const choice = await this.ask(p, { id: newToken(), kind: "get", rpId: p.rpId, verify, passkeys: passkeys.map(({ ref, vault, username, created }) => ({ ref, vault, username, created })) }, o.timeout)
+    const passphrase = passphraseNeeded(listed, o.userVerification)
+    const prompt: PasskeyPrompt = { id: newToken(), kind: "get", rpId: p.rpId, verify, passkeys: passkeys.map(({ ref, vault, username, created }) => ({ ref, vault, username, created })), ...(passphrase ? { passphrase: true } : {}) }
+    const run = (choice: PasskeyChoice) => {
+      if (choice.action !== "use") return Promise.resolve(fail("NotAllowedError"))
+      const passkey = passkeys.find((k) => k.ref === choice.ref)
+      return passkey ? this.assert(p, passkey, o.challenge, o.rpId, o.userVerification, choice.passphrase) : Promise.resolve(fail("NotAllowedError"))
+    }
+    const choice = await this.ask(p, prompt, o.timeout, passphrase ? run : undefined)
     if (choice.action === "fallback") return FALLBACK
     const passkey = choice.action === "use" ? passkeys.find((k) => k.ref === choice.ref) : undefined
     if (!passkey) return fail("NotAllowedError")
-    return this.assert(p, passkey, o.challenge, o.rpId, o.userVerification)
+    return this.assert(p, passkey, o.challenge, o.rpId, o.userVerification, undefined)
   }
 
-  private async assert(p: Pending, passkey: Passkey, challenge: string, rpId: string | undefined, userVerification: UserVerification): Promise<HookReply> {
+  private async assert(p: Pending, passkey: Passkey, challenge: string, rpId: string | undefined, userVerification: UserVerification, passphrase?: string): Promise<HookReply> {
     await this.ready(p)
-    const signed = await this.ceremony(p,
-      { type: "passkey-get", origin: p.origin, rpId, ref: passkey.ref, challenge, userVerification },
-    )
+    const signed = await this.ceremony(p, {
+      type: "passkey-get", origin: p.origin, rpId, ref: passkey.ref, challenge, userVerification,
+      ...(passphrase ? { passphrase } : {}),
+    })
     if (signed.credentialId !== passkey.credentialId) return fail("NotAllowedError")
     const { credentialId, clientDataJSON, authenticatorData, signature, userHandle } = signed
     return { credential: { credentialId, clientDataJSON, authenticatorData, signature, userHandle } }
@@ -432,14 +495,25 @@ export class Passkeys {
 
   /** The native daemon verifies there (Touch ID), not the extension. */
   private ceremony<T extends "passkey-create" | "passkey-get">(p: Pending, body: Extract<RequestBody, { type: T }>): Promise<ReplyFor[T]> {
-    return this.host.send(body, { timeout: CEREMONY_MS, onId: (id) => (p.hostId = id), signal: p.stop.signal })
+    let sentId: number | undefined
+    return this.host
+      .send(body, { timeout: CEREMONY_MS, onId: (id) => (p.hostId = sentId = id), signal: p.stop.signal })
+      // Answered or failed, this ceremony has nothing left to cancel; a
+      // newer one's id is never cleared by this one's end.
+      .finally(() => {
+        if (p.hostId === sentId) p.hostId = undefined
+      })
   }
 
   /**
    * Puts `prompt` in the toolbar popup for the tab and waits for the user's
-   * answer. One prompt per tab at a time, as the browser's own dialog.
+   * answer. One prompt per tab at a time, as the browser's own dialog. With
+   * `run`, a passphrase prompt: its answer runs the daemon call here, so a
+   * wrong passphrase leaves the prompt up (the page's call never fails) and
+   * the popup says why; the call is then answered by `attempt`, and what
+   * this resolves at the end goes nowhere.
    */
-  private async ask(p: Pending, prompt: PasskeyPrompt, ms: number): Promise<PasskeyChoice> {
+  private async ask(p: Pending, prompt: PasskeyPrompt, ms: number, run?: (choice: PasskeyChoice) => Promise<HookReply>): Promise<PasskeyChoice> {
     await this.ready(p)
     if ([...this.pending.values()].some((other) => other !== p && other.tabId === p.tabId && other.prompt)) return { action: "cancel" }
     return new Promise<PasskeyChoice>((resolve) => {
@@ -447,13 +521,34 @@ export class Passkeys {
       p.choose = (choice) => {
         p.prompt = undefined
         p.choose = undefined
+        p.attempt = undefined
         this.unbadge(p.tabId)
         resolve(choice)
       }
+      if (run) p.attempt = (choice) => this.attempt(p, run, choice)
       p.timer = setTimeout(() => this.finish(p, fail("NotAllowedError")), ms)
       this.badge(p.tabId, "1")
       void this.openPopup(p.tabId, () => p.prompt?.id === prompt.id)
     })
+  }
+
+  /**
+   * One passphrase, as the popup sent it: the daemon takes it and the call is
+   * answered, or it doesn't and the prompt stays up for another try. A wrong
+   * passphrase or the guess backoff is `retry`; anything else ends the
+   * page's call, as it would have without the passphrase.
+   */
+  private async attempt(p: Pending, run: (choice: PasskeyChoice) => Promise<HookReply>, choice: PasskeyChoice): Promise<PasskeyReply> {
+    try {
+      await this.deliver(p, await run(choice))
+      return { ok: true }
+    } catch (err) {
+      // A prompt for a call that ended meanwhile has nothing to retry.
+      if (!p.done && err instanceof HostError && err.code === "wrong_passphrase") return { ok: false, retry: true, message: "That passphrase is wrong. Try again." }
+      if (!p.done && err instanceof HostError && err.code === "rate_limited") return { ok: false, retry: true, message: err.message }
+      this.finish(p, err === GONE ? fail("NotAllowedError") : errorReply(err))
+      return { ok: false }
+    }
   }
 
   private unbadge(tabId: number) {
@@ -498,7 +593,7 @@ export class Passkeys {
     clearTimeout(p.timer)
     // Lets a waiting prompt unwind; its answer comes too late to matter.
     p.choose?.({ action: "cancel" })
-    if (p.hostId !== undefined && "error" in reply) void this.host.send({ type: "passkey-cancel", request: p.hostId }).catch(() => {})
+    if (p.hostId !== undefined && !("credential" in reply)) void this.host.send({ type: "passkey-cancel", request: p.hostId }).catch(() => {})
     p.resolve(reply)
   }
 
@@ -530,6 +625,17 @@ export class Passkeys {
 
   forgetTab(tabId: number) {
     for (const p of [...this.pending.values()]) if (p.tabId === tabId) this.finish(p, fail("NotAllowedError"))
+  }
+
+  /**
+   * Whether a ceremony waits on the user or the daemon: its prompt is open,
+   * or it's at the daemon. A call waiting in a page for an autofill sign-in
+   * isn't one, or a page left open would put every reload off. A reload
+   * waits for the rest (bg/reload.ts).
+   */
+  busy(): boolean {
+    for (const p of this.pending.values()) if (p.prompt || p.hostId !== undefined || p.attempting) return true
+    return false
   }
 
   /** The passkey prompt waiting in this tab, for the popup. */
@@ -590,11 +696,28 @@ export class Passkeys {
     return true
   }
 
-  /** The popup's answer to prompt `id`; any other prompt is untouched. */
-  choose(tabId: number, id: string, choice: PasskeyChoice): { ok: boolean } {
+  /**
+   * The popup's answer to prompt `id`; any other prompt is untouched. A
+   * passphrase prompt answers only once the daemon has checked it: a wrong
+   * one is `retry`, and the prompt is still there to try again.
+   */
+  async choose(tabId: number, id: string, choice: PasskeyChoice): Promise<PasskeyReply> {
     const p = [...this.pending.values()].find((p) => p.tabId === tabId && p.prompt?.id === id)
     const clean = cleanChoice(choice)
     if (!p?.choose || !clean) return { ok: false }
+    if (p.attempt && clean.action !== "fallback" && clean.action !== "cancel") {
+      const attempt = p.attempt
+      // One check at a time: a second click must not run a second KDF,
+      // nor spend a second guess.
+      if (p.attempting) return { ok: false, retry: true, message: "Checking your passphrase…" }
+      if (!clean.passphrase) return { ok: false, retry: true, message: "Enter your passphrase." }
+      p.attempting = true
+      try {
+        return await attempt(clean)
+      } finally {
+        p.attempting = false
+      }
+    }
     p.choose(clean)
     return { ok: true }
   }
@@ -621,9 +744,23 @@ export class Passkeys {
     const p = this.conditionalFor(target)
     const passkey = p?.conditional?.passkeys.find((k) => k.ref === ref)
     if (!p?.conditional || !passkey) return null
-    const { challenge, rpId, userVerification } = p.conditional
+    const { challenge, rpId, userVerification, passphrase, timeout } = p.conditional
     // Used once: a second pick while this one signs gets nothing.
     p.conditional = undefined
+    // Only the vault's passphrase can verify here: the popup asks for it
+    // (as a modal call does) and signs with the key the menu picked, while
+    // the page's call keeps waiting.
+    if (passphrase) {
+      const prompt: PasskeyPrompt = { id: newToken(), kind: "get", rpId: p.rpId, verify: false, passphrase: true, passkeys: [{ ref: passkey.ref, vault: passkey.vault, username: passkey.username, created: passkey.created }] }
+      const run = (choice: PasskeyChoice) =>
+        choice.action === "use" ? this.assert(p, passkey, challenge, rpId, userVerification, choice.passphrase) : Promise.resolve(fail("NotAllowedError"))
+      void this.ask(p, prompt, timeout, run).then((choice) => {
+        // Anything but a passphrase ends it: the menu's pick signed nothing.
+        if (choice.action === "fallback") this.finish(p, FALLBACK)
+        else if (choice.action === "cancel") this.finish(p, fail("NotAllowedError"))
+      }, (err) => this.finish(p, err === GONE ? fail("NotAllowedError") : errorReply(err)))
+      return { ok: true }
+    }
     try {
       if (await this.deliver(p, await this.assert(p, passkey, challenge, rpId, userVerification))) return { ok: true }
       return { ok: false, message: "Couldn't sign in with that passkey." }
@@ -634,10 +771,20 @@ export class Passkeys {
   }
 }
 
+/** Whether a ceremony must ask for the vault's passphrase: the site requires verification and only the passphrase can give it. */
+const passphraseNeeded = (listed: PasskeysReply, uv: UserVerification) => uv === "required" && !listed.canVerify && listed.canVerifyPassphrase === true
+
 function cleanChoice(choice: unknown): PasskeyChoice | null {
-  const c = choice as PasskeyChoice | null
-  if (c?.action === "use") return isRef(c.ref) ? { action: "use", ref: c.ref } : null
-  return c?.action === "save" || c?.action === "fallback" || c?.action === "cancel" ? { action: c.action } : null
+  if (typeof choice !== "object" || choice === null) return null
+  const c = choice as { action?: unknown; ref?: unknown; passphrase?: unknown }
+  // The host measures the passphrase in UTF-8 bytes: refuse here before it must.
+  const bytes = typeof c.passphrase === "string" ? new TextEncoder().encode(c.passphrase).length : 0
+  const passphrase = c.passphrase === undefined ? undefined : typeof c.passphrase === "string" && bytes <= MAX_PASSPHRASE ? c.passphrase : null
+  if (passphrase === null) return null
+  const typed = passphrase ? { passphrase } : {}
+  if (c.action === "use") return isRef(c.ref) ? { action: "use", ref: c.ref, ...typed } : null
+  if (c.action === "save") return { action: "save", ...typed }
+  return c.action === "fallback" || c.action === "cancel" ? { action: c.action } : null
 }
 
 /** The page sees only that it wasn't allowed; Deadbolt's reasons stay here. */

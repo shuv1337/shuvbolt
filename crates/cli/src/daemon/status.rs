@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
+use deadbolt_client::telemetry;
 use deadbolt_core::DeviceId;
 use tokio::time::Instant;
 use tracing::info;
@@ -13,6 +14,7 @@ use tracing::info;
 use super::{Daemon, ErrorCode, Session, biometric, caller, fail, session, sync};
 use crate::client::{protocol, version};
 use crate::config::Config;
+use crate::lock;
 use crate::protocol::Status;
 
 impl Daemon {
@@ -50,7 +52,7 @@ impl Daemon {
 
     /// Runs `f` on the unlocked session.
     pub(super) fn with<T>(&self, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
-        let mut guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock(&self.session);
         let Some(session) = guard.as_mut() else {
             return Err(if crate::disk::is_initialized(&self.paths.data) {
                 fail(ErrorCode::Locked, "locked: run `shuvbolt unlock`")
@@ -109,66 +111,112 @@ impl Daemon {
         {
             drop(session.store.clear_biometric());
             self.biometric_was_enrolled.store(false, Ordering::SeqCst);
-            *self
-                .biometric_slot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
+            *lock(&self.biometric_slot) = None;
         }
+    }
+
+    pub(super) fn biometric_status(&self) -> biometric::BiometricStatus {
+        #[cfg(test)]
+        if let Some(override_val) = *lock(&self.touch_id_available_override) {
+            return biometric::BiometricStatus {
+                enclave: override_val,
+                biometrics: override_val,
+                console_unlocked: override_val,
+                boot_uuid: override_val.then_some([0x5a; 16]),
+            };
+        }
+        biometric::cached_status()
+    }
+
+    pub(super) async fn refresh_biometric_status(&self) -> biometric::BiometricStatus {
+        #[cfg(test)]
+        if let Some(override_val) = *lock(&self.touch_id_available_override) {
+            return biometric::BiometricStatus {
+                enclave: override_val,
+                biometrics: override_val,
+                console_unlocked: override_val,
+                boot_uuid: override_val.then_some([0x5a; 16]),
+            };
+        }
+        tokio::task::spawn_blocking(biometric::refresh_status)
+            .await
+            .unwrap_or_default()
     }
 
     pub(super) fn is_touch_id_available(&self) -> bool {
-        #[cfg(test)]
-        if let Some(override_val) = *self
-            .touch_id_available_override
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-        {
-            return override_val;
-        }
-        biometric::cached_status().is_available()
-    }
-
-    pub(super) async fn refresh_touch_id_available(&self) -> bool {
-        #[cfg(test)]
-        if let Some(override_val) = *self
-            .touch_id_available_override
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-        {
-            return override_val;
-        }
-        tokio::task::spawn_blocking(|| biometric::refresh_status().is_available())
-            .await
-            .unwrap_or(false)
+        self.biometric_status().is_available()
     }
 
     pub(super) fn status(&self) -> Status {
         // DELETABLE(v1-migrate): a v1 store counts as set up (and locked).
         let v1_store = super::v1_store(&self.paths.data);
         let initialized = crate::disk::is_initialized(&self.paths.data) || v1_store;
-        let touch_id_available = self.is_touch_id_available();
-        let touch_id_cfg = Config::load(&self.paths.config)
-            .map(|c| c.touch_id())
-            .unwrap_or(false);
-        let touch_id_enabled = touch_id_available && touch_id_cfg;
+        let bio = self.biometric_status();
+        let touch_id_available = bio.is_available();
+        let enclave_available = bio.is_session_available();
+        // One read for every setting: the daemon's `status` is where clients
+        // learn what Settings holds, so `config.toml` has one owner.
+        let config = Config::load(&self.paths.config).unwrap_or_default();
+        let unlock_method = config.unlock_method();
+        let passphrase_after_secs = config
+            .passphrase_after()
+            .ok()
+            .flatten()
+            .map(|d| d.as_secs());
+        let touch_id_enabled =
+            touch_id_available && unlock_method == crate::protocol::UnlockMethod::TouchId;
+        let session_enabled =
+            enclave_available && unlock_method == crate::protocol::UnlockMethod::DeviceSession;
         let now = session::now();
-        let slot = *self
-            .biometric_slot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let slot = *lock(&self.biometric_slot);
         let was_enrolled = slot.is_some() || self.biometric_was_enrolled.load(Ordering::SeqCst);
-        let slot_ready = touch_id_enabled && initialized && slot.is_some_and(|m| m.is_ready(now));
-        let touch_id_ready = slot_ready;
-        let touch_id_reset = touch_id_enabled && initialized && was_enrolled && !slot_ready;
+        let touch_id_ready = touch_id_enabled
+            && initialized
+            && slot.is_some_and(|m| {
+                m.is_ready_for(
+                    biometric::SlotMode::Biometry,
+                    passphrase_after_secs,
+                    None,
+                    now,
+                )
+            });
+        let touch_id_reset = touch_id_enabled && initialized && was_enrolled && !touch_id_ready;
+        let session_ready = session_enabled
+            && initialized
+            && slot.is_some_and(|m| {
+                m.is_ready_for(
+                    biometric::SlotMode::DeviceSession,
+                    passphrase_after_secs,
+                    bio.boot_uuid,
+                    now,
+                )
+            });
+        let quick_unlock_ready = touch_id_ready || session_ready;
+        let quick_unlock_reset = (touch_id_enabled || session_enabled)
+            && initialized
+            && was_enrolled
+            && !quick_unlock_ready;
 
-        let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = lock(&self.session);
         let session = guard.as_ref().filter(|s| !s.append_uncertain);
         let connected: HashSet<DeviceId> = session
             .map(|s| s.connected_devices(s.node.connected_peers()))
             .unwrap_or_default();
         let peers = session.map(|s| s.peer_set()).unwrap_or_default();
-        let idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        let idle = lock(&self.idle);
         let unlocked = session.is_some();
+        // While unlocked, the countdown in force is the one an unlock asked
+        // for (a one-off timeout included); locked, it's what the file says
+        // the next unlock will use.
+        let unlock_timeout_secs = if unlocked {
+            idle.timeout.map(|timeout| timeout.as_secs())
+        } else {
+            config
+                .unlock_timeout()
+                .ok()
+                .flatten()
+                .map(|timeout| timeout.as_secs())
+        };
         Status {
             pid: std::process::id(),
             version: version(),
@@ -183,6 +231,11 @@ impl Daemon {
                 .deadline
                 .filter(|_| unlocked)
                 .map(|d| d.saturating_duration_since(Instant::now()).as_secs()),
+            unlock_timeout_secs,
+            lock_on_sleep: config.lock_on_sleep(),
+            breach_checks_enabled: config.breach_checks(),
+            clipboard_clear_secs: config.clipboard_clear_secs(),
+            auto_approve_vaults: config.auto_approve_vaults.clone(),
             device: session.map(|s| s.device_info(&s.id, &connected)),
             vaults: session.map(|s| s.vault_infos()).unwrap_or_default(),
             peers_online: session
@@ -190,34 +243,69 @@ impl Daemon {
                 .unwrap_or_default(),
             peers: peers.len(),
             touch_id_available,
+            enclave_available,
+            unlock_method,
+            passphrase_after_secs,
             touch_id_enabled,
             touch_id_ready,
             touch_id_reset,
+            quick_unlock_ready,
+            quick_unlock_reset,
             v1_store,
             // Filled in for the connection that asked (`handle`).
             caller: caller::nobody(),
-            update: self
-                .update
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
+            update: lock(&self.update).clone(),
+            telemetry_endpoint: telemetry::active_endpoint().map(|to| to.to_string()),
+            telemetry_dropped: telemetry::dropped(),
         }
     }
 
     pub(super) fn touch(&self) {
-        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-        idle.deadline = idle.timeout.map(|t| Instant::now() + t);
+        let mut idle = lock(&self.idle);
+        idle.deadline = idle.timeout.and_then(|t| Instant::now().checked_add(t));
     }
 
+    /// Whether the idle timeout ran out with nothing in flight. A cheap
+    /// look first, so the periodic check never waits on the transition.
+    fn idle_expired(&self) -> bool {
+        let idle = lock(&self.idle);
+        idle.deadline.is_some_and(|d| Instant::now() >= d) && self.busy.load(Ordering::SeqCst) == 0
+    }
+
+    /// Locks if the idle timeout ran out. Called from a task of its own, so
+    /// waiting for an unlock or lock in progress never stalls the daemon's
+    /// accept loop; the wait is re-checked once it holds the transition.
     pub(super) async fn check_idle(&self) {
-        let expired = {
-            let idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-            idle.deadline.is_some_and(|d| Instant::now() >= d)
-                && self.busy.load(Ordering::SeqCst) == 0
-        };
-        if expired {
-            info!("idle timeout; locking");
-            self.lock().await;
+        if !self.idle_expired() {
+            return;
+        }
+        let transition = self.transition.lock().await;
+        if !self.idle_expired() {
+            // A request started (busy) or a touch moved the deadline while
+            // this waited.
+            return;
+        }
+        info!("idle timeout; locking");
+        self.interrupt_op();
+        self.close_session(&transition).await;
+        self.cancel_biometric_prompt();
+    }
+
+    /// Moves the idle deadline back by time that passed while the computer
+    /// slept with `lock_on_sleep` off: the clock it counts with stops
+    /// while asleep, so sleep would otherwise not count against it. Past
+    /// the deadline it expires, and the next check locks. Only for the
+    /// session `epoch` saw: a sleep that ended between a lock and a fresh
+    /// unlock must not shorten the new session's timeout. `session` is read
+    /// before `idle`, the order `status` takes them.
+    pub(super) fn advance_idle(&self, slept: Duration, epoch: u64) {
+        let session = lock(&self.session);
+        if session.as_ref().map(|s| s.epoch) != Some(epoch) {
+            return;
+        }
+        let mut idle = lock(&self.idle);
+        if let Some(deadline) = idle.deadline {
+            idle.deadline = Some(deadline.checked_sub(slept).unwrap_or_else(Instant::now));
         }
     }
 
@@ -226,17 +314,40 @@ impl Daemon {
     pub(super) fn requested_timeout(&self, timeout_secs: Option<u64>) -> Result<Option<Duration>> {
         Ok(match timeout_secs {
             Some(0) => None,
+            Some(secs) if secs > crate::config::UNLOCK_TIMEOUT_MAX_SECS => bail!(
+                "an idle timeout is at most {} days, not {secs} seconds",
+                crate::config::UNLOCK_TIMEOUT_MAX_SECS / 86_400
+            ),
             Some(secs) => Some(Duration::from_secs(secs)),
-            None => Config::load(&self.paths.config)?.unlock_timeout()?,
+            None => match Config::load(&self.paths.config)
+                .and_then(|config| config.unlock_timeout())
+            {
+                Ok(timeout) => timeout,
+                Err(_) => {
+                    // A broken config.toml must never lock someone out of
+                    // their own vault; log without quoting file contents and
+                    // fall back to the default idle timeout.
+                    tracing::warn!("config.toml unreadable during unlock; using default timeout");
+                    Some(Duration::from_secs(
+                        crate::protocol::DEFAULT_UNLOCK_TIMEOUT_SECS,
+                    ))
+                }
+            },
         })
     }
 
     pub(super) fn set_timeout(&self, timeout_secs: Option<u64>) -> Result<()> {
         let timeout = self.requested_timeout(timeout_secs)?;
-        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
-        idle.timeout = timeout;
-        idle.deadline = timeout.map(|t| Instant::now() + t);
+        self.apply_timeout(timeout);
         Ok(())
+    }
+
+    /// Starts the idle countdown with a timeout already resolved
+    /// ([`Daemon::requested_timeout`]).
+    pub(super) fn apply_timeout(&self, timeout: Option<Duration>) {
+        let mut idle = lock(&self.idle);
+        idle.timeout = timeout;
+        idle.deadline = timeout.and_then(|t| Instant::now().checked_add(t));
     }
 
     /// Sets the idle timeout `timeout_secs` asks for if it's no longer than
@@ -245,7 +356,7 @@ impl Daemon {
     /// may lengthen it or make it never.
     pub(super) fn tighten_timeout(&self, timeout_secs: Option<u64>) -> Result<bool> {
         let timeout = self.requested_timeout(timeout_secs)?;
-        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        let mut idle = lock(&self.idle);
         let tighter = match (timeout, idle.timeout) {
             (_, None) => true,
             (Some(new), Some(current)) => new <= current,
@@ -253,7 +364,7 @@ impl Daemon {
         };
         if tighter {
             idle.timeout = timeout;
-            idle.deadline = timeout.map(|t| Instant::now() + t);
+            idle.deadline = timeout.and_then(|t| Instant::now().checked_add(t));
         }
         Ok(tighter)
     }

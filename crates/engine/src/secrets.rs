@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use deadbolt_core::totp::Totp;
-use deadbolt_core::{FieldType, Item, VaultId};
+use deadbolt_core::{FieldType, Item, ItemId, VaultId};
 use deadbolt_proto::daemon::{ErrorCode, Reference, ResolvedSecret, Secret};
 use zeroize::Zeroizing;
 
@@ -15,42 +15,47 @@ use crate::items::{Listing, label, line};
 use crate::{Engine, fail};
 
 /// The one item in `vault` that `query` names: its title (any case), its
-/// whole id or an id prefix of at least 4 characters. None or several is
-/// an error, listing the candidates by short id.
+/// whole id or an id prefix of at least 4 characters. None or several is an
+/// error, listing the candidates by short id. The scan holds ids, not items:
+/// a title comes from a projection without file contents, and only the one
+/// item the reference names is read whole, so `find` can hand out a file.
 fn item(s: &Engine, vault: VaultId, query: &str) -> Result<Item> {
-    let listing = Listing::new(s.vault(&vault));
+    let held = s.vault(&vault);
     let lower = query.trim().to_lowercase();
     let hex = lower.len() >= 4 && lower.bytes().all(|b| b.is_ascii_hexdigit());
-    let found: Vec<&Item> = listing
-        .items
-        .iter()
+    let found: Vec<ItemId> = held
+        .iter_items_without_files()
         .filter(|item| {
             label(item).to_lowercase() == lower || (hex && item.id.to_string().starts_with(&lower))
         })
+        .map(|item| item.id)
         .collect();
-    let vault_name = s.vault(&vault).name();
-    match found.as_slice() {
-        [item] => Ok((*item).clone()),
-        [] => Err(fail(
+    let vault_name = held.name();
+    let missing = || {
+        fail(
             ErrorCode::NotFound,
             format!("no item titled {query:?} (or with that id) in vault {vault_name}"),
-        )),
-        many => {
-            let mut lines: Vec<String> = many
-                .iter()
-                .map(|item| line(&listing.info(item, false, false)))
-                .collect();
-            lines.sort();
-            Err(fail(
-                ErrorCode::Failed,
-                format!(
-                    "{query:?} names {} items in vault {vault_name}; use its short id instead:\n{}",
-                    many.len(),
-                    lines.join("\n")
-                ),
-            ))
-        }
+        )
+    };
+    if found.len() > 1 {
+        let listing = Listing::new(held);
+        let mut lines: Vec<String> = found
+            .iter()
+            .filter_map(|id| held.item_without_files(id))
+            .map(|item| line(&listing.info(&item, false, false)))
+            .collect();
+        lines.sort();
+        return Err(fail(
+            ErrorCode::Failed,
+            format!(
+                "{query:?} names {} items in vault {vault_name}; use its short id instead:\n{}",
+                found.len(),
+                lines.join("\n")
+            ),
+        ));
     }
+    let id = found.first().ok_or_else(missing)?;
+    held.item(id).ok_or_else(missing)
 }
 
 /// The value `reference` names at `now`: a one-time password field gives
@@ -85,7 +90,7 @@ pub fn find(s: &Engine, reference: &Reference, now: Duration) -> Result<Resolved
                 .map_err(|e| anyhow!("the one-time password of {title} is invalid: {e}"))?;
             Zeroizing::new(totp.code(now.as_secs()))
         }
-        _ => Zeroizing::new(field.value.clone()),
+        _ => field.value.clone(),
     };
     if value.is_empty() {
         bail!("{title} › {} is empty", reference.field);
@@ -95,7 +100,7 @@ pub fn find(s: &Engine, reference: &Reference, now: Duration) -> Result<Resolved
         item: item.id.to_string(),
         title,
         field: reference.field.clone(),
-        value: Secret::new(value.as_str()),
+        value: Secret::from(value),
         file: field.kind == FieldType::File,
     })
 }
@@ -107,5 +112,36 @@ pub fn named(found: &ResolvedSecret) -> String {
 
 /// The reference that names `found`, by vault and title.
 pub fn reference_of(found: &ResolvedSecret) -> String {
-    format!("deadbolt://{}/{}/{}", found.vault, found.title, found.field)
+    Reference {
+        vault: Some(found.vault.clone()),
+        item: found.title.clone(),
+        field: found.field.clone(),
+    }
+    .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A title with a `/` or `%` in it comes back as the same reference:
+    /// the parts are percent-escaped, not pasted in raw.
+    #[test]
+    fn references_round_trip_titles_with_slashes_and_percents() {
+        for title in ["GitHub", "ACME/Prod", "100%", "a/b%c"] {
+            let found = ResolvedSecret {
+                vault: "personal".into(),
+                item: "i1".into(),
+                title: title.into(),
+                field: "password".into(),
+                value: Secret::new("hunter2"),
+                file: false,
+            };
+            let text = reference_of(&found);
+            let parsed = Reference::parse(&text).expect("a reference this made");
+            assert_eq!(parsed.vault.as_deref(), Some("personal"), "{text}");
+            assert_eq!(parsed.item, title, "{text}");
+            assert_eq!(parsed.field, "password", "{text}");
+        }
+    }
 }

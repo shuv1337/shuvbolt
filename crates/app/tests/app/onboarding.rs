@@ -95,16 +95,26 @@ fn every_state_renders_in_both_appearances() {
             "recovery",
             &[
                 "Save your recovery kit",
-                "only way to recover your vault",
+                "bring your vault back",
                 "personal",
                 "b3f9c21a",
                 "Copy recovery words",
+                "I have saved these 24 words somewhere safe",
                 "I’ve saved these words",
                 "abandon",
                 "aerobic",
             ],
         ),
         ("join", &["Join from another device", "Continue"]),
+        (
+            "pairing",
+            &[
+                "Joining personal",
+                "Receiving it from studio.",
+                "Getting the vault",
+                "Cancel",
+            ],
+        ),
         (
             "code",
             &[
@@ -171,6 +181,98 @@ fn pairing_while_the_code_shows_opens_the_vault() {
     settle(&mut rt, 0.6);
     assert!(matches!(rt.state.onboarding.step, Step::Done { .. }));
     assert!(shows(&rt, "Joined personal") && shows(&rt, "Synced from studio"));
+}
+
+/// The other device pairs: its code is wiped and the step still says Code
+/// until the vault lands. The window says what's happening, with a way out,
+/// rather than going blank with no title and no Cancel.
+#[test]
+fn a_pairing_in_progress_shows_its_card_and_a_way_out() {
+    use deadbolt_proto::daemon::DeviceInfo;
+    let mut rt = runtime("code", true);
+    rt.update(|s, _| {
+        s.onboarding.worker = Worker::scripted(vec![(
+            0.1,
+            Progress::Paired {
+                vault: "personal".into(),
+                inviter: DeviceInfo {
+                    id: "5f0c9a2e".into(),
+                    name: Some("studio".into()),
+                    this: false,
+                    connected: true,
+                    last_seen: None,
+                },
+            },
+        )]);
+    });
+    // Past the pairing event at 0.1 s and the card's fade in.
+    settle(&mut rt, 0.8);
+    let o = &rt.state.onboarding;
+    assert_eq!(o.step, Step::Code, "the vault hasn't landed yet");
+    assert!(o.code.is_none(), "the code is wiped once paired");
+    assert_eq!(
+        o.pairing.as_ref().map(|p| p.vault.as_str()),
+        Some("personal")
+    );
+    assert!(shows(&rt, "Joining personal"));
+    assert!(shows(&rt, "Receiving it from studio."));
+    assert!(find(&rt, "panel").is_some(), "the card is drawn");
+    assert_eq!(
+        find(&rt, "back").and_then(|e| e.label),
+        Some("Cancel".into()),
+        "the way out is still there"
+    );
+    assert!(
+        !shows(&rt, "Approve from your other device"),
+        "the code's step is gone"
+    );
+
+    // Esc still hangs up the join while the vault is on its way; the join's
+    // own reply then says so.
+    rt.key(key(Key::Escape));
+    rt.frame(FRAME);
+    rt.update(|s, _| {
+        s.onboarding.worker =
+            Worker::scripted(vec![(0.0, Progress::Joined(Err(failure("cancelled"))))]);
+    });
+    settle(&mut rt, 0.4);
+    let notice = rt
+        .state
+        .onboarding
+        .notice
+        .as_ref()
+        .expect("the cancelled join says so");
+    assert_eq!(notice.severity, Severity::Neutral);
+    assert_eq!(notice.title, "Join cancelled");
+}
+
+/// A join that reaches the code step with nothing to show has nothing to
+/// hang up: Cancel and Esc go straight back to the join form.
+#[test]
+fn cancelling_a_code_step_with_nothing_to_show_goes_back_at_once() {
+    let mut rt = runtime("code", true);
+    rt.update(|s, _| s.onboarding.code = None);
+    settle(&mut rt, 0.2);
+    assert_eq!(rt.state.onboarding.step, Step::Code);
+    assert!(shows(&rt, "Getting ready to pair"));
+
+    click(&mut rt, "back");
+    assert_eq!(rt.state.onboarding.step, Step::Join);
+    assert!(!rt.state.onboarding.stopping());
+    assert!(!shows(&rt, "Getting ready to pair"));
+    assert!(
+        shows(&rt, "Join from another device"),
+        "the join form is back"
+    );
+
+    // Esc is the same way out.
+    let mut rt = runtime("code", true);
+    rt.update(|s, _| s.onboarding.code = None);
+    rt.frame(FRAME);
+    rt.key(key(Key::Escape));
+    rt.frame(FRAME);
+    assert_eq!(rt.state.onboarding.step, Step::Join);
+    assert!(!rt.state.onboarding.stopping());
 }
 
 #[test]
@@ -278,17 +380,33 @@ fn a_created_vault_holds_its_recovery_words_until_they_are_saved() {
         save[0] >= panel[0] && save[0] + save[2] <= panel[0] + panel[2] + 0.5,
         "the actions stay inside the panel: {save:?} in {panel:?}"
     );
-    // Copying puts all 24 words on the clipboard and confirms briefly.
+    // A stray click on the save button can't end the one chance to write the
+    // words down: nothing happens until the box is ticked.
+    click(&mut rt, "save-recovery");
+    assert!(
+        matches!(rt.state.onboarding.step, Step::Recovery(_)),
+        "the words stay until they're said to be saved"
+    );
+    assert!(shows(&rt, "abandon"));
+
+    // Copying puts all 24 words on the clipboard, and the label counts the
+    // clipboard's clear down for as long as they're on it.
     click(&mut rt, "copy-recovery");
     assert_eq!(board(&clip).as_deref(), Some(WORDS));
-    assert!(shows(&rt, "Copied"));
+    assert!(shows(&rt, "Copied · clears in 5:00"));
     assert_eq!(
         find(&rt, "save-recovery").expect("the save button").rect,
         save,
-        "Copied doesn't move the button beside it"
+        "the countdown doesn't move the button beside it"
+    );
+    settle(&mut rt, 2.0);
+    assert!(
+        shows(&rt, "clears in 4:5"),
+        "the countdown keeps running past the old 1.6 s check"
     );
 
-    // Saving opens the vault and drops the step, words and all.
+    // Ticking the box, then saving, opens the vault and drops the step.
+    click(&mut rt, "save-confirm");
     click(&mut rt, "save-recovery");
     assert_eq!(rt.state.screen, Screen::Vault);
     assert_eq!(rt.state.onboarding.step, Step::Welcome);
@@ -499,9 +617,10 @@ fn the_moment_throws_the_bolt_lights_the_strike_and_lets_it_cool() {
         );
     }
 
-    // The vault waits for its words: saving them opens it.
+    // The vault waits for its words: ticking the box and saving opens it.
     assert_eq!(rt.state.screen, Screen::Onboarding);
     assert!(matches!(rt.state.onboarding.step, Step::Recovery(_)));
+    click(&mut rt, "save-confirm");
     click(&mut rt, "save-recovery");
     assert_eq!(rt.state.screen, Screen::Vault);
 }
@@ -560,11 +679,14 @@ fn a_lock_wipes_the_recovery_kit_on_screen() {
         rt.frame(FRAME);
         assert!(matches!(rt.state.onboarding.step, Step::Recovery(_)));
         rt.update(move |s, tx| s.apply(done, tx));
-        rt.frame(FRAME);
+        settle(&mut rt, 0.4);
         assert_eq!(rt.state.onboarding.step, Step::Welcome);
         assert!(rt.state.onboarding.copied_kit.is_none());
         assert_eq!(rt.state.screen, Screen::Locked);
         assert!(!shows(&rt, "Save your recovery kit"));
+        // Not a silent drop: the lock screen says the words went unsaved.
+        assert!(rt.state.recovery_lost);
+        assert!(shows(&rt, "Your recovery words weren’t saved"));
     }
 }
 
@@ -583,7 +705,7 @@ fn notices_say_how_serious_they_are() {
 
 #[test]
 fn nothing_animates_on_first_paint() {
-    for scene in ["welcome", "create", "code", "creating"] {
+    for scene in ["welcome", "create", "code", "pairing", "creating"] {
         let mut rt = runtime(scene, true);
         rt.frame(0.0);
         for e in rt.elements() {

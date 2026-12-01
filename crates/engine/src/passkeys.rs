@@ -5,11 +5,12 @@
 //! the daemon builds the client data from it (see docs/autofill.md).
 
 use anyhow::{Context, Result};
-use deadbolt_core::{Item, ItemId, VaultId, passkeys as shared};
+use deadbolt_core::{Item, VaultId, passkeys as shared};
 use deadbolt_proto::daemon::{ErrorCode, LoginRef, SitePasskey};
 
+use crate::autofill::{login_ref, resolve, value};
 use crate::clock::nearest_date;
-use crate::{Engine, fail, hex, unhex};
+use crate::{Engine, fail};
 pub use shared::{NewPasskey, private, user_text};
 
 pub fn shared_error(error: shared::Error) -> anyhow::Error {
@@ -37,26 +38,13 @@ pub fn rp_id(origin: &str, rp_id: Option<&str>) -> Result<String> {
     })
 }
 
-fn value<'a>(item: &'a Item, field: &str) -> Option<&'a str> {
-    item.fields
-        .get(field)
-        .map(|f| f.value.as_str())
-        .filter(|v| !v.is_empty())
-}
-
-fn passkey_ref(vault: &VaultId, item: &ItemId) -> LoginRef {
-    LoginRef {
-        vault: hex(vault.as_bytes()),
-        item: hex(item.as_bytes()),
-    }
-}
-
 /// Every passkey for the relying party `rp`, in every vault.
 pub fn passkeys<'a>(s: &'a Engine, rp: &'a str) -> impl Iterator<Item = (VaultId, Item)> + 'a {
     s.vaults.iter().flat_map(move |(id, vault)| {
+        // The kind is checked before anything is materialized: logins, notes
+        // and documents with attachments are never cloned to answer a passkey.
         vault
-            .items()
-            .into_iter()
+            .iter_items_of_kind("passkey")
             .filter(|item| shared::matches(item, rp))
             .map(move |item| (*id, item))
     })
@@ -69,7 +57,7 @@ pub fn list(s: &Engine, origin: &str, rp: Option<&str>) -> Result<(String, Vec<S
             (
                 item.favorite,
                 SitePasskey {
-                    passkey: passkey_ref(&vault, &item.id),
+                    passkey: login_ref(&vault, &item.id),
                     vault: s.vault(&vault).name().to_string(),
                     credential_id: value(&item, "credential-id").unwrap_or_default().into(),
                     username: value(&item, "username").map(str::to_string),
@@ -145,7 +133,7 @@ pub fn create_passkey(
         .first()
         .copied()
         .context("the passkey was not created")?;
-    let passkey = passkey_ref(&vault, &id);
+    let passkey = login_ref(&vault, &id);
     Ok(Created {
         passkey,
         credential_id: made.credential_id,
@@ -159,15 +147,7 @@ pub fn create_passkey(
 /// The passkey `passkey` names, refused unless it's for the relying party
 /// `rp`.
 pub fn find(s: &Engine, passkey: &LoginRef, rp: &str) -> Result<(VaultId, Item)> {
-    let not_found = || fail(ErrorCode::NotFound, "no such passkey");
-    let vault = VaultId::from_bytes(unhex(&passkey.vault).map_err(|_| not_found())?);
-    let id = ItemId::from_bytes(unhex(&passkey.item).map_err(|_| not_found())?);
-    let item = s
-        .vaults
-        .get(&vault)
-        .and_then(|v| v.item(&id))
-        .filter(|item| !item.deleted && item.kind == "passkey")
-        .ok_or_else(not_found)?;
+    let (vault, item) = resolve(s, passkey, &["passkey"], "no such passkey")?;
     shared::validate(&item, rp).map_err(|error| match error {
         shared::Error::DomainMismatch(_) => fail(
             ErrorCode::DomainMismatch,
@@ -192,4 +172,73 @@ pub fn sign(
 ) -> Result<Assertion> {
     let (_, item) = find(s, passkey, rp)?;
     shared::sign(&item, origin, rp, challenge, verified).map_err(shared_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::items::create;
+    use crate::testing::engine;
+    use deadbolt_proto::daemon::FieldInput;
+
+    /// What a caller sees of the found passkeys, as comparable values.
+    fn found(s: &Engine, rp: &str) -> Vec<(VaultId, String, Option<usize>)> {
+        passkeys(s, rp)
+            .map(|(vault, item)| {
+                let private = item.fields.get("private-key").map(|f| f.value.len());
+                (vault, item.id.to_string(), private)
+            })
+            .collect()
+    }
+
+    /// Only passkey items are materialized, so a login holding a large
+    /// attachment changes nothing the passkey list says, and the item still
+    /// carries the private key the daemon signs with.
+    #[test]
+    fn a_large_attachment_elsewhere_changes_no_passkey() {
+        let mut s = engine();
+        let challenge = deadbolt_core::webauthn::b64(&[5; 32]);
+        let user = deadbolt_core::webauthn::b64(b"alex");
+        let new = check_create(
+            &s,
+            "https://example.com",
+            None,
+            &challenge,
+            &user,
+            "alex",
+            &[],
+        )
+        .expect("a fresh challenge");
+        create_passkey(&mut s, &new, false, 1_798_000_000).expect("a registered passkey");
+
+        let before = found(&s, "example.com");
+        assert_eq!(before.len(), 1);
+        assert!(
+            before[0].2.is_some_and(|len| len > 0),
+            "the private key stays with the passkey"
+        );
+
+        create(
+            &mut s,
+            None,
+            "login",
+            Some("Bank".into()),
+            vec![
+                FieldInput {
+                    name: "password".into(),
+                    kind: None,
+                    value: "Vq7#mRz2!pKx9".into(),
+                },
+                FieldInput {
+                    name: "file".into(),
+                    kind: Some("file".into()),
+                    value: deadbolt_core::item::file_value("scan.png", &vec![7u8; 2 * 1024 * 1024])
+                        .to_string(),
+                },
+            ],
+        )
+        .expect("a login with an attachment");
+
+        assert_eq!(found(&s, "example.com"), before);
+    }
 }

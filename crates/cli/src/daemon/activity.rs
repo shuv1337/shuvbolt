@@ -7,12 +7,15 @@
 use std::sync::Arc;
 
 use crate::disk::{Budget, Dropped};
+use crate::lock;
 use anyhow::Result;
 use deadbolt_client::peer::Peer;
-use tracing::warn;
+use deadbolt_client::telemetry::Ctx;
+use tracing::{debug, warn};
 
 pub use deadbolt_engine::activity::{KEEP_SECS, Ledger, draft, ledger, reported};
 
+use super::commands::{ReqCtx, error_code};
 use super::{Conversation, Daemon, caller, fail, session};
 use crate::protocol::{
     ActivityEntry, CallerClass, CallerInfo, Command, ErrorCode, Outcome, Reply, Request, Tier,
@@ -59,6 +62,16 @@ impl Daemon {
             .unwrap_or_else(|_| caller::nobody());
         let draft = draft(&request.command, caller.class);
         let command = request.command;
+        // Fixed labels only (the command's name, the caller's class, the
+        // socket, the code): never a value the request carried.
+        let name = command.name();
+        let class = caller.class.name();
+        let started = std::time::Instant::now();
+        let trace = request
+            .trace
+            .as_ref()
+            .and_then(deadbolt_proto::daemon::TraceParent::parts)
+            .map(|(trace, span)| Ctx::from_parts(trace, span));
         // A run's screen answers what it stops; a refusal there (a process
         // inside a run reaching for a secret) is an entry, its own runs'
         // registrations aren't.
@@ -72,25 +85,57 @@ impl Daemon {
                 recorded = screened.is_err();
             }),
         };
-        let can_show_kits = caller.class != CallerClass::AutoFill;
+        let ctx = ReqCtx {
+            conv,
+            caller: &caller,
+            can_show_kits: caller.class != CallerClass::AutoFill,
+            trace,
+            socket: socket.label(),
+        };
         let mut result = match screened {
             Some(result) => result,
-            None => match command {
-                command @ Command::ActivityReport { .. } => self.report(&caller, command),
-                Command::Resolve { refs, purpose } => self.resolve(&caller, &refs, purpose),
-                command @ (Command::Health { .. }
-                | Command::HealthIgnore { .. }
-                | Command::BreachChecksSet { .. }) => self.health_command(command).await,
+            None => {
                 // Exporting an SSH private key asks the user each time.
-                command @ Command::ItemGet { .. } => {
-                    match self.verify_ssh_export(&caller, &command, conv).await {
-                        Ok(()) => self.clone().dispatch(command, conv, can_show_kits).await,
-                        Err(error) => Err(error),
+                let allowed = match &command {
+                    command @ Command::ItemGet { .. } => {
+                        self.verify_ssh_export(&caller, command, conv).await
                     }
+                    _ => Ok(()),
+                };
+                match allowed {
+                    Ok(()) => self.clone().dispatch(command, &ctx).await,
+                    Err(error) => Err(error),
                 }
-                command => self.clone().dispatch(command, conv, can_show_kits).await,
-            },
+            }
         };
+        // One line per failed request, and only when it failed: the
+        // command, its code, who asked, the socket, how long it took. An
+        // expected refusal (the store is locked) is a debug line; anything
+        // else is a warning. The error's own text stays out: it can quote
+        // what someone typed or an item's title.
+        if let Err(error) = &result {
+            let code = error_code(error);
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            if code == ErrorCode::Locked.name() {
+                debug!(
+                    command = name,
+                    code,
+                    caller = class,
+                    socket = ctx.socket,
+                    elapsed_ms,
+                    "command refused: locked"
+                );
+            } else {
+                warn!(
+                    command = name,
+                    code,
+                    caller = class,
+                    socket = ctx.socket,
+                    elapsed_ms,
+                    "command failed"
+                );
+            }
+        }
         ledger::bound_caller(&mut caller);
         if let Ok(Reply::Status(status)) = &mut result {
             status.caller = caller.clone();
@@ -103,8 +148,8 @@ impl Daemon {
 
     /// Records `entry`: stored now if unlocked, else held until an unlock.
     pub(super) fn record(&self, entry: ActivityEntry) {
-        let session = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        let mut ledger = self.activity.lock().unwrap_or_else(|e| e.into_inner());
+        let session = lock(&self.session);
+        let mut ledger = lock(&self.activity);
         let due = ledger.admit(entry);
         self.keep(session.as_ref().map(|s| &*s.store), &mut ledger, due);
     }
@@ -113,8 +158,8 @@ impl Daemon {
     /// callers past their limit whose window has ended, or all of them
     /// (`all`, as the daemon locks or stops).
     pub(super) fn settle_activity(&self, all: bool) {
-        let session = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        let mut ledger = self.activity.lock().unwrap_or_else(|e| e.into_inner());
+        let session = lock(&self.session);
+        let mut ledger = lock(&self.activity);
         let due = ledger.due(session::now(), all);
         self.keep(session.as_ref().map(|s| &*s.store), &mut ledger, due);
     }
@@ -246,7 +291,7 @@ impl Daemon {
             clean_label(&caller.label)
         );
         let _busy = self.busy();
-        self.verify_user(conv, crate::protocol::Verify::Required, &reason)
+        self.verify_user(conv, crate::protocol::Verify::Required, &reason, None)
             .await?;
         Ok(())
     }
@@ -283,6 +328,7 @@ mod tests {
         let (server, mut client) = UnixStream::pair().unwrap();
         let mut line = serde_json::to_vec(&Request {
             v: PROTOCOL_VERSION,
+            trace: None,
             command,
         })
         .unwrap();
@@ -667,6 +713,7 @@ mod tests {
         let (server, mut client) = UnixStream::pair().unwrap();
         let mut line = serde_json::to_vec(&Request {
             v: PROTOCOL_VERSION,
+            trace: None,
             command: Command::ItemNew {
                 vault: None,
                 kind: "note".into(),
@@ -692,6 +739,7 @@ mod tests {
         let (server, client) = UnixStream::pair().unwrap();
         let mut line = serde_json::to_vec(&Request {
             v: PROTOCOL_VERSION,
+            trace: None,
             command: Command::ItemGet {
                 vault: None,
                 query: vec!["big".into()],

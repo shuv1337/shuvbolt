@@ -4,13 +4,14 @@ mod fixtures;
 
 pub use fixtures::{LOOPBACK_COST, MANY};
 
-use deadbolt_proto::daemon::{ImportReport, Status};
+use deadbolt_proto::daemon::{ImportReport, Status, UnlockMethod};
 use rune::{SecretCopy, Tx};
 
 use crate::daemon;
 use crate::model::{App, Screen};
 use crate::onboarding::worker::{Progress, Stage, Worker};
-use crate::onboarding::{Flow, Step};
+use crate::onboarding::{Flow, Pairing, Step};
+use crate::panel::ask::Ask;
 use crate::view::{Notice, Severity};
 use crate::{import, install, shortcut};
 use fixtures::{
@@ -114,6 +115,17 @@ pub(crate) const SCENES: &[Scene] = &[
         s.onboarding.device_ready = true;
         s.onboarding.step = Step::Code;
         s.onboarding.code = Some(zeroize::Zeroizing::new(fixture_pairing_code()));
+    }),
+    // The other device paired: the code is gone and the vault is on its way.
+    ("pairing", |s| {
+        welcome(s);
+        s.onboarding.device_ready = true;
+        s.onboarding.step = Step::Code;
+        s.onboarding.code = None;
+        s.onboarding.pairing = Some(Pairing {
+            vault: "personal".into(),
+            inviter: "studio".into(),
+        });
     }),
     // The other device paired at 0.4 s; the vault arrives at 0.6 s.
     ("joining", |s| {
@@ -390,10 +402,9 @@ pub(crate) const SCENES: &[Scene] = &[
         s.apply(
             daemon::Done::Saved {
                 seq,
-                result: Err(daemon::Failure {
-                    code: None,
-                    message: "invalid value for number: must be 12-19 digits".into(),
-                }),
+                result: Err(daemon::Failure::new(
+                    "invalid value for number: must be 12-19 digits",
+                )),
             },
             &mut Tx::default(),
         );
@@ -470,7 +481,7 @@ pub(crate) const SCENES: &[Scene] = &[
     ("field", |s| {
         vault(s);
         s.search.focused = false;
-        s.nav.field = Some(1);
+        s.nav.field = s.shown_fields().get(1).map(|f| f.name.clone());
     }),
     // ⌘K on github.com.
     ("actions", |s| {
@@ -550,4 +561,21 @@ pub(crate) const PANEL_SCENES: &[Scene] = &[
         s.select(None);
     }),
     ("failed", failed),
+    // An agent asks to run one command with the OpenAI key brokered.
+    ("ask-broker", |s| {
+        panel_vault(s);
+        s.search.focused = false;
+        s.ask = Some(Ask::fixture_broker());
+    }),
+    // The broker ask arrives while Deadbolt is locked, on a Mac with quick
+    // unlock (With this Mac) ready: it waits above the unlock prompt.
+    ("ask-locked", |s| {
+        locked(s);
+        if let Some(st) = &mut s.status {
+            st.enclave_available = true;
+            st.unlock_method = UnlockMethod::DeviceSession;
+            st.quick_unlock_ready = true;
+        }
+        s.ask = Some(Ask::fixture_broker());
+    }),
 ];

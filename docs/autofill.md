@@ -21,8 +21,9 @@ web page ─ content script ─ extension ══ native messaging ══ deadbol
   `site-generate` and its check, keep and drop, `site-check`, `site-save`,
   `passkey-list`, `passkey-create`, `passkey-get`) and passes the daemon's
   watch stream back as `changed` messages. It never prompts for a passphrase
-  or Touch ID; the daemon asks for Touch ID itself before it signs with a
-  passkey (see Passkeys).
+  or Touch ID: the daemon asks for Touch ID itself before it signs with a
+  passkey, and checks the one the extension's popup collected where Touch ID
+  can't (see Passkeys).
 - **The extension** finds login forms, asks the host, and fills. Saves need a
   click in the extension's own UI.
 
@@ -167,13 +168,15 @@ Every automatic submit goes through the content script's checks
 - a form whose fields and button it owns, posting in the tab (no `target`,
   `formtarget` or `<base target>` other than `_self`) to this origin;
 - a form its page's script submits, as React's `<form onSubmit>` is: no
-  `method` on the form or its button and no action of its own (none, empty,
-  `#`, or React's `javascript:` placeholder), so to the browser it's a GET
-  of the page. It's never a search (a search landmark, or a search box among
-  its fields). For a few seconds from the check, a native submit of it that
-  the page's script didn't take (`preventDefault`) is stopped, so the fields
-  never land in the URL. A form that says GET itself, or names a route to
-  GET, is never submitted;
+  `method` on the form or its button (or `method="dialog"` /
+  `formmethod="dialog"`, which only closes the form's dialog natively) and
+  no action of its own (none, empty, `#`, or React's `javascript:`
+  placeholder), so to the browser it's a GET of the page. It's never a search
+  (a search landmark, or a search box among its fields). For a few seconds
+  from the check, a native submit of it that the page's script didn't take
+  (`preventDefault`) is stopped, so the fields never land in the URL (a
+  `dialog` form's is let through, to close its dialog). A form that says GET
+  itself, or names a route to GET, is never submitted;
 - a form-less step, as Google's sign-in is: no `<form>` at all, a
   `<button type="button">` Next whose click the page's own script handles.
   Every field sits in one `dialog` or `main` region (else the body), no form
@@ -412,16 +415,20 @@ daemon again.
 
 - **Inline menu.** Focusing a username, email, password or code field in the
   top page after a click or keypress opens a menu of that site's logins,
-  title and username, 6 px above the field, where the browser's own autofill
-  list (which opens below a login field, and which no page can cover) never
-  overlaps it. It goes 6 px below instead near the top of the viewport,
-  when above would cover another field of the form (a password box's list
-  over its username box), and for a field in a frame, whose other fields
-  the top page can't see. A list that grows keeps its edge by the field. It's as wide as the field and
-  left-aligned with it, at least 240 px (room for the avatar, title
-  and username) and at most the viewport less 4 px each side. It doesn't
-  name the site: logins are only ever offered for the page's own site, or a
-  same-site frame's own site, which the page already shows. ↓/↑ choose, ⏎
+  title and username, 6 px below the field: the side the browser's own
+  autofill list opens on too, in browser UI above anything a page can draw
+  (see Passkeys, where a held call keeps that list away from the menu's
+  field). It goes 6 px above instead when it can't fit below, and then over
+  the field's label too, and never over another field of the form when a
+  side without one fits (a password box's list over its username box), nor
+  for a field in a frame, whose other fields the top page can't see. A list
+  that grows keeps its edge by the field. It's a nested shell: an outer 12 px
+  shell whose 26 px band says Deadbolt at its left and the site at its right
+  ("On shop.com", or "Into Stripe on shop.com" from a provider's frame),
+  round a lifted tray (inset 3 px, so 9 px, concentric) that holds the rows
+  and their 6 px highlight. The shell is as wide as the field and
+  left-aligned with it, at least 240 px (room for the avatar, title and
+  username) and at most the viewport less 4 px each side. ↓/↑ choose, ⏎
   fills, esc or ⇥ closes it with focus back in the field, and ↓ reopens it.
   ⌘⇧L (Ctrl+Shift+L elsewhere, the `fill` command) or "Fill with Deadbolt"
   in a field's context menu opens it on that field even where the scan
@@ -1599,20 +1606,29 @@ page ── passkey-hook (MAIN world) ══ one acked MessagePort ══ conten
   any synced passkey.
 - **Flags:** UP (the user clicked Sign in or Save in Deadbolt's own UI), BE
   and BS always, AT on registration, and UV only after Touch ID.
-- **User verification (UV)** means the daemon asked Touch ID and the Secure
-  Enclave released this store's biometric key, the same check unlock makes,
-  and the key opened the store. It asks once per registration or sign-in,
-  one prompt at a time, and closes the prompt if the request is cancelled.
+- **User verification (UV)** means the daemon proved it is the person:
+  Touch ID, when it's on and set up for this store (the Secure Enclave
+  released this store's biometric key, the same check unlock makes, and the
+  key opened the store), else the vault's passphrase, checked against the
+  same rate-limited KDF and guess backoff as unlock. It asks once per
+  registration or sign-in, one prompt at a time, and closes the prompt if the
+  request is cancelled.
   - `discouraged`: no prompt, UV=0.
   - `preferred` (the default): Touch ID when it's on and set up for this
-    store, else UV=0.
-  - `required`: Touch ID, or the request fails before anything is stored or
-    signed ("this site requires user verification, and Touch ID is off or not
-    set up"). The extension, which learns from `passkey-list` whether the
-    daemon can verify, hands such a request to the browser instead, and the
-    popup says when Touch ID will be asked.
+    store, else UV=0. The passphrase is asked only when a site requires it.
+  - `required`: Touch ID, else the vault's passphrase, else the request
+    fails before anything is stored or signed ("this site requires user
+    verification: enter your passphrase or enable Touch ID"). The extension
+    learns from `passkey-list` which it can get (`canVerify` for Touch ID,
+    `canVerifyPassphrase` when Touch ID is off or absent, as on a Mac
+    Studio, a Linux desktop or a clamshell MacBook): without either it hands
+    the request to the browser instead, and the popup says when Touch ID
+    will be asked. A passphrase it asks for in its own prompt, so a typo
+    (`wrong_passphrase`) leaves the prompt up and the page's call waiting
+    rather than failing it with `NotAllowedError`.
   Clicking Deadbolt's prompt is presence, not verification, so it never sets
-  UV on its own.
+  UV on its own; the passphrase is checked by the daemon, never by the page
+  or the extension.
 - **Client data** is built by the daemon from the origin the browser reported
   for the frame (`sender.origin`): `type`, the challenge, that origin, and
   `crossOrigin: false`. Nothing the page says goes into it except the
@@ -1655,6 +1671,17 @@ page ── passkey-hook (MAIN world) ══ one acked MessagePort ══ conten
   passkey?" in the popup, with the site's passkeys (those in
   `allowCredentials`, or all for the relying party), Sign in, Use another
   device and Cancel.
+- **The vault's passphrase, without Touch ID.** Where `passkey-list` says
+  Touch ID can't verify the user but the passphrase can (a Mac Studio, a
+  Linux desktop, a clamshell MacBook), a site that `requires` verification
+  gets a passphrase box in that prompt instead: focused first, Enter submits
+  the default choice, and Save or Sign in only goes once the daemon has
+  checked it. A wrong one (`wrong_passphrase`) says so in the same prompt,
+  empties the box and leaves it up, so the page's call keeps waiting instead
+  of failing with `NotAllowedError`; the guess backoff says when to try
+  again. The value goes to the daemon and is kept nowhere: not in the page,
+  the extension, or the popup after it closes. An autofill sign-in in the
+  inline menu asks the same way, in the popup, once its passkey is picked.
 - **Autofill sign-in** (`mediation: "conditional"`) is Deadbolt's wherever
   its inline menu opens on the page's login fields: the top page, or a frame
   whose every frame up to the top page is its site (`sameSiteTop`, see
@@ -1679,11 +1706,20 @@ page ── passkey-hook (MAIN world) ══ one acked MessagePort ══ conten
   through Use another device when it does).
 - **Back to the browser:** Deadbolt hands the call to the browser's own
   WebAuthn, unchanged, when the site wants another algorithm or a
-  `cross-platform` authenticator, asks `silent`, has no passkey Deadbolt
-  holds (for an autofill request: no passkey and no login), needs `required`
-  verification Deadbolt can't give, Deadbolt isn't ready (locked, not
-  running, or a host without `passkeys`, which still holds an autofill
-  request for its logins), or the user chooses Use another device.
+  `cross-platform` authenticator, asks `silent`, asks for client extension
+  outputs Deadbolt doesn't make (`prf`, `appid`, `largeBlob`, `uvm`,
+  credProtect's enforcement: any of `publicKey.extensions` but `credProps`,
+  which it answers, one left `undefined`, or credProtect's own `false`), has
+  no passkey Deadbolt holds (for an autofill request: no passkey and no
+  login), needs `required` verification neither Touch ID nor the vault's
+  passphrase can give, Deadbolt isn't ready (locked, not running, or a host
+  without `passkeys`, which still holds an autofill request for its logins),
+  the page is one Deadbolt has no relying party id for (an IP address such as
+  `http://127.0.0.1:3000`, a dev host its site list gives no site to) with
+  the call's `rpId` left out or naming its own host, a provider sign-in
+  chain's page asks to register a passkey after signing in, or the user
+  chooses Use another device. Another site's `rpId` is still the page's
+  `SecurityError`, as the browser refuses it.
 - **Ending:** the page's `AbortSignal`, the timeout (clamped to 1 to 10
   minutes, 5 by default), closing the tab, and a navigation of the frame, or
   of the top page for every frame in the tab, end the request: the signal
@@ -1808,14 +1844,17 @@ counts, and Enter only after the user came into the menu themselves. An
 identity field lists identities, each with what it will fill of the
 section and its summary ("Home: Fills name, phone, address · Alex Mercer ·
 123 Main St, Brooklyn"); a card field lists cards ("Visa ••4242 · 08/28").
-The caption names where a pick goes: "On shop.com", or "Into Stripe on
+The band names where a pick goes: "On shop.com", or "Into Stripe on
 shop.com" from a provider's frame. A card field also says, when the
 host says Touch ID is on (`canVerify`), that Deadbolt may ask for it. Only
 items with at least one value the section's fields need are listed (from
 the reply's `fields`). Nothing shows while the host doesn't list the
 `forms` capability.
 
-A pick folds the list into the pill, which says Filled. The content
+A pick runs the curtain tuck: the list slides back under the field's edge
+while the picked row's tile and item name lift out and glide into a chip at
+the field's end, 6 px round and named for that item, which then says
+Filled. The content
 script first fixes which fields of the section may be filled
 (`db:forms-approve`); the background asks the host for only the values
 those fields need (`fill-form`, a full name asks for the name's parts, a
@@ -2227,12 +2266,16 @@ login's; only their words change.
   A listing gives the extension the relying party id, credential id, vault,
   username and date. The app shows a passkey's site, username and date and
   never the key.
-- **Passkeys: UV means Touch ID.** UV is set only when the Secure Enclave
-  released this store's biometric key for the ceremony, so a site that
-  requires verification gets a real one or none. An unlocked vault without
-  Touch ID still signs with UV=0 where the site allows it: anyone at the
-  unlocked Mac, or a same-user process, can sign in with a saved passkey,
-  just as they can fill a saved password.
+- **Passkeys: UV means Touch ID or the vault's passphrase.** UV is set only
+  when the Secure Enclave released this store's biometric key for the
+  ceremony, or the vault's passphrase proved the person through the same
+  rate-limited KDF and guess backoff as unlock, so a site that requires
+  verification gets a real one or none. The passphrase never leaves the
+  daemon's own prompt: the extension sends it once, over the checked socket,
+  and keeps no copy. An unlocked vault without either still signs with UV=0
+  where the site allows it: anyone at the unlocked Mac, or a same-user
+  process, can sign in with a saved passkey, just as they can fill a saved
+  password.
 - **Sign in with a provider: what the pages learn.** The ring and its pill
   are drawn in a closed shadow root on an element of Deadbolt's own, which
   lets clicks through. The page can see that an element appeared, and work
@@ -2274,12 +2317,15 @@ The host exits when the port closes.
   answered with `bad_request` and `"id": null`, and the connection stays open.
   Replies stay under the browser's 1 MB limit. A list too large to fit becomes
   a `failed` error.
-- **Rate limits:** per connection, `check` and `generate-check` share a
-  burst of 20 then one a second, `fill` and `generate` share a burst of 60
-  then four a second, and `passkey-create` and `passkey-get` together a burst
-  of 10 then one a second, with at most four running at once, and
-  `unlock-prompt` a burst of 3 then one every two seconds. Past that a
-  request gets `rate_limited`; nothing else is limited.
+- **Rate limits:** per connection, `check`, `generate-check` and
+  `save-recipe` share a burst of 20 then one a second, `fill`, `generate`,
+  `save`, `fill-form` and `save-form` share a burst of 60 then four a
+  second, `passkey-create` and `passkey-get` together a burst of 10 then one
+  a second, with at most four running at once, `passkey-list` a burst of 20
+  then one every 250 ms, `learn` and `learn-read` a burst of 100 then one
+  every 100 ms, and `unlock-prompt` and `open-app` together a burst of 3
+  then one every two seconds. Past that a request gets `rate_limited`;
+  nothing else is limited.
 - **Requests** carry an `id`, a string of up to 200 characters or a number. The
   reply echoes it. A message without a usable id, or one that isn't JSON, gets
   `bad_request` with `"id": null`.
@@ -2292,8 +2338,22 @@ The host exits when the port closes.
 ```json
 { "id": "1", "type": "hello" }
 { "id": "1", "type": "hello", "protocol": 3, "version": "0.1.0+abc123",
-  "status": "ready", "capabilities": ["list", "fill", "check", "save", "generate", "passkeys", "learn", "learn-files", "forms", "save-form", "unlock-prompt", "site-recipe"] }
+  "status": "ready", "capabilities": ["list", "fill", "check", "save", "generate", "passkeys", "learn", "learn-files", "forms", "save-form", "unlock-prompt", "open-app", "site-recipe"] }
 ```
+
+`extensionVersion`, when present, is the version of the unpacked extension
+`deadbolt update` keeps current, read from the manifest of a directory
+registered with `deadbolt browser install --extension-dir`. An unpacked copy
+running another version reloads itself to load what Deadbolt put there, once
+nothing the person is in the middle of waits on them: a fill menu or a pick's
+fill, an identity or card menu, a save offer or the login kept for one, a
+passkey ceremony, a sign-in session, a provider chain, the corner offer or a
+recording. A Chrome Web Store install never reads a directory here: it
+ignores this and reloads when Chrome says a new build is available
+(`onUpdateAvailable`). The host also rereads that manifest while it watches
+a daemon and announces a new version as `started`, so one a package
+manager replaced without restarting the daemon reaches open browsers the same
+way.
 
 `status` is one of:
 
@@ -2303,7 +2363,8 @@ The host exits when the port closes.
 - `not-set-up`: no device yet.
 - `unavailable`: the daemon couldn't be reached or started; `detail` says why.
 
-Hello starts the daemon if needed; so does `unlock-prompt`, and nothing else.
+Hello starts the daemon if needed; so do `unlock-prompt` and `open-app`,
+and nothing else.
 
 ### list: the logins for a page
 
@@ -2513,7 +2574,10 @@ upper case); one that still doesn't read as valid is left out.
 Every vault's passkeys for the relying party id, which is `rpId` if it's
 allowed for the page (see Passkeys), else `domain_mismatch`, and the page's
 host when left out. `canVerify` says whether Touch ID can verify the user
-now. `username` and `created` are left out when the passkey has none.
+now, and `canVerifyPassphrase` (left out when false) whether the vault's
+passphrase can instead, because this Mac has no Touch ID to offer: a site
+that requires verification can still get a real one, asked in Deadbolt's own
+prompt. `username` and `created` are left out when the passkey has none.
 
 ### passkey-create: register a passkey
 
@@ -2529,23 +2593,30 @@ now. `username` and `created` are left out when the passkey has none.
 Makes a new ES256 passkey item in the default vault, preserving any existing
 credential for the same `user.id` on that relying party, and fails if one of `exclude` is already
 saved for it (`exists`), checked again just before saving. `userVerification` is `required`, `preferred` or
-`discouraged`; `verified` says whether Touch ID verified the user (the UV
-flag). Binary values are base64url without padding: the challenge up to 1024
-bytes, `user.id` up to 64, each `exclude` id up to 1023, and at most 64 of
-them. `user.name` is kept to 256 characters.
+`discouraged`; `verified` says whether the daemon verified the user (the UV
+flag), with Touch ID or the passphrase. `passphrase` (up to 1024 bytes) is
+the vault's, sent only when the popup asked for it because `passkey-list`
+said `canVerifyPassphrase`; wrong is `wrong_passphrase` and stores nothing,
+counting against the same guess backoff as unlock. Binary values are
+base64url without padding: the challenge up to 1024 bytes, `user.id` up to
+64, each `exclude` id up to 1023, and at most 64 of them. `user.name` is kept
+to 256 characters.
 
 ### passkey-get: sign in with a passkey
 
 ```json
 { "id": "8", "type": "passkey-get", "origin": "https://github.com", "rpId": "github.com",
-  "ref": "<ref>", "challenge": "<base64url>", "userVerification": "preferred" }
+  "ref": "<ref>", "challenge": "<base64url>", "userVerification": "required",
+  "passphrase": "<the vault's, when Deadbolt's prompt asked for it>" }
 { "id": "8", "type": "passkey-assertion", "credentialId": "<base64url>",
   "clientDataJSON": "<base64url>", "authenticatorData": "<base64url>",
-  "signature": "<base64url DER>", "userHandle": "<base64url>", "verified": false }
+  "signature": "<base64url DER>", "userHandle": "<base64url>", "verified": true }
 ```
 
 Signs with the passkey `ref`, which must be for that relying party
-(`domain_mismatch`, or `not_found`).
+(`domain_mismatch`, or `not_found`). `passphrase` is as for
+`passkey-create`; a wrong one signs nothing and answers `wrong_passphrase`,
+which the popup shows without ending the page's call.
 
 ### passkey-cancel
 
@@ -2611,6 +2682,19 @@ Touch ID fails any other way, the host brings Deadbolt's window forward
 once it's typed there. An unlocked vault answers `app` false at once.
 A burst of three, then one every two seconds; past that it's `rate_limited`.
 
+### open-app: open Deadbolt's window
+
+```json
+{ "id": 15, "type": "open-app" }
+{ "id": 15, "type": "open-app" }
+```
+
+Sent when the user clicks "Open Deadbolt" (the popup's own, or one of its
+state cards; capability `open-app`). The host runs `deadbolt app`, which
+brings the running window forward or starts one, and answers `open-app`
+once it's up; a host that can't open it answers `failed`, and the popup
+falls back to saying where to find it. Shares `unlock-prompt`'s burst.
+
 ### save-recipe: keep or forget a taught form
 
 ```json
@@ -2664,6 +2748,9 @@ Pushes carry no id and no values. Refetch what's on screen.
 - `rate_limited`: too many checks, fills, generated passwords or passkey
   requests; try again in a moment.
 - `weak`: the field's rules allow only passwords under 60 bits.
+- `wrong_passphrase`: a passkey ceremony's passphrase was wrong (or its
+  checks are backed off); Deadbolt's prompt asks again, keeping the page's
+  call waiting.
 - `cancelled`: a passkey request stopped by `passkey-cancel`.
 - `exists`: a passkey the registration excluded is already saved.
 - `forbidden`: the daemon doesn't take that request from the browser host

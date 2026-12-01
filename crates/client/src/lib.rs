@@ -13,6 +13,8 @@ pub mod export;
 #[cfg(feature = "host")]
 pub mod file;
 #[cfg(feature = "host")]
+pub mod log;
+#[cfg(feature = "host")]
 pub mod paths;
 pub mod peer;
 #[cfg(feature = "host")]
@@ -64,6 +66,11 @@ pub fn encode_json(
     serde_json::to_writer(&mut *body, value)?;
     body.extend_from_slice(after);
     Ok(body)
+}
+
+/// `value` as one JSON line: what the control protocol sends and reads.
+pub fn encode_line(value: &impl serde::Serialize) -> serde_json::Result<Zeroizing<Vec<u8>>> {
+    encode_json(b"", value, b"\n")
 }
 
 #[cfg(test)]

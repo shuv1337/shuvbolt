@@ -41,6 +41,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::lock;
 use deadbolt_core::VaultId;
 use deadbolt_core::v2::{Frame, LogKind};
 use deadbolt_pack::local::{self, LocalState};
@@ -215,7 +216,8 @@ fn split_biometric(file: &[u8]) -> Result<(&[u8], &[u8])> {
 }
 
 /// Creates `dir` (and missing parents) `0700`, and makes an existing `dir`
-/// `0700` too.
+/// `0700` too. A symbolic link where the directory belongs is refused: the
+/// create would follow it, and the chmod would widen whatever it points at.
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
@@ -223,7 +225,15 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(dir)?;
     #[cfg(unix)]
-    fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    {
+        if fs::symlink_metadata(dir)?.file_type().is_symlink() {
+            return Err(std::io::Error::other(format!(
+                "{} is a symbolic link",
+                dir.display()
+            )));
+        }
+        fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    }
     Ok(())
 }
 
@@ -475,7 +485,7 @@ impl Unlocked {
     }
 
     fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+        lock(&self.inner)
     }
 
     fn device_root(&self) -> DeviceRoot {
@@ -524,12 +534,22 @@ impl Unlocked {
         let Some(token) = anchor.stored.get() else {
             return Ok(());
         };
-        inner.meta.insert(
-            anchor_name(vault),
-            Zeroizing::new(token.to_bytes().to_vec()),
-        );
+        let name = anchor_name(vault);
+        let previous = inner
+            .meta
+            .insert(name.clone(), Zeroizing::new(token.to_bytes().to_vec()));
         let slots = inner.local.slots.clone();
-        self.commit_device(inner, &slots)
+        if let Err(err) = self.commit_device(inner, &slots) {
+            // The device didn't take the token: keep its metadata as it was,
+            // so the vault's one unanchored commit is healed by a reopen
+            // instead of a second one landing on top of it.
+            match previous {
+                Some(previous) => drop(inner.meta.insert(name, previous)),
+                None => drop(inner.meta.remove(&name)),
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Calls `each` with every stored frame, vault by vault, membership
@@ -634,7 +654,7 @@ impl Unlocked {
                 let mut body = Zeroizing::new(Vec::new());
                 encode_meta(&mut body, &held.meta);
                 // The vault's commit first, then its token in the device's.
-                let state = local::commit(
+                let state = match local::commit(
                     held.dir.blocks(),
                     &anchor,
                     vault.as_bytes(),
@@ -642,16 +662,44 @@ impl Unlocked {
                     held.local.as_ref(),
                     &[],
                     &body,
-                )?;
-                held.local = Some(state);
-                self.record_anchor(&mut inner, &vault, &anchor)?;
+                ) {
+                    Ok(state) => state,
+                    Err(err) => {
+                        // The value is in no file: drop the vault, so the next
+                        // operation reopens it from what's on disk rather than
+                        // serving metadata no local state holds.
+                        inner.vaults.remove(&vault);
+                        return Err(err.into());
+                    }
+                };
+                // The state is this device's only once the device holds its
+                // token. If that fails, the vault is dropped so the next
+                // operation reopens it: open sees one commit past the anchor
+                // and heals it, where committing again here would write a
+                // second unanchored commit that no heal window accepts.
+                if let Err(err) = self.record_anchor(&mut inner, &vault, &anchor) {
+                    inner.vaults.remove(&vault);
+                    return Err(err);
+                }
+                if let Some(held) = inner.vaults.get_mut(&vault) {
+                    held.local = Some(state);
+                }
             }
             None => {
-                inner
+                let previous = inner
                     .meta
                     .insert(name.into(), Zeroizing::new(value.to_vec()));
                 let slots = inner.local.slots.clone();
-                self.commit_device(&mut inner, &slots)?;
+                if let Err(err) = self.commit_device(&mut inner, &slots) {
+                    // The new value reached no local state: put the old one
+                    // back, so a failed write never shows as the device's
+                    // metadata.
+                    match previous {
+                        Some(previous) => drop(inner.meta.insert(name.into(), previous)),
+                        None => drop(inner.meta.remove(name)),
+                    }
+                    return Err(err);
+                }
             }
         }
         Ok(())

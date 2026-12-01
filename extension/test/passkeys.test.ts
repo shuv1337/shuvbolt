@@ -5,9 +5,10 @@ import { parseOptions, Passkeys, rpIdFor } from "../src/bg/passkeys"
 import { initPasskeyChannel } from "../src/content/passkeys"
 import "../src/passkey-hook"
 import { serializeCreate, serializeGet } from "../src/passkey-options"
-import type { HookReply, PasskeyPrompt, ToBackground } from "../src/messages"
+import type { HookReply, PasskeyChoice, PasskeyPrompt, ToBackground } from "../src/messages"
 import { parseHostMessage, PROTOCOL, type RequestBody as Request } from "../src/protocol"
-import { ID, installChrome, pageSender, POPUP_URL, type FakeChrome } from "./chrome"
+import { passkeyCard } from "../src/ui/passkey"
+import { ID, installChrome, pageSender, POPUP_URL, settle, type FakeChrome } from "./chrome"
 
 const REF = `${"a".repeat(64)}:${"7".repeat(32)}`
 const OTHER = `${"a".repeat(64)}:${"8".repeat(32)}`
@@ -32,6 +33,12 @@ describe("rpIdFor", () => {
     expect(at("https://github.io")).toBeNull()
   })
 
+  test("never a single label that isn't localhost, or a parent of an IP literal", () => {
+    expect(at("https://intranet")).toBeNull()
+    expect(at("https://intranet", "intranet")).toBeNull()
+    expect(at("http://127.0.0.1:3000", "0.0.1")).toBeNull()
+  })
+
   test("never another site, a lookalike, an IP or an insecure page", () => {
     expect(at("https://example.com", "evil.com")).toBeNull()
     expect(at("https://example.com", "login.example.com")).toBeNull()
@@ -53,6 +60,7 @@ describe("parseOptions", () => {
       userVerification: "preferred",
       mediation: undefined,
       timeout: 60_000,
+      hasUnsupportedExtensions: false,
     })
     expect(parseOptions("get", { challenge: "" })).toBeNull()
     expect(parseOptions("get", { challenge: CHALLENGE, rpId: 3 })).toBeNull()
@@ -90,8 +98,11 @@ function gate() {
   return { wait, open }
 }
 
+/** The vault passphrase the fake host checks, when only it can verify. */
+const PASSPHRASE = "correct horse"
+
 /** A host with one passkey (`REF`, credential "Y3JlZA") for example.com. */
-function passkeyHost(canVerify = false) {
+function passkeyHost(canVerify = false, canVerifyPassphrase = false) {
   const requests: Request[] = []
   let ceremony: { resolve: () => void; reject: (e: Error) => void } | null = null
   let hold = false
@@ -111,14 +122,17 @@ function passkeyHost(canVerify = false) {
         case "passkey-list":
           await gates.list
           if (req.rpId === "elsewhere.com") throw new HostError("domain_mismatch", "no")
-          return { type: "passkeys", rpId: req.rpId ?? "www.example.com", canVerify, passkeys: answers.passkeys === false ? [] : [{ ref: REF, vault: "Personal", credentialId: "Y3JlZA", username: "alex" }] }
+          return { type: "passkeys", rpId: req.rpId ?? "www.example.com", canVerify, canVerifyPassphrase, passkeys: answers.passkeys === false ? [] : [{ ref: REF, vault: "Personal", credentialId: "Y3JlZA", username: "alex" }] }
         case "list":
           return { type: "list", site: "example.com", accounts: Array.from({ length: answers.logins ?? 0 }, (_, i) => ({ ref: `${"b".repeat(64)}:${i}`, username: "alex", hasPassword: true })) }
         case "passkey-create":
           if (answers.createError) throw answers.createError
-          return { type: "passkey-created", ref: OTHER, credentialId: "bmV3", clientDataJSON: clientData("webauthn.create", req.origin, answers.crossOrigin), attestationObject: "YW8", authenticatorData: "YWQ", publicKey: "cGs", verified: false }
+          // Without Touch ID, only the vault's passphrase verifies.
+          if (canVerifyPassphrase && !canVerify && req.passphrase !== PASSPHRASE) throw new HostError("wrong_passphrase", "wrong passphrase")
+          return { type: "passkey-created", ref: OTHER, credentialId: "bmV3", clientDataJSON: clientData("webauthn.create", req.origin, answers.crossOrigin), attestationObject: "YW8", authenticatorData: "YWQ", publicKey: "cGs", verified: !!req.passphrase }
         case "passkey-get":
-          return { type: "passkey-assertion", credentialId: "Y3JlZA", clientDataJSON: clientData("webauthn.get", req.origin, answers.crossOrigin), authenticatorData: "YWQ", signature: "c2ln", userHandle: "YWxleA", verified: false }
+          if (canVerifyPassphrase && !canVerify && req.passphrase !== PASSPHRASE) throw new HostError("wrong_passphrase", "wrong passphrase")
+          return { type: "passkey-assertion", credentialId: "Y3JlZA", clientDataJSON: clientData("webauthn.get", req.origin, answers.crossOrigin), authenticatorData: "YWQ", signature: "c2ln", userHandle: "YWxleA", verified: !!req.passphrase }
         case "passkey-cancel":
           ceremony?.reject(new HostError("cancelled", "cancelled"))
           return { type: "passkey-cancelled", found: !!ceremony }
@@ -199,7 +213,7 @@ describe("frames", () => {
 
   test("a same-origin frame is Shuvbolt's", async () => {
     const reply = call("create", pageSender({ frameId: 3, url: "https://www.example.com/frame", documentId: "frame-doc" }), 1, create())
-    passkeys.choose(1, (await prompted()).id, { action: "save" })
+    await passkeys.choose(1, (await prompted()).id, { action: "save" })
     expect(await reply).toMatchObject({ credential: { credentialId: "bmV3" } })
   })
 
@@ -214,13 +228,13 @@ describe("frames", () => {
   test("what the page gets is for its own origin, never cross-origin", async () => {
     h.answers.crossOrigin = true
     const reply = call("create", pageSender(), 1, create())
-    passkeys.choose(1, (await prompted()).id, { action: "save" })
+    await passkeys.choose(1, (await prompted()).id, { action: "save" })
     expect(await reply).toMatchObject({ error: { name: "NotAllowedError" } })
   })
 
   test("the origin sent is the browser's, never the page's", async () => {
     const reply = call("create", pageSender(), 1, create({ origin: "https://evil.com", rpId: "example.com" }))
-    passkeys.choose(1, (await prompted()).id, { action: "save" })
+    await passkeys.choose(1, (await prompted()).id, { action: "save" })
     expect(await reply).toMatchObject({ credential: { credentialId: "bmV3" } })
     const made = h.requests.find((r) => r.type === "passkey-create")
     expect(made).toMatchObject({ origin: "https://www.example.com", rpId: "example.com", challenge: CHALLENGE, user: { id: "YWxleA", name: "alex" } })
@@ -240,6 +254,64 @@ describe("rpId", () => {
     fake.frames["1:0"] = { url: "https://www.elsewhere.com/", documentId: "top-doc" }
     const sender = pageSender({ url: "https://www.elsewhere.com/", origin: "https://www.elsewhere.com" })
     expect(await call("get", sender, 1, get({ rpId: "elsewhere.com" }))).toEqual({ error: { name: "SecurityError", message: expect.any(String) } })
+  })
+})
+
+describe("client extensions", () => {
+  test("a call asking for outputs Deadbolt doesn't make is the browser's, before anything is asked", async () => {
+    expect(await call("get", pageSender(), 1, get({ hasUnsupportedExtensions: true }))).toEqual({ fallback: true })
+    expect(await call("create", pageSender(), 2, create({ hasUnsupportedExtensions: true }))).toEqual({ fallback: true })
+    expect(h.requests).toEqual([])
+    expect(passkeys.prompt(1)).toBeUndefined()
+  })
+})
+
+describe("origins Deadbolt has no relying party id for", () => {
+  /** A call from the top page at `url`, for `rpId` when given. */
+  const at = (url: string, rpId?: string) => {
+    fake.frames["1:0"] = { url, documentId: "top-doc" }
+    return call("get", pageSender({ url, origin: new URL(url).origin }), 1, get(rpId === undefined ? {} : { rpId }))
+  }
+
+  test("an IP literal is the browser's, its rpId left out or its own host", async () => {
+    expect(await at("http://127.0.0.1:3000/")).toEqual({ fallback: true })
+    expect(await at("http://127.0.0.1:3000/", "127.0.0.1")).toEqual({ fallback: true })
+    expect(await at("http://[::1]:3000/", "[::1]")).toEqual({ fallback: true })
+    expect(await at("https://192.168.1.10/")).toEqual({ fallback: true })
+    expect(h.requests).toEqual([])
+  })
+
+  test("a single label that isn't localhost is too, as the daemon has no site for it", async () => {
+    expect(await at("https://intranet/")).toEqual({ fallback: true })
+    expect(await at("https://intranet/", "intranet")).toEqual({ fallback: true })
+    // Another site's rpId on one is still a SecurityError.
+    expect(await at("https://intranet/", "example.com")).toEqual({ error: { name: "SecurityError", message: expect.any(String) } })
+    expect(h.requests).toEqual([])
+  })
+
+  test("an IP literal's own host's labels never name it", async () => {
+    // 0.0.1 is a suffix of 127.0.0.1 as a string, but no parent domain of it.
+    expect(await at("http://127.0.0.1:3000/", "0.0.1")).toEqual({ error: { name: "SecurityError", message: expect.any(String) } })
+    expect(h.requests).toEqual([])
+  })
+
+  test("a host with no site of its own is too", async () => {
+    expect(await at("https://github.io/")).toEqual({ fallback: true })
+    expect(await at("https://github.io/", "github.io")).toEqual({ fallback: true })
+    expect(h.requests).toEqual([])
+  })
+
+  test("a .test dev server is Deadbolt's own, not a SecurityError", async () => {
+    // Nothing the site allows: the listing runs and the browser gets the call.
+    fake.frames["1:0"] = { url: "http://app.test:3000/login", documentId: "top-doc" }
+    expect(await call("get", pageSender({ url: "http://app.test:3000/login", origin: "http://app.test:3000" }), 1, get({ rpId: "app.test", allow: ["b3RoZXI"] }))).toEqual({ fallback: true })
+    expect(kinds()).toEqual(["passkey-list"])
+  })
+
+  test("another site's rpId on one of those origins is still a SecurityError", async () => {
+    expect(await at("http://127.0.0.1:3000/", "evil.com")).toEqual({ error: { name: "SecurityError", message: expect.any(String) } })
+    expect(await at("https://github.io/", "example.com")).toEqual({ error: { name: "SecurityError", message: expect.any(String) } })
+    expect(h.requests).toEqual([])
   })
 })
 
@@ -264,12 +336,12 @@ describe("registration", () => {
     expect(prompt).toMatchObject({ kind: "create", rpId: "www.example.com", username: "alex", registered: false, verify: false })
     expect(opened).toEqual([1])
     expect(fake.badges[1]).toBe("1")
-    passkeys.choose(1, prompt.id, { action: "cancel" })
+    await passkeys.choose(1, prompt.id, { action: "cancel" })
     expect(await first).toEqual({ error: { name: "NotAllowedError", message: expect.any(String) } })
     expect(fake.badges[1]).toBe("")
 
     const second = call("create", pageSender(), 2, create())
-    passkeys.choose(1, (await prompted()).id, { action: "fallback" })
+    await passkeys.choose(1, (await prompted()).id, { action: "fallback" })
     expect(await second).toEqual({ fallback: true })
     expect(kinds()).toEqual(["passkey-list", "passkey-list"])
   })
@@ -277,9 +349,9 @@ describe("registration", () => {
   test("only the prompt shown is answered", async () => {
     const reply = call("create", pageSender(), 1, create())
     const prompt = await prompted()
-    expect(passkeys.choose(1, "other", { action: "save" })).toEqual({ ok: false })
-    expect(passkeys.choose(2, prompt.id, { action: "save" })).toEqual({ ok: false })
-    expect(passkeys.choose(1, prompt.id, { action: "use", ref: "junk" })).toEqual({ ok: false })
+    expect(await passkeys.choose(1, "other", { action: "save" })).toEqual({ ok: false })
+    expect(await passkeys.choose(2, prompt.id, { action: "save" })).toEqual({ ok: false })
+    expect(await passkeys.choose(1, prompt.id, { action: "use", ref: "junk" })).toEqual({ ok: false })
     expect(await passkeys.handle({ type: "pk:popup-choose", tabId: 1, id: prompt.id, choice: { action: "save" } }, pageSender())).toEqual({ ok: false })
     expect(await passkeys.handle({ type: "pk:popup-choose", tabId: 1, id: prompt.id, choice: { action: "save" } }, { id: ID, url: POPUP_URL })).toEqual({ ok: true })
     expect(await reply).toMatchObject({ credential: { credentialId: "bmV3" } })
@@ -289,7 +361,7 @@ describe("registration", () => {
     const reply = call("create", pageSender(), 1, create({ exclude: ["Y3JlZA"] }))
     const prompt = await prompted()
     expect(prompt).toMatchObject({ registered: true })
-    passkeys.choose(1, prompt.id, { action: "save" })
+    await passkeys.choose(1, prompt.id, { action: "save" })
     expect(await reply).toEqual({ error: { name: "InvalidStateError", message: expect.any(String) } })
     expect(kinds()).toEqual(["passkey-list"])
   })
@@ -303,7 +375,7 @@ describe("registration", () => {
   test("an excluded passkey saved while the user was asked is still InvalidStateError", async () => {
     h.answers.createError = new HostError("exists", "this site already has a passkey here")
     const reply = call("create", pageSender(), 1, create({ exclude: ["bmV3"] }))
-    passkeys.choose(1, (await prompted()).id, { action: "save" })
+    await passkeys.choose(1, (await prompted()).id, { action: "save" })
     expect(await reply).toEqual({ error: { name: "InvalidStateError", message: expect.any(String) } })
   })
 
@@ -324,7 +396,7 @@ describe("sign-in", () => {
     const again = call("get", pageSender(), 2, get({ rpId: "example.com", userVerification: "required" }))
     const prompt = await prompted()
     expect(prompt).toMatchObject({ kind: "get", rpId: "example.com", verify: true, passkeys: [{ ref: REF, username: "alex", vault: "Personal" }] })
-    passkeys.choose(1, prompt.id, { action: "use", ref: REF })
+    await passkeys.choose(1, prompt.id, { action: "use", ref: REF })
     expect(await again).toEqual({ credential: { credentialId: "Y3JlZA", clientDataJSON: GET_DATA, authenticatorData: "YWQ", signature: "c2ln", userHandle: "YWxleA" } })
     expect(h.requests[1]).toMatchObject({ type: "passkey-get", origin: "https://www.example.com", rpId: "example.com", ref: REF, challenge: CHALLENGE, userVerification: "required" })
   })
@@ -361,7 +433,7 @@ describe("aborts", () => {
   test("an abort during Touch ID cancels the daemon's ceremony", async () => {
     h.hold()
     const reply = call("get", pageSender(), 9, get())
-    passkeys.choose(1, (await prompted()).id, { action: "use", ref: REF })
+    await passkeys.choose(1, (await prompted()).id, { action: "use", ref: REF })
     await tick()
     passkeys.cancelFrom(pageSender(), 9)
     expect(await reply).toMatchObject({ error: { name: "AbortError" } })
@@ -414,7 +486,7 @@ describe("aborts", () => {
     fake.frames["1:0"] = { ...fake.frames["1:0"], documentId: "top-doc" }
     h.hold()
     const during = call("get", pageSender(), 2, get())
-    passkeys.choose(1, (await prompted()).id, { action: "use", ref: REF })
+    await passkeys.choose(1, (await prompted()).id, { action: "use", ref: REF })
     for (let i = 0; i < 5; i++) await tick()
     fake.frames["1:0"] = { ...fake.frames["1:0"], documentId: "next-doc" }
     h.release()
@@ -489,7 +561,7 @@ describe("a ceremony waiting on a reconnect", () => {
       const prompt = await prompted()
       // The host goes away while the user is asked; the user approves.
       ports[0].exit()
-      passkeys.choose(1, prompt.id, kind === "create" ? { action: "save" } : { action: "use", ref: REF })
+      await passkeys.choose(1, prompt.id, kind === "create" ? { action: "save" } : { action: "use", ref: REF })
       for (let i = 0; i < 20 && ports.length < 2; i++) await tick()
       expect(ports).toHaveLength(2)
       if (end === "abort") passkeys.cancelFrom(pageSender(), 1)
@@ -676,12 +748,12 @@ describe("user verification", () => {
     const discouraged = call("create", pageSender(), 1, create({ userVerification: "discouraged" }))
     const p1 = await prompted()
     expect(p1.verify).toBe(false)
-    passkeys.choose(1, p1.id, { action: "save" })
+    await passkeys.choose(1, p1.id, { action: "save" })
     await discouraged
     const preferred = call("create", pageSender(), 2, create())
     const p2 = await prompted()
     expect(p2.verify).toBe(true)
-    passkeys.choose(1, p2.id, { action: "save" })
+    await passkeys.choose(1, p2.id, { action: "save" })
     await preferred
     expect(h.requests.filter((r) => r.type === "passkey-create").map((r) => (r as { userVerification: string }).userVerification)).toEqual(["discouraged", "preferred"])
   })
@@ -708,14 +780,175 @@ describe("user verification", () => {
     expect(passkeys.prompt(1)).toBeUndefined()
   })
 
+  test("a registration while the chain runs is the browser's, and doesn't end the chain", async () => {
+    const ended = chained(true)
+    // The provider page asks for a passkey right after signing in ("create a passkey?"): not the chain's call.
+    expect(await call("create", pageSender(), 1, create())).toEqual({ fallback: true })
+    expect(ended).toEqual([])
+    expect(kinds()).toEqual([])
+    expect(passkeys.prompt(1)).toBeUndefined()
+  })
+
   test.each([[false, "preferred"], [true, "discouraged"], [false, "discouraged"]] as const)("canVerify %p and %s: the chain ends and the usual prompt asks", async (canVerify, userVerification) => {
     const ended = chained(canVerify)
     const reply = call("get", pageSender(), 1, get({ userVerification }))
     const prompt = await prompted()
     expect(ended).toEqual([true])
     expect(kinds()).not.toContain("passkey-get")
-    passkeys.choose(1, prompt.id, { action: "use", ref: REF })
+    await passkeys.choose(1, prompt.id, { action: "use", ref: REF })
     expect(await reply).toMatchObject({ credential: { credentialId: "Y3JlZA" } })
+  })
+})
+
+describe("passphrase user verification (no Touch ID)", () => {
+  beforeEach(() => {
+    h = passkeyHost(false, true)
+    passkeys = new Passkeys(h.host, { openPopup: async (tabId) => void opened.push(tabId) })
+  })
+
+  test("required verification asks for the passphrase instead of the browser", async () => {
+    const reply = call("create", pageSender(), 1, create({ userVerification: "required" }))
+    const prompt = await prompted()
+    expect(prompt).toMatchObject({ kind: "create", rpId: "www.example.com", verify: false, passphrase: true })
+    expect(opened).toEqual([1])
+    // Nothing went to the daemon yet: the passphrase comes first.
+    expect(kinds()).toEqual(["passkey-list"])
+    expect(await passkeys.choose(1, prompt.id, { action: "save", passphrase: PASSPHRASE })).toEqual({ ok: true })
+    expect(await reply).toMatchObject({ credential: { credentialId: "bmV3" } })
+    expect(h.requests.at(-1)).toMatchObject({ type: "passkey-create", userVerification: "required", passphrase: PASSPHRASE })
+  })
+
+  test("a wrong passphrase keeps the prompt up; the right one finishes the sign-in", async () => {
+    const reply = call("get", pageSender(), 1, get({ userVerification: "required" }))
+    const prompt = await prompted()
+    expect(prompt).toMatchObject({ kind: "get", verify: false, passphrase: true, passkeys: [{ ref: REF, username: "alex" }] })
+    expect(await passkeys.choose(1, prompt.id, { action: "use", ref: REF, passphrase: "nope" })).toEqual({
+      ok: false,
+      retry: true,
+      message: "That passphrase is wrong. Try again.",
+    })
+    // The same prompt: the page's WebAuthn call never failed.
+    expect(passkeys.prompt(1)?.id).toBe(prompt.id)
+    expect(fake.badges[1]).toBe("1")
+    expect(await passkeys.choose(1, prompt.id, { action: "use", ref: REF, passphrase: PASSPHRASE })).toEqual({ ok: true })
+    expect(await reply).toMatchObject({ credential: { credentialId: "Y3JlZA", clientDataJSON: GET_DATA } })
+    expect(kinds()).toEqual(["passkey-list", "passkey-get", "passkey-get"])
+  })
+
+  test("the guess backoff keeps the prompt, in the daemon's own words", async () => {
+    const reply = call("get", pageSender(), 1, get({ userVerification: "required" }))
+    const prompt = await prompted()
+    const send = h.host.send.bind(h.host)
+    ;(h.host as { send: unknown }).send = async (req: Request, ...rest: unknown[]) => {
+      if (req.type === "passkey-get") throw new HostError("rate_limited", "Too many wrong passphrases. Try again in 30 s.")
+      return (send as (...a: unknown[]) => unknown)(req, ...rest)
+    }
+    expect(await passkeys.choose(1, prompt.id, { action: "use", ref: REF, passphrase: PASSPHRASE })).toEqual({
+      ok: false,
+      retry: true,
+      message: "Too many wrong passphrases. Try again in 30 s.",
+    })
+    expect(passkeys.prompt(1)?.id).toBe(prompt.id)
+    // Aborting the page's call still ends it.
+    expect(passkeys.cancelFrom(pageSender(), 1)).toBe(true)
+    expect(await reply).toEqual({ error: { name: "AbortError", message: expect.any(String) } })
+  })
+
+  test("an empty passphrase never reaches the daemon", async () => {
+    call("create", pageSender(), 1, create({ userVerification: "required" }))
+    const prompt = await prompted()
+    expect(await passkeys.choose(1, prompt.id, { action: "save" })).toEqual({ ok: false, retry: true, message: "Enter your passphrase." })
+    expect(passkeys.prompt(1)?.id).toBe(prompt.id)
+    expect(kinds()).toEqual(["passkey-list"])
+  })
+
+  test("required with neither Touch ID nor a passphrase still falls back, as before", async () => {
+    h = passkeyHost(false, false)
+    passkeys = new Passkeys(h.host, { openPopup: async () => {} })
+    expect(await call("get", pageSender(), 1, get({ userVerification: "required" }))).toEqual({ fallback: true })
+    expect(kinds()).toEqual(["passkey-list"])
+    expect(passkeys.prompt(1)).toBeUndefined()
+  })
+
+  test("the inline menu offers them, and a pick asks for the passphrase", async () => {
+    const target = { tabId: 1, frameId: 0, documentId: "top-doc", origin: "https://www.example.com" }
+    const seen: { reply: HookReply | null } = { reply: null }
+    void call("get", pageSender(), 5, get({ mediation: "conditional", userVerification: "required" })).then((r) => (seen.reply = r))
+    for (let i = 0; i < 20 && !passkeys.menuPasskeys(target, "username").length; i++) await tick()
+    expect(passkeys.menuPasskeys(target, "username")).toEqual([{ ref: REF, vault: "Personal", username: "alex" }])
+    expect(await passkeys.menuPick(target, REF)).toEqual({ ok: true })
+    const prompt = await prompted()
+    expect(prompt).toMatchObject({ kind: "get", passphrase: true, passkeys: [{ ref: REF, username: "alex" }] })
+    expect(await passkeys.choose(1, prompt.id, { action: "use", ref: REF, passphrase: PASSPHRASE })).toEqual({ ok: true })
+    for (let i = 0; i < 20 && !seen.reply; i++) await tick()
+    expect(seen.reply).toMatchObject({ credential: { credentialId: "Y3JlZA" } })
+  })
+})
+
+describe("what a reload waits for", () => {
+  test("a prompt or a ceremony is busy; an autofill call waiting in a page never is", async () => {
+    expect(passkeys.busy()).toBe(false)
+    // An autofill sign-in waits in the page for a pick: a page left open would put every reload off.
+    const target = { tabId: 1, frameId: 0, documentId: "top-doc", origin: "https://www.example.com" }
+    const conditional = call("get", pageSender(), 1, get({ mediation: "conditional" }))
+    for (let i = 0; i < 20 && !passkeys.menuPasskeys(target, "username").length; i++) await tick()
+    expect(passkeys.busy()).toBe(false)
+    // A prompt waits on the user.
+    void call("create", pageSender(), 2, create())
+    await prompted()
+    expect(passkeys.busy()).toBe(true)
+    await passkeys.choose(1, passkeys.prompt(1)!.id, { action: "cancel" })
+    expect(passkeys.busy()).toBe(false)
+    expect(passkeys.cancelFrom(pageSender(), 1)).toBe(true)
+    expect(await conditional).toEqual({ error: { name: "AbortError", message: expect.any(String) } })
+  })
+})
+
+describe("the popup's passphrase prompt", () => {
+  const prompt: PasskeyPrompt = { id: "p1", rpId: "example.com", kind: "create", username: "alex", registered: false, verify: false, passphrase: true }
+
+  test("a wrong passphrase keeps it up with the error, and Enter on a right one chooses", async () => {
+    const chosen: PasskeyChoice[] = []
+    let ended = 0
+    const answers: unknown[] = [{ ok: false, retry: true, message: "That passphrase is wrong. Try again." }, { ok: true }]
+    fake.runtimeAnswer = () => answers.shift()
+    const card = passkeyCard(prompt, 1, { chosen: (choice) => chosen.push(choice), ended: () => void ended++ })
+    document.body.append(card)
+    const input = card.querySelector<HTMLInputElement>("input.passphrase")!
+    expect([input.type, input.autocomplete]).toEqual(["password", "off"])
+    await new Promise((resolve) => requestAnimationFrame(resolve))
+    expect(document.activeElement).toBe(input)
+
+    input.value = "nope"
+    card.querySelector<HTMLButtonElement>("button.primary")!.click()
+    await settle()
+    // Still up: the page's WebAuthn call is still waiting, not failed.
+    expect(chosen).toEqual([])
+    expect(ended).toBe(0)
+    expect(card.isConnected).toBe(true)
+    expect(input.value).toBe("")
+    expect(document.activeElement).toBe(input)
+    expect(card.querySelector(".error")?.textContent).toBe("That passphrase is wrong. Try again.")
+    expect(card.querySelector<HTMLButtonElement>("button.primary")!.disabled).toBe(false)
+    expect(fake.sent.at(-1)).toMatchObject({ type: "pk:popup-choose", tabId: 1, id: "p1", choice: { action: "save", passphrase: "nope" } })
+
+    input.value = "correct horse"
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter" }))
+    await settle()
+    expect(chosen).toEqual([{ action: "save", passphrase: "correct horse" }])
+    expect(ended).toBe(0)
+    card.remove()
+  })
+
+  test("a request that truly ended says so instead of pretending", async () => {
+    fake.runtimeAnswer = () => ({ ok: false })
+    const card = passkeyCard({ ...prompt, kind: "get", passkeys: [{ ref: REF, vault: "Personal" }] } as PasskeyPrompt, 1, { chosen: () => {}, ended: () => {} })
+    document.body.append(card)
+    card.querySelector<HTMLInputElement>("input.passphrase")!.value = "correct horse"
+    card.querySelector<HTMLButtonElement>("button.primary")!.click()
+    await settle()
+    expect(card.querySelector(".error")?.textContent).toBe("This request has ended.")
+    card.remove()
   })
 })
 
@@ -724,7 +957,10 @@ describe("host replies", () => {
     expect(parseHostMessage({ id: 1, type: "passkeys", rpId: "example.com", canVerify: true, passkeys: [{ ref: REF, vault: "P", credentialId: "Y3JlZA", privateKey: "x" }, { ref: "bad" }] })).toEqual({
       kind: "reply",
       id: 1,
-      reply: { type: "passkeys", rpId: "example.com", canVerify: true, passkeys: [{ ref: REF, vault: "P", credentialId: "Y3JlZA", username: undefined, created: undefined }] },
+      reply: { type: "passkeys", rpId: "example.com", canVerify: true, canVerifyPassphrase: false, passkeys: [{ ref: REF, vault: "P", credentialId: "Y3JlZA", username: undefined, created: undefined }] },
+    })
+    expect(parseHostMessage({ id: 2, type: "passkeys", rpId: "example.com", canVerify: false, canVerifyPassphrase: true, passkeys: [] })).toMatchObject({
+      reply: { canVerify: false, canVerifyPassphrase: true },
     })
     // The retired browser-only vault's asksPassphrase isn't in the protocol: it's dropped.
     expect(parseHostMessage({ id: 1, type: "passkeys", rpId: "example.com", canVerify: false, asksPassphrase: true, passkeys: [] })).not.toHaveProperty("reply.asksPassphrase")
@@ -805,6 +1041,35 @@ describe("the page channel", () => {
     expect(serializeGet({ publicKey: { challenge: new Uint8Array(16), allowCredentials: 5 } }).allow).toBeNull()
     const many = Array.from({ length: 100 }, () => ({ type: "public-key", id }))
     expect(serializeCreate({ publicKey: { challenge: new Uint8Array(16), user: { id }, excludeCredentials: many } }).exclude).toHaveLength(100)
+  })
+
+  test("the hook says whether the page asked for client extension outputs Deadbolt doesn't make", () => {
+    /** A public key with `extensions` as given (own keys read once here), and whether both serializers say so. */
+    const at = (extensions: unknown) => {
+      const publicKey = extensions === undefined ? { challenge: new Uint8Array(16) } : { challenge: new Uint8Array(16), extensions }
+      return [serializeGet({ publicKey }).hasUnsupportedExtensions, serializeCreate({ publicKey: { ...publicKey, user: { id: new Uint8Array(2) } } }).hasUnsupportedExtensions]
+    }
+    expect(at(undefined)).toEqual([false, false])
+    expect(at(null)).toEqual([false, false])
+    expect(at({})).toEqual([false, false])
+    // credProps is the one Deadbolt answers.
+    expect(at({ credProps: true })).toEqual([false, false])
+    expect(at({ prf: {} })).toEqual([true, true])
+    expect(at({ appid: "https://example.com" })).toEqual([true, true])
+    expect(at({ largeBlob: { support: "required" }, credProps: true })).toEqual([true, true])
+    expect(at({ uvm: [] })).toEqual([true, true])
+    // An own key left undefined asks for nothing.
+    expect(at({ prf: undefined })).toEqual([false, false])
+    // Chrome's parseCreationOptionsFromJSON puts credProtect's default on the
+    // object whether the page named it or not: no enforcement is no ask.
+    expect(at({ credProps: true, enforceCredentialProtectionPolicy: false })).toEqual([false, false])
+    expect(at({ credProps: true, enforceCredentialProtectionPolicy: true })).toEqual([true, true])
+    expect(at({ credentialProtectionPolicy: "userVerificationRequired", enforceCredentialProtectionPolicy: true })).toEqual([true, true])
+    // What can't be read here is the browser's, never a failure of this side.
+    expect(at(Object.defineProperty({}, "prf", { enumerable: true, get() { throw new Error("no") } }))).toEqual([true, true])
+    const throwing = Object.defineProperty({}, "extensions", { get() { throw new Error("boom") } })
+    expect(serializeGet({ publicKey: throwing }).hasUnsupportedExtensions).toBe(true)
+    expect(serializeCreate({ publicKey: Object.defineProperty({}, "extensions", { get() { throw new Error("boom") } }) }).hasUnsupportedExtensions).toBe(true)
   })
 
   test("the hook keeps the first offered port, and the page never sees it", async () => {

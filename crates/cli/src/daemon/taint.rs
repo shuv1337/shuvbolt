@@ -27,19 +27,21 @@ use std::time::Instant;
 use anyhow::{Result, bail};
 use deadbolt_client::peer::Peer;
 use deadbolt_client::peer::ancestry::{
-    self, AncestorStep, OsProcesses, ProcessFacts, Start, WalkEnd,
+    self, AncestorStep, OsProcesses, ProcessFacts, ProcessLookup, Start, WalkEnd,
 };
-use deadbolt_engine::cap::{CapCheck, CapId, UseScope};
+use deadbolt_engine::cap::{CapId, CapVerb, UseScope};
 use subtle::ConstantTimeEq;
 
 use super::{Daemon, fail};
+use crate::lock;
 use crate::protocol::{Command, ErrorCode, Reply, Secret};
 
 /// What a process inside a run hears.
 pub const DENIED: &str = "process is running inside shuvbolt run and cannot access daemon secrets";
 
-/// The most ancestors walked before giving up.
-const MAX_HOPS: usize = 64;
+/// The most ancestors walked before giving up: the same depth the peer
+/// ancestry walk stops at ([`deadbolt_client::peer`]).
+const MAX_HOPS: usize = 1024;
 /// The most runs registered at once.
 const MAX_RUNS: usize = 4096;
 
@@ -126,13 +128,19 @@ impl TaintTable {
         Ok(self.entries.swap_remove(index))
     }
 
-    /// Drops the runs whose process is gone (exited, or its pid reused).
+    /// Drops a run whose process was reaped: it can have no descendants
+    /// left naming it, so keeping it would only grow the table. A pid that
+    /// now names another process (its start time differs) is not the run
+    /// either. An unreadable read is transient (a zombie leader with live
+    /// threads, a `hidepid` mount), and dropping the run then would let its
+    /// descendants through: keep it, and keep failing closed.
     pub fn prune(&mut self, facts: &impl ProcessFacts) {
-        self.entries.retain(|entry| {
-            facts
-                .facts(entry.root_pid)
-                .is_some_and(|f| f.start == entry.root_start)
-        });
+        self.entries
+            .retain(|entry| match facts.lookup(entry.root_pid) {
+                ProcessLookup::Gone => false,
+                ProcessLookup::Unreadable => true,
+                ProcessLookup::Alive(f) => f.start == entry.root_start,
+            });
     }
 
     fn entry(&self, pid: u32, start: Start) -> Option<&TaintEntry> {
@@ -186,6 +194,14 @@ impl TaintTable {
     }
 }
 
+/// What a caller that can't be verified ([`Taint::Unknown`], or one the
+/// kernel can't name) may still ask: the daemon's status alone. It says
+/// whether a daemon is there and unlocked, and carries none of the vault's
+/// items, devices or peers; every other command could carry a secret.
+fn unverified_may(command: &Command) -> bool {
+    matches!(command, Command::Status)
+}
+
 /// The caller's start time, from the kernel's word for it (`peer`), or
 /// `None` if it has exited. On macOS the audit token must still name a
 /// live process after the read, so the start time read is that process's.
@@ -224,17 +240,18 @@ impl Daemon {
         status.peers = 0;
         status.peers_online = 0;
         status.home = String::new();
+        status.auto_approve_vaults = Vec::new();
         status
     }
 }
 
 /// What `command` needs of a run's capability, if a capability can allow
 /// it at all.
-fn needs(command: &Command) -> Option<CapCheck> {
+fn needs(command: &Command) -> Option<CapVerb> {
     Some(match command {
-        Command::VaultList | Command::ItemList { .. } | Command::TagList { .. } => CapCheck::Meta,
-        Command::Resolve { refs, .. } => CapCheck::Reveal { refs: refs.clone() },
-        Command::SiteFill { origin, .. } => CapCheck::Use(UseScope::Fill {
+        Command::VaultList | Command::ItemList { .. } | Command::TagList { .. } => CapVerb::Meta,
+        Command::Resolve { refs, .. } => CapVerb::Reveal { refs: refs.clone() },
+        Command::SiteFill { origin, .. } => CapVerb::Use(UseScope::Fill {
             origin: origin.clone(),
         }),
         _ => return None,
@@ -246,7 +263,7 @@ impl Daemon {
     /// inside a run asks beyond its run's capability. `None` lets the
     /// request through. Costs nothing while no run is registered.
     pub(super) fn screen(&self, peer: Option<&Peer>, command: &Command) -> Option<Result<Reply>> {
-        let mut taints = self.taints.lock().unwrap_or_else(|e| e.into_inner());
+        let mut taints = lock(&self.taints);
         if let Command::RunUntaint { run } = command {
             let caller = peer.and_then(|p| Some((p.pid, caller_start(p, &OsProcesses)?)));
             let ended = deadbolt_engine::unhex::<16>(run.expose())
@@ -296,7 +313,9 @@ impl Daemon {
                 )
             }
             (None, _) => None,
-            (Some(_), Command::Status) => {
+            // A run's process, and a caller that can't be shown to be
+            // outside one, get the same stripped status; nothing else.
+            (Some(_), command) if unverified_may(command) => {
                 drop(taints);
                 Some(Ok(Reply::Status(Box::new(self.status_for_run()))))
             }
@@ -529,23 +548,114 @@ mod tests {
             table.check_ancestry(&cycle, 100, (10, 0)),
             Taint::Unknown
         ));
-        let rows: Vec<(u32, u32, u64)> = (2..200).map(|pid| (pid, pid - 1, 1)).collect();
+        // Deeper than the walk goes (1024 hops): unknown, never clean.
+        let rows: Vec<(u32, u32, u64)> = (2..1100).map(|pid| (pid, pid - 1, 1)).collect();
         let deep = Table::new(&rows);
         assert!(matches!(
-            table.check_ancestry(&deep, 199, (1, 0)),
+            table.check_ancestry(&deep, 1099, (1, 0)),
             Taint::Unknown
         ));
     }
 
+    /// A table that says what each pid is now: alive, unreadable, or gone.
+    struct Lookups(HashMap<u32, ProcessLookup>);
+
+    impl Lookups {
+        fn new(rows: &[(u32, ProcessLookup)]) -> Self {
+            Self(rows.iter().copied().collect())
+        }
+
+        fn alive(start: u64) -> ProcessLookup {
+            ProcessLookup::Alive(Facts {
+                ppid: 1,
+                start: (start, 0),
+            })
+        }
+    }
+
+    impl ProcessFacts for Lookups {
+        fn facts(&self, pid: u32) -> Option<Facts> {
+            self.0.get(&pid).copied().and_then(ProcessLookup::alive)
+        }
+
+        fn lookup(&self, pid: u32) -> ProcessLookup {
+            self.0.get(&pid).copied().unwrap_or(ProcessLookup::Gone)
+        }
+    }
+
+    /// A reaped run leaves nothing behind that can name it, so it is pruned;
+    /// an unreadable one might, so it stays and keeps failing closed; and a
+    /// pid that now names a newer process is not the run.
     #[test]
-    fn dead_runs_are_pruned_and_live_ones_kept() {
+    fn a_reaped_run_is_pruned_but_an_unreadable_one_is_kept() {
+        let mut table = TaintTable::default();
+        table.register(20, (20, 0), None).unwrap(); // reaped
+        table.register(30, (30, 0), None).unwrap(); // unreadable
+        table.register(40, (40, 0), None).unwrap(); // alive, the run's
+        table.register(50, (50, 0), None).unwrap(); // alive, its pid reused
+        let facts = Lookups::new(&[
+            (30, ProcessLookup::Unreadable),
+            (40, Lookups::alive(40)),
+            (50, Lookups::alive(500)),
+        ]);
+        table.prune(&facts);
+        let roots: Vec<u32> = table.entries.iter().map(|e| e.root_pid).collect();
+        assert_eq!(
+            roots,
+            [30, 40],
+            "gone and reused are dropped, unreadable kept"
+        );
+    }
+
+    /// A run is pruned only when its pid is readable and names another
+    /// process; an unreadable root may be a transient read, and dropping
+    /// the run then would let its descendants through.
+    #[test]
+    fn a_run_is_pruned_only_when_its_pid_names_another_process() {
         let facts = tree();
         let mut table = TaintTable::default();
         table.register(20, (20, 0), None).unwrap();
         table.register(777, (777, 0), None).unwrap();
         table.prune(&facts);
-        assert_eq!(table.entries.len(), 1);
-        assert!(tainted(&table, &facts, 30));
+        assert_eq!(table.entries.len(), 2, "777 is unreadable, not gone");
+        let reused = Table::new(&[(1, 0, 1), (20, 10, 500)]);
+        table.prune(&reused);
+        assert_eq!(table.entries.len(), 1, "the reused pid is not the run");
+        assert!(!tainted(&table, &facts, 30));
+    }
+
+    /// The walk goes as deep as the peer ancestry walk (1024 hops), so a
+    /// long-lived shell tree can't put its run out of reach.
+    #[test]
+    fn a_deep_chain_is_walked_to_its_run() {
+        let mut rows = vec![(1, 0, 1)];
+        rows.extend((2..600).map(|pid| (pid, pid - 1, 1)));
+        let facts = Table::new(&rows);
+        let mut table = TaintTable::default();
+        table.register(300, (1, 0), None).unwrap();
+        assert!(tainted(&table, &facts, 599));
+    }
+
+    /// A caller nobody can place gets the daemon's status and nothing
+    /// that could carry a secret.
+    #[test]
+    fn an_unverified_caller_may_only_ask_for_status() {
+        assert!(unverified_may(&Command::Status));
+        for command in [
+            Command::VaultList,
+            Command::ItemList {
+                vault: None,
+                query: Vec::new(),
+                kind: None,
+                deleted: false,
+                tags: Vec::new(),
+                favorites: false,
+            },
+            Command::RunTaint,
+            Command::Lock,
+        ] {
+            assert!(!unverified_may(&command), "{command:?}");
+        }
     }
 
     #[test]

@@ -2,18 +2,49 @@
 //! whatever its version, and the `Command` it carries.
 
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
 
 use super::{
-    AppAction, AutofillService, ExportFile, FieldInput, Fill, FindingKind, FormKind, LoginRef,
-    PagePassword, Purpose, RemoteInput, Secret, SiteField, SshKeyKind, Verify,
+    AppAction, AskBroker, AskDecision, AutofillService, ExportFile, FieldInput, Fill, FindingKind,
+    FormKind, LoginRef, PagePassword, Purpose, RemoteInput, Secret, SiteField, SshKeyKind,
+    UnlockMethod, Verify,
 };
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Request {
     pub v: u32,
+    /// Where the client's span sits, so the daemon's joins its trace.
+    /// Additive: a request from or to a build without it drops the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<TraceParent>,
     #[serde(flatten)]
     pub command: Command,
+}
+
+/// A span's place in its trace: the 16-byte trace id and 8-byte span id,
+/// hex, so a client and the daemon record one trace. Only ids: nothing a
+/// request carried.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceParent {
+    pub trace_id: String,
+    pub span_id: String,
+}
+
+impl TraceParent {
+    pub fn new(trace_id: u128, span_id: u64) -> Self {
+        Self {
+            trace_id: format!("{trace_id:032x}"),
+            span_id: format!("{span_id:016x}"),
+        }
+    }
+
+    /// The ids, when both are the hex of the length OTLP gives them and
+    /// neither is zero (an id OTLP calls invalid).
+    pub fn parts(&self) -> Option<(u128, u64)> {
+        let trace = u128::from_str_radix(&self.trace_id, 16).ok()?;
+        let span = u64::from_str_radix(&self.span_id, 16).ok()?;
+        (self.trace_id.len() == 32 && self.span_id.len() == 16 && trace != 0 && span != 0)
+            .then_some((trace, span))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,11 +54,11 @@ pub enum Command {
     Stop,
     /// First run: create the device key and store, leaving it unlocked.
     Setup {
-        passphrase: Zeroizing<String>,
+        passphrase: Secret,
         device_name: String,
     },
     Unlock {
-        passphrase: Zeroizing<String>,
+        passphrase: Secret,
         /// Idle timeout in seconds; `None` uses the config file, `Some(0)` never locks.
         timeout_secs: Option<u64>,
     },
@@ -242,7 +273,7 @@ pub enum Command {
     /// A `.1pux`'s attachments come in `files` (`deadbolt_client::export`).
     Import {
         vault: Option<String>,
-        export: Zeroizing<String>,
+        export: Secret,
         #[serde(default)]
         files: Vec<ExportFile>,
         apply: bool,
@@ -355,8 +386,10 @@ pub enum Command {
     /// Passkeys: those in every vault for the relying party `rp_id` (the
     /// host of the page at `origin` when `None`), refused unless it is that
     /// host or a parent of it on the same site. Says whether a sign-in or
-    /// registration now can verify the user (Touch ID). Replies `passkeys`.
-    /// Doesn't count as use for the idle lock.
+    /// registration now can verify the user with Touch ID (`can_verify`),
+    /// or, when it can't, with the vault passphrase
+    /// (`can_verify_passphrase`). Replies `passkeys`. Doesn't count as use
+    /// for the idle lock.
     PasskeyList {
         origin: String,
         rp_id: Option<String>,
@@ -364,9 +397,12 @@ pub enum Command {
     /// Passkeys: makes a passkey for `rp_id` in the default vault, replacing
     /// one there for the same user, and returns the registration with
     /// client data the daemon builds from `origin`. Verifies the user with
-    /// Touch ID first unless `verify` is `discouraged`; `required` without
-    /// Touch ID fails before anything is stored. Binary values are
-    /// base64url. Replies `passkey-created`.
+    /// Touch ID first unless `verify` is `discouraged`, or, when this Mac
+    /// has no Touch ID to offer (`passkey-list` said
+    /// `can_verify_passphrase`), with `passphrase`, the vault's, checked
+    /// against the same rate-limited backoff as unlock. `required` without
+    /// either fails before anything is stored. Binary values are base64url.
+    /// Replies `passkey-created`.
     PasskeyCreate {
         origin: String,
         rp_id: Option<String>,
@@ -379,17 +415,25 @@ pub enum Command {
         /// Credential ids the site already has; one of them here fails it.
         exclude: Vec<String>,
         verify: Verify,
+        /// The vault passphrase, when Touch ID can't verify the user; wrong
+        /// is `wrong-passphrase`, and counts against the guess backoff.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        passphrase: Option<Secret>,
     },
     /// Passkeys: signs `challenge` with one passkey, refused
     /// (`domain-mismatch`) unless its relying party is `rp_id`, with client
     /// data the daemon builds from `origin`. Verifies the user as
-    /// `PasskeyCreate` does. Replies `passkey-assertion`.
+    /// `PasskeyCreate` does, passphrase included. Replies
+    /// `passkey-assertion`.
     PasskeyGet {
         origin: String,
         rp_id: Option<String>,
         passkey: LoginRef,
         challenge: String,
         verify: Verify,
+        /// The vault passphrase, as for `PasskeyCreate`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        passphrase: Option<Secret>,
     },
     /// Forms: the identities and cards (`kinds`), in every vault, a form
     /// on the page at `origin` can be filled from, without values: an
@@ -551,6 +595,25 @@ pub enum Command {
     BreachChecksSet {
         enabled: bool,
     },
+    /// Changes the daemon's settings in `config.toml`: the idle timeout,
+    /// locking on sleep, and how long a copy stays on the clipboard. Omitted
+    /// fields are left as they are; `unlock_timeout_secs: Some(0)` never
+    /// locks, and the timeout applies to the unlocked vault at once. Replies
+    /// `done`.
+    SettingsSet {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unlock_timeout_secs: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lock_on_sleep: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clipboard_clear_secs: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unlock_method: Option<UnlockMethod>,
+        /// Passphrase check-in cadence in seconds (`Some(0)` means `never` for
+        /// Touch ID or `reboot` for `With this Mac`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        passphrase_after_secs: Option<u64>,
+    },
     /// Generates a new SSH key pair (`ed25519` or `ecdsa-p256`) inside the
     /// daemon without writing to a vault yet; needs no unlock. Replies
     /// `ssh-generated`.
@@ -575,6 +638,18 @@ pub enum Command {
     /// Ends the run `run` (hex) names, once its command has exited.
     RunUntaint {
         run: Secret,
+    },
+    /// `deadbolt ask`: asks the person (or an auto-approve vault rule / live
+    /// 15-minute session lease) for one scoped brokered credential use.
+    /// Replies `asked`.
+    Ask {
+        broker: AskBroker,
+        purpose: String,
+    },
+    /// Answers a pending `ask` from Deadbolt's desktop app.
+    AskDecide {
+        id: String,
+        decision: AskDecision,
     },
 }
 
@@ -624,8 +699,7 @@ impl Command {
             // Answered at once, or waiting on someone else: a send being
             // picked up, an app starting.
             Self::Status | Self::Stop | Self::SendWait { .. } | Self::AppActivate { .. } => P::IDLE,
-            // The passphrase (a join asks for one if the device isn't set
-            // up), the recovery kit, a remote's credentials, an export.
+            // A passphrase, a recovery kit, a remote's credentials, an export.
             Self::Setup { .. }
             | Self::Unlock { .. }
             | Self::Join { .. }
@@ -645,7 +719,6 @@ impl Command {
             // touch the vault, nor SSH key generation.
             Self::ItemCode { .. }
             | Self::SiteLogins { .. }
-            | Self::SiteCheck { .. }
             | Self::FormItems { .. }
             | Self::PasskeyList { .. }
             | Self::SiteGenerateCheck { .. }
@@ -653,11 +726,23 @@ impl Command {
             | Self::AutofillStatus
             | Self::AutofillIdentities
             | Self::AutofillList { .. }
-            | Self::SendCreate { .. }
             | Self::SendList
             | Self::SendShow { .. }
             | Self::SendRevoke { .. }
             | Self::SshGenerate { .. } => P::QUIET,
+            // A passkey ceremony carries a secret of the client's only when
+            // it carries the passphrase: Touch ID asks for none.
+            Self::PasskeyCreate { passphrase, .. } | Self::PasskeyGet { passphrase, .. } => {
+                Policy {
+                    client_secret: passphrase.is_some(),
+                    ..P::USE
+                }
+            }
+            // Not use, but a secret of the client's: a page's, a send's.
+            Self::SiteCheck { .. } | Self::SendCreate { .. } => Policy {
+                client_secret: true,
+                ..P::QUIET
+            },
             Self::UnlockBiometric { .. }
             | Self::TouchIdSet { .. }
             | Self::Lock
@@ -676,11 +761,9 @@ impl Command {
             | Self::RemoteRemove { .. }
             | Self::Sync { .. }
             | Self::Pair { .. }
-            | Self::ItemNew { .. }
             | Self::ItemGet { .. }
             | Self::ItemList { .. }
             | Self::TagList { .. }
-            | Self::ItemSet { .. }
             | Self::ItemUnset { .. }
             | Self::ItemRemove { .. }
             | Self::ItemRestore { .. }
@@ -688,11 +771,8 @@ impl Command {
             | Self::SiteFill { .. }
             | Self::SiteGenerate { .. }
             | Self::SiteGenerateKeep { .. }
-            | Self::SiteSave { .. }
             | Self::SiteLink { .. }
             | Self::SiteRecipe { .. }
-            | Self::PasskeyCreate { .. }
-            | Self::PasskeyGet { .. }
             | Self::FormFill { .. }
             | Self::ActivityList { .. }
             | Self::ActivityReport { .. }
@@ -703,8 +783,15 @@ impl Command {
             | Self::Health { .. }
             | Self::HealthIgnore { .. }
             | Self::BreachChecksSet { .. }
+            | Self::SettingsSet { .. }
             | Self::RunTaint
-            | Self::RunUntaint { .. } => P::USE,
+            | Self::Ask { .. }
+            | Self::AskDecide { .. } => P::USE,
+            // Writes the client's own secrets into the vault.
+            Self::ItemNew { .. }
+            | Self::ItemSet { .. }
+            | Self::SiteSave { .. }
+            | Self::RunUntaint { .. } => P::SECRET,
         }
     }
 
@@ -788,10 +875,13 @@ impl Command {
             Self::Health { .. } => "health",
             Self::HealthIgnore { .. } => "health-ignore",
             Self::BreachChecksSet { .. } => "breach-checks-set",
+            Self::SettingsSet { .. } => "settings-set",
             Self::SshGenerate { .. } => "ssh-generate",
             Self::SshInspect { .. } => "ssh-inspect",
             Self::RunTaint => "run-taint",
             Self::RunUntaint { .. } => "run-untaint",
+            Self::Ask { .. } => "ask",
+            Self::AskDecide { .. } => "ask-decide",
         }
     }
 }

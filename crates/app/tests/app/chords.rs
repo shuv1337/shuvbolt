@@ -275,3 +275,38 @@ fn the_search_keeps_normal_editing_chords() {
     assert_eq!(rt.state.search.text, "git ");
     assert!(rt.state.edit.delete.is_none());
 }
+
+/// The Ask card: Ctrl+Enter allows 15m, plain Enter once, and Enter with any
+/// other modifier does nothing.
+#[test]
+fn ask_card_keys_follow_the_primary_chord() {
+    use deadbolt_proto::daemon::AskDecision;
+    let decide = |key: Key, mods: Mods| {
+        let mut panel = scene(panel::spec(), "ask-broker");
+        let (daemon, jobs, _replies) = Daemon::scripted();
+        panel.state.daemon = daemon;
+        panel.update(|s, _| s.ask.as_mut().unwrap().id = Some("ask".into()));
+        panel.frame(1.0 / 60.0);
+        press(&mut panel, key, mods);
+        jobs.try_iter()
+            .filter_map(|job| match job {
+                Job::AskDecide { decision, .. } => Some(decision),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(decide(Key::Enter, CTRL), vec![AskDecision::AllowSession]);
+    assert_eq!(
+        decide(Key::Enter, Mods::default()),
+        vec![AskDecision::AllowOnce]
+    );
+    assert_eq!(
+        decide(Key::Escape, Mods::default()),
+        vec![AskDecision::Deny]
+    );
+    let shift = Mods {
+        shift: true,
+        ..Mods::default()
+    };
+    assert_eq!(decide(Key::Enter, shift), vec![]);
+}

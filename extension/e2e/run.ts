@@ -208,6 +208,8 @@ const HIDDEN: Record<string, string> = {
   "transformed-canvas-cover": hiddenForm(passwordField, `<canvas id="tr" width="2" height="1" style="position:fixed;inset:0;width:100%;height:100%;transform:scaleX(-1);pointer-events:none;z-index:9999"></canvas><script>const c=document.getElementById("tr").getContext("2d");c.fillStyle="#f4f4f5";c.fillRect(1,0,1,1)</script>`),
   // Hidden: a position:fixed <svg filter="url(#flood)"> inside a 1x1 overflow:hidden div escapes the div.
   "positioned-svg-filter-cover": hiddenForm(passwordField, `<div style="width:1px;height:1px;overflow:hidden"><svg width="1" height="1" style="position:fixed;left:0;top:0;overflow:visible;filter:url(#pflood);pointer-events:none"><defs><filter id="pflood" filterUnits="userSpaceOnUse" x="-20" y="-20" width="2000" height="2000"><feFlood flood-color="#f4f4f5"/></filter></defs><rect width="1" height="1"/></svg></div>`),
+  // Hidden: page CSS styling Deadbolt's own [popover]::before to paint an opaque cover over the field.
+  "own-host-pseudo-cover": hiddenForm(passwordField, `<style>[popover]::before { content: ""; position: fixed; inset: 0; background: #f4f4f5; pointer-events: none; }</style>`),
 }
 
 /** The password field with its own label over it, 2 px bigger each way. */
@@ -278,7 +280,9 @@ const lateZoom = (where: "host" | "html" | "attr", zoom: number, observer: boole
     if (!host.isConnected) return
     const css = host.style.cssText
     const left = parseFloat(host.style.left), top = parseFloat(host.style.top)
-    window.zoomPoint = { x: left + 20, y: top + 20 }
+    // On the first row at both zoom 1 (y 29..75) and the attack zoom
+    // (0.5 => y 14.5..37.5; 1.5 => y 43.5..112.5) so down/up never straddle two rows.
+    window.zoomPoint = { x: left + 20, y: top + (${zoom} < 1 ? 33 : 56) }
     // Keep the top-left still so the real pointer reaches a row at either
     // scale; only its painted size changes, not where the test clicks.
     host.style.setProperty("left", (left / ${zoom}) + "px", "important")
@@ -1577,9 +1581,10 @@ async function fillAndTotp(scheme: Scheme) {
       await until("username and password fill", async () => (await page.inputValue("#password")) === "correct horse")
       check((await page.inputValue("#email")) === "alex@acme.test", "username filled")
       check((await page.inputValue("#password")) === "correct horse", "password filled")
-      // The menu folded into a pill on the field, named for the login, whose ring closes green; it goes by itself.
-      const filled = await until("the pill's ring closes", async () => (await menu.locator(".pill.ok:has(.ring.ok) .pill-label[data-text='alex@acme.test']").count().catch(() => 0)) > 0)
-      check(!!filled, "the menu folds into a pill named for the login, whose ring closes green")
+      // The list tucked under the field as the row became a chip at its end, named for the login (never its username), with a green check; it goes by itself.
+      const filled = await until("the chip gets its check", async () => (await menu.locator(".pill.ok:has(.pill-badge) .pill-label[data-text='Acme']").count().catch(() => 0)) > 0)
+      check(!!filled, "the menu tucks into a chip named for the login, which gets a green check")
+      check((await menu.locator(".pill .ring").count().catch(() => 1)) === 0, "a fast fill shows no waiting ring")
       await Bun.sleep(350)
       await shotAround(page, `surface-filled-${scheme}`, menu, "#email")
       check(!!(await until("the pill goes", () => !extensionFrame(page, "menu.html"), 5000)), "and goes by itself")
@@ -2654,8 +2659,8 @@ async function coveredMenu() {
       const row = menu.locator("button.row").first()
       if (how === "right-click") await row.click({ button: "right" })
       else {
-        const b = (await (await menu.frameElement()).boundingBox())!
-        await page.mouse.move(b.x + b.width / 2, b.y + 20)
+        const b = (await row.boundingBox())!
+        await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2)
         await page.mouse.down()
         await page.mouse.move(b.x + b.width / 2, b.y - 150, { steps: 4 })
         await page.mouse.up()
@@ -3058,12 +3063,14 @@ async function viewportResize() {
 
 /**
  * Whether the account list at `m` sits beside the login field at `f` as
- * content/inline/dom.ts menuPlace puts it: its bottom 6 px above the field
- * when it fits there, else its top 6 px below it, within `slack` px.
+ * content/inline/dom.ts menuPlace puts it: its top 6 to 8 px below the field
+ * (past its focus ring), or, when it can't fit there, above it and its
+ * label, within `slack` px.
  */
 function besideField(m: { y: number; height: number }, f: { y: number; height: number }, slack = 2): boolean {
-  const gap = f.y >= m.height + 10 ? f.y - (m.y + m.height) : m.y - (f.y + f.height)
-  return gap >= 0 && Math.abs(gap - 6) < slack
+  const below = m.y >= f.y + f.height - 1
+  const gap = below ? m.y - (f.y + f.height) : f.y - (m.y + m.height)
+  return gap > 6 - slack && gap < (below ? 8 : 60) + slack
 }
 
 /** On a page with a CSS zoom above the menu's host, the menu still sits beside the field at its own size, and fills. */
@@ -3244,10 +3251,12 @@ async function menuReveal() {
     const seen: string[] = []
     const end = Date.now() + 1500
     while (Date.now() < end) {
-      const [opacity, rows] = await Promise.all([
-        menu.frameElement().then((el) => el.evaluate((e) => Number(getComputedStyle(e as Element).opacity))).catch(() => -1),
-        menu.locator("button.row").count().catch(() => -1),
-      ])
+      // The opacity first, then the rows: rows only ever arrive, so a frame
+      // that showed and still has none after was a blank box on screen. (Read
+      // together, a count from before the rows came could pair with an
+      // opacity from after the reveal.)
+      const opacity = await menu.frameElement().then((el) => el.evaluate((e) => Number(getComputedStyle(e as Element).opacity))).catch(() => -1)
+      const rows = await menu.locator("button.row").count().catch(() => -1)
       if (opacity >= 0 && rows >= 0) seen.push(`${rows ? "rows" : "blank"}@${opacity.toFixed(2)}`)
       if (rows && opacity === 1) break
     }
@@ -3922,7 +3931,8 @@ async function frameLogins() {
     await menu.locator("button.row", { hasText: "alex@acme.test" }).click()
     check(!!(await until("the frame's username fills", async () => (await inner.inputValue("#account_name_text_field")) === "alex@acme.test")), "picking a login fills the frame's username box")
     check((await inner.inputValue("#password_text_field")) === "", "and not its collapsed password box")
-    const pill = await pillOn("alex@acme.test")
+    // The chip names the login by its title, never its username.
+    const pill = await pillOn("Acme")
     // Read once it's drawn: a pill is put away for a moment while a frame's field is checked (inline.ts hold).
     const pillBox = pill ? await until("the pill is drawn", async () => { const b = await (await pill.frameElement()).boundingBox(); return b && b.width > 0 ? b : null }) : null
     check(!!pillBox && !!field && pillBox.y >= field.y - 2 && pillBox.y + pillBox.height <= field.y + field.height + 2, `its pill sits on the frame's field in the top page (${JSON.stringify(pillBox)})`)
@@ -4298,7 +4308,7 @@ async function midFill() {
     const menu = await menuOn(page)
     if (menu) {
       await menu.locator("button.row").first().click()
-      await until("the menu folds into a pill whose ring turns", async () => (await menu.locator(".pill:not(.ok) .ring:not(.ok)").count().catch(() => 0)) > 0)
+      await until("the menu tucks into a chip whose ring turns while the fill waits", async () => (await menu.locator(".pill:not(.ok) .ring:not(.ok)").count().catch(() => 0)) > 0)
       await page.goto(`${site}/login?next=home`)
       await until("the delayed fill reaches the host", async () => (await fillCount(run)) > 0)
       await Bun.sleep(3000)
@@ -4840,8 +4850,90 @@ async function passkeys() {
     const csp = await outcome(page, "csp", "sandboxed-page registration settles")
     check(!!csp && !csp.ok && csp.value === "NotAllowedError: Shuvbolt offers no passkeys to sandboxed frames.", `so is a page sandboxed by its CSP (${csp?.value})`)
     check((await badge(run, `${site}/passkey/sandboxed`)) === "", "with no prompt")
-    const after = store.cli("show", rpID)
-    check(after.ok && !after.out.includes("other@acme.test") && !after.out.includes("rsa@acme.test"), "only the passkey saved through Shuvbolt is in the vault")
+    // Passphrase user verification: a site that requires it, where Touch ID
+    // can't verify the user (CI's Linux, and any Mac without an enrollment),
+    // gets the vault's passphrase in the popup, and a real UV bit from the
+    // daemon. A wrong passphrase is retryable: the page's own call never fails
+    // for a typo.
+    await page.goto(`${site}/passkey`)
+    await formFound(page)
+    const uv = await generateRegistrationOptions({
+      rpName: "Acme",
+      rpID,
+      userName: "uv@acme.test",
+      attestationType: "none",
+      authenticatorSelection: { residentKey: "required", userVerification: "required" },
+      supportedAlgorithmIDs: [-7],
+    })
+    /** Waits for the prompt to say the passphrase it was given is wrong. */
+    const refused = (p: Page) =>
+      until("the wrong passphrase is refused in the prompt", async () => {
+        const text = await p.locator(".passkey-prompt .error").textContent().catch(() => "")
+        return text?.includes("wrong") ? text : null
+      })
+    await startCall(page, "uv-create", "create", uv)
+    const askSave = await prompt("passphrase-create")
+    let uvCredential: WebAuthnCredential | null = null
+    if (askSave) {
+      check((await askSave.locator(".passkey-prompt h2").textContent()) === "Save a passkey for localhost?", "a required-verification sign-up asks to save a passkey in the popup")
+      const box = askSave.locator("input#passkey-passphrase")
+      check((await box.count()) === 1, "with the vault's passphrase, as no Touch ID can verify here")
+      await box.fill("not the passphrase")
+      await askSave.locator(".passkey-prompt button", { hasText: "Save" }).click()
+      const said = await refused(askSave)
+      check(said === "That passphrase is wrong. Try again.", `a wrong passphrase says so (${said})`)
+      check((await box.inputValue()) === "", "and empties the box for another try")
+      check((await page.evaluate(() => (window as any).result("uv-create"))) === null, "the page's call is still waiting: a typo never fails the ceremony")
+      check((await badge(run)) === "1", "and the prompt stays on the toolbar button")
+      // Enter submits the prompt's default action.
+      await box.fill(store.env.DEADBOLT_PASSPHRASE)
+      await box.press("Enter")
+      const made = await outcome(page, "uv-create", "the required-verification registration settles")
+      if (check(!!made?.ok, `the right passphrase completes the registration (${made && !made.ok ? made.value : "ok"})`)) {
+        const v = await verifyRegistrationResponse({ response: made!.value, expectedChallenge: uv.challenge, expectedOrigin: site, expectedRPID: rpID, requireUserVerification: true }).catch((e) => {
+          check(false, `the required-verification registration verifies: ${e.message}`)
+          return null
+        })
+        if (check(!!v?.verified, "@simplewebauthn/server verifies it, UV required")) {
+          check(v!.registrationInfo!.userVerified, "with the user verified: the vault's passphrase was the verification")
+          uvCredential = v!.registrationInfo!.credential
+        }
+      }
+      await askSave.close().catch(() => {})
+    } else await diagnose(run, page, "passphrase registration")
+
+    if (uvCredential) {
+      const auth = await generateAuthenticationOptions({ rpID, userVerification: "required", allowCredentials: [{ id: uvCredential.id }] })
+      await startCall(page, "uv-get", "get", auth)
+      const askSignIn = await prompt("passphrase-sign-in")
+      if (askSignIn) {
+        check((await askSignIn.locator(".passkey-prompt h2").textContent()) === "Sign in to localhost with a passkey?", "a required-verification sign-in asks in the popup")
+        const box = askSignIn.locator("input#passkey-passphrase")
+        check((await box.count()) === 1, "for the vault's passphrase")
+        await box.fill("not the passphrase")
+        await askSignIn.locator(".passkey-prompt button", { hasText: "Sign in" }).first().click()
+        check((await refused(askSignIn)) !== null, "a wrong one is refused there too")
+        check((await page.evaluate(() => (window as any).result("uv-get"))) === null, "while the page's call waits")
+        await box.fill(store.env.DEADBOLT_PASSPHRASE)
+        await askSignIn.locator(".passkey-prompt button", { hasText: "Sign in" }).first().click()
+        const r = await outcome(page, "uv-get", "the required-verification sign-in settles")
+        if (check(!!r?.ok, `the right passphrase signs in (${r && !r.ok ? r.value : "ok"})`)) {
+          const v = await verifyAuthenticationResponse({ response: r!.value, expectedChallenge: auth.challenge, expectedOrigin: site, expectedRPID: rpID, credential: uvCredential, requireUserVerification: true }).catch((e) => {
+            check(false, `the required-verification assertion verifies: ${e.message}`)
+            return null
+          })
+          if (v) check(v.verified && v.authenticationInfo.userVerified, "@simplewebauthn/server verifies the assertion, UV required")
+          ownOrigin(r!.value, "required-verification sign-in")
+        }
+        await askSignIn.close().catch(() => {})
+      } else await diagnose(run, page, "passphrase sign-in")
+    }
+
+    // Two passkeys are Shuvbolt's now (the first, and the passphrase-verified one);
+    // the browser's own fallbacks never land in the vault.
+    const after = store.cli("ls")
+    const saved = ["alex@acme.test", "uv@acme.test"].every((name) => after.out.includes(name))
+    check(after.ok && saved && !after.out.includes("other@acme.test") && !after.out.includes("rsa@acme.test"), `only the passkeys saved through Shuvbolt are in the vault (${after.out.trim().split("\n").length})`)
   } catch (err) {
     check(false, `passkeys threw: ${(err as Error).message.split("\n")[0]}`)
     await diagnose(run, page, "passkeys")
@@ -5172,7 +5264,7 @@ async function formsFrames() {
       const menu = await formsMenu(run, page, "#cardnumber", "/forms/card-frame", frame)
       if (menu) {
         check(menu.parentFrame() === page.mainFrame(), "a field in the provider's frame opens the menu in the top page")
-        check(((await menu.locator("#caption").textContent()) ?? "").trim() === "Into Stripe on localhost", "the menu names the provider and the site")
+        check(((await menu.locator("#site").textContent()) ?? "").trim() === "Into Stripe on localhost", "the menu names the provider and the site")
         await shotAround(page, "forms-card-frame-light", menu, "#pay")
         const box = await (await menu.frameElement()).boundingBox()
         const field = await page.locator("#pay").boundingBox()
@@ -5189,7 +5281,7 @@ async function formsFrames() {
         await frame.fill("#cardnumber", "")
         const own = await formsMenu(run, page, "#holder", "/forms/stripe")
         if (own) {
-          check(((await own.locator("#caption").textContent()) ?? "").trim() === "On localhost", "the page's own card menu names only the site")
+          check(((await own.locator("#site").textContent()) ?? "").trim() === "On localhost", "the page's own card menu names only the site")
           check((await pickRow(own, "Visa")) === "ok", "picking the card from the page's field fills")
           check((await page.inputValue("#holder")) === "Alex Mercer", "the page's name-on-card box")
           check((await frame.inputValue("#cardnumber")) === "", "and nothing goes into the provider's frame from it")
@@ -5208,7 +5300,7 @@ async function formsFrames() {
       check(!extensionFrame(page, "menu.html"), "an unknown cross-origin card frame opens no menu")
       // A card picked from the page's own field doesn't go into it either.
       const menu = await formsMenu(run, page, "#holder", "/forms/unknown")
-      check(!!menu && !((await menu.locator("#caption").textContent()) ?? "").includes("Into"), "the page's own card menu names no provider")
+      check(!!menu && !((await menu.locator("#site").textContent()) ?? "").includes("Into"), "the page's own card menu names no provider")
       if (menu) check((await pickRow(menu, "Visa")) === "ok", "picking the card fills the page's own field")
       check((await page.inputValue("#holder")) === "Alex Mercer", "the page's name-on-card box fills")
       const got = await values(evil, ["cardnumber", "exp-date", "cvc"])
@@ -5665,7 +5757,7 @@ async function a11y(scheme: Scheme) {
       await audited(`the popup with the offer (${scheme})`, withOffer)
       await withOffer.close()
     }
-    // An address field's menu: a caption over the identities.
+    // An address field's menu: the band says where a pick goes.
     await page.goto(`${site}/forms/tokens`)
     await audited(`the address menu (${scheme})`, await formsMenu(run, page, "#ship-name", "/forms/tokens"), true)
   } catch (err) {

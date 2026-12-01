@@ -7,8 +7,8 @@
 //! ([`tools`]) ask the daemon only what carries no values (`status`,
 //! `vault-list`, `item-list`, `health`), never `item-get`, `item-code` or
 //! `resolve`, so no value ever reaches this process to leak. An agent that
-//! needs a credential gets a `shuvbolt run --broker` command to hand to the
-//! person, which keeps the value out of the agent's process too
+//! needs a credential gets a `shuvbolt ask` command, which keeps the value
+//! out of the agent's process too
 //! (docs/broker.md).
 //!
 //! It never starts the daemon or unlocks the store: a locked or stopped
@@ -38,8 +38,9 @@ const INVALID_PARAMS: i64 = -32602;
 /// What the server tells the agent when it connects.
 const INSTRUCTIONS: &str = "Shuvbolt is the person's password manager. These tools show \
 vault and item metadata, never values. When a command needs a credential, call \
-deadbolt_broker_hint and ask the person to run the command it gives: Shuvbolt's broker \
-then supplies the credential to that command without you seeing it. Never ask the \
+deadbolt_ask and run the `shuvbolt ask` command it returns: Shuvbolt confirms \
+with the person (or auto-approves items in an auto-approve vault) and injects \
+the credential through a local broker without you seeing it. Never ask the \
 person to paste a secret.";
 
 /// A JSON-RPC error: its code and message.

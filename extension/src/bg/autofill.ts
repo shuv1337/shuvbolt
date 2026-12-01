@@ -5,7 +5,7 @@
 // Ryan Vogel), and so is the start of the sign-in session (its email-first
 // continuation), which here follows a login through every step of a sign-in.
 
-import { FIELD_ROLES, GENERATE_KINDS, IDENTIFIER_ROLES, MENU_ROLES, phoneLike, type MenuRefresh, type ToContent, type SignInReply, type UnlockReply, type Approved, type Box, type FieldRole, type FillAck, type FillValues, type MenuLoadReply, type MenuPasskey, type PickReply, type PopupReply, type QueryReply, type SurfaceKind } from "../messages"
+import { cleanRoles, FIELD_ROLES, GENERATE_KINDS, IDENTIFIER_ROLES, MENU_ROLES, phoneLike, type MenuRefresh, type ToContent, type SignInReply, type UnlockReply, type Approved, type Box, type FieldRole, type FillAck, type FillValues, type MenuLoadReply, type MenuPasskey, type PickReply, type PopupReply, type QueryReply, type SurfaceKind } from "../messages"
 import type { Account, FieldRules, ListReply, Want } from "../protocol"
 import { boxesInTop, cleanApproved, cleanBox, LOGIN_FRAME_PLACE, menuFrameOf, newToken, sameSiteTop, sendToFrame, shownInPage, stillShown, targetFor, topTarget, type FrameTarget } from "./frames"
 import { HostError, type VaultBackend } from "./backend"
@@ -132,6 +132,7 @@ export interface MenuPasskeys {
 export class Autofill {
   private tokens = new Map<string, MenuToken>()
   private lists = new Map<string, { at: number; reply: ListReply }>()
+  private listGen = new Map<string, number>()
   private pages = new Map<number, Map<number, PageReport>>()
   /** Each tab's sign-in, step by step (see bg/flow.ts). */
   private flows = new AuthFlows()
@@ -187,7 +188,7 @@ export class Autofill {
     if (!t || t.notice) return { ok: false, message: "This menu has expired." }
     // The menu waits on the user, at Touch ID or in Deadbolt's window: its token lasts from now.
     t.createdAt = Date.now()
-    const pending = { tabId: t.tabId, frameId: (t.owner ?? t).frameId, token }
+    const pending = { tabId: t.tabId, token }
     if (this.host.status.state !== "ready") return this.unlocker.prompt(pending)
     await this.resumeUnlock({ ...pending, at: Date.now() })
     return { ok: true, app: false }
@@ -203,6 +204,7 @@ export class Autofill {
   private async resumeUnlock(p: PendingUnlock): Promise<void> {
     const t = this.tokens.get(p.token)
     if (!t || t.picked || t.tabId !== p.tabId || Date.now() - t.createdAt > TOKEN_TTL_MS) return
+    t.createdAt = Date.now()
     const reply = await this.list(t.origin, true).catch(() => null)
     await chrome.runtime.sendMessage({ type: "db:menu-refresh", token: p.token } satisfies MenuRefresh).catch(() => {})
     if (t.generate || this.menuRows(t, reply) > 0) await sendToFrame(t.owner ?? t, { type: "db:menu-resumed", token: p.token })
@@ -219,14 +221,16 @@ export class Autofill {
 
   /** Drops an origin's cached logins: one of them changed here (bg/recipes.ts). */
   forgetList(origin: string) {
+    this.listGen.set(origin, (this.listGen.get(origin) ?? 0) + 1)
     this.lists.delete(origin)
   }
 
   async list(origin: string, fresh = false): Promise<ListReply> {
     const cached = this.lists.get(origin)
     if (!fresh && cached && Date.now() - cached.at < LIST_TTL_MS) return cached.reply
+    const gen = this.listGen.get(origin) ?? 0
     const reply = await this.host.send({ type: "list", origin })
-    this.lists.set(origin, { at: Date.now(), reply })
+    if ((this.listGen.get(origin) ?? 0) === gen) this.lists.set(origin, { at: Date.now(), reply })
     return reply
   }
 
@@ -244,6 +248,34 @@ export class Autofill {
       t.menuDocumentId = sender.documentId
     }
     return t.menuDocumentId === sender.documentId && sender.tab?.id === t.tabId ? t : undefined
+  }
+
+  /** Whether a fill menu is open in any tab: a reload waits for it (bg/reload.ts). */
+  menuOpen(): boolean {
+    const now = Date.now()
+    for (const t of this.tokens.values()) if (!t.notice && !t.picked && now - t.createdAt <= TOKEN_TTL_MS) return true
+    return false
+  }
+
+  /** Fills, generated passwords and popup fills on their way: a reload waits for them (bg/reload.ts). */
+  private filling = 0
+
+  /**
+   * Whether a menu waits on the user, a fill is on its way, or a tab's
+   * sign-in session still goes: a reload waits for it (bg/reload.ts).
+   */
+  busy(): boolean {
+    return this.menuOpen() || this.filling > 0 || this.flows.busy()
+  }
+
+  /** Runs `work` counted as a fill in flight. */
+  private async duringFill<T>(work: () => Promise<T>): Promise<T> {
+    this.filling++
+    try {
+      return await work()
+    } finally {
+      this.filling--
+    }
   }
 
   private sweep() {
@@ -297,7 +329,7 @@ export class Autofill {
     teach = false,
   ): Promise<QueryReply> {
     const target = await targetFor(sender)
-    const clean = sanitizeRoles(roles)
+    const clean = cleanRoles<FieldRole>(roles, FIELD_ROLES)
     if (!target || !Number.isSafeInteger(form) || !MENU_ROLES.includes(focused as FieldRole) || !clean.includes(focused as FieldRole)) return { rows: 0 }
     // A new-password box offers a generated password, and only on sign-up and change-password forms.
     const generating = focused === "new-password"
@@ -401,13 +433,22 @@ export class Autofill {
   }
 
   async menuPick(token: string, ref: string, sender: chrome.runtime.MessageSender): Promise<PickReply> {
+    return this.duringFill(() => this.pickAccount(token, ref, sender))
+  }
+
+  private async pickAccount(token: string, ref: string, sender: chrome.runtime.MessageSender): Promise<PickReply> {
     const t = await this.token(token, sender)
     // A generated-password menu or a notice pill lists no accounts to pick.
     if (!t || t.generate || t.notice || (t.only && !t.only.includes(ref))) return { ok: false, message: "This menu has expired." }
     const signedIn = await this.passkeys?.menuPick(t, ref)
     if (signedIn) {
-      this.tokens.delete(token)
-      if (signedIn.ok) await sendToFrame(t.owner ?? t, { type: "db:close-menu", token })
+      if (signedIn.ok) {
+        this.tokens.delete(token)
+        await sendToFrame(t.owner ?? t, { type: "db:close-menu", token })
+      }
+      // Failed, the menu stays and its chip says why at its own width. A picked
+      // token still serves the pill's resize (see token), and nothing else.
+      else t.picked = true
       return signedIn
     }
     const reply = await this.list(t.origin).catch(() => null)
@@ -445,6 +486,10 @@ export class Autofill {
    * no second try.
    */
   async menuGenerate(token: string, sender: chrome.runtime.MessageSender): Promise<PickReply> {
+    return this.duringFill(() => this.generateFromMenu(token, sender))
+  }
+
+  private async generateFromMenu(token: string, sender: chrome.runtime.MessageSender): Promise<PickReply> {
     const t = await this.token(token, sender)
     if (!t?.generate) return { ok: false, message: "This menu has expired." }
     t.picked = true
@@ -461,7 +506,7 @@ export class Autofill {
         const values: FillValues = { newPassword: reply.password }
         const ack = await sendToFrame<FillAck>(t, { type: "db:fill", values, form: t.form, approval: approved.approval, generated })
         if (ack?.rejected) return { ok: false, message: NO_FIT }
-        filled = sanitizeRoles(ack?.filled)
+        filled = cleanRoles<FieldRole>(ack?.filled, FIELD_ROLES)
       } finally {
         if (!filled.includes("new-password")) await this.host.send({ type: "generate-drop", origin: t.origin, generated }).catch(() => {})
         // Only once the daemon holds it may the page name it by id. If it
@@ -475,12 +520,16 @@ export class Autofill {
     return filled.includes("new-password") ? { ok: true } : { ok: false, message: "The page changed. Try again." }
   }
 
+  async menuSignIn(token: string, ref: string, sender: chrome.runtime.MessageSender): Promise<SignInReply> {
+    return this.duringFill(() => this.signInFromMenu(token, ref, sender))
+  }
+
   /**
    * The user picked a "Sign in with …" row: start following the sign-in in
    * this tab (see SignInWith), and have the page's content script point at
    * the site's own button for it. Nothing is filled, and nothing clicked.
    */
-  async menuSignIn(token: string, ref: string, sender: chrome.runtime.MessageSender): Promise<SignInReply> {
+  private async signInFromMenu(token: string, ref: string, sender: chrome.runtime.MessageSender): Promise<SignInReply> {
     const t = await this.token(token, sender)
     if (!t || t.generate || t.notice || (t.only && !t.only.includes(ref))) return { ok: false, message: "This menu has expired." }
     const reply = await this.list(t.origin).catch(() => null)
@@ -613,11 +662,16 @@ export class Autofill {
       this.tokens.set(pill, { ...target, ...(owner ? { owner } : {}), roles: [], focused: "password", form, createdAt: Date.now(), notice: { label: stepLabel(filled), title: account.title } })
     }
     const ack = await sendToFrame<FillAck>(target, { type: "db:fill", values, form, approval: approved.approval, ...(pill ? { notice: pill } : {}), ...(automatic ? { automatic: true } : {}) })
-    const wrote = sanitizeRoles(ack?.filled)
+    const wrote = cleanRoles<FieldRole>(ack?.filled, FIELD_ROLES)
     // A frame's step pill opens in the top page, where the frame says the field it wrote last shows.
     const box = cleanBox(ack?.box)
     const shown = pill && owner && wrote.length && box ? await boxesInTop(target, [box], LOGIN_FRAME_PLACE) : null
-    if (pill && owner && shown) await sendToFrame(owner, { type: "db:open-at", token: pill, rows: 0, box: shown[0], mode: "pill" })
+    const opened = !!(pill && owner && shown && (await sendToFrame<boolean>(owner, { type: "db:open-at", token: pill, rows: 0, box: shown[0], mode: "pill" })))
+    // A pill nothing opened must not linger, or pillIn would hold or fold it:
+    // the fill wrote nothing, or a frame's box (its last field) isn't found in
+    // the top page, or the top page wouldn't open it. The top page opens its
+    // own pill, so it needs no box.
+    if (pill && (!wrote.length || (owner && !opened))) this.tokens.delete(pill)
     return wrote
   }
 
@@ -869,13 +923,13 @@ export class Autofill {
    * or continue button, no words of something else). Only the username,
    * never a value from the vault. True if the content script submitted.
    */
-  async submitIdentifier(target: FrameTarget, username: string, form: number): Promise<boolean> {
-    if (target.frameId !== 0 || !username.trim() || username.length > 500 || !(await signInEnabled())) return false
+  async submitIdentifier(target: FrameTarget, username: string, form: number, signal?: AbortSignal): Promise<boolean> {
+    const alive = () => !signal?.aborted && this.host.status.state === "ready"
+    if (!alive() || target.frameId !== 0 || !username.trim() || username.length > 500 || !(await signInEnabled())) return false
     const approved = cleanApproved(await sendToFrame(target, { type: "db:approve", form, measure: false }))
-    if (!approved?.roles.length || approved.roles.some((r) => !IDENTIFIER_ROLES.includes(r))) return false
+    if (!alive() || !approved?.roles.length || approved.roles.some((r) => !IDENTIFIER_ROLES.includes(r))) return false
     const ack = await sendToFrame<FillAck>(target, { type: "db:fill", values: { username }, form, approval: approved.approval, automatic: true })
-    if (!sanitizeRoles(ack?.filled).length || !(await signInEnabled())) return false
-    this.flows.noteSubmit(target.tabId, target.documentId)
+    if (!alive() || !cleanRoles<FieldRole>(ack?.filled, FIELD_ROLES).length || !(await signInEnabled())) return false
     return (await sendToFrame(target, { type: "db:signin-submit", form, first: true })) === true
   }
 
@@ -948,7 +1002,7 @@ export class Autofill {
     const generation = sender.tab?.id === undefined ? 0 : this.generation(sender.tab.id)
     const target = await targetFor(sender)
     if (!target || !Number.isSafeInteger(form)) return
-    const clean = sanitizeRoles(roles)
+    const clean = cleanRoles<FieldRole>(roles, FIELD_ROLES)
     const frames = this.pages.get(target.tabId) ?? new Map<number, PageReport>()
     // No form (any more): forget the frame's, so the popup looks elsewhere.
     if (!kind) frames.delete(target.frameId)
@@ -1079,6 +1133,10 @@ export class Autofill {
    * document (sandboxed and opaque-origin pages never make one), nothing.
    */
   async popupFill(tabId: number, ref: string): Promise<PickReply> {
+    return this.duringFill(() => this.fillFromPopup(tabId, ref))
+  }
+
+  private async fillFromPopup(tabId: number, ref: string): Promise<PickReply> {
     // The top page's report may be stale (a page can swap its form for a
     // frame without navigating): ask for a fresh one first.
     const top = this.pages.get(tabId)?.get(0) ?? (await topTarget(tabId)).target
@@ -1200,6 +1258,4 @@ export function fieldRules(raw: unknown): FieldRules {
   return Object.fromEntries(Object.entries(rules).filter(([, v]) => v !== undefined)) as FieldRules
 }
 
-function sanitizeRoles(roles: unknown): FieldRole[] {
-  return Array.isArray(roles) ? roles.filter((r): r is FieldRole => FIELD_ROLES.includes(r)) : []
-}
+

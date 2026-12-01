@@ -4,12 +4,14 @@
 // and turns `changed` pushes into a status that the popup and menus follow.
 
 import type { Status } from "../messages"
-import { NATIVE_HOST, parseHostMessage, PROTOCOL, REPLY_TYPE, type Change, type ErrorReply, type Reply, type ReplyFor, type RequestBody, type UnlockPromptReply } from "../protocol"
+import { NATIVE_HOST, parseHostMessage, PROTOCOL, REPLY_TYPE, type Change, type ErrorReply, type HelloReply, type Reply, type ReplyFor, type RequestBody, type UnlockPromptReply } from "../protocol"
 import { cancelled, HostError, type Listener, type SendOptions, type VaultBackend } from "./backend"
 
 const TIMEOUT_MS = 30_000
 /** `unlock-prompt` waits on the user at Touch ID, which the daemon gives 60 s (biometric::PROMPT_TIMEOUT), then on the host. */
 export const UNLOCK_TIMEOUT_MS = 90_000
+/** `open-app` starts Deadbolt when it isn't running, as `deadbolt app` does. */
+export const OPEN_APP_TIMEOUT_MS = 30_000
 const BACKOFF_MS = [1_000, 2_000, 5_000, 10_000, 30_000, 60_000]
 
 interface Pending {
@@ -28,10 +30,15 @@ export class Host implements VaultBackend {
   private attempt = 0
   private retry: ReturnType<typeof setTimeout> | undefined
   private listeners = new Set<Listener>()
+  private hellos = new Set<(hello: HelloReply) => void>()
   private ready: Promise<void> | null = null
   status: Status = { state: "connecting" }
   /** What the host said it can do in its last hello. */
   capabilities: string[] = []
+  /** Bumped by every hello sent and every status change: an answer older than the newest word says nothing when it lands. */
+  private seq = 0
+  /** The `seq` of the newest status: a hello that went out before it is the older word, and says nothing. */
+  private statusAt = 0
 
   constructor(private connectNative: (name: string) => chrome.runtime.Port = (name) => chrome.runtime.connectNative(name)) {}
 
@@ -40,8 +47,20 @@ export class Host implements VaultBackend {
     return () => this.listeners.delete(listener)
   }
 
-  private setStatus(status: Status, change?: Change) {
+  /** Hears every hello the host answers, whether or not the status changed (bg/reload.ts reads its `extensionVersion`). */
+  onHello(listener: (hello: HelloReply) => void): () => void {
+    this.hellos.add(listener)
+    return () => this.hellos.delete(listener)
+  }
+
+  private setStatus(status: Status, change?: Change, at = ++this.seq) {
+    this.statusAt = at
     this.status = status
+    this.notify(status, change)
+  }
+
+  /** Tells listeners the status, which hasn't changed (the vault's items did): no word on a hello already out. */
+  private notify(status: Status, change?: Change) {
     for (const listener of this.listeners) listener(status, change)
   }
 
@@ -49,7 +68,7 @@ export class Host implements VaultBackend {
   connect(): Promise<void> {
     if (this.ready) return this.ready
     clearTimeout(this.retry)
-    this.ready = new Promise<void>((resolve) => {
+    const ready = new Promise<void>((resolve) => {
       let port: chrome.runtime.Port
       try {
         port = this.connectNative(NATIVE_HOST)
@@ -66,23 +85,38 @@ export class Host implements VaultBackend {
       })
       void this.hello().finally(resolve)
     })
-    return this.ready
+    // A connectNative that threw has already disconnected: its retry timer
+    // and reconnectNow must find `ready` clear, not a promise that resolved
+    // with no port (see disconnected).
+    if (this.port) this.ready = ready
+    return ready
   }
 
   /** Asks the host how Deadbolt is doing. Hello also starts the daemon. */
   async hello(change?: Change): Promise<void> {
+    // Each hello takes a place when it goes out, and another once it is
+    // written: two hellos overlapping (a `started` and an `unlocked`) are
+    // answered in whatever order, and only the newer hello's word counts.
+    let at = ++this.seq
     try {
-      const reply = await this.send({ type: "hello" })
+      const reply = await this.send({ type: "hello" }, { onId: () => { at = ++this.seq } })
       this.attempt = 0
       this.capabilities = reply.capabilities
+      for (const listener of this.hellos) listener(reply)
+      // A newer hello or `changed` push arrived while this one was out, and it
+      // is the newer word: a slow answer must never undo it (a `locked` after
+      // an edit, or after the vault unlocked, say).
+      if (at < this.statusAt) return
       if (reply.protocol !== PROTOCOL) {
         const detail = `This extension speaks protocol ${PROTOCOL}, but Shuvbolt speaks ${reply.protocol}. Update both.`
-        this.setStatus({ state: "unavailable", detail }, change)
-      } else if (reply.status === "ready") this.setStatus({ state: "ready", version: reply.version }, change)
-      else this.setStatus({ state: reply.status, detail: reply.detail, ...(reply.touchIdReady ? { touchId: true } : {}) }, change)
+        this.setStatus({ state: "unavailable", detail }, change, at)
+      } else if (reply.status === "ready") this.setStatus({ state: "ready", version: reply.version }, change, at)
+      else this.setStatus({ state: reply.status, detail: reply.detail, ...(reply.touchIdReady ? { touchId: true } : {}) }, change, at)
     } catch (err) {
       if (err instanceof HostError && err.code === "disconnected") return
-      this.setStatus({ state: "unavailable", detail: (err as Error).message }, change)
+      // So must a failure that a newer hello, or the port's own going away, has already answered.
+      if (at < this.statusAt) return
+      this.setStatus({ state: "unavailable", detail: (err as Error).message }, change, at)
     }
   }
 
@@ -148,6 +182,15 @@ export class Host implements VaultBackend {
     return reply
   }
 
+  /** Brings Deadbolt's window forward ("Open Deadbolt"), starting it if needed. */
+  async openApp(): Promise<void> {
+    // Capabilities arrive with hello: a popup that just opened has none yet.
+    if (!this.port) await this.reconnectNow()
+    else await this.connect()
+    if (!this.capabilities.includes("open-app")) throw new HostError("failed", "This Shuvbolt can't open the app.")
+    await this.send({ type: "open-app" }, { timeout: OPEN_APP_TIMEOUT_MS })
+  }
+
   /** `touchId`: on `locked`, the host says Touch ID can unlock it now, as hello does. */
   private changed(change: Change, touchId = false) {
     switch (change) {
@@ -165,7 +208,7 @@ export class Host implements VaultBackend {
         void this.hello(change)
         break
       case "items":
-        this.setStatus(this.status, change)
+        this.notify(this.status, change)
         break
     }
   }

@@ -13,7 +13,7 @@ mod tests;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -30,6 +30,7 @@ use super::passkeys;
 use super::session::{self, Loaded, unhex};
 use super::{Conversation, Daemon, ErrorCode, biometric, fail};
 use crate::browser::host::Bucket;
+use crate::lock;
 use crate::protocol::{
     CallerClass, CallerInfo, Command, Fill, LoginRef, Reply, Secret, SiteValues, Verify,
 };
@@ -41,11 +42,26 @@ pub const SUN_PATH_MAX: usize = 103;
 const FILL_RATE: (u32, Duration) = (60, Duration::from_millis(250));
 const PASSKEY_RATE: (u32, Duration) = (10, Duration::from_secs(1));
 
+/// An AutoFill sheet has no passphrase field: required user verification is
+/// Touch ID's here or nobody's. Never asks for the vault's passphrase.
+const NO_TOUCH_ID_UV: &str =
+    "this site requires user verification, and Touch ID is off or not set up";
+
 /// Which listener accepted a connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SocketKind {
     Control,
     AutoFill,
+}
+
+impl SocketKind {
+    /// The socket's fixed name, for a log line or a span attribute.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Control => "control",
+            Self::AutoFill => "autofill",
+        }
+    }
 }
 
 /// Binds the macOS AutoFill socket inside `container` (`0700`, owned by this
@@ -197,7 +213,7 @@ fn find_any_login(s: &Loaded, login: &LoginRef) -> Result<(VaultId, Item)> {
     let item = s
         .vaults
         .get(&vault)
-        .and_then(|v| v.item(&id))
+        .and_then(|v| v.item_without_files(&id))
         .filter(|item| !item.deleted && item.kind == "login")
         .ok_or_else(not_found)?;
     Ok((vault, item))
@@ -236,49 +252,58 @@ fn map_passkey_error(error: shared_passkeys::Error) -> anyhow::Error {
 
 /// A Touch ID prompt the user cancelled, or left unanswered until it timed
 /// out (see [`biometric::prompt_timed_out`]): either way, `cancelled`.
+/// The daemon's own errors are matched by type; the exact messages are for
+/// the passkey code and the connection select, which build plain errors.
 pub(super) fn is_biometric_cancelled(error: &anyhow::Error) -> bool {
+    if error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<biometric::UnlockError>(),
+            Some(biometric::UnlockError::Cancelled | biometric::UnlockError::TimedOut)
+        )
+    }) {
+        return true;
+    }
+    // The passkey code and the connection select build plain errors from
+    // these exact strings; nothing else is read for meaning.
     let error = error.to_string();
-    error == biometric::UnlockError::Cancelled.to_string()
-        || error == biometric::prompt_timed_out().to_string()
-        || error == "Touch ID was cancelled"
+    error == "Touch ID was cancelled"
         || error == "the request was cancelled"
+        || error == biometric::UnlockError::Cancelled.to_string()
+        || error == biometric::prompt_timed_out().to_string()
 }
 
 impl Daemon {
-    fn take_autofill_fill_rate(&self) -> Result<()> {
-        let mut bucket = self
-            .autofill_fill_rate
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+    /// Takes one of `rate`'s tokens, or refuses with `message`.
+    fn take_rate(
+        &self,
+        rate: &Mutex<Option<Bucket>>,
+        limit: (u32, Duration),
+        message: &str,
+    ) -> Result<()> {
         let now = Instant::now();
-        if !bucket
-            .get_or_insert_with(|| Bucket::new(FILL_RATE, now))
+        if !lock(rate)
+            .get_or_insert_with(|| Bucket::new(limit, now))
             .take(now)
         {
-            return Err(fail(
-                ErrorCode::RateLimited,
-                "too many AutoFill requests; try again in a moment",
-            ));
+            return Err(fail(ErrorCode::RateLimited, message));
         }
         Ok(())
     }
 
+    fn take_autofill_fill_rate(&self) -> Result<()> {
+        self.take_rate(
+            &self.autofill_fill_rate,
+            FILL_RATE,
+            "too many AutoFill requests; try again in a moment",
+        )
+    }
+
     fn take_autofill_passkey_rate(&self) -> Result<()> {
-        let mut bucket = self
-            .autofill_passkey_rate
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let now = Instant::now();
-        if !bucket
-            .get_or_insert_with(|| Bucket::new(PASSKEY_RATE, now))
-            .take(now)
-        {
-            return Err(fail(
-                ErrorCode::RateLimited,
-                "too many passkey requests; try again in a moment",
-            ));
-        }
-        Ok(())
+        self.take_rate(
+            &self.autofill_passkey_rate,
+            PASSKEY_RATE,
+            "too many passkey requests; try again in a moment",
+        )
     }
 
     /// Ensures the store is unlocked before an AutoFill fill or passkey
@@ -292,12 +317,7 @@ impl Daemon {
         interactive: bool,
         reason: &str,
     ) -> Result<bool> {
-        if self
-            .session
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
-        {
+        if lock(&self.session).is_some() {
             return Ok(false);
         }
         // DELETABLE(v1-migrate): `super::set_up` back to `disk::is_initialized`.
@@ -308,20 +328,10 @@ impl Daemon {
             ));
         }
         let st = self.status();
-        if !interactive || !st.touch_id_ready {
+        if !interactive || !st.quick_unlock_ready {
             return Err(fail(ErrorCode::Locked, "locked: unlock Shuvbolt to fill"));
         }
-        let outcome = tokio::select! {
-            res = self.unlock_biometric_with_reason(None, reason) => res,
-            () = conv.closed() => return Err(fail(ErrorCode::Cancelled, "the request was cancelled")),
-        };
-        match outcome {
-            Ok(unsealed_here) => Ok(unsealed_here),
-            Err(error) if is_biometric_cancelled(&error) => {
-                Err(fail(ErrorCode::Cancelled, error.to_string()))
-            }
-            Err(error) => Err(error),
-        }
+        self.unlock_biometric_for(conv, None, reason).await
     }
 
     async fn verify_ceremony(
@@ -330,7 +340,10 @@ impl Daemon {
         verify: Verify,
         reason: &str,
     ) -> Result<bool> {
-        match self.verify_user(conv, verify, reason).await {
+        if verify == Verify::Required && !self.can_verify() {
+            bail!(NO_TOUCH_ID_UV);
+        }
+        match self.verify_user(conv, verify, reason, None).await {
             Ok(verified) => Ok(verified),
             Err(error) if is_biometric_cancelled(&error) => {
                 Err(fail(ErrorCode::Cancelled, error.to_string()))
@@ -481,11 +494,7 @@ impl Daemon {
                     match verify {
                         Verify::Discouraged => {}
                         Verify::Preferred if !self.can_verify() => {}
-                        Verify::Required if !self.can_verify() => {
-                            bail!(
-                                "this site requires user verification, and Touch ID is off or not set up"
-                            );
-                        }
+                        Verify::Required if !self.can_verify() => bail!(NO_TOUCH_ID_UV),
                         Verify::Preferred | Verify::Required => {
                             return Err(fail(
                                 ErrorCode::InteractionRequired,
@@ -576,11 +585,7 @@ impl Daemon {
                     match verify {
                         Verify::Discouraged => {}
                         Verify::Preferred if !self.can_verify() => {}
-                        Verify::Required if !self.can_verify() => {
-                            bail!(
-                                "this site requires user verification, and Touch ID is off or not set up"
-                            );
-                        }
+                        Verify::Required if !self.can_verify() => bail!(NO_TOUCH_ID_UV),
                         Verify::Preferred | Verify::Required => {
                             return Err(fail(
                                 ErrorCode::InteractionRequired,

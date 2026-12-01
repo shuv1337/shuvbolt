@@ -17,7 +17,7 @@ fn a_backed_off_unlock_says_when_to_try_again() {
         "Too many wrong passphrases. Try again in 30 s."
     );
     let wrong = Failure {
-        code: Some(ErrorCode::Failed),
+        code: Some(ErrorCode::WrongPassphrase),
         message: "wrong passphrase".into(),
     };
     assert_eq!(
@@ -138,10 +138,7 @@ fn a_failed_list_after_unlocking_says_why() {
         s.apply(
             Done::Items {
                 generation,
-                result: Err(Failure {
-                    code: None,
-                    message: message.into(),
-                }),
+                result: Err(Failure::new(message)),
             },
             tx,
         );
@@ -233,6 +230,7 @@ fn leaving_locked_wipes_a_part_typed_passphrase() {
 #[test]
 fn touch_id_auto_prompts_on_launch_and_focus_never_on_background_lock() {
     use crate::daemon::{Daemon, Failure, Job};
+    use deadbolt_proto::daemon::ErrorCode;
 
     let mut rt = vault();
     let (daemon, jobs, _replies) = Daemon::scripted();
@@ -272,7 +270,7 @@ fn touch_id_auto_prompts_on_launch_and_focus_never_on_background_lock() {
         s.apply(
             Done::UnlockedBiometric(Err((
                 Failure {
-                    code: None,
+                    code: Some(ErrorCode::Cancelled),
                     message: "Touch ID was cancelled: user cancel".into(),
                 },
                 Some(Box::new(locked_status.clone())),
@@ -296,11 +294,7 @@ fn touch_id_auto_prompts_on_launch_and_focus_never_on_background_lock() {
         s.unlock_touch_id();
         s.apply(
             Done::UnlockedBiometric(Err((
-                Failure {
-                    code: None,
-                    message: "Touch ID was reset (expired after 14 days); enter your passphrase"
-                        .into(),
-                },
+                Failure::new("Touch ID was reset (expired after 14 days); enter your passphrase"),
                 Some(Box::new(reset_status)),
             ))),
             tx,
@@ -366,6 +360,33 @@ fn touch_id_auto_prompts_on_launch_and_focus_never_on_background_lock() {
     );
 }
 
+/// Entering Locked focuses the passphrase once. A status refresh while the
+/// lock screen is already up leaves the keys where the person put them (on
+/// Use Touch ID, say) instead of pulling them back every tick.
+#[test]
+fn a_status_refresh_on_the_lock_screen_keeps_the_keys_where_they_were() {
+    let mut rt = main("locked-touch-id");
+    assert!(rt.state.passphrase.focused, "entering Locked focuses it");
+
+    // The person moves to Use Touch ID, as a click or ⇥ would.
+    rt.update(|s, _| s.passphrase.focused = false);
+    let status = rt.state.status.clone().unwrap();
+    rt.update(move |s, tx| s.apply(Done::Status(Some(status)), tx));
+    assert_eq!(rt.state.screen, Screen::Locked);
+    assert!(
+        !rt.state.passphrase.focused,
+        "a refresh must not yank the keys back"
+    );
+
+    // Coming to Locked from the vault still puts them in the passphrase.
+    let mut rt = main("vault");
+    let mut locked = rt.state.status.clone().unwrap();
+    locked.unlocked = false;
+    rt.update(move |s, tx| s.apply(Done::Status(Some(locked)), tx));
+    assert_eq!(rt.state.screen, Screen::Locked);
+    assert!(rt.state.passphrase.focused);
+}
+
 #[test]
 fn quick_panel_touch_id_unlocks_and_dismisses_if_unfocused_on_cancel() {
     use crate::daemon::{Daemon, Failure, Job};
@@ -398,7 +419,7 @@ fn quick_panel_touch_id_unlocks_and_dismisses_if_unfocused_on_cancel() {
         s.apply(
             Done::UnlockedBiometric(Err((
                 Failure {
-                    code: None,
+                    code: Some(deadbolt_proto::daemon::ErrorCode::Cancelled),
                     message: "Touch ID prompt was cancelled".into(),
                 },
                 Some(Box::new(locked_status)),
@@ -461,10 +482,7 @@ fn settings_touch_id_toggle_sends_command_and_reverts_on_failure() {
             Done::TouchIdSet {
                 enabled: false,
                 result: Err((
-                    Failure {
-                        code: None,
-                        message: "Touch ID failed".into(),
-                    },
+                    Failure::new("Touch ID failed"),
                     Some(Box::new(initial_status)),
                 )),
             },
@@ -475,7 +493,9 @@ fn settings_touch_id_toggle_sends_command_and_reverts_on_failure() {
         rt.state.touch_id_enabled(),
         "restored from fresh Status on failure"
     );
-    assert_eq!(rt.state.touch_id_error.as_deref(), Some("Touch ID failed"));
+    // "Touch ID failed." is the failure as a sentence, not the daemon's
+    // raw line (a TOML path or an OS error).
+    assert_eq!(rt.state.touch_id_error.as_deref(), Some("Touch ID failed."));
 }
 
 #[test]
@@ -615,6 +635,40 @@ fn an_idle_stretch_before_a_copy_or_selection_keeps_its_full_window() {
     let (head, full) = rt.state.page_view().unwrap();
     assert_eq!(head.id, current.id);
     assert!(full.is_some());
+}
+
+/// A code request is tagged with the request sequence it was made under. A
+/// list refresh bumps that sequence, so the reply is dropped and the next
+/// tick must ask again instead of waiting on a request that can't land.
+#[test]
+fn a_code_request_superseded_by_a_refresh_is_asked_for_again() {
+    use crate::daemon::{Daemon, Job};
+
+    let mut rt = vault();
+    let (daemon, jobs, _) = Daemon::scripted();
+    rt.state.daemon = daemon;
+    rt.update(|s, tx| {
+        let otp = s.otp.as_mut().unwrap();
+        assert!(otp.code.is_some(), "the vault scene's login has a code");
+        otp.until = -1.0;
+        s.tick_code(s.clock, tx);
+    });
+    let asked = |jobs: &std::sync::mpsc::Receiver<Job>| -> Vec<u64> {
+        jobs.try_iter()
+            .filter_map(|job| match job {
+                Job::Code { seq, .. } => Some(seq),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(asked(&jobs), [rt.state.seq()], "one ask");
+
+    // A list lands with the same selection: it bumps `seq`, so the daemon's
+    // reply is tagged for an older request and dropped.
+    rt.update(|s, _| s.seq += 1);
+
+    rt.update(|s, tx| s.tick_code(s.clock, tx));
+    assert_eq!(asked(&jobs), [rt.state.seq()], "asked again, not wedged");
 }
 
 #[test]

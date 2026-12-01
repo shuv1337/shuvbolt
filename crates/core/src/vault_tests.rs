@@ -8,6 +8,7 @@ use crate::{Author, DataOp, Error, Field, FieldType, Heads, ItemId, Vault};
 
 mod admission;
 mod audit;
+mod files;
 mod root;
 mod rotate;
 
@@ -95,7 +96,7 @@ fn items_round_trip_with_every_kind_of_metadata() {
     assert_eq!(item.name.as_deref(), Some("Mail"));
     assert!(item.favorite);
     assert_eq!(item.tags, BTreeSet::from(["work/aws".to_owned()]));
-    assert_eq!(item.fields["password"].value, "pw");
+    assert_eq!(item.fields["password"].value.as_str(), "pw");
     assert!(item.password_entry.is_some());
     let a = &p.a;
     p.v.write(
@@ -115,8 +116,7 @@ fn items_round_trip_with_every_kind_of_metadata() {
     assert_eq!(item.password_changed.as_deref(), Some("2026-01-02"));
     assert_eq!(item.ignored["weak"], crate::Hash::from_bytes([7; 32]));
     assert!(!item.fields.contains_key("username"));
-    p.v.write(a, vec![DataOp::delete(id, NOW_MS / 1000)])
-        .unwrap();
+    p.v.write(a, vec![DataOp::delete(id)]).unwrap();
     assert!(p.v.items().is_empty());
     assert_eq!(p.v.deleted()[0].at, Some(NOW_MS / 1000));
     p.v.write(a, vec![DataOp::restore(id)]).unwrap();
@@ -164,7 +164,10 @@ fn paired_devices_converge_and_concurrent_edits_resolve() {
             .unwrap();
     let mut b = pair(&mut a, 2);
     assert!(b.v.is_member(&b.a.id()));
-    assert_eq!(b.v.item(&id).unwrap().fields["password"].value, "one");
+    assert_eq!(
+        b.v.item(&id).unwrap().fields["password"].value.as_str(),
+        "one"
+    );
     // Concurrent: A edits, B deletes; then A tags, B untags the same tag.
     a.v.write(
         &a.a,
@@ -174,11 +177,8 @@ fn paired_devices_converge_and_concurrent_edits_resolve() {
         ],
     )
     .unwrap();
-    b.v.write(
-        &b.a,
-        vec![DataOp::delete(id, 1), DataOp::tag_remove(id, "x")],
-    )
-    .unwrap();
+    b.v.write(&b.a, vec![DataOp::delete(id), DataOp::tag_remove(id, "x")])
+        .unwrap();
     sync(&a, &mut b);
     sync(&b, &mut a);
     let (ia, ib) = (a.v.item(&id).unwrap(), b.v.item(&id).unwrap());
@@ -210,7 +210,10 @@ fn a_removed_device_cannot_read_what_is_written_after() {
         "the new epoch never wrapped to C"
     );
     assert!(c.v.sealed_count() > 0);
-    assert_eq!(b.v.item(&secret).unwrap().fields["username"].value, "after");
+    assert_eq!(
+        b.v.item(&secret).unwrap().fields["username"].value.as_str(),
+        "after"
+    );
     // C can't write any more.
     assert!(matches!(
         c.v.create_item(&c.a, "login", None, login("x", "y")),
@@ -268,7 +271,7 @@ fn the_recovery_kit_alone_recovers_everything_and_removes_lost_devices() {
     let frames: Vec<Frame> = a.v.frames().cloned().collect();
     let mut as_root = Vault::open_as(rs.recovery_id(), &rs.kem_secret(), frames).unwrap();
     assert_eq!(
-        as_root.item(&id).unwrap().fields["password"].value,
+        as_root.item(&id).unwrap().fields["password"].value.as_str(),
         "hunter2"
     );
     let new = author(9);
@@ -293,7 +296,10 @@ fn the_recovery_kit_alone_recovers_everything_and_removes_lost_devices() {
         .unwrap();
     let mut fresh = Vault::open(new.keys(), as_root.frames().cloned()).unwrap();
     assert_eq!(fresh.members().collect::<Vec<_>>(), vec![new.id()]);
-    assert_eq!(fresh.item(&id).unwrap().fields["password"].value, "hunter2");
+    assert_eq!(
+        fresh.item(&id).unwrap().fields["password"].value.as_str(),
+        "hunter2"
+    );
     assert_eq!(fresh.name(), "personal");
     let (later, _) = fresh
         .create_item(&new, "login", None, login("new", "device"))
@@ -461,7 +467,7 @@ fn a_parallel_fold_matches_a_sequential_one() {
     let deletes: Vec<DataOp> = ids
         .iter()
         .step_by(7)
-        .map(|id| DataOp::delete(*id, NOW_MS))
+        .map(|id| DataOp::delete(*id))
         .collect();
     let (pa, v) = (&a.a, &mut a.v);
     v.transact(|w| w.write(pa, deletes), |_, _| Ok::<_, Error>(()))

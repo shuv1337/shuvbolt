@@ -43,8 +43,9 @@ import { cardBrand } from "../payments"
 import { resizeMessage } from "./autofill"
 import { formsTargetFor, type FormsReport } from "./forms"
 import { menuFrameOf, newToken, sendToFrame, targetFor, topTarget, type FrameTarget } from "./frames"
+import { saltedKey } from "./salted-key"
 import { HostError, type VaultBackend } from "./backend"
-import { saveTitle, saveUrl, senderOrigin, siteOf } from "./site"
+import { saveTitle, saveUrl, senderOrigin, siteOf, siteOfUrl } from "./site"
 
 /** How long a submitted password is kept while the sign-in finishes. */
 export const CAPTURE_TTL_MS = 3 * 60_000
@@ -198,25 +199,8 @@ export function cleanFacts(reply: unknown): PageFacts | null {
   return Object.fromEntries(FACTS.map((k) => [k, r[k]])) as unknown as PageFacts
 }
 
-let salting: Promise<string> | undefined
-
 /** The session's salt, so a stored hash can't be checked against a guessed username without it. */
-function salt(): Promise<string> {
-  salting ??= (async () => {
-    const stored = (await chrome.storage.session.get(SALT_KEY))[SALT_KEY]
-    if (typeof stored === "string" && stored) return stored
-    const made = newToken()
-    await chrome.storage.session.set({ [SALT_KEY]: made })
-    return made
-  })()
-  salting.catch(() => (salting = undefined))
-  return salting
-}
-
-async function hashLogin(site: string, username: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${await salt()}\n${site}\n${username}`))
-  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("")
-}
+const hashLogin = saltedKey({ area: "session", saltKey: SALT_KEY })
 
 async function neverSites(): Promise<string[]> {
   const list = (await chrome.storage.local.get(NEVER_KEY).catch(() => ({})) as Record<string, unknown>)[NEVER_KEY]
@@ -234,13 +218,7 @@ function newSecret(c: Capture): PasswordValue | undefined {
   return c.newPassword ? { password: c.newPassword } : undefined
 }
 
-function siteOfUrl(url: string | undefined): string | null {
-  try {
-    return url ? siteOf(new URL(url).hostname) : null
-  } catch {
-    return null
-  }
-}
+
 
 // ---- Cards and identities typed into a form -----------------------------------------
 
@@ -513,6 +491,9 @@ export class Saver {
   /** The card and identity Deadbolt last filled in a tab (bg/forms.ts): an update may write their unchanged values back. */
   formFilledFrom?: (tabId: number) => { card?: string; identity?: string }
 
+  /** Judges of a sign-in or a submitted form still on their way: a reload waits for them (bg/reload.ts). */
+  private settling = 0
+
   /** Serializes the once-per-site check, so two tabs can't both take the turn. */
   private opening: Promise<unknown> = Promise.resolve()
   private ttl: { capture: number; offer: number; held: number; reprobe: number }
@@ -553,12 +534,23 @@ export class Saver {
   ) {
     const tabId = sender.tab?.id
     if (tabId === undefined) return
+    // A worker that just woke for this capture has no record of the tab's page:
+    // take this one, so the same site's next move (an app's pushState) isn't
+    // taken for leaving it, and doesn't end the sign-in. Only the top page's
+    // own origin is the tab's page: a frame's says nothing of the page around
+    // it, and an unvalidated one could plant another site there for the page's
+    // own sign-in, so a frame's is taken below, once targetFor has checked it.
+    const initial = (sender.frameId ?? 0) === 0 ? senderOrigin(sender) : null
+    if (initial && !this.sites.has(tabId)) this.sites.set(tabId, siteOf(initial.hostname))
     const ticket = this.ticket(tabId)
     const target = await targetFor(sender)
     const page = senderOrigin(sender)
     if (!target || !page || !this.fresh(tabId, ticket)) return
     const site = siteOfUrl(target.origin)
     if (!site) return
+    // A frame Deadbolt may fill is on the same site as the page around it
+    // (targetFor's sameSite) there: the tab is on that site.
+    if (!this.sites.has(tabId)) this.sites.set(tabId, site)
     // Never for this site: what was typed isn't even kept.
     if ((await neverSites()).includes(site) || !this.fresh(tabId, ticket)) return
     const username = typeof raw.username === "string" && raw.username.length <= MAX_USERNAME ? raw.username.trim() || undefined : undefined
@@ -688,6 +680,11 @@ export class Saver {
    * sign-in worked (see judge).
    */
   async settled(sender: chrome.runtime.MessageSender) {
+    await this.duringSettle(() => this.settle(sender))
+  }
+
+  /** `settled`'s body, counted for busy. */
+  private async settle(sender: chrome.runtime.MessageSender) {
     const tabId = sender.tab?.id
     if (tabId === undefined || sender.frameId !== 0) return
     const form = this.formCaptures.get(tabId)
@@ -754,14 +751,14 @@ export class Saver {
 
   /** Not now was said to this login on this site in the last day. */
   private async heldBack(site: string, username: string): Promise<boolean> {
-    const until = (await this.notNow())[await hashLogin(site, username)]
+    const until = (await this.notNow())[await hashLogin(`${site}\n${username}`)]
     return typeof until === "number" && until > this.now()
   }
 
   private async holdBack(site: string, username: string) {
     const now = this.now()
     const held = Object.entries(await this.notNow()).filter((e): e is [string, number] => typeof e[1] === "number" && e[1] > now)
-    held.push([await hashLogin(site, username), now + NOT_NOW_MS])
+    held.push([await hashLogin(`${site}\n${username}`), now + NOT_NOW_MS])
     await chrome.storage.session.set({ [NOT_NOW_KEY]: Object.fromEntries(held) }).catch(() => {})
   }
 
@@ -796,6 +793,12 @@ export class Saver {
   async formCapture(sender: chrome.runtime.MessageSender, raw: FormReport) {
     const tabId = sender.tab?.id
     if (tabId === undefined || !sender.documentId || !this.host.capabilities.includes("save-form")) return
+    // As capture: a worker woken for this form takes the tab's page as its own
+    // when it has none, so a same-site move doesn't end the submit. Only a top
+    // page's own origin is the tab's page; a frame's waits for its page to be
+    // resolved below, so an unvalidated one can't plant another site.
+    const initial = (sender.frameId ?? 0) === 0 ? senderOrigin(sender) : null
+    if (initial && !this.sites.has(tabId)) this.sites.set(tabId, siteOf(initial.hostname))
     const ticket = this.ticket(tabId)
     // What Deadbolt filled in the tab, as the user submitted (a navigation may come before the rest).
     const filledFrom = this.formFilledFrom?.(tabId) ?? {}
@@ -806,6 +809,9 @@ export class Saver {
     const document = sender.frameId === 0 ? sender.documentId : top?.documentId
     const site = url ? siteOf(url.hostname) : null
     if ((!cardFrom && !identityFrom) || !document || !url || !site || !this.fresh(tabId, ticket)) return
+    // The frame may give what it did (formsTargetFor) and the top page is the
+    // one around it (topTarget): the tab is on that page's site.
+    if (!this.sites.has(tabId)) this.sites.set(tabId, site)
     if ((await neverSites()).includes(site) || !this.fresh(tabId, ticket)) return
     let card = cardFrom ? cleanCard(raw.card) : undefined
     let identity = identityFrom ? cleanIdentity(raw.identity) : undefined
@@ -858,6 +864,10 @@ export class Saver {
 
   /** The document that submitted says how it went: its fields went away (it went through), or it shows it was turned down. */
   async formOutcome(sender: chrome.runtime.MessageSender, submission: unknown, ok: boolean) {
+    await this.duringSettle(() => this.formResult(sender, submission, ok))
+  }
+
+  private async formResult(sender: chrome.runtime.MessageSender, submission: unknown, ok: boolean) {
     const tabId = sender.tab?.id
     const c = tabId === undefined ? undefined : this.formCaptures.get(tabId)
     if (tabId === undefined || !c || !sender.documentId || sender.documentId !== c.from.document || submission !== c.from.submission) return
@@ -871,6 +881,10 @@ export class Saver {
    * showing the same kind of fields again (posted back, as a declined card is).
    */
   private async formSettled(tabId: number, c: FormCapture, sender: chrome.runtime.MessageSender) {
+    await this.duringSettle(() => this.formPageSettled(tabId, c, sender))
+  }
+
+  private async formPageSettled(tabId: number, c: FormCapture, sender: chrome.runtime.MessageSender) {
     const page = senderOrigin(sender)
     const target = await targetFor(sender)
     if (!page || !target || this.formCaptures.get(tabId) !== c) return
@@ -892,7 +906,7 @@ export class Saver {
     this.dropFormCapture(tabId)
     const ticket = this.ticket(tabId)
     if (c.until <= this.now() || (await neverSites()).includes(c.site) || !this.fresh(tabId, ticket)) return
-    const decided = await this.decideForm(c, tabId).catch((): Decision => ({ asked: true }))
+    const decided = await this.decideForm(c).catch((): Decision => ({ asked: true }))
     const turn = decided.asked ? await this.openTurn(c.site).catch(() => false) : false
     if (!decided.pending || !(await this.still(tabId, ticket, c.site))) return
     if (await this.heldBack(c.site, heldKey(decided.pending.offer))) return
@@ -906,11 +920,11 @@ export class Saver {
    * by the values of the fields typed, for a few identities that have them.
    * A card comes first; its offer leaves the identity's for the next submit.
    */
-  private async decideForm(c: FormCapture, tabId: number): Promise<Decision> {
+  private async decideForm(c: FormCapture): Promise<Decision> {
     const listed = await this.host.send({ type: "forms", origin: c.origin, kinds: ["identity", "card"] })
     const trust = (from?: string): Trust => ({ typed: c.typed, filled: c.filled, from })
     const card = c.card ? cardPlan(c.card, listed.cards, trust(c.filledFrom.card)) : null
-    if (card) return { asked: true, pending: this.formPending(tabId, c, "card", card) }
+    if (card) return { asked: true, pending: this.formPending(c, "card", card) }
     const identity = c.identity
     if (!identity || !worthKeeping(identity)) return { asked: true }
     // Compared by the fields that count only: the page's own values never pick, or change, an identity.
@@ -920,17 +934,17 @@ export class Saver {
       candidates.map(async (i) => ({ ref: i.ref, title: i.title, values: (await this.host.send({ type: "fill-form", origin: c.origin, ref: i.ref, fields: i.fields.filter(counts) })).values as IdentityValues })),
     )
     const plan = identityPlan(identity, known, trust(c.filledFrom.identity))
-    return { asked: true, pending: plan ? this.formPending(tabId, c, "identity", plan) : undefined }
+    return { asked: true, pending: plan ? this.formPending(c, "identity", plan) : undefined }
   }
 
   /**
    * An offer's Pending for a plan, and for an update, its new item's
    * (`fallback`: Save as new).
    */
-  private formPending(tabId: number, c: FormCapture, kind: FormKind, plan: FormPlan): Pending {
+  private formPending(c: FormCapture, kind: FormKind, plan: FormPlan): Pending {
     const body = { type: "save-form" as const, origin: c.origin, kind, ...(plan.ref ? { ref: plan.ref } : {}), fields: plan.fields }
     const abort = new AbortController()
-    const fallback = plan.ref && plan.asNew ? this.formPending(tabId, c, kind, plan.asNew) : undefined
+    const fallback = plan.ref && plan.asNew ? this.formPending(c, kind, plan.asNew) : undefined
     return {
       offer: {
         site: c.site,
@@ -943,7 +957,7 @@ export class Saver {
       },
       abort,
       fallback,
-      save: () => this.host.send(body),
+      save: () => this.host.send(body, { signal: abort.signal }),
     }
   }
 
@@ -1097,8 +1111,13 @@ export class Saver {
     }
   }
 
-  private dropTabSurfaces(tabId: number) {
-    for (const [token, s] of this.surfaces) if (s.target.tabId === tabId) this.surfaces.delete(token)
+  /** Forgets the tab's surfaces; `close` tells the page's, whose page is gone, to put its menu away. */
+  private dropTabSurfaces(tabId: number, close = false) {
+    for (const [token, s] of this.surfaces) {
+      if (s.target.tabId !== tabId) continue
+      this.surfaces.delete(token)
+      if (close && !s.answering) void sendToFrame(s.target, { type: "db:close-menu", token })
+    }
   }
 
   /**
@@ -1129,6 +1148,24 @@ export class Saver {
     o.fallback?.abort?.abort()
     this.dropSurfaces(o.offer.id)
     this.badge(tabId, "")
+  }
+
+  /**
+   * Whether a save offer is open, a submitted login or form is kept for one,
+   * or a check is still being judged: a reload waits for it (bg/reload.ts).
+   */
+  busy(): boolean {
+    return this.offers.size > 0 || this.captures.size > 0 || this.formCaptures.size > 0 || this.settling > 0
+  }
+
+  /** Runs `work` counted as a settle on its way. */
+  private async duringSettle<T>(work: () => Promise<T>): Promise<T> {
+    this.settling++
+    try {
+      return await work()
+    } finally {
+      this.settling--
+    }
   }
 
   /** The offer waiting in this tab, for the popup. */
@@ -1203,8 +1240,9 @@ export class Saver {
    * and any check still on its way, on the same site too.
    */
   navigated(tabId: number, url: string, transition?: string) {
-    // The page the surface was in is gone, and the surface with it.
-    this.dropTabSurfaces(tabId)
+    // The page the surface was in is gone, and the surface with it: an app's
+    // own move (history.pushState) leaves the surface's document behind too.
+    this.dropTabSurfaces(tabId, true)
     const site = siteOfUrl(url)
     const byHand = !!transition && BY_HAND.has(transition)
     if (this.sites.get(tabId) !== site || byHand) this.moveOn(tabId)

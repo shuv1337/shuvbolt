@@ -38,6 +38,10 @@ export type CardRole = (typeof CARD_ROLES)[number]
 export type FormRole = IdentityRole | CardRole
 export const FORM_ROLES: FormRole[] = [...IDENTITY_ROLES, ...CARD_ROLES]
 export const formKindOf = (role: FormRole): FormKind => ((CARD_ROLES as readonly string[]).includes(role) ? "card" : "identity")
+/** `roles` if it's a list, less anything that isn't one of `allowed`. */
+export function cleanRoles<T extends string>(roles: unknown, allowed: readonly T[]): T[] {
+  return Array.isArray(roles) ? roles.filter((r): r is T => allowed.includes(r)) : []
+}
 
 /** The host fields each role needs. */
 export const FIELDS_FOR: Record<FormRole, HostField[]> = {
@@ -242,6 +246,10 @@ export type ToBackground =
   | { type: "db:popup-learn"; tabId: number; on: boolean }
   /** The tab's finished recording: its log for Download (a RecordedReply), or Delete it, or put it away. */
   | { type: "db:popup-recorded"; tabId: number; action: "download" | "delete" | "dismiss" }
+  /** "Open Deadbolt": bring the app's window forward (bg/host.ts). Answers whether it opened. */
+  | { type: "db:open-app" }
+  /** "Unlock Deadbolt" from the locked toolbar popup: triggers quick unlock or opens the app. */
+  | { type: "db:popup-unlock" }
   // passkeys (bg/passkeys.ts): the content script relays the page's hook
   /** `request`: the hook's id for the call; `options`: the page's options, checked in the background. */
   | { type: "pk:get" | "pk:create"; request: number; options: unknown; allowed: boolean }
@@ -309,7 +317,7 @@ export type ToContent =
    * identity or card field in a frame below; with `mode` "pill", a sign-in
    * session step's pill on that field instead. Top page only.
    */
-  | { type: "db:open-at"; token: string; rows: number; box: Box; mode?: "pill"; captioned?: true }
+  | { type: "db:open-at"; token: string; rows: number; box: Box; mode?: "pill" }
   /** The frame's field the open menu `token` is for now shows at `box` in this page (see db:menu-move). Top page only. */
   | { type: "db:move-at"; token: string; box: Box }
   /** Which of the form's identity or card fields may be filled now: those of `section`, or every one of `kind` (see Approved). */
@@ -565,9 +573,9 @@ export type HookReply = { credential: Record<string, string> } | { fallback: tru
 
 /**
  * What the popup asks about a page's passkey call. `verify`: Deadbolt asks
- * for Touch ID before it signs. `passphrase`: the browser-only Deadbolt asks
- * for the passphrase next (Strict, unless the site discourages verification),
- * as a Reauth the popup shows before it closes.
+ * for Touch ID before it signs. `passphrase`: this Mac has no Touch ID to
+ * offer, so the popup asks for the vault's passphrase and, on a wrong one,
+ * keeps asking in place: the page's own call never fails for a typo.
  */
 export type PasskeyPrompt = {
   id: string
@@ -580,5 +588,20 @@ export type PasskeyPrompt = {
   | { kind: "create"; username: string; registered: boolean }
 )
 
-/** `fallback`: the browser's own passkey flow, such as a phone or security key. */
-export type PasskeyChoice = { action: "use"; ref: string } | { action: "save" } | { action: "fallback" } | { action: "cancel" }
+/**
+ * `fallback`: the browser's own passkey flow, such as a phone or security
+ * key. `passphrase`: the vault's, when the prompt asked for it; it goes to
+ * the daemon and is kept nowhere else.
+ */
+export type PasskeyChoice =
+  | { action: "use"; ref: string; passphrase?: string }
+  | { action: "save"; passphrase?: string }
+  | { action: "fallback" }
+  | { action: "cancel" }
+
+/**
+ * The popup's answer to a passkey prompt. `ok`: taken (a passphrase was
+ * right, or the call goes on as before). `retry`: the passphrase was wrong
+ * or is being backed off, so the prompt stays up and `message` says why.
+ */
+export type PasskeyReply = { ok: true } | { ok: false; retry?: true; message?: string }

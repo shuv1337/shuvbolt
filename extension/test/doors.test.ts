@@ -157,10 +157,11 @@ describe("the fill shortcut and \"Fill with Shuvbolt\"", () => {
     // To every frame of the tab; the one whose field has focus took it.
     expect(fake.delivered).toEqual([{ tabId: 1, message: { type: "db:manual-open" }, options: undefined }])
     expect(queries()).toEqual([expect.objectContaining({ type: "db:query", roles: ["username"], focused: "username", explicit: true, again: true })])
-    // Open, and above the field (two rows and the list's padding, 6 px over its top at 400).
+    // Open, below the field (its bottom at 432), 6 px under it: two rows and the shell round them.
     const host = menuHost()
     expect(host).not.toBeNull()
-    expect(px(host!.style.top) + px(host!.style.height)).toBe(400 - 6)
+    expect(px(host!.style.top)).toBe(432 + 6)
+    expect(px(host!.style.height)).toBe(2 * 46 + 35)
   })
 
   test("\"Fill with Shuvbolt\" opens it on the field its context menu was for", async () => {
@@ -322,5 +323,72 @@ describe("the menu after unlocking from it", () => {
       if (own) Object.defineProperty(HTMLIFrameElement.prototype, "focus", own)
       else delete (HTMLIFrameElement.prototype as { focus?: unknown }).focus
     }
+  })
+})
+
+/** The menu's own frame: every one this script makes, as it makes it. */
+const frames: HTMLIFrameElement[] = []
+const made = document.createElement.bind(document)
+document.createElement = ((tag: string, options?: ElementCreationOptions) => {
+  const el = made(tag, options)
+  if (tag === "iframe") frames.push(el as HTMLIFrameElement)
+  return el
+}) as typeof document.createElement
+const menuFrame = () => frames.at(-1)!
+const loaded = (frame: HTMLIFrameElement) => frame.dispatchEvent(new Event("load"))
+
+/** A menu opened on a frame's field, from the background. */
+async function openAt(token = "tok-1") {
+  expect(await toContent({ type: "db:open-at", token, rows: 2, box: { left: 20, top: 400, right: 260, bottom: 432 } })).toBe(true)
+  return menuHost()!
+}
+
+describe("the menu's frame", () => {
+  test("its first document loads once; a second load means the frame's document was swapped, and the surface goes", async () => {
+    await openAt()
+    loaded(menuFrame())
+    expect(menuHost()).not.toBeNull()
+    loaded(menuFrame())
+    expect(menuHost()).toBeNull()
+  })
+
+  test("another menu's frame loading says nothing of this one", async () => {
+    await openAt()
+    const first = menuFrame()
+    await openAt("tok-2")
+    const second = menuFrame()
+    loaded(second)
+    loaded(second)
+    expect(menuHost()).toBeNull()
+    // The one before it is gone already: a load of it changes nothing (and closes nothing else).
+    await openAt("tok-3")
+    loaded(first)
+    expect(menuHost()).not.toBeNull()
+  })
+})
+
+describe("a dismissed menu's host", () => {
+  test("stays just long enough for an in-flight key event in its OOPIF to ack, and a new menu doesn't take it away", async () => {
+    const first = await openAt()
+    // Esc: the surface goes and focus goes back into the field.
+    closeMenu(true)
+    expect(menuHost()).toBeNull()
+    expect(first.isConnected).toBe(true)
+    // Another menu opened within that time leaves the first host where it is.
+    const second = await openAt("tok-2")
+    expect(first.isConnected).toBe(true)
+    closeMenu(true)
+    expect(second.isConnected).toBe(true)
+    // Each goes on its own timer.
+    await Bun.sleep(120)
+    expect(first.isConnected).toBe(false)
+    expect(second.isConnected).toBe(false)
+  })
+
+  test("a page going away takes every one of them at once", async () => {
+    const first = await openAt()
+    closeMenu(true)
+    window.dispatchEvent(new Event("pagehide"))
+    expect(first.isConnected).toBe(false)
   })
 })

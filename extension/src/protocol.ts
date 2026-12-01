@@ -32,6 +32,7 @@ export type LearnedReply = ReplyOf<"learned">
 export type LearnTextReply = ReplyOf<"learn-text">
 export type LearnDeletedReply = ReplyOf<"learn-deleted">
 export type UnlockPromptReply = ReplyOf<"unlock-prompt">
+export type OpenAppReply = ReplyOf<"open-app">
 export type SaveRecipeReply = ReplyOf<"save-recipe">
 export type ErrorReply = ReplyOf<"error">
 
@@ -57,6 +58,7 @@ export interface ReplyFor {
   "learn-read": LearnTextReply
   "learn-delete": LearnDeletedReply
   "unlock-prompt": UnlockPromptReply
+  "open-app": OpenAppReply
   "save-recipe": SaveRecipeReply
 }
 
@@ -82,11 +84,12 @@ export const REPLY_TYPE: { [K in keyof ReplyFor]: ReplyFor[K]["type"] } = {
   "learn-read": "learn-text",
   "learn-delete": "learn-deleted",
   "unlock-prompt": "unlock-prompt",
+  "open-app": "open-app",
   "save-recipe": "save-recipe",
 }
 
 export type HostMessage =
-  | { kind: "reply"; id: number | string | null; reply: Reply }
+  | { kind: "reply"; id: number | null; reply: Reply }
   /** `touchIdReady`: on `locked`, Touch ID can unlock it now. */
   | { kind: "changed"; change: Change; touchIdReady?: true }
 
@@ -108,6 +111,7 @@ const isCode = memberOf<ErrorCode>({
   exists: true,
   cancelled: true,
   weak: true,
+  wrong_passphrase: true,
   failed: true,
 })
 const REF = /^[0-9a-f]{64}:[0-9a-f]{32}$/
@@ -215,7 +219,7 @@ export function parseHostMessage(raw: unknown): HostMessage | null {
   if (raw.type === "changed") {
     return isChange(raw.change) ? { kind: "changed", change: raw.change, ...(raw.touchIdReady === true ? { touchIdReady: true as const } : {}) } : null
   }
-  const id = typeof raw.id === "number" || typeof raw.id === "string" ? raw.id : raw.id === null ? null : undefined
+  const id = typeof raw.id === "number" ? raw.id : raw.id === null ? null : undefined
   if (id === undefined) return null
   const reply = parseReply(raw)
   return reply ? { kind: "reply", id, reply } : null
@@ -233,6 +237,8 @@ export function parseReply(raw: Record<string, unknown>): Reply | null {
         detail: str(raw.detail, 1000),
         capabilities: strings(raw.capabilities),
         ...(raw.touchIdReady === true ? { touchIdReady: true } : {}),
+        // The unpacked extension `deadbolt update` keeps current, when one is registered.
+        ...(str(raw.extensionVersion, 64) ? { extensionVersion: raw.extensionVersion as string } : {}),
       }
     }
     case "list": {
@@ -280,7 +286,7 @@ export function parseReply(raw: Record<string, unknown>): Reply | null {
     case "passkeys": {
       if (!Array.isArray(raw.passkeys) || typeof raw.rpId !== "string") return null
       const passkeys = raw.passkeys.map(passkey).filter((p): p is Passkey => p !== null)
-      return { type: "passkeys", rpId: raw.rpId, canVerify: raw.canVerify === true, passkeys }
+      return { type: "passkeys", rpId: raw.rpId, canVerify: raw.canVerify === true, canVerifyPassphrase: raw.canVerifyPassphrase === true, passkeys }
     }
     case "passkey-created": {
       const f = b64Fields(raw, ["credentialId", "clientDataJSON", "attestationObject", "authenticatorData", "publicKey"] as const)
@@ -300,6 +306,8 @@ export function parseReply(raw: Record<string, unknown>): Reply | null {
       return { type: "learn-deleted", found: raw.found === true }
     case "unlock-prompt":
       return { type: "unlock-prompt", app: raw.app === true }
+    case "open-app":
+      return { type: "open-app" }
     case "save-recipe":
       return { type: "save-recipe" }
     case "error": {

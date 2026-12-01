@@ -11,7 +11,8 @@ use iroh::{
     address_lookup::{PkarrPublisher, PkarrResolver},
     endpoint::{
         AfterHandshakeOutcome, BeforeConnectOutcome, ConnectError, ConnectingError, Connection,
-        ConnectionError, EndpointHooks, Side, TransportErrorCode, WeakConnectionHandle, presets,
+        ConnectionError, EndpointHooks, Side, TransportErrorCode, VarInt, WeakConnectionHandle,
+        presets,
     },
 };
 #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
@@ -372,6 +373,12 @@ impl Node {
                     // The peer or its QUIC stack refused admission: retry, not unreachable.
                     return Err(Error::Rejected(BUSY_REASON.into()));
                 }
+                // The peer closed the dial with a code (`NOT_MEMBER`, a
+                // protocol refusal, a reset): report what it said, as a
+                // later read of the same close would.
+                if let Some(said) = connection(&err).and_then(crate::error::from_close) {
+                    return Err(said);
+                }
                 return Err(Error::Connect(err.to_string()));
             }
         };
@@ -412,17 +419,25 @@ impl Node {
 /// Why a sync connection over a peer's inbound limits was turned away.
 const BUSY_REASON: &str = "too many connections";
 
-/// Whether the peer refused the connection before its handshake (QUIC
-/// `CONNECTION_REFUSED`). Either our handshake cap or the transport itself can
-/// cause this; it does not prove which limit the peer reached.
-fn refused(err: &ConnectError) -> bool {
-    let source = match err {
+/// The connection error a failed dial carries, if it has one: the peer's
+/// close, a reset, or the transport's own.
+fn connection(err: &ConnectError) -> Option<&ConnectionError> {
+    match err {
         ConnectError::Connecting {
             source: ConnectingError::ConnectionError { source, .. },
             ..
         }
-        | ConnectError::Connection { source, .. } => source,
-        _ => return false,
+        | ConnectError::Connection { source, .. } => Some(source),
+        _ => None,
+    }
+}
+
+/// Whether the peer refused the connection before its handshake (QUIC
+/// `CONNECTION_REFUSED`). Either our handshake cap or the transport itself can
+/// cause this; it does not prove which limit the peer reached.
+fn refused(err: &ConnectError) -> bool {
+    let Some(source) = connection(err) else {
+        return false;
     };
     matches!(
         source,
@@ -505,7 +520,17 @@ async fn accept_loop(
                             };
                             serve_sync(conn, handler, max_frame_len, session_timeout).await;
                         }
-                        PAIR_ALPN => gate.route_pairing(conn),
+                        PAIR_ALPN => match gate.route_pairing() {
+                            Ok(tx) => {
+                                if let Err(err) = tx.try_send(conn) {
+                                    warn!("dropping pairing connection: {err}");
+                                    let (mpsc::error::TrySendError::Full(conn)
+                                    | mpsc::error::TrySendError::Closed(conn)) = err;
+                                    conn.close(close::PAIRING_UNAVAILABLE, b"busy");
+                                }
+                            }
+                            Err((code, reason)) => conn.close(code, reason),
+                        },
                         _ => conn.close(close::PROTOCOL, b"unknown alpn"),
                     }
                 });
@@ -729,44 +754,27 @@ impl Gate {
         id
     }
 
-    pub(crate) fn close_pairing(&self, id: u64) {
+    /// Closes the slot, because the pairing ended or because its code was
+    /// used up (`used`).
+    pub(crate) fn close_pairing(&self, id: u64, used: bool) {
         let mut st = self.lock();
         if st.pairing.as_ref().is_some_and(|s| s.id == id) {
             st.pairing = None;
+            st.used |= used;
         }
     }
 
-    /// Closes the slot because its code was used up.
-    pub(crate) fn consume_pairing(&self, id: u64) {
-        let mut st = self.lock();
-        if st.pairing.as_ref().is_some_and(|s| s.id == id) {
-            st.pairing = None;
-            st.used = true;
-        }
-    }
-
-    fn route_pairing(&self, conn: Connection) {
-        let route = {
-            let st = self.lock();
-            match st.pairing_refusal() {
-                None => st
-                    .pairing
-                    .as_ref()
-                    .map(|s| s.tx.clone())
-                    .ok_or((close::PAIRING_UNAVAILABLE, &b"not pairing"[..])),
-                Some(refusal) => Err(refusal),
-            }
-        };
-        match route {
-            Ok(tx) => {
-                if let Err(err) = tx.try_send(conn) {
-                    warn!("dropping pairing connection: {err}");
-                    let (mpsc::error::TrySendError::Full(conn)
-                    | mpsc::error::TrySendError::Closed(conn)) = err;
-                    conn.close(close::PAIRING_UNAVAILABLE, b"busy");
-                }
-            }
-            Err((code, reason)) => conn.close(code, reason),
+    /// The open pairing slot's sender, or why a dialer can't be taken: the
+    /// slot is closed, or a pairing is still finishing (`used`).
+    fn route_pairing(&self) -> Result<mpsc::Sender<Connection>, (VarInt, &'static [u8])> {
+        let st = self.lock();
+        match st.pairing_refusal() {
+            None => st
+                .pairing
+                .as_ref()
+                .map(|s| s.tx.clone())
+                .ok_or((close::PAIRING_UNAVAILABLE, &b"not pairing"[..])),
+            Some(refusal) => Err(refusal),
         }
     }
 }

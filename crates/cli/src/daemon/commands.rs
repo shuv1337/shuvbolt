@@ -3,19 +3,72 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result, bail};
-use deadbolt_client::telemetry::Span;
+use deadbolt_client::telemetry::{self, Ctx, Span};
 use deadbolt_core::DeviceId;
 use tokio::io::AsyncWriteExt;
 
 use super::connection::Conversation;
 use super::session::Session;
 use super::{
-    Daemon, ErrorCode, autofill, fail, generate, items, macos_autofill, pairing, sync, watchers,
+    Daemon, ErrorCode, UNLOCK_REASON, autofill, biometric, generate, items, pairing, sync, watchers,
 };
-use crate::protocol::{Change, Command, Message, Reply};
+use crate::protocol::{CallerInfo, Change, Command, Message, Reply};
+
+/// What a request needs from the connection it came in on.
+pub(super) struct ReqCtx<'a> {
+    pub conv: &'a Conversation,
+    /// Who asked: the commands only some callers may make need it.
+    pub caller: &'a CallerInfo,
+    /// Whether this caller may be shown recovery kits.
+    pub can_show_kits: bool,
+    /// Where the client's span sits, when the request carried one: the
+    /// command's span is its child, so one trace spans both processes.
+    pub trace: Option<Ctx>,
+    /// The socket it came in on: `control` or `autofill`.
+    pub socket: &'static str,
+}
+
+#[cfg(test)]
+impl<'a> ReqCtx<'a> {
+    /// A context for a test that drives [`Daemon::run`] directly.
+    pub(super) fn for_tests(conv: &'a Conversation) -> Self {
+        static CALLER: std::sync::OnceLock<CallerInfo> = std::sync::OnceLock::new();
+        Self {
+            conv,
+            caller: CALLER.get_or_init(|| CallerInfo::unverified("test")),
+            can_show_kits: true,
+            trace: None,
+            socket: "control",
+        }
+    }
+}
+
+/// Marks `span` with how `result` ended: `ok`, or a failure and its fixed
+/// code, never the error's text.
+pub(super) fn finish<T>(span: &mut Span, result: &Result<T>) {
+    match result {
+        Ok(_) => span.ok(),
+        Err(error) => span.fail(Some(error_code(error))),
+    }
+}
+
+/// The fixed name for a failure: the code the daemon assigned, else a
+/// biometric failure's kind, else `failed`. Never the message, which can
+/// quote what someone typed or read from their vault.
+pub fn error_code(error: &anyhow::Error) -> &'static str {
+    if let Some(code) = crate::client::code(error) {
+        return code.name();
+    }
+    if super::wrong_passphrase(error) {
+        return ErrorCode::WrongPassphrase.name();
+    }
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<biometric::UnlockError>())
+        .map_or(ErrorCode::Failed.name(), biometric::UnlockError::kind)
+}
 
 impl Daemon {
     /// Runs `command` in a `daemon.command` span when telemetry is on. The
@@ -24,15 +77,20 @@ impl Daemon {
     pub(super) async fn dispatch(
         self: Arc<Self>,
         command: Command,
-        conv: &Conversation,
-        can_show_kits: bool,
+        ctx: &ReqCtx<'_>,
     ) -> Result<Reply> {
-        let mut span = Span::root("daemon.command").attr("command", command.name());
-        let result = self.dispatch_command(command, conv, can_show_kits).await;
-        match &result {
-            Ok(_) => span.ok(),
-            Err(error) => span.fail(crate::client::code(error).map(ErrorCode::name)),
-        }
+        let span = match ctx.trace {
+            Some(trace) => Span::child_of(trace, "daemon.command"),
+            None => Span::root("daemon.command"),
+        };
+        let mut span = span
+            .attr("command", command.name())
+            .attr("caller", ctx.caller.class.name())
+            .attr("socket", ctx.socket);
+        // What runs inside (an unlock's Argon2id, a sync round, a passkey
+        // ceremony) is this span's child and reports its own timing.
+        let result = telemetry::scope(span.ctx(), self.dispatch_command(command, ctx)).await;
+        finish(&mut span, &result);
         span.end();
         result
     }
@@ -40,34 +98,25 @@ impl Daemon {
     async fn dispatch_command(
         self: Arc<Self>,
         command: Command,
-        conv: &Conversation,
-        can_show_kits: bool,
+        ctx: &ReqCtx<'_>,
     ) -> Result<Reply> {
         // Whether it is use and holds the daemon busy: `Command::policy`.
         let policy = command.policy();
-        let (used, busy) = (policy.keepalive, policy.busy);
-        if busy {
-            self.busy.fetch_add(1, Ordering::SeqCst);
-        }
-        if used {
+        // The guard, not a count: a cancelled request drops it with the
+        // future, so it can never leave the daemon busy and defeat the idle
+        // lock.
+        let _busy = policy.busy.then(|| self.busy());
+        if policy.keepalive {
             self.touch();
         }
-        let result = self.clone().run(command, conv, can_show_kits).await;
-        if used {
+        let result = self.clone().run(command, ctx).await;
+        if policy.keepalive {
             self.touch();
-        }
-        if busy {
-            self.busy.fetch_sub(1, Ordering::SeqCst);
         }
         result
     }
 
-    pub(super) async fn run(
-        self: Arc<Self>,
-        command: Command,
-        conv: &Conversation,
-        can_show_kits: bool,
-    ) -> Result<Reply> {
+    pub(super) async fn run(self: Arc<Self>, command: Command, ctx: &ReqCtx<'_>) -> Result<Reply> {
         match command {
             Command::Status => Ok(Reply::Status(Box::new(self.status()))),
             Command::Stop => {
@@ -78,7 +127,7 @@ impl Daemon {
                 passphrase,
                 device_name,
             } => {
-                self.setup(passphrase, device_name).await?;
+                self.setup(passphrase.into_inner(), device_name).await?;
                 Ok(Reply::Done)
             }
             Command::Unlock {
@@ -86,7 +135,7 @@ impl Daemon {
                 timeout_secs,
             } => {
                 let migrated = self
-                    .unlock_for(passphrase, timeout_secs, can_show_kits)
+                    .unlock_for(passphrase.into_inner(), timeout_secs, ctx.can_show_kits)
                     .await?;
                 // DELETABLE(v1-migrate): back to `Reply::Done` alone.
                 Ok(if migrated.is_empty() {
@@ -96,20 +145,29 @@ impl Daemon {
                 })
             }
             Command::UnlockBiometric { timeout_secs } => {
-                let outcome = tokio::select! {
-                    res = self.unlock_biometric(timeout_secs) => res,
-                    () = conv.closed() => return Err(fail(ErrorCode::Cancelled, "the request was cancelled")),
-                };
-                match outcome {
-                    Ok(()) => Ok(Reply::Done),
-                    Err(error) if macos_autofill::is_biometric_cancelled(&error) => {
-                        Err(fail(ErrorCode::Cancelled, error.to_string()))
-                    }
-                    Err(error) => Err(error),
-                }
+                self.unlock_biometric_for(ctx.conv, timeout_secs, UNLOCK_REASON)
+                    .await?;
+                Ok(Reply::Done)
             }
             Command::TouchIdSet { enabled } => {
                 self.set_touch_id(enabled).await?;
+                Ok(Reply::Done)
+            }
+            Command::SettingsSet {
+                unlock_timeout_secs,
+                lock_on_sleep,
+                clipboard_clear_secs,
+                unlock_method,
+                passphrase_after_secs,
+            } => {
+                self.set_settings(crate::config::SettingsPatch {
+                    unlock_timeout_secs,
+                    lock_on_sleep,
+                    clipboard_clear_secs,
+                    unlock_method,
+                    passphrase_after_secs,
+                })
+                .await?;
                 Ok(Reply::Done)
             }
             Command::Lock => {
@@ -122,7 +180,7 @@ impl Daemon {
             } else {
                 Reply::NoApp
             }),
-            Command::ActivityReport { .. } => bail!("reports are answered as they arrive"),
+            command @ Command::ActivityReport { .. } => self.report(ctx.caller, command),
             Command::ActivityList {
                 since,
                 limit,
@@ -217,8 +275,8 @@ impl Daemon {
             Command::Join {
                 device_name,
                 passphrase,
-            } => pairing::join(&self, conv, device_name, passphrase).await,
-            Command::Pair { code, vault } => pairing::pair(&self, conv, code, vault).await,
+            } => pairing::join(&self, ctx.conv, device_name, passphrase).await,
+            Command::Pair { code, vault } => pairing::pair(&self, ctx.conv, code, vault).await,
             Command::ItemGet {
                 vault,
                 query,
@@ -314,9 +372,10 @@ impl Daemon {
                 })?;
                 if passkey {
                     self.verify_user(
-                        conv,
+                        ctx.conv,
                         crate::protocol::Verify::Preferred,
                         "delete a saved passkey",
+                        None,
                     )
                     .await?;
                 }
@@ -332,7 +391,7 @@ impl Daemon {
                 apply,
             } => {
                 // Mapping needs no session: it runs before taking the lock.
-                let parsed = crate::import::parse_with(&export, &files)?;
+                let parsed = crate::import::parse_with(export.expose(), &files)?;
                 drop((export, files));
                 let report =
                     self.with(|s| super::import::import(s, vault.as_deref(), parsed, apply))?;
@@ -354,7 +413,7 @@ impl Daemon {
             Command::SendList => Ok(self.send_list().await),
             Command::SendShow { id } => self.send_show(&id).await,
             Command::SendRevoke { id } => self.send_revoke(&id).await,
-            Command::SendWait { id } => self.send_wait(&id, conv).await,
+            Command::SendWait { id } => self.send_wait(&id, ctx.conv).await,
             Command::Generate {
                 length,
                 symbols,
@@ -485,19 +544,21 @@ impl Daemon {
                 origin,
                 item,
                 fields,
-            } => self.form_fill(&origin, &item, &fields, conv).await,
+            } => self.form_fill(&origin, &item, &fields, ctx.conv).await,
             command @ (Command::PasskeyList { .. }
             | Command::PasskeyCreate { .. }
-            | Command::PasskeyGet { .. }) => self.passkey(command, conv).await,
+            | Command::PasskeyGet { .. }) => self.passkey(command, ctx.conv).await,
             Command::RunTaint | Command::RunUntaint { .. } => {
                 bail!("runs are answered with the caller")
             }
-            Command::Resolve { .. }
-            | Command::Health { .. }
-            | Command::HealthIgnore { .. }
-            | Command::BreachChecksSet { .. } => {
-                bail!("references and health are answered with the caller")
+            Command::Resolve { refs, purpose } => self.resolve(ctx.caller, &refs, purpose),
+            Command::Ask { broker, purpose } => {
+                self.ask(ctx.caller, ctx.conv, broker, purpose).await
             }
+            Command::AskDecide { id, decision } => self.ask_decide(ctx.caller, &id, decision),
+            command @ (Command::Health { .. }
+            | Command::HealthIgnore { .. }
+            | Command::BreachChecksSet { .. }) => self.health_command(command).await,
             Command::SshGenerate { kind, comment } => self.ssh_generate(kind, comment.as_deref()),
             Command::SshInspect {
                 private_key,
@@ -509,7 +570,9 @@ impl Daemon {
             | Command::AutofillList { .. }
             | Command::AutofillFill { .. }
             | Command::AutofillPasskeyGet { .. }
-            | Command::AutofillPasskeyCreate { .. }) => self.macos_autofill(command, conv).await,
+            | Command::AutofillPasskeyCreate { .. }) => {
+                self.macos_autofill(command, ctx.conv).await
+            }
         }
     }
 
@@ -552,5 +615,32 @@ impl Daemon {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::DaemonError;
+
+    /// A failure is named by its code, never by its message: the message can
+    /// quote what someone typed or an item's title, and both reach the log.
+    #[test]
+    fn a_failure_is_named_by_its_code_never_its_message() {
+        let error = anyhow::Error::new(DaemonError {
+            code: ErrorCode::NotFound,
+            message: "the item \"My Bank\" is gone".into(),
+        });
+        assert_eq!(error_code(&error), "not-found");
+
+        let error = anyhow::Error::new(biometric::UnlockError::Invalidated(
+            "hunter22 is the passphrase".into(),
+        ));
+        assert_eq!(error_code(&error), "invalidated");
+
+        // A failure the daemon didn't assign a code to is just "failed".
+        let error = anyhow::anyhow!("could not save the login for my-bank.example");
+        assert_eq!(error_code(&error), "failed");
+        assert!(!error_code(&error).contains("my-bank"));
     }
 }

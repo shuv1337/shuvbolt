@@ -78,6 +78,7 @@ pub fn run(argv: Vec<String>) {
     let extra = rune::extra_args();
     let reduced_motion = extra.iter().any(|a| a == "--reduced-motion");
     let panel_first = extra.iter().any(|a| a == panel::window::FLAG);
+    let ask_host = extra.iter().any(|a| a == panel::window::ASK_HOST_FLAG);
     launch.set("live", live);
     launch.set("headless", headless);
     launch.set("panel_first", panel_first);
@@ -96,7 +97,7 @@ pub fn run(argv: Vec<String>) {
     // Started for the panel, Shuvbolt runs without a Dock icon so launching
     // doesn't activate it and the app you were in keeps focus; opening the
     // main window brings the icon back (`Windows::open_main`).
-    let accessory = live && panel_first;
+    let accessory = live && (panel_first || ask_host);
     let shortcut_file = live.then(|| Paths::get().config.with_file_name("app-shortcut"));
     let theme_file = live.then(|| Paths::get().config.with_file_name("app-theme"));
     let theme = theme_file
@@ -108,10 +109,13 @@ pub fn run(argv: Vec<String>) {
         .map_or_else(|| Some(shortcut::default()), shortcut::load);
     rune::run_windows_with_args(rune::RunOptions { accessory }, argv, move |_| {
         // Process-wide, so it covers the panel too; `RUNE_GPU_BACKEND=wgpu` overrides it.
+        // `.standard_menus()` ensures `--panel` and `--ask-host` accessory launches
+        // still get macOS Edit/Window shortcuts (⌘V paste in passphrase, ⌘A, ⌘W).
         let mut main = rune::App::new(spec())
             .chrome(view::CHROME)
+            .standard_menus()
             .gpu_backend(rune::GpuBackend::Metal);
-        let mut quick = rune::App::new(panel::spec()).windowless();
+        let mut quick = rune::App::new(panel::spec()).standard_menus().windowless();
         // Native menus are macOS's; headless scripts reach them everywhere.
         if cfg!(target_os = "macos") || headless {
             for item in panel::window::menu(chosen.as_ref()) {
@@ -149,6 +153,13 @@ pub fn run(argv: Vec<String>) {
                 app
             })
             .on_focus(|s, focused, tx| s.main_focus(focused, tx))
+            .on_reopen(|s, has_visible, _| {
+                if !has_visible && let Some(windows) = &s.windows {
+                    windows.open_main();
+                    return true;
+                }
+                false
+            })
             .on_close(|s, tx| s.quit(tx));
         // Registers on the panel's App and sets its menu: Rune attaches every
         // window before any queued update runs.
@@ -186,6 +197,8 @@ pub fn run(argv: Vec<String>) {
         // Headless too, so a `--script` with displays and a pointer shows where it's placed.
         if panel_first {
             main = windows.start_with_panel(main);
+        } else if ask_host {
+            main = main.windowless();
         }
         let specs = vec![
             rune::WindowSpec::from_app("main", main),

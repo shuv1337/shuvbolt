@@ -147,7 +147,7 @@ def canonical(c):
     c.binary("crates/cli/Cargo.toml", "deadbolt-cli", "shuvbolt")
     c.binary("crates/app/Cargo.toml", "deadbolt-app", "shuvbolt-ui")
     c.tokens("package.json", '"@shuvbolt/root"', "--bin shuvbolt --")
-    c.tokens("crates/cli/src/main.rs", 'name = "shuvbolt"', '"warn,shuvbolt=info"')
+    c.tokens("crates/cli/src/main.rs", 'name = "shuvbolt"', '"warn,shuvbolt=info,deadbolt_net=info"')
     c.tokens(
         "crates/cli/src/app.rs", 'UI_PROGRAM: &str = "shuvbolt-ui"', f'BUNDLE_ID: &str = "{APP_ID}"',
         "Shuvbolt.app", "Contents/MacOS/Shuvbolt",
@@ -169,7 +169,10 @@ def canonical(c):
     c.tokens("crates/app/autofill/Info.plist.in", f"<string>{APP_ID}.autofill</string>")
     c.tokens("crates/enclave/swift/Info.plist", f"<string>{APP_ID}.enclave</string>")
     for page in ("popup", "menu"):
-        c.tokens(f"extension/static/{page}.html", "<title>Shuvbolt</title>", forbidden=("<title>Deadbolt</title>",))
+        c.tokens(f"extension/static/{page}.html", "<title>Shuvbolt</title>")
+        # Markup the extension shows: no Deadbolt text outside comments.
+        text = re.sub(r"<!--.*?-->", "", (ROOT / f"extension/static/{page}.html").read_text(), flags=re.S)
+        c.require(">Deadbolt" not in text and "Deadbolt<" not in text, f"extension/static/{page}.html", "shows Deadbolt")
 
 
 def compatibility(c):
@@ -192,7 +195,9 @@ def compatibility(c):
             f'{field} must use {directory}.join("{filename}")',
         )
     c.tokens("crates/cli/tests/cli/migrate_v1.rs", r'b"deadbolt join consent v2\0"')
-    c.tokens("crates/net/src/lib.rs", 'b"deadbolt/sync/1"', 'b"deadbolt/pair/3"')
+    c.tokens("crates/net/src/lib.rs", 'b"deadbolt/sync/1"', 'concat!("deadbolt/pair/", pair_version!())')
+    c.pattern("crates/net/src/lib.rs", r'macro_rules!\s*pair_version\s*\{\s*\(\)\s*=>\s*\{\s*"3"\s*\};?\s*\}', "pair_version!() must stay \"3\"")
+    c.tokens("crates/net/src/pair.rs", 'assert_eq!(PAIR_ALPN, b"deadbolt/pair/3");')
     c.tokens("crates/send/src/lib.rs", 'b"deadbolt/send/1"')
     c.tokens("crates/proto/src/browser.rs", 'NATIVE_HOST: &str = "anomaly.deadbolt.browser"')
     c.tokens("crates/cli/src/browser.rs", f'EXTENSION_ID: &str = "{EXTENSION_ID}"')
@@ -210,7 +215,7 @@ def compatibility(c):
     c.tokens(
         "crates/cli/src/mcp/tools.rs",
         *(f'name: "deadbolt_{tool}"' for tool in (
-            "status", "list_vaults", "list_items", "health_summary", "broker_hint",
+            "status", "list_vaults", "list_items", "health_summary", "ask",
         )),
     )
     c.tokens(

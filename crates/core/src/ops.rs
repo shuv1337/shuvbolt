@@ -60,8 +60,8 @@ pub enum Change {
     /// Sets or clears the item's name.
     Name(Option<String>),
     /// Marks the item deleted, keeping its fields. `at` is when, in seconds
-    /// since the Unix epoch on the deleting device's clock, for showing and
-    /// ordering deleted items; `None` in deletes written before it was kept.
+    /// since the Unix epoch on the deleting device's clock; only the v1
+    /// migration carries it, since a v2 delete is stamped by its own frame.
     /// A later [`Change::Restore`] or edit brings the item back.
     Delete { at: Option<u64> },
     /// Sets or clears where the item is mirrored from.
@@ -91,14 +91,7 @@ impl DataOp {
         name: Option<String>,
         fields: impl IntoIterator<Item = (String, Field)>,
     ) -> Self {
-        Self::Create {
-            kind: kind.into(),
-            name,
-            fields: fields.into_iter().collect(),
-            source: None,
-            favorite: false,
-            tags: BTreeSet::new(),
-        }
+        Self::create_with(kind, name, fields, None, false, [])
     }
 
     /// A `Create` carrying optional mirror provenance, favorite flag, and tags.
@@ -150,9 +143,10 @@ impl DataOp {
         Self::edit(item, Change::Name(name))
     }
 
-    /// Deletes `item` at `at` (seconds since the Unix epoch).
-    pub fn delete(item: ItemId, at: u64) -> Self {
-        Self::edit(item, Change::Delete { at: Some(at) })
+    /// Deletes `item`. A v2 delete is stamped by its own frame; only the v1
+    /// migration carries a time ([`Change::Delete`]).
+    pub fn delete(item: ItemId) -> Self {
+        Self::edit(item, Change::Delete { at: None })
     }
 
     pub fn restore(item: ItemId) -> Self {

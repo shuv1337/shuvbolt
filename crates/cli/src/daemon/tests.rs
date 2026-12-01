@@ -1,7 +1,9 @@
+use super::commands::ReqCtx;
 use super::connection::{invalid_request, request_line};
 use super::lifecycle::drain_connections;
 use super::*;
 use crate::client::DaemonError;
+use crate::lock;
 use crate::protocol::FieldInput;
 use crate::protocol::PROTOCOL_VERSION;
 use crate::protocol::Request;
@@ -40,6 +42,7 @@ async fn stop_reply_precedes_shutdown_even_with_backpressure() {
     }
     let mut request = serde_json::to_vec(&Request {
         v: PROTOCOL_VERSION,
+        trace: None,
         command: Command::Stop,
     })
     .unwrap();
@@ -75,6 +78,7 @@ async fn a_locked_daemon_generates_passwords() {
             let (server, mut client) = UnixStream::pair().unwrap();
             let mut request = serde_json::to_vec(&Request {
                 v: PROTOCOL_VERSION,
+                trace: None,
                 command: Command::Generate {
                     length,
                     symbols,
@@ -160,6 +164,7 @@ async fn stop_notifies_shutdown_when_the_client_cannot_receive_its_reply() {
     let (server, mut client) = UnixStream::pair().unwrap();
     let mut request = serde_json::to_vec(&Request {
         v: PROTOCOL_VERSION,
+        trace: None,
         command: Command::Stop,
     })
     .unwrap();
@@ -193,7 +198,7 @@ async fn ambiguous_append_closes_the_gate_and_cannot_be_reopened_by_readiness() 
     )
     .await
     .unwrap();
-    let mut session = Session::new(loaded, node.clone());
+    let mut session = Session::new(loaded, node.clone(), daemon.next_epoch());
     let background = tokio::spawn(std::future::pending::<()>());
     let aborted = background.abort_handle();
     session.sync_task = Some(AbortOnDrop(background));
@@ -290,7 +295,7 @@ async fn quarantine_unlock_authenticates_and_replays_without_a_separate_lock() {
         .await
         .unwrap();
         let frames = loaded.vault(&id).frames().count();
-        *daemon.session.lock().unwrap() = Some(Session::new(loaded, node));
+        *daemon.session.lock().unwrap() = Some(Session::new(loaded, node, daemon.next_epoch()));
         fault.store(1, Ordering::SeqCst);
         assert!(
             daemon
@@ -357,7 +362,7 @@ async fn quarantine_explicit_lock_still_closes_the_failed_handle() {
     )
     .await
     .unwrap();
-    *daemon.session.lock().unwrap() = Some(Session::new(loaded, node));
+    *daemon.session.lock().unwrap() = Some(Session::new(loaded, node, daemon.next_epoch()));
     fault.store(1, Ordering::SeqCst);
     assert!(
         daemon
@@ -394,7 +399,7 @@ async fn locking_wakes_membership_waiters_with_the_locked_error() {
     )
     .await
     .unwrap();
-    *daemon.session.lock().unwrap() = Some(Session::new(loaded, node));
+    *daemon.session.lock().unwrap() = Some(Session::new(loaded, node, daemon.next_epoch()));
     tokio::time::pause();
     let (error, ()) = tokio::join!(
         async {
@@ -496,7 +501,7 @@ async fn local_item_commands_work_immediately_after_unlock_with_offline_peers() 
     )
     .await
     .unwrap();
-    *daemon.session.lock().unwrap() = Some(Session::new(loaded, node));
+    *daemon.session.lock().unwrap() = Some(Session::new(loaded, node, daemon.next_epoch()));
     // No startup task can open readiness: any local wait/gate is a regression.
     let (socket, _client) = UnixStream::pair().unwrap();
     let (_, write) = socket.into_split();
@@ -579,7 +584,7 @@ async fn local_item_commands_work_immediately_after_unlock_with_offline_peers() 
     for command in commands {
         tokio::time::timeout(
             Duration::from_secs(2),
-            daemon.clone().run(command, &conv, true),
+            daemon.clone().run(command, &ReqCtx::for_tests(&conv)),
         )
         .await
         .unwrap()
@@ -670,7 +675,15 @@ async fn touch_id_cannot_unlock_or_extend_a_session_with_pending_kits() {
     let error = daemon.unlock_biometric(None).await.unwrap_err();
     assert_eq!(crate::client::code(&error), Some(ErrorCode::Locked));
     let error = daemon
-        .run_biometric_leader(None, "test", biometric::CancelHandle::new())
+        .run_biometric_leader(
+            biometric::SlotMode::Biometry,
+            Some(biometric::MAX_AGE_SECS),
+            None,
+            "test",
+            biometric::CancelHandle::new(),
+            *daemon.interrupts.borrow(),
+            Arc::new(AtomicBool::new(false)),
+        )
         .await
         .unwrap_err();
     assert_eq!(crate::client::code(&error), Some(ErrorCode::Locked));
@@ -692,8 +705,9 @@ async fn a_failed_kit_reply_relocks_and_keeps_the_kits_for_the_next_unlock() {
     let (server, mut client) = UnixStream::pair().unwrap();
     let mut request = serde_json::to_vec(&Request {
         v: PROTOCOL_VERSION,
+        trace: None,
         command: Command::Unlock {
-            passphrase: Zeroizing::new("test".into()),
+            passphrase: "test".to_string().into(),
             timeout_secs: None,
         },
     })
@@ -715,6 +729,62 @@ async fn a_failed_kit_reply_relocks_and_keeps_the_kits_for_the_next_unlock() {
         1
     );
     daemon.lock().await;
+}
+
+/// The other side of the same rule: the client reads its reply and hangs
+/// up, as a CLI does, so delivery stands. The kits it was handed must not
+/// come back with a re-lock (macOS reports the close that follows as
+/// ENOTCONN, which isn't a failed delivery).
+#[tokio::test]
+async fn a_reply_the_client_read_is_delivered_even_if_it_hangs_up_first() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let fast = crate::disk::KdfParams {
+        m_cost_kib: 64,
+        t_cost: 1,
+        p_cost: 1,
+    };
+    let mut loaded = Loaded::setup(dir.path(), b"test", "device", fast).unwrap();
+    pending_kits(&mut loaded);
+    drop(loaded);
+    let daemon = Daemon::new(test_paths(dir.path()), true, fast);
+    let (server, client) = UnixStream::pair().unwrap();
+    let mut request = serde_json::to_vec(&Request {
+        v: PROTOCOL_VERSION,
+        trace: None,
+        command: Command::Unlock {
+            passphrase: deadbolt_proto::daemon::Secret::new("test"),
+            timeout_secs: None,
+        },
+    })
+    .unwrap();
+    request.push(b'\n');
+    // The client is already reading when the reply lands, and drops the
+    // socket as soon as it has it.
+    let reader = tokio::spawn(async move {
+        let mut client = BufReader::new(client);
+        client.get_mut().write_all(&request).await.unwrap();
+        let mut line = String::new();
+        client.read_line(&mut line).await.unwrap();
+        line
+    });
+    daemon.clone().handle(server, MAX_LINE).await.unwrap();
+    let line = reader.await.unwrap();
+    let Message::Ok { reply } = serde_json::from_str(&line).unwrap() else {
+        panic!("not a reply: {line}");
+    };
+    assert!(
+        matches!(&reply, Reply::Unlocked { migrated } if migrated.len() == 1),
+        "{reply:?}"
+    );
+    // Delivered: the daemon stays unlocked, and the kits are gone for good.
+    assert!(daemon.status().unlocked);
+    assert!(
+        daemon
+            .with(|s| Ok(upgrade::pending(s)?.is_empty()))
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -760,6 +830,172 @@ async fn touch_id_set_off_clears_slot_and_updates_status() {
     assert!(!st.touch_id_enabled);
     assert!(!st.touch_id_ready);
     assert!(!st.touch_id_reset);
+}
+
+/// Settings are written to `config.toml` and a new idle timeout applies to
+/// the open vault at once; a status says what the file says.
+#[tokio::test]
+async fn settings_set_writes_config_and_applies_the_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let fast = crate::disk::KdfParams {
+        m_cost_kib: 64,
+        t_cost: 1,
+        p_cost: 1,
+    };
+    let daemon = Daemon::new(test_paths(dir.path()), true, fast);
+    daemon
+        .setup(Zeroizing::new("test".to_string()), "laptop".into())
+        .await
+        .unwrap();
+
+    daemon
+        .set_settings(crate::config::SettingsPatch {
+            unlock_timeout_secs: Some(3600),
+            lock_on_sleep: Some(false),
+            clipboard_clear_secs: Some(90),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let cfg = Config::load(&daemon.paths.config).unwrap();
+    assert_eq!(
+        cfg.unlock_timeout().unwrap(),
+        Some(Duration::from_secs(3600))
+    );
+    assert!(!cfg.lock_on_sleep());
+    assert_eq!(cfg.clipboard_clear_secs(), 90);
+    let st = daemon.status();
+    assert_eq!(st.unlock_timeout_secs, Some(3600));
+    assert!(!st.lock_on_sleep);
+    assert_eq!(st.clipboard_clear_secs, 90);
+    let locks = st.locks_in_secs.unwrap();
+    assert!(locks <= 3600 && locks > 3500, "{locks}");
+
+    // Never applies at once too; changing nothing, or a time out of bounds,
+    // is refused.
+    daemon
+        .set_settings(crate::config::SettingsPatch {
+            unlock_timeout_secs: Some(0),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(daemon.status().unlock_timeout_secs, None);
+    assert_eq!(daemon.status().locks_in_secs, None);
+    assert!(
+        daemon
+            .set_settings(crate::config::SettingsPatch::default())
+            .await
+            .is_err()
+    );
+    assert!(
+        daemon
+            .set_settings(crate::config::SettingsPatch {
+                clipboard_clear_secs: Some(1),
+                ..Default::default()
+            })
+            .await
+            .is_err()
+    );
+    // A timeout past a year is refused, and never reaches the file.
+    assert!(
+        daemon
+            .set_settings(crate::config::SettingsPatch {
+                unlock_timeout_secs: Some(crate::config::UNLOCK_TIMEOUT_MAX_SECS + 1),
+                ..Default::default()
+            })
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        Config::load(&daemon.paths.config)
+            .unwrap()
+            .unlock_timeout()
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        Config::load(&daemon.paths.config)
+            .unwrap()
+            .clipboard_clear_secs(),
+        90
+    );
+}
+
+/// A locked or quarantined vault can't have its own lock weakened from
+/// Settings: the change waits for an unlock, so the idle timeout and
+/// lock-on-sleep still guard it.
+#[tokio::test]
+async fn locked_settings_changes_are_refused_without_writing_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let fast = crate::disk::KdfParams {
+        m_cost_kib: 64,
+        t_cost: 1,
+        p_cost: 1,
+    };
+    Loaded::setup(dir.path(), b"test", "device", fast).unwrap();
+    let daemon = Daemon::new(test_paths(dir.path()), true, fast);
+    crate::config::set_settings(
+        &daemon.paths.config,
+        crate::config::SettingsPatch {
+            unlock_timeout_secs: Some(8 * 3600),
+            lock_on_sleep: Some(true),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let error = daemon
+        .set_settings(crate::config::SettingsPatch {
+            unlock_timeout_secs: Some(0),
+            lock_on_sleep: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(crate::client::code(&error), Some(ErrorCode::Locked));
+
+    let cfg = Config::load(&daemon.paths.config).unwrap();
+    assert_eq!(
+        cfg.unlock_timeout().unwrap(),
+        Some(Duration::from_secs(8 * 3600)),
+        "the file keeps the timeout the lock was taken under"
+    );
+    assert!(cfg.lock_on_sleep(), "and lock-on-sleep");
+}
+
+/// Turning Touch ID off wipes the enrolled slot before it touches
+/// config.toml: a file that can't be parsed or written can't leave a key
+/// that unlocks the vault live on disk.
+#[tokio::test]
+async fn touch_id_off_clears_the_slot_even_when_config_cannot_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let fast = crate::disk::KdfParams {
+        m_cost_kib: 64,
+        t_cost: 1,
+        p_cost: 1,
+    };
+    let loaded = Loaded::setup(dir.path(), b"test", "device", fast).unwrap();
+    let now = session::now();
+    let token = make_valid_biometric_token(now);
+    let bio_key = crate::disk::generate_biometric_key().unwrap();
+    loaded.store.set_biometric(&bio_key, &token).unwrap();
+    drop(loaded);
+
+    let daemon = Daemon::new(test_paths(dir.path()), true, fast);
+    // A value the file can hold but Config refuses: every update fails.
+    std::fs::write(&daemon.paths.config, "touch_id = \"yes\"\n").unwrap();
+
+    assert!(
+        daemon.set_touch_id(false).await.is_err(),
+        "the config write fails"
+    );
+    assert!(
+        crate::disk::biometric_token(dir.path()).unwrap().is_none(),
+        "the enrolled slot is gone anyway"
+    );
+    assert!(!daemon.biometric_was_enrolled.load(Ordering::SeqCst));
+    assert!(lock(&daemon.biometric_slot).is_none());
 }
 
 #[tokio::test]
@@ -1013,4 +1249,201 @@ async fn an_unverified_unlock_only_shortens_the_idle_timeout() {
     bio_task.await.unwrap().unwrap();
     assert!(daemon.status().unlocked);
     daemon.lock().await;
+}
+
+/// An event that arrived before a lock and a fresh unlock must not lock the
+/// session open by the time it gets `transition`.
+#[tokio::test]
+async fn a_stale_system_event_does_not_lock_a_newer_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let fast = crate::disk::KdfParams {
+        m_cost_kib: 64,
+        t_cost: 1,
+        p_cost: 1,
+    };
+    drop(Loaded::setup(dir.path(), b"test", "device", fast).unwrap());
+    let daemon = Daemon::new(test_paths(dir.path()), true, fast);
+    daemon
+        .unlock(Zeroizing::new("test".into()), None)
+        .await
+        .unwrap();
+    // The sleep or screen-lock event arrives with this session open.
+    let epoch = session_epoch(&daemon);
+    // While it waits for `transition`, a lock and a fresh unlock go by.
+    daemon.lock().await;
+    daemon
+        .unlock(Zeroizing::new("test".into()), None)
+        .await
+        .unwrap();
+    daemon.lock_if_epoch(epoch).await;
+    assert!(
+        daemon.status().unlocked,
+        "a stale event must not destroy a newer session"
+    );
+    // A sleep that ended across the same lock and unlock must not move the
+    // newer session's deadline either.
+    daemon.set_timeout(Some(3_600)).unwrap();
+    let deadline = lock(&daemon.idle).deadline;
+    daemon.advance_idle(Duration::from_secs(3_600), epoch);
+    assert_eq!(
+        lock(&daemon.idle).deadline,
+        deadline,
+        "a stale sleep must not shorten a newer session"
+    );
+    // With no lock in between, the same event locks the session it saw.
+    let epoch = session_epoch(&daemon);
+    daemon.lock_if_epoch(epoch).await;
+    assert!(!daemon.status().unlocked);
+}
+
+fn session_epoch(daemon: &Daemon) -> u64 {
+    lock(&daemon.session)
+        .as_ref()
+        .map_or(0, |session| session.epoch)
+}
+
+fn waiters(daemon: &Daemon) -> usize {
+    lock(&daemon.biometric_flight)
+        .as_ref()
+        .map_or(0, |flight| flight.waiters.load(Ordering::SeqCst))
+}
+
+fn flight_cancelled(daemon: &Daemon) -> bool {
+    lock(&daemon.biometric_flight)
+        .as_ref()
+        .is_none_or(|flight| flight.cancel.is_cancelled())
+}
+
+async fn wait_until(mut ready: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !ready() {
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// A caller that hangs up must not end a prompt another caller is still
+/// waiting on: the leader is its own task, and only the last waiter leaving
+/// before the store opens may cancel it.
+#[tokio::test]
+async fn a_disconnected_leader_caller_does_not_cancel_a_coalesced_waiter() {
+    let dir = tempfile::tempdir().unwrap();
+    let fast = crate::disk::KdfParams {
+        m_cost_kib: 64,
+        t_cost: 1,
+        p_cost: 1,
+    };
+    let loaded = Loaded::setup(dir.path(), b"test", "device", fast).unwrap();
+    let now = session::now();
+    let token = make_valid_biometric_token(now);
+    let bio_key = crate::disk::generate_biometric_key().unwrap();
+    loaded.store.set_biometric(&bio_key, &token).unwrap();
+    drop(loaded);
+
+    let daemon = Daemon::new(test_paths(dir.path()), true, fast);
+    *daemon.touch_id_available_override.lock().unwrap() = Some(true);
+    crate::config::set_touch_id(&daemon.paths.config, true).unwrap();
+
+    let entered = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let (entered_hook, release_hook) = (entered.clone(), release.clone());
+    let key_copy = *bio_key;
+    *daemon.biometric_hook.lock().unwrap() = Some(Arc::new(move |cancel| {
+        entered_hook.store(true, Ordering::SeqCst);
+        while !cancel.is_cancelled() && !release_hook.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if cancel.is_cancelled() {
+            return Err(biometric::UnlockError::Cancelled);
+        }
+        Ok(Zeroizing::new(key_copy))
+    }));
+
+    // The first caller starts the prompt, and hangs up while it is up.
+    let first = daemon.clone();
+    let leader =
+        tokio::spawn(async move { first.unlock_biometric_with_reason(None, "test").await });
+    wait_until(|| entered.load(Ordering::SeqCst)).await;
+    // A second caller joins the same prompt.
+    let second = daemon.clone();
+    let waiter =
+        tokio::spawn(async move { second.unlock_biometric_with_reason(None, "test").await });
+    wait_until(|| waiters(&daemon) == 2).await;
+    leader.abort();
+    assert!(leader.await.is_err(), "the first caller was aborted");
+    // One waiter is left, so the prompt must still be up.
+    assert_eq!(waiters(&daemon), 1);
+    assert!(!flight_cancelled(&daemon), "a live waiter keeps the prompt");
+    release.store(true, Ordering::SeqCst);
+    assert!(
+        !waiter.await.unwrap().unwrap(),
+        "a joined caller never leads"
+    );
+    assert!(daemon.status().unlocked);
+    assert!(
+        lock(&daemon.biometric_flight).is_none(),
+        "the ended flight is forgotten"
+    );
+    daemon.lock().await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn device_session_enforces_lock_on_sleep_and_never_claims_passkey_uv() {
+    let cap = biometric::refresh_status();
+    if !cap.is_session_available() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let fast = crate::disk::KdfParams {
+        m_cost_kib: 64,
+        t_cost: 1,
+        p_cost: 1,
+    };
+    let daemon = Daemon::new(test_paths(dir.path()), true, fast);
+    daemon
+        .setup(Zeroizing::new("test".to_string()), "studio".into())
+        .await
+        .unwrap();
+
+    if let Err(err) = daemon
+        .set_settings(crate::config::SettingsPatch {
+            unlock_method: Some(crate::protocol::UnlockMethod::DeviceSession),
+            ..Default::default()
+        })
+        .await
+    {
+        if err.to_string().contains("not available") || err.to_string().contains("unavailable") {
+            return;
+        }
+        panic!("unexpected DeviceSession setup failure: {err:#}");
+    }
+
+    let st = daemon.status();
+    assert_eq!(
+        st.unlock_method,
+        crate::protocol::UnlockMethod::DeviceSession
+    );
+    assert!(st.lock_on_sleep);
+    assert_eq!(
+        st.passphrase_after_secs,
+        Some(crate::protocol::DEFAULT_SESSION_PASSPHRASE_AFTER_SECS)
+    );
+    assert!(st.quick_unlock_ready);
+    assert!(!st.touch_id_ready);
+    assert!(
+        !daemon.can_verify(),
+        "With this Mac must never claim WebAuthn UV"
+    );
+
+    // Cannot disable lock_on_sleep while DeviceSession is active.
+    assert!(
+        daemon
+            .set_settings(crate::config::SettingsPatch {
+                lock_on_sleep: Some(false),
+                ..Default::default()
+            })
+            .await
+            .is_err()
+    );
 }

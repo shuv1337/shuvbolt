@@ -18,8 +18,8 @@ use std::sync::{Arc, Mutex};
 use deadbolt_client::export::ExportError;
 use deadbolt_client::{Error, Launch, Paths};
 use deadbolt_proto::daemon::{
-    ActivityEntry, AppAction, Change, Code, ErrorCode, FieldInput, FindingKind, HealthReport,
-    ImportReport, ItemInfo, SshKeyKind, Status,
+    ActivityEntry, AppAction, AskDecision, Change, Code, ErrorCode, FieldInput, FindingKind,
+    HealthReport, ImportReport, ItemInfo, SshKeyKind, Status,
 };
 use rune::Waker;
 use tokio::sync::oneshot;
@@ -141,6 +141,17 @@ pub enum Job {
         enabled: bool,
         seq: u64,
     },
+    /// Changes the idle timeout, locking on sleep, or the clipboard clear
+    /// time in the daemon's `config.toml`. `key` names the Settings row the
+    /// change came from, for its error.
+    SettingsSet {
+        key: &'static str,
+        unlock_timeout_secs: Option<u64>,
+        lock_on_sleep: Option<bool>,
+        clipboard_clear_secs: Option<u64>,
+        unlock_method: Option<deadbolt_proto::daemon::UnlockMethod>,
+        passphrase_after_secs: Option<u64>,
+    },
     /// A new SSH key pair from the daemon's generator.
     SshGenerate {
         kind: SshKeyKind,
@@ -174,6 +185,11 @@ pub enum Job {
         item: String,
         title: String,
         field: String,
+    },
+    /// Answers a pending `deadbolt ask` prompt.
+    AskDecide {
+        id: String,
+        decision: AskDecision,
     },
 }
 
@@ -257,6 +273,8 @@ pub enum Done {
         result: Result<Values, Failure>,
     },
     Health {
+        /// Which ask this answers: each has its own tag.
+        ask: crate::health::Ask,
         seq: u64,
         result: Result<HealthReport, Failure>,
     },
@@ -264,6 +282,11 @@ pub enum Done {
         seq: u64,
         enabled: bool,
         result: Result<(), Failure>,
+    },
+    /// The status after a settings change, or why it failed.
+    SettingsSet {
+        key: &'static str,
+        result: Result<Status, Failure>,
     },
     /// A report went, or didn't: nothing waits on it.
     Reported,
@@ -326,6 +349,14 @@ pub struct Failure {
 }
 
 impl Failure {
+    /// A failure the daemon gave no code for: just what went wrong.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            code: None,
+            message: message.into(),
+        }
+    }
+
     pub fn locked(&self) -> bool {
         self.code == Some(ErrorCode::Locked)
     }
@@ -404,6 +435,10 @@ enum Mode {
     Loopback(RefCell<Loopback>),
     Channel {
         jobs: Sender<Job>,
+        /// The worker's inbox, and our own sender into it: when the worker
+        /// has died, a request that can't be sent posts the bad news itself
+        /// instead of leaving the UI waiting forever.
+        results: Sender<Done>,
         inbox: Receiver<Done>,
         waker: Arc<Mutex<Option<Waker>>>,
         /// Dropping it ends the watch thread.
@@ -481,8 +516,10 @@ pub fn prune<T>(queue: &mut VecDeque<T>, job: impl Fn(&T) -> &Job) {
             _ => None,
         })
         .max();
+    // Passive refreshes coalesce with each other; an online check is never
+    // dropped, and its own tag isn't comparable with theirs.
     let keep_health = newest_at(&|j| match j {
-        Job::Health { seq, online } => Some((*seq, *online)),
+        Job::Health { seq, online: false } => Some((*seq, false)),
         _ => None,
     });
     let mut i = 0;
@@ -544,6 +581,7 @@ impl Daemon {
             waker: waker.clone(),
         };
         let watch_post = post.clone();
+        let worker_post = post.clone();
         let watch_paths = paths.clone();
         std::thread::Builder::new()
             .name("deadbolt-watch".into())
@@ -551,10 +589,11 @@ impl Daemon {
             .expect("spawning the watch thread");
         std::thread::Builder::new()
             .name("deadbolt-daemon".into())
-            .spawn(move || work(paths, launch, requests, post))
+            .spawn(move || work(paths, launch, requests, worker_post))
             .expect("spawning the daemon thread");
         Daemon(Mode::Channel {
             jobs,
+            results: post.results,
             inbox,
             waker,
             _watching: Some(watching),
@@ -597,6 +636,7 @@ impl Daemon {
         let (results, inbox) = channel();
         let daemon = Daemon(Mode::Channel {
             jobs,
+            results: results.clone(),
             inbox,
             waker: Arc::default(),
             _watching: None,
@@ -618,10 +658,13 @@ impl Daemon {
                 prune(&mut lb.queue, |(_, j)| j);
                 lb.most = lb.most.max(lb.queue.len());
             }
-            Mode::Channel { jobs, .. } => {
-                // The worker only stops when this sender drops, so sending cannot fail while
-                // `self` lives.
-                jobs.send(job).ok();
+            Mode::Channel { jobs, results, .. } => {
+                // The worker thread can be gone while the app lives (a panic
+                // it caught, or its loop ended). Say the daemon went away now,
+                // so a request nobody will answer never freezes the window.
+                if jobs.send(job).is_err() {
+                    results.send(Done::Status(None)).ok();
+                }
             }
         }
     }

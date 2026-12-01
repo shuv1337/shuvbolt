@@ -6,17 +6,18 @@
 //! `Dispute`.
 
 use anyhow::{Context, Result};
-use deadbolt_core::VaultId;
-use deadbolt_core::v2::FrameId;
+use deadbolt_core::v2::{FrameId, Pack};
+use deadbolt_core::{Vault, VaultId};
 
 use crate::Engine;
+use crate::store::VaultStore;
 
 impl Engine {
     /// Checkpoints `vault` if its tail is due and this device may write.
     /// A failure is logged, never raised: the write that triggered it has
     /// already committed.
     pub fn maybe_checkpoint(&mut self, vault: VaultId) -> Option<FrameId> {
-        let due = self.store().keeps_packs()
+        let due = self.store().packs().is_some()
             && self.vaults.get(&vault).is_some_and(|v| {
                 v.is_member(&self.id) && v.parked().is_empty() && v.checkpoint_due()
             });
@@ -36,24 +37,28 @@ impl Engine {
     pub fn checkpoint(&mut self, vault: VaultId) -> Result<FrameId> {
         self.available(vault)?;
         let author = self.author();
-        let store = &self.store;
         let changes = &mut self.changes;
         let held = self.vaults.get_mut(&vault).context("vault not held")?;
         let result = held.transact(
             |w| {
                 w.checkpoint(&author, |pack, site| {
-                    store.seal_pack(pack, site).map_err(|e| format!("{e:#}"))
+                    let packs = self.store.packs().ok_or("this store keeps no packs")?;
+                    packs.seal_pack(pack, site).map_err(|e| format!("{e:#}"))
                 })
                 .map_err(anyhow::Error::from)
             },
             |v, frames| {
-                store.append(vault, &mut frames.iter().copied())?;
+                self.store.append(vault, &mut frames.iter().copied())?;
                 changes.committed(vault, v, frames);
                 Ok(())
             },
         );
         let made = self.check_append(result)?;
-        let installed = self.store.install_pack(vault, &made.sealed);
+        let installed = self
+            .store
+            .packs()
+            .context("this store keeps no packs")?
+            .install_pack(vault, &made.sealed);
         if let Some(v) = self.vaults.get_mut(&vault) {
             v.set_base(made.frame, made.pack);
         }
@@ -73,23 +78,23 @@ impl Engine {
         }
         self.update(vault, |w, a| Ok(w.judge_checkpoints(a)?))
     }
+}
 
-    /// Installs the local pack the store holds for `vault`, if any, as its
-    /// fold's base: only while a counted, undisputed checkpoint commits to
-    /// it and the membership still counts what it covers.
-    pub(crate) fn load_base(&mut self, vault: VaultId) -> Result<()> {
-        let Some(sealed) = self.store().load_pack(vault)? else {
-            return Ok(());
-        };
-        let held = &self.vaults[&vault];
-        let pack = self
-            .store()
-            .open_pack(&sealed, vault, &|epoch| held.epoch_key(epoch).cloned())?;
-        if let Some(v) = self.vaults.get_mut(&vault)
-            && v.adopt_local_base(pack).is_none()
-        {
-            tracing::warn!(vault = %vault, "no counted, undisputed checkpoint holds the local pack; folding from genesis");
-        }
-        Ok(())
-    }
+/// The pack the store holds for `vault`, opened with the epoch key `held`
+/// unlocked: what [`Engine::open`] installs as the fold's base before the
+/// fold runs, so a vault with a local checkpoint folds its tail once.
+pub(crate) fn open_local_pack(
+    store: &dyn VaultStore,
+    vault: VaultId,
+    held: &Vault,
+) -> Result<Option<Pack>> {
+    let Some(packs) = store.packs() else {
+        return Ok(None);
+    };
+    let Some(sealed) = packs.load_pack(vault)? else {
+        return Ok(None);
+    };
+    Ok(Some(packs.open_pack(&sealed, vault, &|epoch| {
+        held.epoch_key(epoch).cloned()
+    })?))
 }

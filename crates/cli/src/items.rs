@@ -15,6 +15,7 @@ use zeroize::Zeroizing;
 use crate::paths::Paths;
 use crate::prompt;
 use crate::protocol::{Code, Command, FieldInput, ItemInfo, Reply, code_field, sign_in_name};
+use crate::reply::ReplyExt;
 
 #[derive(Subcommand)]
 pub enum ItemCommand {
@@ -188,15 +189,32 @@ fn read_file(path: &str) -> Result<String> {
     Ok(deadbolt_client::file::read(Path::new(path))?.to_string())
 }
 
+/// Refuses `--passphrase-stdin` and a value from stdin at once: the
+/// passphrase is the first line of stdin, so a `field=-` read before the
+/// unlock would splice the master passphrase into a vault item.
+fn one_stdin(passphrase: bool, field_stdin: bool) -> Result<()> {
+    if passphrase && field_stdin {
+        bail!(
+            "--passphrase-stdin and field=- both read stdin: \
+             pass the value in the environment or from a file instead"
+        );
+    }
+    Ok(())
+}
+
 /// Parses assignments and fills `field=-` values: from stdin (at most one),
 /// or asked for on a terminal, without echo unless the field is known not
 /// to be secret. A file field's path becomes the file. `kind` is the item
-/// type, if known.
+/// type, if known. `from_stdin` is `--passphrase-stdin`, which owns stdin
+/// ([`one_stdin`]).
 fn assignments<'a>(
     args: impl IntoIterator<Item = &'a String>,
     kind: Option<&str>,
+    from_stdin: bool,
 ) -> Result<Vec<FieldInput>> {
     let mut inputs: Vec<FieldInput> = args.into_iter().map(|a| parse(a)).collect::<Result<_>>()?;
+    // Before anything reads stdin: the passphrase can never become a field.
+    one_stdin(from_stdin, inputs.iter().any(|i| i.value == "-"))?;
     for input in &mut inputs {
         if known_type(kind, input) == Some(FieldType::File) {
             input.value = read_file(&input.value)?;
@@ -266,10 +284,7 @@ fn fill_required(kind: &str, inputs: &mut Vec<FieldInput>) -> Result<()> {
 }
 
 async fn item(paths: &Paths, command: Command, from_stdin: bool) -> Result<ItemInfo> {
-    match crate::request(paths, command, from_stdin).await? {
-        Reply::Item { item } => Ok(item),
-        _ => bail!("unexpected reply"),
-    }
+    crate::request(paths, command, from_stdin).await?.item()
 }
 
 fn mask(item: &ItemInfo, field: &crate::protocol::FieldInfo) -> String {
@@ -426,10 +441,7 @@ async fn code(
     from_stdin: bool,
 ) -> Result<Code> {
     let command = Command::ItemCode { vault, query };
-    let Reply::Code { code } = crate::request(paths, command, from_stdin).await? else {
-        bail!("unexpected reply");
-    };
-    Ok(code)
+    crate::request(paths, command, from_stdin).await?.code()
 }
 
 /// The username, else the label, of the item with id `id`, if it is in
@@ -475,7 +487,7 @@ pub async fn run(
             favorite,
             tags,
         } => {
-            let mut fields = assignments(&fields, Some(&kind))?;
+            let mut fields = assignments(&fields, Some(&kind), from_stdin)?;
             fill_required(&kind, &mut fields)?;
             if kind == "login" && !fields.iter().any(|f| f.name == "password") {
                 let url = fields
@@ -487,11 +499,9 @@ pub async fn run(
                     symbols: !no_symbols,
                     url,
                 };
-                let Reply::Password { password } =
-                    crate::request(paths, command, from_stdin).await?
-                else {
-                    bail!("unexpected reply");
-                };
+                let password = crate::request(paths, command, from_stdin)
+                    .await?
+                    .password()?;
                 fields.push(FieldInput {
                     name: "password".into(),
                     kind: None,
@@ -503,12 +513,7 @@ pub async fn run(
                     .iter()
                     .find(|f| f.name == "comment")
                     .map(|f| f.value.clone());
-                let Reply::SshGenerated {
-                    private_key,
-                    public_key,
-                    fingerprint,
-                    ..
-                } = crate::request(
+                let (private_key, public_key, fingerprint) = crate::request(
                     paths,
                     Command::SshGenerate {
                         kind: crate::protocol::SshKeyKind::Ed25519,
@@ -517,9 +522,7 @@ pub async fn run(
                     from_stdin,
                 )
                 .await?
-                else {
-                    bail!("unexpected reply");
-                };
+                .ssh_generated()?;
                 fields.push(FieldInput {
                     name: "private-key".into(),
                     kind: None,
@@ -619,9 +622,7 @@ pub async fn run(
                 tags,
                 favorites,
             };
-            let Reply::Items { items } = crate::request(paths, command, from_stdin).await? else {
-                bail!("unexpected reply");
-            };
+            let items = crate::request(paths, command, from_stdin).await?.items()?;
             for item in &items {
                 match (deleted, item.deleted_at) {
                     (true, Some(at)) => println!("{}\tdeleted {}", line(item), crate::ago(at)),
@@ -632,9 +633,7 @@ pub async fn run(
         }
         ItemCommand::Tags => {
             let command = Command::TagList { vault };
-            let Reply::Tags { tags } = crate::request(paths, command, from_stdin).await? else {
-                bail!("unexpected reply");
-            };
+            let tags = crate::request(paths, command, from_stdin).await?.tags()?;
             for entry in &tags {
                 println!("{}\t{}", entry.tag, entry.count);
             }
@@ -668,6 +667,12 @@ pub async fn run(
                 );
             }
             let query: Vec<String> = query.into_iter().cloned().collect();
+            // Before the lookup below asks the daemon (and so before it reads
+            // the passphrase from stdin): a field from stdin can't share it.
+            let stdin_field = assigns
+                .iter()
+                .any(|a| a.split_once('=').is_some_and(|(_, value)| value == "-"));
+            one_stdin(from_stdin, stdin_field)?;
             // The item's type says which fields take a file's path.
             let kind = if assigns.is_empty() {
                 None
@@ -688,7 +693,7 @@ pub async fn run(
             let command = Command::ItemSet {
                 vault,
                 query,
-                fields: assignments(assigns, kind.as_deref())?,
+                fields: assignments(assigns, kind.as_deref(), from_stdin)?,
                 name,
                 unset: Vec::new(),
                 favorite,
@@ -780,6 +785,29 @@ mod tests {
             let asked: Vec<_> = asked.into_iter().map(|(q, o)| (q.to_owned(), o)).collect();
             assert_eq!(sent, asked, "{name:?}");
         }
+    }
+
+    /// `--passphrase-stdin` owns stdin: a `field=-` is refused before
+    /// anything reads it, so the master passphrase can't become an item's
+    /// value.
+    #[test]
+    fn a_stdin_field_never_splices_the_passphrase() {
+        let field = ["password=-".to_string()];
+        let error = assignments(&field, Some("login"), true).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("both read stdin"),
+            "{error:#}"
+        );
+        // With stdin left to the passphrase, an ordinary value still passes.
+        let value = ["password=hunter2".to_string()];
+        assert_eq!(
+            assignments(&value, Some("login"), true).unwrap()[0].value,
+            "hunter2"
+        );
+        // And with no --passphrase-stdin, a field may read stdin.
+        assert!(one_stdin(false, true).is_ok());
+        assert!(one_stdin(true, false).is_ok());
+        assert!(one_stdin(true, true).is_err());
     }
 
     #[test]

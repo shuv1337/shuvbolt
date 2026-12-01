@@ -6,12 +6,16 @@ import { Autofill } from "./bg/autofill"
 import { listenFillDoors } from "./bg/doors"
 import { Forms } from "./bg/forms"
 import { fromExtensionPage } from "./bg/frames"
+import { HostError } from "./bg/backend"
 import { Host } from "./bg/host"
 import { Learner } from "./bg/learn"
+import { TopPages } from "./bg/pages"
 import { Passkeys } from "./bg/passkeys"
 import { Recipes } from "./bg/recipes"
+import { Reloader } from "./bg/reload"
 import { Saver } from "./bg/save"
 import { SignInWith } from "./bg/signinwith"
+import { senderOrigin } from "./bg/site"
 import { ProviderChain } from "./bg/provider-chain"
 import { SiteIcons } from "./bg/site-icons"
 import { UniversalSignIn } from "./bg/universal"
@@ -34,7 +38,14 @@ const forms = new Forms(host)
 const siteIcons = new SiteIcons(host)
 const universal = new UniversalSignIn(host, autofill, (tabId) => saver.pending(tabId) !== undefined, providers)
 autofill.signedOut = (target) => universal.signedOutNow(target)
-providers.submitIdentifier = (target, username, form) => autofill.submitIdentifier(target, username, form)
+// An app's own navigation (history.pushState) is a new page without a
+// document load: the corner offer and the capture belong to the one before it.
+const pages = new TopPages({
+  offer: (tabId) => void universal.closeTab(tabId),
+  visited: (tabId, url) => saver.navigated(tabId, url),
+})
+providers.submitIdentifier = (target, username, form, signal) => autofill.submitIdentifier(target, username, form, signal)
+providers.onStart = (tabId) => { void autofill.stopAutomatic(tabId) }
 saver.formFrames = (tabId) => forms.reported(tabId)
 saver.formFilledFrom = (tabId) => forms.filledFrom(tabId)
 saver.signedIn = (tabId, site) => {
@@ -66,6 +77,27 @@ function title(status: Status): string {
       return "Shuvbolt isn't connected"
   }
 }
+
+// `deadbolt update` replaced an unpacked copy (`hello`), or Chrome has the
+// store's next build (`onUpdateAvailable`): reload once nothing waits on the
+// user (bg/reload.ts). Every ceremony counts: a fill menu or a pick's fill,
+// an identity or card menu, a save offer or a submitted login kept for one, a
+// passkey prompt, a sign-in session, a provider chain, the corner offer, a
+// recording. Each of those asks again when it finishes (see the message
+// handler below), and the reloader's own retry covers the rest.
+const reloader = new Reloader({
+  busy: () =>
+    autofill.busy() ||
+    forms.busy() ||
+    saver.busy() ||
+    passkeys.busy() ||
+    providers.busy() ||
+    signInWith.busy() ||
+    universal.busy() ||
+    learner.busy(),
+})
+reloader.listen()
+host.onHello((hello) => void reloader.hello(hello.extensionVersion))
 
 host.onChange((status, change) => {
   void chrome.runtime.sendMessage({ type: "db:status", status, ...(change ? { change } : {}) } satisfies StatusChanged).catch(() => {})
@@ -136,6 +168,7 @@ async function handle(message: ToBackground, sender: chrome.runtime.MessageSende
     case "db:menu-generate":
       return autofill.menuGenerate(message.token, sender)
     case "db:menu-unlock":
+      if (forms.owns(message.token)) return forms.menuUnlock(String(message.token), sender)
       return autofill.menuUnlock(String(message.token), sender)
     case "db:menu-signin":
       if (universal.owns(message.token)) return universal.provider(message.token, String(message.ref), sender)
@@ -180,14 +213,47 @@ async function handle(message: ToBackground, sender: chrome.runtime.MessageSende
       return fromExtensionPage(sender, "popup.html") ? saver.savingOn(message.tabId) : false
     case "db:popup-recipe-reset":
       return fromExtensionPage(sender, "popup.html") ? recipes.reset(message.tabId) : false
+    case "db:open-app":
+      if (!fromExtensionPage(sender, "popup.html")) return false
+      return host.openApp().then(
+        () => true,
+        () => false,
+      )
+    case "db:popup-unlock":
+      if (!fromExtensionPage(sender, "popup.html")) return { ok: false, app: false }
+      if (host.capabilities.includes("unlock-prompt")) {
+        return host.unlockPrompt().then(
+          (reply) => ({ ok: true, app: reply.app }),
+          (err) => ({ ok: false, app: false, cancelled: err instanceof HostError && err.code === "cancelled" }),
+        )
+      }
+      return host.openApp().then(
+        () => ({ ok: true, app: true }),
+        () => ({ ok: false, app: false }),
+      )
   }
 }
 
 chrome.runtime.onMessage.addListener((message: ToBackground, sender, respond) => {
   if (typeof message?.type !== "string" || !message.type.startsWith("db:") || message.type === ("db:status" as string)) return
+  // A worker that just woke for a page's own message has no record of the tab's
+  // top page: take this one, so the page's next history move is measured from it
+  // and a re-render of the same URL isn't a new page (see bg/pages.ts).
+  if ((sender.frameId ?? 0) === 0 && sender.tab?.id !== undefined) {
+    const url = senderOrigin(sender)?.href
+    if (url) pages.seen(sender.tab.id, url)
+  }
   handle(message, sender).then(
-    (reply) => respond(reply ?? null),
-    () => respond(null),
+    (reply) => {
+      respond(reply ?? null)
+      // A menu closed, a pick filled, a submit captured: whatever waited on
+      // the user may be done, so ask the reloader (nothing pending costs a look).
+      void reloader.idle()
+    },
+    () => {
+      respond(null)
+      void reloader.idle()
+    },
   )
   return true
 })
@@ -201,6 +267,9 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   saver.forgetTab(tabId)
   signInWith.forgetTab(tabId)
   learner.forgetTab(tabId)
+  pages.forget(tabId)
+  // A closed tab's menu, offer or ceremony is done: the next idle boundary for a waiting reload.
+  void reloader.idle()
 })
 chrome.webNavigation.onCommitted.addListener((d) => {
   providers.navigated(d)
@@ -210,6 +279,8 @@ chrome.webNavigation.onCommitted.addListener((d) => {
   // A page back from the back/forward cache has no DOMContentLoaded: it's told here.
   void learner.loaded(d)
   if (d.frameId === 0) {
+    pages.committed(d.tabId, d.url)
+    recipes.forgetTab(d.tabId)
     void universal.closeTab(d.tabId)
     saver.navigated(d.tabId, d.url, d.transitionType)
     signInWith.navigated(d.tabId, d.url)
@@ -230,6 +301,9 @@ chrome.webNavigation.onHistoryStateUpdated.addListener((d) => {
   learner.navigated(d)
   if (providers.active(d.tabId)) { providers.navigated(d); void providers.loaded(d) }
   else void signInWith.loaded(d)
+  // The top page moved without loading a document: its corner offer and any
+  // capture waiting to be judged are the page before it's (see bg/pages.ts).
+  pages.moved(d)
 })
 
 void host.connect()
