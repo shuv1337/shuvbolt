@@ -52,16 +52,22 @@ if [[ $mode == check ]]; then
   [[ $revs == "$RUNE_REV" ]] && ok "every Rune pin is ${RUNE_REV:0:8}" || bad "Rune pins: $(echo $revs | tr '\n' ' ')"
   # Chords go through keys::Bind; keys::unmodified is the one helper allowed
   # to name Control or Command directly, and keycaps come from Bind or cap().
-  raw=$(git grep -nE 'ev\.mods\.(ctrl|cmd)\b' -- crates/app/src ':!crates/app/src/keys/bind.rs' |
+  raw=$(git grep -nE '\bmods\.(ctrl|cmd)\b' -- crates/app/src ':!crates/app/src/keys/bind.rs' |
     grep -v '!ev.mods.cmd && !ev.mods.ctrl && !ev.mods.logo' || true)
   [[ -z $raw ]] && ok "no raw ctrl/cmd modifier checks outside keys::unmodified" || bad "raw modifier checks: $raw"
-  glyphs=$(git grep -nE '"(⌘|⇧|⌥|⌃|⏎|esc)"|"(⌘|⇧|⌥|⌃)[^"]*"' -- crates/app/src \
+  glyphs=$(git grep -nE '"esc"|"[^"]*[⌘⌃⌥⇧⏎↩⌫⇥][^"]*"' -- crates/app/src ':!crates/app/src/keys' \
     ':!crates/app/src/keys/bind.rs' ':!crates/app/src/scenes.rs' |
     # `.shortcut("esc")` is an accelerator Rune formats per platform, not a keycap.
     grep -vE '^[^:]+:[0-9]+:\s*(//|///|assert)|\.shortcut\("[a-z+]+"\)' || true)
   [[ -z $glyphs ]] && ok "no hard-coded Mac keycaps in crates/app/src" || bad "hard-coded keycaps: $glyphs"
   grep -q '#\[default\]' crates/app/src/appearance.rs && grep -A1 '#\[default\]' crates/app/src/appearance.rs | grep -q 'S2Dark' &&
     ok "S2Code Dark is the default theme" || bad "S2Code Dark is not the default theme"
+  # Upstream copy merges in cleanly and still says Deadbolt; user-facing
+  # strings in the CLI and app must say Shuvbolt (updater fixtures excepted).
+  copy=$(git grep -nE '"[^"]*\b(Deadbolt|deadbolt (ask|app|browser|debug|init|join|approve|unlock|lock|sync|status|run|recover|update))\b' -- \
+    crates/cli/src crates/app/src ':!crates/cli/src/update*' ':!*/tests/*' ':!*tests.rs' |
+    grep -vE '^[^:]+:[0-9]+:\s*(//|///|#\[)' || true)
+  [[ -z $copy ]] && ok "no Deadbolt copy in CLI and app strings" || bad "Deadbolt copy: $copy"
   python3 scripts/check-fork-boundary.py >/dev/null && ok "fork boundary" || bad "fork boundary (run bun run check:fork)"
   if command -v gh >/dev/null; then
     states=$(gh workflow list --all --repo shuv1337/shuvbolt 2>/dev/null | awk -F'\t' '$1 ~ /^(Release|Deploy site)/ {print $1": "$2}')
@@ -116,7 +122,7 @@ mechanical='(Cargo\.toml|Cargo\.lock|README\.md|^extension/test/|/tests?/|\.test
 # Fork deltas reach past the conflicted hunks: upstream code that merges cleanly
 # into the UI, the Ask approval path or user-facing copy still needs a pass
 # for keycaps, names and program checks, so those changes are never T0.
-touchy="$ui|^crates/cli/src/daemon/ask\.rs|^crates/app/src/panel/"
+touchy="$ui|^crates/cli/src/|^crates/app/src/panel/"
 if ((n_conflicts == 0)) && ! grep -qE "$sensitive|$touchy" <<<"$changed"; then
   tier=T0
 elif grep -qE "$ui" <<<"$conflicts"; then

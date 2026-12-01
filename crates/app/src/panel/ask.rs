@@ -172,9 +172,9 @@ impl App {
         self.dismiss(tx);
     }
 
-    /// The card's keys while an Ask shows. Over the vault: `⏎` allows once,
-    /// `⌘⏎` / `⌃⏎` allows 15m, `esc` denies. Locked: the unlock prompt keeps
-    /// its own keys and `esc` denies the Ask.
+    /// The card's keys while an Ask shows. Over the vault: Enter allows once,
+    /// the primary modifier with Enter (`Bind::SaveEnter`) allows 15m, Esc
+    /// denies. Locked: the unlock prompt keeps its own keys and Esc denies.
     pub(crate) fn ask_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if self.shown_ask().is_none() || self.panel_inert() {
             return false;
