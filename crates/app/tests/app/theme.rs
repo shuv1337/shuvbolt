@@ -60,6 +60,9 @@ fn settings_changes_the_root_and_repaints_the_memoized_list() {
     tap(&mut rt, Key::Enter);
     assert_eq!(rt.state.theme, Theme::S2Dark);
 
+    // Upstream's Security rows push Appearance below an 820×540 fold.
+    rt.update(|_, tx| tx.scroll_into_view("set-theme"));
+    rt.frame(1.0 / 60.0);
     let (x, y) = rt.find("segment1").unwrap();
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
