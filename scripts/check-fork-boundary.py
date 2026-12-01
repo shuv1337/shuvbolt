@@ -169,7 +169,10 @@ def canonical(c):
     c.tokens("crates/app/autofill/Info.plist.in", f"<string>{APP_ID}.autofill</string>")
     c.tokens("crates/enclave/swift/Info.plist", f"<string>{APP_ID}.enclave</string>")
     for page in ("popup", "menu"):
-        c.tokens(f"extension/static/{page}.html", "<title>Shuvbolt</title>", forbidden=("<title>Deadbolt</title>",))
+        c.tokens(f"extension/static/{page}.html", "<title>Shuvbolt</title>")
+        # Markup the extension shows: no Deadbolt text outside comments.
+        text = re.sub(r"<!--.*?-->", "", (ROOT / f"extension/static/{page}.html").read_text(), flags=re.S)
+        c.require(">Deadbolt" not in text and "Deadbolt<" not in text, f"extension/static/{page}.html", "shows Deadbolt")
 
 
 def compatibility(c):

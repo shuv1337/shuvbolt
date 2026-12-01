@@ -116,13 +116,13 @@ fi
 conflicts=$( ((clean == 0)) || sed -n '2,/^$/p' <<<"$forecast" | sed '/^$/d')
 n_conflicts=$(grep -c . <<<"$conflicts" || true)
 
-ui='^crates/app/src/(panel/|keys|sheet\.rs|settings\.rs|view(\.rs|/)|vault\.rs|edit(\.rs|/)|appearance\.rs)'
+ui='^crates/app/src/(panel/|keys|sheet\.rs|settings\.rs|view(\.rs|/)|vault(\.rs|/)|edit(\.rs|/)|health(\.rs|/)|trash\.rs|palette(\.rs|/)|shortcut\.rs|appearance\.rs)'
 sensitive='^(\.github/|crates/proto/|crates/cli/src/update|crates/cli/src/daemon/updates\.rs|crates/net/src/node\.rs)'
 mechanical='(Cargo\.toml|Cargo\.lock|README\.md|^extension/test/|/tests?/|\.test\.ts$)'
 # Fork deltas reach past the conflicted hunks: upstream code that merges cleanly
 # into the UI, the Ask approval path or user-facing copy still needs a pass
 # for keycaps, names and program checks, so those changes are never T0.
-touchy="$ui|^crates/cli/src/|^crates/app/src/panel/"
+touchy="$ui|^crates/cli/src/|^extension/static/"
 if ((n_conflicts == 0)) && ! grep -qE "$sensitive|$touchy" <<<"$changed"; then
   tier=T0
 elif grep -qE "$ui" <<<"$conflicts"; then
