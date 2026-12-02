@@ -318,8 +318,12 @@ fn a_pre_317_payload_decodes_without_meta_mac_and_matches_no_pack() {
     assert_eq!(legacy.pack_len, 9);
     assert_eq!(legacy.encode().unwrap(), legacy_bytes);
     assert_eq!(CheckpointPayload::decode(&bytes).unwrap(), current);
-    // A truncated current payload is still refused.
-    assert!(CheckpointPayload::decode(&bytes[..bytes.len() - 1]).is_err());
+    // Only the two exact layouts decode: 40 or 72 bytes after `state_mac`.
+    for tail in [39, 41, 71, 73] {
+        let mut odd = bytes[..at].to_vec();
+        odd.resize(at + tail, 0);
+        assert!(CheckpointPayload::decode(&odd).is_err(), "{tail} bytes");
+    }
 }
 
 /// The same honest checkpoint, with only `meta_mac` cleared as a pre-#317

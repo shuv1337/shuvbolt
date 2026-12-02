@@ -450,7 +450,7 @@ fn maximum_frontier_is_rejected_and_removal_does_not_overflow() {
 
 /// Signs a checkpoint as builds before #317 did: the same payload without
 /// `meta_mac`, so it ends `state_mac`, `pack_hash`, `pack_len`.
-fn legacy_checkpoint(v: &mut Vault, a: &Author) -> FrameId {
+fn legacy_checkpoint(v: &mut Vault, a: &Author) -> (FrameId, Pack, Vec<u8>) {
     v.transact(
         |w| {
             let me = a.id();
@@ -479,7 +479,7 @@ fn legacy_checkpoint(v: &mut Vault, a: &Author) -> FrameId {
             let frame = payload
                 .seal(a.keys().sign_key(), w.id, seq, prev, epoch, &key)
                 .map_err(super::frame_err)?;
-            Ok(w.stage(vec![frame], None)?[0])
+            Ok((w.stage(vec![frame], None)?[0], pack, sealed))
         },
         |_, _| Ok::<_, Error>(()),
     )
@@ -493,7 +493,7 @@ fn legacy_checkpoint(v: &mut Vault, a: &Author) -> FrameId {
 fn a_pre_317_checkpoint_links_the_stream_but_is_never_a_base_or_disputed() {
     let (a, mut v, b, mut vb) = two();
     fill(&mut v, &a, 3);
-    let legacy = legacy_checkpoint(&mut v, &a);
+    let (legacy, legacy_pack, legacy_sealed) = legacy_checkpoint(&mut v, &a);
     fill(&mut v, &a, 2);
     let doomed = v.items()[0].id;
     v.write(&a, vec![crate::ops::DataOp::delete(doomed)])
@@ -514,8 +514,17 @@ fn a_pre_317_checkpoint_links_the_stream_but_is_never_a_base_or_disputed() {
         .transact(|w| w.judge_checkpoints(&b), |_, _| Ok::<_, Error>(()))
         .unwrap();
     assert_eq!(disputed, 0);
+    // Its own pack is refused every way a base comes in.
+    assert!(!v.verify_base(&legacy, &legacy_pack, &legacy_sealed));
+    assert!(!v.pack_matches(&legacy, &legacy_pack, &legacy_sealed));
+    assert_eq!(v.adopt_local_base(legacy_pack.clone()), None);
     let frames: Vec<_> = v.frames().cloned().collect();
-    let reopened = Vault::open(a.keys(), frames).unwrap();
+    let mut installed = None;
+    let reopened = Vault::open_prepared(a.keys(), frames, |open| {
+        installed = Some(open.install_base(legacy_pack.clone()));
+    })
+    .unwrap();
+    assert_eq!(installed, Some(false));
     assert_eq!(reopened.items(), v.items());
     assert!(reopened.base_checkpoint().is_none());
 

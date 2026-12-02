@@ -192,7 +192,8 @@ pub enum CheckpointVerdict {
     /// Mismatch: emit `dispute` and never cover, adopt or GC behind this checkpoint.
     Disputed { dispute: DataOp },
     /// The membership no longer counts a frame the checkpoint covered (a later removal), so
-    /// the folds differ without anyone cheating: do not adopt it, and do not dispute it.
+    /// the folds differ without anyone cheating; or the checkpoint predates `meta_mac` (#317),
+    /// so nothing can be checked. Either way: do not adopt it, and do not dispute it.
     Invalidated,
     /// This peer lacks frames up to the frontier, so it cannot judge.
     Unverifiable,
