@@ -549,7 +549,7 @@ impl Daemon {
             } => self.form_fill(&origin, &item, &fields, ctx.conv).await,
             command @ (Command::PasskeyList { .. }
             | Command::PasskeyCreate { .. }
-            | Command::PasskeyGet { .. }) => self.passkey(command, ctx.conv).await,
+            | Command::PasskeyGet { .. }) => self.passkey(command, ctx).await,
             Command::RunTaint | Command::RunUntaint { .. } => {
                 bail!("runs are answered with the caller")
             }

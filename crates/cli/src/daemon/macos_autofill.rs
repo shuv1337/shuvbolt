@@ -540,7 +540,7 @@ impl Daemon {
                     s.check_passkey_epoch(epoch)?;
                     let (vault, item) = passkeys::find(s, &passkey, &rp)?;
                     if verified && !unlocked_by_touch_id {
-                        s.record_passkey_verification(vault);
+                        s.record_passkey_verification(vault, self.passkey_verify_grace());
                     }
                     let signed =
                         shared_passkeys::sign_hash(&item, &rp, &client_data_hash, verified)
@@ -673,7 +673,7 @@ impl Daemon {
                         ));
                     }
                     if verified && !unlocked_by_touch_id {
-                        s.record_passkey_verification(vault);
+                        s.record_passkey_verification(vault, self.passkey_verify_grace());
                     }
                     let entry = s.update(vault, |v, author| {
                         Ok(v.create_items(author, vec![made.create.clone()])?.0)

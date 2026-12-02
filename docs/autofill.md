@@ -1637,15 +1637,22 @@ page ── passkey-hook (MAIN world) ══ one acked MessagePort ══ conten
     to `"0"` or omit it to disable it. `shuvbolt debug daemon status` shows
     the configured duration.
   - With grace enabled, a passphrase or Touch ID vault unlock verifies the
-    vaults it opens. A fresh check during a passkey ceremony verifies that
-    ceremony's vault. Within the window, browser registration and sign-in
+    vaults it opens. That includes scripted CLI unlocks using
+    `--passphrase-stdin`. A fresh check during a passkey ceremony verifies
+    that ceremony's vault. Within the window, browser registration and sign-in
     requests for `required` or `preferred` get UV=1 without a new check.
     You still choose **Save** or **Sign in**, or pick a passkey in the
-    inline menu. Reusing verification never extends the window. Locking
-    (including idle and sleep locks) or restarting the daemon clears it.
+    inline menu. Reusing verification never extends the window. Locking the
+    vault, restarting the daemon, or changing the duration in Settings
+    clears it. Sleep, screen lock, and loss of the system-event watcher
+    also clear it, even with **Lock on sleep** off.
     **With this Mac** quick unlock does not verify the user. Automatic
     provider-chain sign-in and native macOS Password AutoFill still use
     their existing verification rules.
+  - The daemon restricts grace reuse to the recognized browser host on
+    macOS. On Linux the daemon cannot verify caller identity, so the browser
+    restriction is advisory: other local callers with daemon socket access
+    can also reuse grace.
 - **Client data** is built by the daemon from the origin the browser reported
   for the frame (`sender.origin`): `type`, the challenge, that origin, and
   `crossOrigin: false`. Nothing the page says goes into it except the
@@ -2639,8 +2646,11 @@ Signs with the passkey `ref`, which must be for that relying party
 (`domain_mismatch`, or `not_found`). `passphrase` is as for
 `passkey-create`; a wrong one signs nothing and answers `wrong_passphrase`,
 which the popup shows without ending the page's call.
-The extension sends `freshVerification: true` for automatic provider-chain
-assertions, which need a fresh check for user presence and never reuse grace.
+The extension enforces fresh verification for automatic provider-chain
+assertions by sending `freshVerification: true`. The daemon requires a
+fresh check when it receives that flag. Only the recognized browser host
+can reuse grace by omitting it on macOS; on Linux this restriction is
+advisory because the daemon cannot verify caller identity.
 
 ### passkey-cancel
 

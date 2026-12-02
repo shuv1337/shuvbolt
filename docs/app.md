@@ -39,8 +39,9 @@
 
 Under **Settings → Security**, **Passkey verification grace** controls how
 long browser passkeys can reuse a recent passphrase or Touch ID check. It
-starts **Off**. See [Passkeys](autofill.md#passkeys) for `passkey_verify_grace`
-and what counts as verification.
+starts **Off**. Scripted CLI passphrase unlocks (`--passphrase-stdin`) also
+start the window when grace is enabled. See [Passkeys](autofill.md#passkeys)
+for `passkey_verify_grace` and what counts as verification.
 
 ## Keyboard
 

@@ -440,7 +440,8 @@ fn wrong_passphrase(error: &anyhow::Error) -> bool {
 
 impl Daemon {
     /// Locks on each sleep or screen-lock event unless `lock_on_sleep` is
-    /// off. With it off, time asleep still counts against the idle timeout:
+    /// off. With it off, these events still clear passkey verification grace,
+    /// and time asleep still counts against the idle timeout:
     /// the monotonic clock the timeout runs on stops while the machine
     /// sleeps, the wall clock doesn't, and the difference is the sleep.
     async fn follow_system(self: Arc<Self>, mut events: mpsc::Receiver<SystemEvent>) {
@@ -480,11 +481,16 @@ impl Daemon {
             if enabled {
                 info!(?event, "locking");
                 self.lock_if_epoch(epoch).await;
-            } else if let SystemEvent::Slept(slept) = event {
-                // A deadline the sleep carried past locks now, not at the
-                // next periodic check.
-                self.advance_idle(slept, epoch);
-                self.check_idle().await;
+            } else {
+                if let Some(session) = lock(&self.session).as_mut().filter(|s| s.epoch == epoch) {
+                    session.passkey_verified_at.clear();
+                }
+                if let SystemEvent::Slept(slept) = event {
+                    // A deadline the sleep carried past locks now, not at the
+                    // next periodic check.
+                    self.advance_idle(slept, epoch);
+                    self.check_idle().await;
+                }
             }
         }
     }
@@ -602,7 +608,7 @@ impl Daemon {
             return self.with(|s| {
                 self.set_timeout(timeout_secs)?;
                 let migrated = upgrade::pending(s)?;
-                s.record_passkey_unlock();
+                s.record_passkey_unlock(self.passkey_verify_grace());
                 Ok(migrated)
             });
         }
@@ -1065,7 +1071,7 @@ impl Daemon {
                 if valid {
                     self.set_timeout(timeout_secs)?;
                     if mode == biometric::SlotMode::Biometry {
-                        s.record_passkey_unlock();
+                        s.record_passkey_unlock(self.passkey_verify_grace());
                     }
                 } else {
                     self.tighten_timeout(timeout_secs)?;
@@ -1229,6 +1235,11 @@ impl Daemon {
             crate::config::ensure_passkey_verify_grace(secs)?;
         }
         let current = Config::load(&self.paths.config)?;
+        let grace_changed = if let Some(secs) = patch.passkey_verify_grace_secs {
+            Duration::from_secs(secs) != current.passkey_verify_grace()?
+        } else {
+            false
+        };
         let target_method = patch
             .unlock_method
             .unwrap_or_else(|| current.unlock_method());
@@ -1251,17 +1262,23 @@ impl Daemon {
             },
             None => None,
         };
-        if let Some(sealed) = sealed {
-            self.with(|s| {
+        // Readers check the duration and cached verification under the same
+        // session lock, so a new duration never sees the old cache.
+        self.with(|s| {
+            if let Some(sealed) = &sealed {
                 s.store
                     .set_biometric(&sealed.key, &sealed.token)
                     .context("saving quick unlock key slot")?;
-                crate::config::set_settings(&self.paths.config, patch)
-                    .context("updating config.toml")
-            })?;
+            }
+            crate::config::set_settings(&self.paths.config, patch)
+                .context("updating config.toml")?;
+            if grace_changed {
+                s.passkey_verified_at.clear();
+            }
+            Ok(())
+        })?;
+        if let Some(sealed) = sealed {
             self.remember_slot(Some(sealed.meta));
-        } else {
-            crate::config::set_settings(&self.paths.config, patch)?;
         }
         if let Some(timeout) = timeout {
             self.apply_timeout(timeout);
@@ -1305,7 +1322,7 @@ impl Daemon {
         let node = Node::spawn(config, gate, sync::Handler(self.clone())).await?;
         let mut session = Session::new(loaded, node, self.next_epoch());
         if verified_unlock {
-            session.record_passkey_unlock();
+            session.record_passkey_unlock(self.passkey_verify_grace());
         }
         self.refresh(&session);
         self.ready.send_replace(session.peer_set().is_empty());

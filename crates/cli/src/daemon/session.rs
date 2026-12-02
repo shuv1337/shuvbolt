@@ -250,8 +250,8 @@ pub struct Session {
     pub(super) health_task: Option<super::AbortOnDrop>,
     /// Passwords made for web forms, until saved; locking drops them.
     pub generated: deadbolt_engine::generate::Pending,
-    /// The last real passkey user verification per vault; locking drops it.
-    pub(super) passkey_verified_at: BTreeMap<VaultId, Instant>,
+    /// The last real user verification and its grace duration per vault.
+    pub(super) passkey_verified_at: BTreeMap<VaultId, (Instant, Duration)>,
     /// When this session began: the epoch of [`Session::elapsed`].
     started: Instant,
 }
@@ -293,9 +293,11 @@ impl Session {
     }
 
     /// The passphrase or Touch ID unlocked every vault in this session.
-    pub(super) fn record_passkey_unlock(&mut self) {
-        let now = Instant::now();
-        self.passkey_verified_at = self.vaults.keys().map(|id| (*id, now)).collect();
+    pub(super) fn record_passkey_unlock(&mut self, grace: Duration) {
+        if !grace.is_zero() {
+            let now = Instant::now();
+            self.passkey_verified_at = self.vaults.keys().map(|id| (*id, (now, grace))).collect();
+        }
     }
 }
 

@@ -677,7 +677,8 @@ pub fn page(s: &App, k: &Kit) -> El {
             Row::PasskeyGrace,
             about(
                 k,
-                "Reuse recent Touch ID or passphrase verification for browser passkeys.",
+                "Reuse recent Touch ID or passphrase verification for browser passkeys. \
+                 Scripted CLI unlocks with --passphrase-stdin also start the window.",
             ),
         ),
         stepper(
