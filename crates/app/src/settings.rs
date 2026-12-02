@@ -50,7 +50,7 @@ pub const SESSION_CADENCE_STEPS: [Option<u64>; 4] =
 /// Quick-unlock methods supported by this machine, in stepper order.
 pub fn available_methods(s: &App) -> Vec<UnlockMethod> {
     let mut methods = vec![UnlockMethod::Passphrase];
-    if s.touch_id_available() {
+    if s.can_enable_touch_id() || s.unlock_method() == UnlockMethod::TouchId {
         methods.push(UnlockMethod::TouchId);
     }
     if s.enclave_available() {
@@ -273,6 +273,9 @@ impl App {
 
     /// Steps through available quick-unlock methods on this Mac.
     pub fn step_unlock_method(&mut self, by: isize) {
+        if self.touch_id_busy {
+            return;
+        }
         let methods = available_methods(self);
         if methods.len() <= 1 {
             return;
@@ -284,6 +287,15 @@ impl App {
         if next == current {
             return;
         }
+        self.settings_error = None;
+        if (next == UnlockMethod::TouchId && self.touch_id_watch_for_enable())
+            || (next == UnlockMethod::Passphrase && self.touch_id_watch())
+        {
+            self.set_touch_id(next == UnlockMethod::TouchId);
+            return;
+        }
+        self.touch_id_error = None;
+        self.resume_touch_id_watch = false;
         if let Some(status) = &mut self.status {
             status.unlock_method = next;
             status.touch_id_enabled = next == UnlockMethod::TouchId && status.touch_id_available;
@@ -296,7 +308,6 @@ impl App {
                 status.lock_on_sleep = true;
             }
         }
-        self.settings_error = None;
         self.daemon.send(crate::daemon::Job::SettingsSet {
             key: Row::QuickUnlock.key(),
             unlock_timeout_secs: None,
@@ -545,7 +556,12 @@ pub fn page(s: &App, k: &Kit) -> El {
             .settings_error
             .as_ref()
             .filter(|(key, _)| *key == r.key())
-            .map(|(_, message)| problem(k, "setting-error", message));
+            .map(|(_, message)| message.as_str());
+        let error = if r == Row::QuickUnlock {
+            error.or(s.touch_id_error.as_deref())
+        } else {
+            error
+        };
         col()
             .key("words")
             .gap(2.0)
@@ -553,7 +569,7 @@ pub fn page(s: &App, k: &Kit) -> El {
             .shrink()
             .min_w(0.0)
             .child(about)
-            .children(error)
+            .children(error.map(|message| problem(k, "setting-error", message)))
     };
     let mut security = Vec::new();
     let methods = available_methods(s);
@@ -562,6 +578,9 @@ pub fn page(s: &App, k: &Kit) -> El {
         let method_idx = methods.iter().position(|m| *m == method).unwrap_or(0);
         let method_desc = match method {
             UnlockMethod::Passphrase => "Always ask for your vault passphrase.",
+            UnlockMethod::TouchId if s.touch_id_watch() => {
+                "Approve with Touch ID or a paired companion such as an Apple Watch."
+            }
             UnlockMethod::TouchId => {
                 "Use your fingerprint on this Mac. Resets if enrolled fingers change."
             }
@@ -578,8 +597,8 @@ pub fn page(s: &App, k: &Kit) -> El {
                 "quick-unlock",
                 method_words(method),
                 on(Row::QuickUnlock),
-                method_idx > 0,
-                method_idx + 1 < methods.len(),
+                !s.touch_id_busy && method_idx > 0,
+                !s.touch_id_busy && method_idx + 1 < methods.len(),
                 step_method,
             ),
         ));

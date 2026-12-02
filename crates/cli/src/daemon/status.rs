@@ -115,36 +115,34 @@ impl Daemon {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn mock_touch_id_available(&self) {
+        *lock(&self.biometric_status_override) = Some(biometric::BiometricStatus {
+            enclave: true,
+            biometrics: true,
+            biometrics_or_watch: true,
+            console_unlocked: true,
+            boot_uuid: Some([0x5a; 16]),
+            ..Default::default()
+        });
+    }
+
     pub(super) fn biometric_status(&self) -> biometric::BiometricStatus {
         #[cfg(test)]
-        if let Some(override_val) = *lock(&self.touch_id_available_override) {
-            return biometric::BiometricStatus {
-                enclave: override_val,
-                biometrics: override_val,
-                console_unlocked: override_val,
-                boot_uuid: override_val.then_some([0x5a; 16]),
-            };
+        if let Some(status) = *lock(&self.biometric_status_override) {
+            return status;
         }
         biometric::cached_status()
     }
 
     pub(super) async fn refresh_biometric_status(&self) -> biometric::BiometricStatus {
         #[cfg(test)]
-        if let Some(override_val) = *lock(&self.touch_id_available_override) {
-            return biometric::BiometricStatus {
-                enclave: override_val,
-                biometrics: override_val,
-                console_unlocked: override_val,
-                boot_uuid: override_val.then_some([0x5a; 16]),
-            };
+        if let Some(status) = *lock(&self.biometric_status_override) {
+            return status;
         }
         tokio::task::spawn_blocking(biometric::refresh_status)
             .await
             .unwrap_or_default()
-    }
-
-    pub(super) fn is_touch_id_available(&self) -> bool {
-        self.biometric_status().is_available()
     }
 
     pub(super) fn status(&self) -> Status {
@@ -152,12 +150,19 @@ impl Daemon {
         let v1_store = super::v1_store(&self.paths.data);
         let initialized = crate::disk::is_initialized(&self.paths.data) || v1_store;
         let bio = self.biometric_status();
-        let touch_id_available = bio.is_available();
         let enclave_available = bio.is_session_available();
         // One read for every setting: the daemon's `status` is where clients
         // learn what Settings holds, so `config.toml` has one owner.
         let config = Config::load(&self.paths.config).unwrap_or_default();
         let unlock_method = config.unlock_method();
+        let touch_id_mode = biometric::SlotMode::touch_id(config.touch_id_watch());
+        let slot = *lock(&self.biometric_slot);
+        let touch_id_watch =
+            config.touch_id_watch() && slot.is_some_and(|meta| meta.matches_mode(touch_id_mode));
+        let touch_id_available = match slot {
+            Some(meta) => bio.can_use(touch_id_mode, meta),
+            None => bio.is_available_for(touch_id_mode),
+        };
         let passphrase_after_secs = config
             .passphrase_after()
             .ok()
@@ -168,19 +173,12 @@ impl Daemon {
         let session_enabled =
             enclave_available && unlock_method == crate::protocol::UnlockMethod::DeviceSession;
         let now = session::now();
-        let slot = *lock(&self.biometric_slot);
         let was_enrolled = slot.is_some() || self.biometric_was_enrolled.load(Ordering::SeqCst);
-        let touch_id_ready = touch_id_enabled
-            && initialized
-            && slot.is_some_and(|m| {
-                m.is_ready_for(
-                    biometric::SlotMode::Biometry,
-                    passphrase_after_secs,
-                    None,
-                    now,
-                )
-            });
-        let touch_id_reset = touch_id_enabled && initialized && was_enrolled && !touch_id_ready;
+        let touch_id_slot_valid =
+            slot.is_some_and(|m| m.is_ready_for(touch_id_mode, passphrase_after_secs, None, now));
+        let touch_id_ready = touch_id_enabled && initialized && touch_id_slot_valid;
+        let touch_id_reset =
+            touch_id_enabled && initialized && was_enrolled && !touch_id_slot_valid;
         let session_ready = session_enabled
             && initialized
             && slot.is_some_and(|m| {
@@ -192,10 +190,8 @@ impl Daemon {
                 )
             });
         let quick_unlock_ready = touch_id_ready || session_ready;
-        let quick_unlock_reset = (touch_id_enabled || session_enabled)
-            && initialized
-            && was_enrolled
-            && !quick_unlock_ready;
+        let quick_unlock_reset =
+            touch_id_reset || (session_enabled && initialized && was_enrolled && !session_ready);
 
         let guard = lock(&self.session);
         let session = guard.as_ref().filter(|s| !s.append_uncertain);
@@ -244,6 +240,8 @@ impl Daemon {
                 .unwrap_or_default(),
             peers: peers.len(),
             touch_id_available,
+            apple_watch_available: bio.enclave && bio.watch,
+            touch_id_watch,
             enclave_available,
             unlock_method,
             passphrase_after_secs,
@@ -353,8 +351,8 @@ impl Daemon {
 
     /// Sets the idle timeout `timeout_secs` asks for if it's no longer than
     /// the current one, returning whether it did. An unlock request while
-    /// unlocked may always shorten it; only a verified passphrase or finger
-    /// may lengthen it or make it never.
+    /// unlocked may always shorten it; lengthening it or setting it to never
+    /// requires a verified passphrase or a successful quick-unlock prompt.
     pub(super) fn tighten_timeout(&self, timeout_secs: Option<u64>) -> Result<bool> {
         let timeout = self.requested_timeout(timeout_secs)?;
         let mut idle = lock(&self.idle);

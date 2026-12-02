@@ -43,6 +43,7 @@ pub fn tier(command: &Command) -> Tier {
         | C::Unlock { .. }
         | C::UnlockBiometric { .. }
         | C::TouchIdSet { .. }
+        | C::TouchIdWatchEnable
         | C::VaultCreate { .. }
         | C::VaultRename { .. }
         | C::VaultDefault { .. }

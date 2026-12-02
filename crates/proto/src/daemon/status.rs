@@ -89,8 +89,14 @@ pub struct Status {
     pub vaults: Vec<VaultInfo>,
     pub peers_online: usize,
     pub peers: usize,
-    /// Whether this device has Touch ID hardware and an enrolled finger.
+    /// Whether the configured Touch ID policy can be used on this device.
     pub touch_id_available: bool,
+    /// Whether macOS offers Apple Watch approval, regardless of opt-in.
+    #[serde(default)]
+    pub apple_watch_available: bool,
+    /// Whether Watch approval is configured and the enrolled slot matches.
+    #[serde(default)]
+    pub touch_id_watch: bool,
     /// Whether this device has a hardware Secure Enclave (for `With this Mac`).
     #[serde(default)]
     pub enclave_available: bool,

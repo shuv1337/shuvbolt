@@ -661,10 +661,10 @@ impl Daemon {
                 }
             }
             if !delivered {
-                // Headless fallback: if Touch ID can verify on macOS while unlocked,
-                // prompt directly via LocalAuthentication; otherwise fail closed.
+                // Without the app, prompt directly when macOS can verify the
+                // user with the configured quick-unlock policy.
                 if let Some(info) = &initial
-                    && self.biometric_status().is_available()
+                    && self.can_verify()
                 {
                     let reason = format!(
                         "allow {caller_name} to broker {} for {destination}",

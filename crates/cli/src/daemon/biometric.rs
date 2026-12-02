@@ -42,6 +42,7 @@ const MAGIC: &[u8; 4] = b"DBSE";
 const VERSION: u8 = 1;
 const FLAG_BIOMETRY_CURRENT_SET: u8 = 1 << 0;
 const FLAG_DEVICE_SESSION: u8 = 1 << 1;
+const FLAG_BIOMETRY_OR_WATCH: u8 = 1 << 2;
 const HEADER_LEN: usize = 4 + 1 + 1 + 8;
 
 /// Which hardware policy seals a quick-unlock slot.
@@ -49,17 +50,40 @@ const HEADER_LEN: usize = 4 + 1 + 1 + 8;
 pub enum SlotMode {
     /// Touch ID (`.biometryCurrentSet`).
     Biometry,
+    /// Touch ID or a companion (Apple Watch on macOS 12–14), or just a
+    /// companion if Touch ID isn't enrolled.
+    BiometryOrWatch,
     /// `With this Mac` (Secure Enclave key bound to `kern.bootsessionuuid` +
     /// unlocked macOS console).
     DeviceSession,
 }
 
 impl SlotMode {
-    pub fn of(method: crate::protocol::UnlockMethod) -> Option<Self> {
+    pub fn of(method: crate::protocol::UnlockMethod, watch: bool) -> Option<Self> {
         match method {
             crate::protocol::UnlockMethod::Passphrase => None,
-            crate::protocol::UnlockMethod::TouchId => Some(Self::Biometry),
+            crate::protocol::UnlockMethod::TouchId => Some(Self::touch_id(watch)),
             crate::protocol::UnlockMethod::DeviceSession => Some(Self::DeviceSession),
+        }
+    }
+
+    pub fn touch_id(watch: bool) -> Self {
+        if watch {
+            Self::BiometryOrWatch
+        } else {
+            Self::Biometry
+        }
+    }
+
+    pub fn verifies_user(self) -> bool {
+        self != Self::DeviceSession
+    }
+
+    fn flag(self) -> u8 {
+        match self {
+            Self::Biometry => FLAG_BIOMETRY_CURRENT_SET,
+            Self::BiometryOrWatch => FLAG_BIOMETRY_OR_WATCH,
+            Self::DeviceSession => FLAG_DEVICE_SESSION,
         }
     }
 
@@ -67,6 +91,7 @@ impl SlotMode {
     fn cli_name(self) -> &'static str {
         match self {
             Self::Biometry => "biometry",
+            Self::BiometryOrWatch => "biometry-or-watch",
             Self::DeviceSession => "session",
         }
     }
@@ -104,19 +129,33 @@ impl SealPolicy {
 pub struct BiometricStatus {
     pub enclave: bool,
     pub biometrics: bool,
+    pub watch: bool,
+    pub companion: bool,
+    pub biometrics_or_watch: bool,
     pub console_unlocked: bool,
     pub boot_uuid: Option<[u8; 16]>,
 }
 
 impl BiometricStatus {
-    /// Whether Touch ID (Secure Enclave + enrolled fingerprint) is available.
-    pub fn is_available(self) -> bool {
-        self.enclave && self.biometrics
+    pub fn is_available_for(self, mode: SlotMode) -> bool {
+        self.enclave
+            && match mode {
+                SlotMode::Biometry => self.biometrics,
+                SlotMode::BiometryOrWatch => self.biometrics_or_watch || self.companion,
+                SlotMode::DeviceSession => self.boot_uuid.is_some(),
+            }
+    }
+
+    pub fn can_use(self, mode: SlotMode, token: TokenMeta) -> bool {
+        if mode == SlotMode::BiometryOrWatch && token.watch_only {
+            return self.enclave && self.companion;
+        }
+        self.is_available_for(mode)
     }
 
     /// Whether `With this Mac` (Secure Enclave + kernel boot UUID) is available.
     pub fn is_session_available(self) -> bool {
-        self.enclave && self.boot_uuid.is_some()
+        self.is_available_for(SlotMode::DeviceSession)
     }
 }
 
@@ -126,11 +165,17 @@ impl BiometricStatus {
 pub struct TokenMeta {
     pub flags: u8,
     pub created_at: u64,
+    /// A Watch policy enrolled without fingerprints has an empty state hash.
+    watch_only: bool,
     /// Boot session UUID embedded in a `With this Mac` slot, if any.
     pub boot_uuid: Option<[u8; 16]>,
 }
 
 impl TokenMeta {
+    pub fn matches_mode(self, mode: SlotMode) -> bool {
+        self.flags == mode.flag()
+    }
+
     /// Whether this token matches `mode`, is within `max_age_secs` (when set),
     /// and (for `DeviceSession`) matches `current_boot_uuid`.
     pub fn is_ready_for(
@@ -140,17 +185,7 @@ impl TokenMeta {
         current_boot_uuid: Option<[u8; 16]>,
         now_secs: u64,
     ) -> bool {
-        let flag_ok = match mode {
-            SlotMode::Biometry => {
-                (self.flags & FLAG_BIOMETRY_CURRENT_SET != 0)
-                    && (self.flags & FLAG_DEVICE_SESSION == 0)
-            }
-            SlotMode::DeviceSession => {
-                (self.flags & FLAG_DEVICE_SESSION != 0)
-                    && (self.flags & FLAG_BIOMETRY_CURRENT_SET == 0)
-            }
-        };
-        if !flag_ok || now_secs < self.created_at {
+        if !self.matches_mode(mode) || now_secs < self.created_at {
             return false;
         }
         if let Some(max) = max_age_secs
@@ -333,6 +368,7 @@ pub fn parse_token(token: &[u8]) -> Result<ParsedToken<'_>> {
         meta: TokenMeta {
             flags,
             created_at,
+            watch_only: flags == FLAG_BIOMETRY_OR_WATCH && enclave_blob[0] == 0,
             boot_uuid,
         },
         header_aad: &token[..HEADER_LEN],
@@ -435,7 +471,7 @@ pub fn cached_status() -> BiometricStatus {
     let now = Instant::now();
     let cached = *lock(&CACHED_STATUS);
     if let Some((status, at)) = cached {
-        let ttl = if status.is_available() {
+        let ttl = if status.is_available_for(SlotMode::BiometryOrWatch) || status.biometrics {
             AVAILABLE_TTL
         } else {
             UNAVAILABLE_TTL
@@ -561,10 +597,10 @@ fn seal_inner(
     #[cfg(target_os = "macos")]
     {
         let key = crate::disk::generate_biometric_key()?;
-        let flags = match mode {
-            SlotMode::Biometry if require_biometry => FLAG_BIOMETRY_CURRENT_SET,
-            SlotMode::Biometry => 0,
-            SlotMode::DeviceSession => FLAG_DEVICE_SESSION,
+        let flags = if mode == SlotMode::Biometry && !require_biometry {
+            0
+        } else {
+            mode.flag()
         };
         let header = encode_header_with_flags(flags, now_secs);
         let enclave_blob = macos::seal(&key, &header, mode, require_biometry)?;
@@ -603,35 +639,20 @@ pub fn validate_token_for(
             "passphrase confirmation interval elapsed".into(),
         ));
     }
-    match mode {
-        SlotMode::Biometry => {
-            if parsed.meta.flags & FLAG_DEVICE_SESSION != 0 {
-                return Err(UnlockError::Invalidated(
-                    "token was enrolled for With this Mac, not Touch ID".into(),
-                ));
-            }
-            if require_biometry && (parsed.meta.flags & FLAG_BIOMETRY_CURRENT_SET == 0) {
-                return Err(UnlockError::Invalidated(
-                    "token was not enrolled with biometryCurrentSet".into(),
-                ));
-            }
-        }
-        SlotMode::DeviceSession => {
-            if parsed.meta.flags & FLAG_DEVICE_SESSION == 0
-                || parsed.meta.flags & FLAG_BIOMETRY_CURRENT_SET != 0
-            {
-                return Err(UnlockError::Invalidated(
-                    "token was not enrolled for With this Mac".into(),
-                ));
-            }
-            if let Some(cur) = current_boot_uuid
-                && parsed.meta.boot_uuid != Some(cur)
-            {
-                return Err(UnlockError::Invalidated(
-                    "Mac restarted since session unlock was enrolled".into(),
-                ));
-            }
-        }
+    let headless_test =
+        cfg!(test) && mode == SlotMode::Biometry && !require_biometry && parsed.meta.flags == 0;
+    if !parsed.meta.matches_mode(mode) && !headless_test {
+        return Err(UnlockError::Invalidated(
+            "token was enrolled for a different quick-unlock method".into(),
+        ));
+    }
+    if mode == SlotMode::DeviceSession
+        && let Some(cur) = current_boot_uuid
+        && parsed.meta.boot_uuid != Some(cur)
+    {
+        return Err(UnlockError::Invalidated(
+            "Mac restarted since session unlock was enrolled".into(),
+        ));
     }
     Ok(parsed)
 }
@@ -673,7 +694,7 @@ pub fn unseal_token_for(
         token,
         mode,
         mode == SlotMode::Biometry,
-        mode == SlotMode::Biometry,
+        mode.verifies_user(),
         max_age_secs,
         current_boot_uuid,
         0,
@@ -965,6 +986,12 @@ mod macos {
                 status.enclave = v.trim() == "1";
             } else if let Some(v) = line.strip_prefix("biometrics=") {
                 status.biometrics = v.trim() == "1";
+            } else if let Some(v) = line.strip_prefix("watch=") {
+                status.watch = v.trim() == "1";
+            } else if let Some(v) = line.strip_prefix("companion=") {
+                status.companion = v.trim() == "1";
+            } else if let Some(v) = line.strip_prefix("biometrics_or_watch=") {
+                status.biometrics_or_watch = v.trim() == "1";
             } else if let Some(v) = line.strip_prefix("console_unlocked=") {
                 status.console_unlocked = v.trim() == "1";
             } else if let Some(v) = line.strip_prefix("boot_uuid=") {

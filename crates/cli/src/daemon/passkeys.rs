@@ -266,41 +266,31 @@ impl Daemon {
         Ok(verified)
     }
 
-    /// Whether a ceremony now can verify the user: Touch ID is on, the
-    /// Mac has it, and this store has a current enrollment.
+    /// Whether a ceremony can verify the user with a current enrollment.
     pub(super) fn can_verify(&self) -> bool {
-        let Ok(config) = Config::load(&self.paths.config) else {
-            return false;
-        };
-        if !self.is_touch_id_available() || !config.touch_id() {
-            return false;
-        }
-        let Ok(max_age) = config.passphrase_after() else {
-            return false;
-        };
-        self.with(|s| Ok(s.store.biometric_token()?))
-            .ok()
-            .flatten()
-            .is_some_and(|t| {
-                biometric::validate_token_for(
-                    &t,
-                    biometric::SlotMode::Biometry,
-                    true,
-                    max_age.map(|d| d.as_secs()),
-                    None,
-                    session::now(),
-                )
-                .is_ok()
-            })
+        self.verification_slot().is_some()
     }
 
-    /// Verifies the user for a passkey ceremony, as unlock does: with Touch
-    /// ID when it's on and set up for this store, else with `passphrase`,
-    /// the vault's, checked against the same rate-limited KDF and guess
-    /// backoff as unlock. `true` only then, which is what sets the WebAuthn
+    fn verification_slot(&self) -> Option<(Vec<u8>, biometric::SlotMode, Option<u64>)> {
+        let config = Config::load(&self.paths.config).ok()?;
+        if !config.touch_id() {
+            return None;
+        }
+        let mode = biometric::SlotMode::touch_id(config.touch_id_watch());
+        let bio = self.biometric_status();
+        let max_age = config.passphrase_after().ok()?.map(|d| d.as_secs());
+        let token = self.with(|s| Ok(s.store.biometric_token()?)).ok()??;
+        let meta = biometric::token_meta(Some(&token))?;
+        (bio.can_use(mode, meta) && meta.is_ready_for(mode, max_age, None, session::now()))
+            .then_some((token, mode, max_age))
+    }
+
+    /// Verifies the user for a passkey ceremony with Touch ID or an opted-in
+    /// Apple Watch, or with the vault's `passphrase` using unlock's rate-limited
+    /// KDF and guess backoff. `true` only then, which is what sets the WebAuthn
     /// UV flag. `false`, without asking, when the site discourages it, or
-    /// when it merely prefers it and there is no Touch ID or passphrase to
-    /// offer; an error if the site requires it then, if the passphrase is
+    /// when it merely prefers it and no verification method is available.
+    /// Returns an error if the site requires it then, if the passphrase is
     /// wrong, if the user cancels, or if the client hangs up.
     pub(super) async fn verify_user(
         &self,
@@ -330,7 +320,7 @@ impl Daemon {
         if verify == Verify::Discouraged {
             return Ok(false);
         }
-        if !self.can_verify() {
+        let Some((token, mode, max_age_secs)) = self.verification_slot() else {
             let Some(passphrase) = passphrase else {
                 if verify == Verify::Required {
                     return Err(anyhow!(
@@ -354,14 +344,6 @@ impl Daemon {
                 return Err(crate::disk::Error::WrongPassphrase.into());
             }
             return Ok(true);
-        }
-        let max_age_secs = Config::load(&self.paths.config)
-            .ok()
-            .and_then(|c| c.passphrase_after().ok())
-            .flatten()
-            .map(|d| d.as_secs());
-        let Some(token) = self.with(|s| Ok(s.store.biometric_token()?))? else {
-            return Err(anyhow!("Touch ID is not set up"));
         };
         let cancel = biometric::CancelHandle::new();
         let prompt = PasskeyPromptGuard::claim(&self.passkey_prompt, cancel.clone())
@@ -378,7 +360,7 @@ impl Daemon {
                 }
                 biometric::unseal_token_for(
                     &token,
-                    biometric::SlotMode::Biometry,
+                    mode,
                     max_age_secs,
                     None,
                     session::now(),
@@ -724,8 +706,8 @@ pub(super) mod tests {
             daemon
                 .biometric_was_enrolled
                 .store(true, std::sync::atomic::Ordering::SeqCst);
-            *daemon.touch_id_available_override.lock().unwrap() = Some(true);
-            crate::config::set_touch_id(&daemon.paths.config, true).unwrap();
+            daemon.mock_touch_id_available();
+            crate::config::set_touch_id(&daemon.paths.config, true, false).unwrap();
             let node = Node::spawn(
                 NodeConfig::local_only(secret),
                 Arc::new(|_: &PeerId| false),
@@ -828,7 +810,7 @@ pub(super) mod tests {
                 caller: &caller,
                 ..ReqCtx::for_tests(&conv)
             };
-            crate::config::set_touch_id(&daemon.paths.config, false).unwrap();
+            crate::config::set_touch_id(&daemon.paths.config, false, false).unwrap();
             let list = || {
                 daemon.clone().run(
                     Command::PasskeyList {
@@ -984,13 +966,13 @@ pub(super) mod tests {
             }));
 
             // Keep the mocked slot when the passphrase unlocks the store.
-            crate::config::set_touch_id(&daemon.paths.config, false).unwrap();
+            crate::config::set_touch_id(&daemon.paths.config, false, false).unwrap();
             daemon.lock().await;
             daemon
                 .unlock(Zeroizing::new("test".into()), None)
                 .await
                 .unwrap();
-            crate::config::set_touch_id(&daemon.paths.config, true).unwrap();
+            crate::config::set_touch_id(&daemon.paths.config, true, false).unwrap();
             assert!(
                 daemon
                     .with(|s| Ok(s.passkey_verified_at.is_empty()))
@@ -1030,7 +1012,7 @@ pub(super) mod tests {
             let f = unlocked().await;
             let daemon = &f.daemon;
             let (conv, _closed) = conversation();
-            crate::config::set_touch_id(&daemon.paths.config, false).unwrap();
+            crate::config::set_touch_id(&daemon.paths.config, false, false).unwrap();
             daemon
                 .set_settings(crate::config::SettingsPatch {
                     passkey_verify_grace_secs: Some(300),
@@ -1096,7 +1078,7 @@ pub(super) mod tests {
         }
 
         #[tokio::test]
-        async fn only_touch_id_quick_unlock_starts_passkey_grace() {
+        async fn touch_id_but_not_device_session_unlock_starts_passkey_grace() {
             use crate::protocol::UnlockMethod;
 
             let f = unlocked().await;
@@ -1156,6 +1138,87 @@ pub(super) mod tests {
                 daemon
                     .with(|s| Ok(s.passkey_verified_at.is_empty()))
                     .unwrap()
+            );
+            daemon.lock().await;
+        }
+
+        #[tokio::test]
+        async fn watch_approval_starts_passkey_grace_after_opt_in() {
+            let f = unlocked().await;
+            let daemon = &f.daemon;
+            let (conv, _closed) = conversation();
+            let caller = browser_caller();
+            let ctx = ReqCtx {
+                caller: &caller,
+                ..ReqCtx::for_tests(&conv)
+            };
+            let mut token = b"DBSE\x01\x04".to_vec();
+            token.extend_from_slice(&session::now().to_le_bytes());
+            token.push(0); // No enrolled fingerprint state.
+            token.extend_from_slice(b"payload");
+            *lock(&daemon.biometric_status_override) = Some(biometric::BiometricStatus {
+                enclave: true,
+                watch: true,
+                companion: true,
+                biometrics_or_watch: true,
+                console_unlocked: true,
+                ..Default::default()
+            });
+            daemon
+                .with(|s| Ok(s.store.set_biometric(&f.key, &token)?))
+                .unwrap();
+            assert!(!daemon.can_verify());
+
+            crate::config::set_touch_id(&daemon.paths.config, true, true).unwrap();
+            assert!(daemon.can_verify());
+            let key = f.key;
+            *daemon.biometric_hook.lock().unwrap() =
+                Some(Arc::new(move |_| Ok(Zeroizing::new(key))));
+            let grace_on = crate::config::SettingsPatch {
+                passkey_verify_grace_secs: Some(300),
+                ..Default::default()
+            };
+            daemon.set_settings(grace_on).await.unwrap();
+            let vault = daemon.with(|s| s.resolve(None)).unwrap();
+            let grace = daemon.passkey_verify_grace();
+            let recent = || {
+                daemon
+                    .with(|s| Ok(s.recently_verified(vault, grace, Instant::now())))
+                    .unwrap()
+            };
+            assert!(!recent());
+            let made = daemon
+                .clone()
+                .run(create(Verify::Required, "alex"), &ctx)
+                .await
+                .unwrap();
+            assert_eq!(flags(&made), (0x5d, true));
+            assert!(recent(), "the watch-approved ceremony starts grace");
+
+            daemon.lock().await;
+            assert!(
+                daemon
+                    .unlock_biometric_with_reason(Some(60), "test")
+                    .await
+                    .unwrap()
+            );
+            assert!(recent(), "a watch-approved unlock starts grace");
+
+            daemon
+                .with(|s| {
+                    s.passkey_verified_at.clear();
+                    Ok(())
+                })
+                .unwrap();
+            assert!(
+                daemon
+                    .unlock_biometric_with_reason(Some(120), "test")
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                recent(),
+                "a fresh watch approval while unlocked starts grace"
             );
             daemon.lock().await;
         }
@@ -1230,7 +1293,7 @@ pub(super) mod tests {
 
             // Without Touch ID, `preferred` gets no UV and `required` fails
             // before anything is stored.
-            crate::config::set_touch_id(&f.daemon.paths.config, false).unwrap();
+            crate::config::set_touch_id(&f.daemon.paths.config, false, false).unwrap();
             *f.daemon.biometric_hook.lock().unwrap() = Some(Arc::new(|_| unreachable!()));
             let signed = f
                 .daemon
@@ -1273,7 +1336,7 @@ pub(super) mod tests {
             let f = unlocked().await;
             let (conv, _closed) = conversation();
             let ctx = ReqCtx::for_tests(&conv);
-            crate::config::set_touch_id(&f.daemon.paths.config, false).unwrap();
+            crate::config::set_touch_id(&f.daemon.paths.config, false, false).unwrap();
             // The listing says so, so the extension knows to ask.
             let listed = f
                 .daemon
@@ -1376,7 +1439,7 @@ pub(super) mod tests {
             let f = unlocked().await;
             let (conv, _closed) = conversation();
             let ctx = ReqCtx::for_tests(&conv);
-            crate::config::set_touch_id(&f.daemon.paths.config, false).unwrap();
+            crate::config::set_touch_id(&f.daemon.paths.config, false, false).unwrap();
             let made = f
                 .daemon
                 .clone()

@@ -77,6 +77,8 @@ pub struct App {
     pub touch_id_prompted: bool,
     /// A Settings toggle to enable or disable Touch ID is in flight.
     pub touch_id_busy: bool,
+    /// The Watch choice to restore if Touch ID is turned back on in this app.
+    pub(crate) resume_touch_id_watch: bool,
     /// Why enabling or disabling Touch ID failed, shown in Settings.
     pub touch_id_error: Option<String>,
     pub search: TextEdit,
@@ -160,6 +162,7 @@ impl App {
             touch_id_unlocking: false,
             touch_id_prompted: false,
             touch_id_busy: false,
+            resume_touch_id_watch: false,
             touch_id_error: None,
             search: TextEdit::new(""),
             tag_filter: TextEdit::new(""),

@@ -1636,11 +1636,12 @@ page ── passkey-hook (MAIN world) ══ one acked MessagePort ══ conten
     It uses the same duration syntax as `unlock_timeout`, up to `1h`. Set it
     to `"0"` or omit it to disable it. `shuvbolt debug daemon status` shows
     the configured duration.
-  - With grace enabled, a passphrase or Touch ID vault unlock verifies the
-    vaults it opens. That includes scripted CLI unlocks using
-    `--passphrase-stdin`. A fresh check during a passkey ceremony verifies
-    that ceremony's vault. Within the window, browser registration and sign-in
-    requests for `required` or `preferred` get UV=1 without a new check.
+  - With grace enabled, a passphrase, Touch ID, or Apple Watch vault unlock
+    verifies the vaults it opens. That includes scripted CLI unlocks using
+    `--passphrase-stdin`. A fresh check during a passkey ceremony, including
+    Apple Watch approval, verifies that ceremony's vault. Within the window,
+    browser registration and sign-in requests for `required` or `preferred`
+    get UV=1 without a new check.
     You still choose **Save** or **Sign in**, or pick a passkey in the
     inline menu. Reusing verification never extends the window. Locking the
     vault, restarting the daemon, or changing the duration in Settings

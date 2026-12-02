@@ -175,6 +175,9 @@ pub struct Config {
     /// `unlock_method` on the next write.
     #[serde(default, skip_serializing)]
     pub touch_id: Option<bool>,
+    /// Whether Touch ID quick unlock also accepts Apple Watch approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub touch_id_watch: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub breach_checks: Option<bool>,
     /// How long a copied secret stays on the clipboard, 10 to 300 seconds.
@@ -300,6 +303,10 @@ impl Config {
         self.unlock_method() == UnlockMethod::TouchId
     }
 
+    pub fn touch_id_watch(&self) -> bool {
+        self.touch_id() && self.touch_id_watch == Some(true)
+    }
+
     /// How long a quick-unlock slot stays valid before requiring the master
     /// passphrase again. `None` means `never` (for Touch ID) or `until
     /// restart` (for `With this Mac`).
@@ -416,31 +423,22 @@ pub fn validate_passphrase_after_secs(method: UnlockMethod, secs: u64) -> Result
     }
 }
 
-/// Updates `unlock_method` in `path` (`config.toml`), preserving other settings.
-pub fn set_unlock_method(path: &Path, method: UnlockMethod) -> Result<()> {
+/// Updates Touch ID unlock in `path` (`config.toml`), preserving other settings.
+pub fn set_touch_id(path: &Path, enabled: bool, watch: bool) -> Result<()> {
+    let method = if enabled {
+        UnlockMethod::TouchId
+    } else {
+        UnlockMethod::Passphrase
+    };
     change(path, |cfg| {
         let prev = cfg.unlock_method();
         cfg.unlock_method = Some(method);
         cfg.touch_id = None;
+        cfg.touch_id_watch = (enabled && watch).then_some(true);
         if prev != method {
             cfg.passphrase_after = None;
         }
-        if method == UnlockMethod::DeviceSession {
-            cfg.lock_on_sleep = Some(true);
-        }
     })
-}
-
-/// Updates Touch ID unlock in `path` (`config.toml`), preserving other settings.
-pub fn set_touch_id(path: &Path, enabled: bool) -> Result<()> {
-    set_unlock_method(
-        path,
-        if enabled {
-            UnlockMethod::TouchId
-        } else {
-            UnlockMethod::Passphrase
-        },
-    )
 }
 
 /// Updates `breach_checks` in `path` (`config.toml`), preserving other settings.
@@ -515,6 +513,8 @@ pub fn set_settings(path: &Path, patch: SettingsPatch) -> Result<()> {
         }
         if let Some(method) = patch.unlock_method {
             let prev = cfg.unlock_method();
+            cfg.touch_id_watch =
+                (method == UnlockMethod::TouchId && cfg.touch_id_watch()).then_some(true);
             cfg.unlock_method = Some(method);
             cfg.touch_id = None;
             if prev != method && patch.passphrase_after_secs.is_none() {
@@ -835,7 +835,7 @@ mod tests {
         assert!(cfg.touch_id());
         assert_eq!(cfg.extensions, vec![ExtensionDir::new("/ext".into())]);
 
-        set_touch_id(&path, false).unwrap();
+        set_touch_id(&path, false, false).unwrap();
         let saved = std::fs::read_to_string(&path).unwrap();
         assert!(!saved.contains("extension_build"), "{saved}");
         assert!(!saved.contains("ssh_agent"), "{saved}");
@@ -905,7 +905,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        set_touch_id(&path, true).unwrap();
+        set_touch_id(&path, true, false).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "{mode:o}");
         // No temp file is left behind.
@@ -921,21 +921,53 @@ mod tests {
     fn set_touch_id_preserves_existing_settings() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("deadbolt/config.toml");
-        set_touch_id(&path, true).unwrap();
+        set_touch_id(&path, true, false).unwrap();
         assert!(Config::load(&path).unwrap().touch_id());
 
         std::fs::write(&path, "unlock_timeout = \"4h\"\nlock_on_sleep = false\n").unwrap();
-        set_touch_id(&path, true).unwrap();
+        set_touch_id(&path, true, false).unwrap();
         let cfg = Config::load(&path).unwrap();
         assert!(cfg.touch_id());
         assert!(!cfg.lock_on_sleep());
         assert_eq!(cfg.unlock_timeout.as_deref(), Some("4h"));
 
-        set_touch_id(&path, false).unwrap();
+        set_touch_id(&path, false, false).unwrap();
         let cfg = Config::load(&path).unwrap();
         assert!(!cfg.touch_id());
         assert!(!cfg.lock_on_sleep());
         assert_eq!(cfg.unlock_timeout.as_deref(), Some("4h"));
+    }
+
+    #[test]
+    fn touch_id_watch_opt_in_is_written_and_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+
+        set_touch_id(&path, true, true).unwrap();
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("touch_id_watch = true")
+        );
+        assert!(Config::load(&path).unwrap().touch_id_watch());
+
+        set_touch_id(&path, false, false).unwrap();
+        assert_eq!(Config::load(&path).unwrap().touch_id_watch, None);
+
+        for method in [UnlockMethod::Passphrase, UnlockMethod::DeviceSession] {
+            set_touch_id(&path, true, true).unwrap();
+            set_settings(
+                &path,
+                SettingsPatch {
+                    unlock_method: Some(method),
+                    ..SettingsPatch::default()
+                },
+            )
+            .unwrap();
+            let config = Config::load(&path).unwrap();
+            assert_eq!(config.unlock_method(), method);
+            assert_eq!(config.touch_id_watch, None);
+        }
     }
 
     #[test]
@@ -952,6 +984,7 @@ mod tests {
         // Legacy touch_id = true migrates cleanly on load and persists across unrelated writes.
         let legacy = Config::parse("touch_id = true\n").unwrap();
         assert_eq!(legacy.unlock_method(), UnlockMethod::TouchId);
+        assert!(!legacy.touch_id_watch());
         assert_eq!(
             legacy.passphrase_after().unwrap(),
             Some(Duration::from_secs(DEFAULT_TOUCH_ID_PASSPHRASE_AFTER_SECS))

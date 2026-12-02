@@ -278,7 +278,7 @@ pub struct Daemon {
     /// the unlock prompt.
     passkey_prompt: Mutex<Option<Arc<biometric::CancelHandle>>>,
     #[cfg(test)]
-    touch_id_available_override: Mutex<Option<bool>>,
+    biometric_status_override: Mutex<Option<biometric::BiometricStatus>>,
     #[cfg(test)]
     biometric_hook: Mutex<Option<BiometricUnsealHook>>,
     idle: Mutex<Idle>,
@@ -335,7 +335,7 @@ impl Daemon {
             biometric_cooldown_until: Mutex::default(),
             passkey_prompt: Mutex::default(),
             #[cfg(test)]
-            touch_id_available_override: Mutex::default(),
+            biometric_status_override: Mutex::default(),
             #[cfg(test)]
             biometric_hook: Mutex::default(),
             idle: Mutex::default(),
@@ -621,15 +621,11 @@ impl Daemon {
         let dir = self.paths.data.clone();
         let want_mode = Config::load(&self.paths.config)
             .ok()
-            .and_then(|c| biometric::SlotMode::of(c.unlock_method()));
+            .and_then(|c| biometric::SlotMode::of(c.unlock_method(), c.touch_id_watch()));
         let enroll_mode = match want_mode {
             Some(mode) => {
                 let bio = self.refresh_biometric_status().await;
-                let ok = match mode {
-                    biometric::SlotMode::Biometry => bio.is_available(),
-                    biometric::SlotMode::DeviceSession => bio.is_session_available(),
-                };
-                ok.then_some(mode)
+                bio.is_available_for(mode).then_some(mode)
             }
             None => None,
         };
@@ -725,7 +721,7 @@ impl Daemon {
     /// A Touch ID unlock for a request that may hang up while the sheet is up:
     /// a closed connection ends the wait as a cancel, and a prompt the user
     /// cancelled or left unanswered reads as one too. `Ok(true)` when this
-    /// call's own prompt unsealed the key.
+    /// call's own prompt verified the user and unsealed the key.
     pub(super) async fn unlock_biometric_for(
         self: &Arc<Self>,
         conv: &Conversation,
@@ -748,9 +744,8 @@ impl Daemon {
     }
 
     /// Like [`Daemon::unlock_biometric`], with a custom `reason` on the Touch ID
-    /// sheet. Returns `Ok(true)` only when this call's own Touch ID prompt
-    /// unsealed the biometric key (as opposed to returning early while already
-    /// unlocked or coalescing onto another caller's prompt).
+    /// sheet. Returns `Ok(true)` only when this call's own Touch ID or Watch
+    /// prompt unsealed the biometric key.
     pub(super) async fn unlock_biometric_with_reason(
         self: &Arc<Self>,
         timeout_secs: Option<u64>,
@@ -786,7 +781,8 @@ impl Daemon {
             ));
         }
         let config = Config::load(&self.paths.config)?;
-        let Some(mode) = biometric::SlotMode::of(config.unlock_method()) else {
+        let Some(mode) = biometric::SlotMode::of(config.unlock_method(), config.touch_id_watch())
+        else {
             bail!(
                 "Quick unlock is not enabled; turn it on in Settings or run `shuvbolt touchid on`"
             );
@@ -1070,7 +1066,7 @@ impl Daemon {
                 let valid = s.store.check_biometric(&key)?;
                 if valid {
                     self.set_timeout(timeout_secs)?;
-                    if mode == biometric::SlotMode::Biometry {
+                    if mode.verifies_user() {
                         s.record_passkey_unlock(self.passkey_verify_grace());
                     }
                 } else {
@@ -1078,7 +1074,7 @@ impl Daemon {
                 }
                 Ok(valid)
             })?;
-            return Ok(valid);
+            return Ok(valid && mode.verifies_user());
         }
         if cancel.is_cancelled() {
             return Err(biometric::UnlockError::Cancelled.into());
@@ -1123,16 +1119,12 @@ impl Daemon {
 
         upgrade::require_collected(&loaded)?;
         self.remember_slot(meta);
-        self.start(
-            loaded,
-            timeout_secs,
-            mode == biometric::SlotMode::Biometry,
-            &_transition,
-        )
-        .await?;
-        // Only a real Touch ID finger tap satisfies WebAuthn user verification;
-        // `With this Mac` unlocks the vault without claiming UV.
-        Ok(mode == biometric::SlotMode::Biometry)
+        // A successful Touch ID or Watch prompt satisfies WebAuthn UV.
+        // `With this Mac` can unlock the vault without verifying the user.
+        let verified = mode.verifies_user();
+        self.start(loaded, timeout_secs, verified, &_transition)
+            .await?;
+        Ok(verified)
     }
 
     async fn clear_enrolled_slot(&self) -> Result<()> {
@@ -1158,16 +1150,6 @@ impl Daemon {
     }
 
     async fn enroll_method(&self, mode: biometric::SlotMode) -> Result<biometric::SealedBiometric> {
-        let bio = self.refresh_biometric_status().await;
-        match mode {
-            biometric::SlotMode::Biometry if !bio.is_available() => {
-                bail!("Touch ID is not available on this Mac");
-            }
-            biometric::SlotMode::DeviceSession if !bio.is_session_available() => {
-                bail!("With this Mac unlock requires a Mac with a Secure Enclave");
-            }
-            _ => {}
-        }
         if lock(&self.session).is_none() {
             return Err(if set_up(&self.paths.data) {
                 fail(ErrorCode::Locked, "locked: run `shuvbolt unlock`")
@@ -1178,24 +1160,38 @@ impl Daemon {
                 )
             });
         }
+        let bio = self.refresh_biometric_status().await;
+        if !bio.is_available_for(mode) {
+            bail!(match mode {
+                biometric::SlotMode::Biometry => "Touch ID is not available on this Mac",
+                biometric::SlotMode::BiometryOrWatch => {
+                    "Touch ID and companion approval are unavailable; check System Settings"
+                }
+                biometric::SlotMode::DeviceSession => {
+                    "With this Mac unlock requires a Mac with a Secure Enclave"
+                }
+            });
+        }
         let now = session::now();
         let sealed =
             tokio::task::spawn_blocking(move || biometric::seal_new_for(mode, now)).await??;
         Ok(sealed)
     }
 
-    async fn set_touch_id(&self, enabled: bool) -> Result<()> {
+    async fn set_touch_id(&self, enabled: bool, watch: bool) -> Result<()> {
         self.cancel_biometric_prompt();
         let _transition = self.transition.lock().await;
         self.settle_activity(true);
         *lock(&self.biometric_cooldown_until) = None;
         if enabled {
-            let sealed = self.enroll_method(biometric::SlotMode::Biometry).await?;
+            let sealed = self
+                .enroll_method(biometric::SlotMode::touch_id(watch))
+                .await?;
             self.with(|s| {
                 s.store
                     .set_biometric(&sealed.key, &sealed.token)
                     .context("saving Touch ID key slot")?;
-                crate::config::set_touch_id(&self.paths.config, true)
+                crate::config::set_touch_id(&self.paths.config, true, watch)
                     .context("updating config.toml")
             })?;
             self.remember_slot(Some(sealed.meta));
@@ -1206,7 +1202,7 @@ impl Daemon {
             // unwritable or malformed `config.toml` must never leave a key
             // that unlocks the vault live behind a switch that says off.
             self.clear_enrolled_slot().await?;
-            crate::config::set_touch_id(&self.paths.config, false)
+            crate::config::set_touch_id(&self.paths.config, false, false)
                 .context("updating config.toml")?;
             self.watchers.settings();
             Ok(())
@@ -1256,7 +1252,7 @@ impl Daemon {
                 self.clear_enrolled_slot().await?;
                 None
             }
-            Some(method) => match biometric::SlotMode::of(method) {
+            Some(method) => match biometric::SlotMode::of(method, current.touch_id_watch()) {
                 Some(mode) => Some(self.enroll_method(mode).await?),
                 None => None,
             },
