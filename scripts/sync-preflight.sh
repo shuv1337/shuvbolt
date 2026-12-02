@@ -108,12 +108,12 @@ changed=$(git diff --name-only "$base" "$up")
 # to the files that encode them counts, plus (heuristically) any field read or
 # write elsewhere in core v2, pack and proto; serde schemas in crates/proto are
 # already sensitive above.
-encodings='^crates/core/src/v2/(checkpoint|data|frame|member|pack|wire|epoch|wrap)[a-z_]*\.rs$|^crates/pack/src/[a-z_]+\.rs$|^crates/(remote|viewer|send)/src/|^crates/cli/src/disk'
+encodings='^crates/core/src/v2/(checkpoint|codec|crypto|data|frame|member|pack|wire|epoch|wrap)[a-z_]*(\.rs$|/)|^crates/(pack|remote|viewer|send)/src/|^crates/cli/src/disk'
 wire=$( {
   grep -E "$encodings" <<<"$changed" || true
   git diff --name-only -G'(^|[^a-z_])(r|w|reader|writer|out|buf)\.(u8|u16|u32|u64|bytes|array|count|count_bounded|device|frame_id|str|item|take|remaining|finish|extend_from_slice|push)[(:<]' \
     "$base" "$up" -- crates/core/src/v2 crates/pack/src crates/proto/src
-} | grep -vE '(^|/)tests?(/|\.rs$)|_tests\.rs$' | sort -u)
+} | awk '!/(^|\/)tests?(\/|\.rs$)|_tests\.rs$/' | sort -u)
 set +e
 forecast=$(git merge-tree --write-tree --name-only "$FORK" "$up" 2>.sync/merge-tree.err)
 clean=$?
