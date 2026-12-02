@@ -1,6 +1,6 @@
 // Secure Enclave helper for Shuvbolt Touch ID unlock.
 //
-// Compiled by `crates/cli/build.rs` into `deadbolt-enclave` with an embedded
+// Compiled by `crates/enclave/build.rs` into `deadbolt-enclave` with an embedded
 // `__TEXT,__info_plist` section (`CFBundleIdentifier = "dev.shuv.shuvbolt.enclave"`,
 // `CFBundleDisplayName = "Shuvbolt"`), pinned by SHA-256 in the daemon binary,
 // and invoked over stdin/stdout pipes by `crates/cli/src/daemon/biometric.rs`.
@@ -8,8 +8,8 @@
 // Commands:
 //   deadbolt-enclave status
 //   deadbolt-enclave watch
-//   deadbolt-enclave seal [--mode <biometry|session>]
-//   deadbolt-enclave unseal [--mode <biometry|session>] [--non-interactive] [--reason <text>]
+//   deadbolt-enclave seal [--mode <biometry|biometry-or-watch|session>]
+//   deadbolt-enclave unseal [--mode <biometry|biometry-or-watch|session>] [--non-interactive] [--reason <text>]
 //   deadbolt-enclave group-container <group-id> <daemon-exe>
 //
 // Exit codes:
@@ -38,6 +38,7 @@ private let testFallbackStateHash = Data(repeating: 0xaa, count: 32)
 
 private enum SealMode: String {
     case biometry
+    case biometryOrWatch = "biometry-or-watch"
     case session
 }
 
@@ -114,6 +115,24 @@ private func currentBiometryState() -> (hash: Data?, notEnrolled: Bool) {
     return (nil, notEnrolled)
 }
 
+private func watchPolicy(allowBiometry: Bool) -> LAPolicy {
+    if #available(macOS 15.0, *) {
+        return allowBiometry
+            ? .deviceOwnerAuthenticationWithBiometricsOrCompanion
+            : .deviceOwnerAuthenticationWithCompanion
+    }
+    return allowBiometry
+        ? .deviceOwnerAuthenticationWithBiometricsOrWatch
+        : .deviceOwnerAuthenticationWithWatch
+}
+
+private func watchConstraint() -> SecAccessControlCreateFlags {
+    if #available(macOS 15.0, *) {
+        return .companion
+    }
+    return .watch
+}
+
 private func isBiometrySetChanged(recordedStateHash: Data, requireBiometry: Bool) -> Bool {
     guard !recordedStateHash.isEmpty else {
         return false
@@ -137,6 +156,13 @@ private func isBiometrySetChanged(recordedStateHash: Data, requireBiometry: Bool
 private func classifyError(_ error: Error, nonInteractive: Bool) -> ExitCode {
     let ns = error as NSError
     if ns.domain == LAError.errorDomain, let code = LAError.Code(rawValue: ns.code) {
+        if #available(macOS 15.0, *) {
+            if code == .companionNotAvailable {
+                return .unavailable
+            }
+        } else if code == .watchNotAvailable {
+            return .unavailable
+        }
         switch code {
         case .userCancel, .appCancel, .systemCancel, .userFallback:
             return nonInteractive ? .unavailable : .cancelled
@@ -250,8 +276,11 @@ private func systemIdleSeconds() -> UInt64 {
 private func runStatus() -> Never {
     let enclave = isEnclaveAvailable()
     let bio = enclave && currentBiometryState().hash != nil
+    let watch = enclave && LAContext().canEvaluatePolicy(watchPolicy(allowBiometry: false), error: nil)
+    let either = enclave && LAContext().canEvaluatePolicy(watchPolicy(allowBiometry: true), error: nil)
     let consoleUnlocked = isConsoleUnlocked()
-    var out = "enclave=\(enclave ? 1 : 0)\nbiometrics=\(bio ? 1 : 0)\nconsole_unlocked=\(consoleUnlocked ? 1 : 0)\n"
+    var out = "enclave=\(enclave ? 1 : 0)\nbiometrics=\(bio ? 1 : 0)\nwatch=\(watch ? 1 : 0)\n"
+    out += "biometrics_or_watch=\(either ? 1 : 0)\nconsole_unlocked=\(consoleUnlocked ? 1 : 0)\n"
     if let bootUUID = currentBootUUID() {
         out += "boot_uuid=\(hexEncode(bootUUID))\n"
     }
@@ -455,6 +484,14 @@ private func runSeal(mode: SealMode, requireBiometry: Bool) -> Never {
         } else {
             stateHash = currentBiometryState().hash ?? testFallbackStateHash
         }
+    case .biometryOrWatch:
+        flags.insert(watchConstraint())
+        // The SEP must be able to bind .biometryCurrentSet at key creation.
+        // With no enrolled set, use the companion constraint by itself.
+        stateHash = currentBiometryState().hash ?? Data()
+        if !stateHash.isEmpty {
+            flags.formUnion([.or, .biometryCurrentSet])
+        }
     case .session:
         guard let bootUUID = currentBootUUID(), bootUUID.count == 16 else {
             fail(.unavailable, "Mac boot session UUID is unavailable")
@@ -547,7 +584,7 @@ private func runUnseal(mode: SealMode, nonInteractive: Bool, requireBiometry: Bo
     let envStart = 2 + aadLen
     let stateHashLen = Int(input[input.startIndex + envStart])
     let seLenOffset = envStart + 1 + stateHashLen
-    guard stateHashLen > 0, input.count >= seLenOffset + 2 else {
+    guard (stateHashLen > 0 || mode == .biometryOrWatch), input.count >= seLenOffset + 2 else {
         fail(.invalidInput, "sealed input truncated before seLen")
     }
     let recordedStateHash = input.subdata(in: (envStart + 1) ..< seLenOffset)
@@ -563,6 +600,10 @@ private func runUnseal(mode: SealMode, nonInteractive: Bool, requireBiometry: Bo
         if isBiometrySetChanged(recordedStateHash: recordedStateHash, requireBiometry: requireBiometry) {
             fail(.invalidated, "enrolled Touch ID fingerprints changed")
         }
+    case .biometryOrWatch:
+        // The SEP enforces the fingerprint set on the biometry branch.
+        // A new fingerprint must not satisfy it, but the Watch still can.
+        break
     case .session:
         guard isConsoleUnlocked() else {
             fail(.unavailable, "Mac screen is locked")
@@ -670,7 +711,7 @@ private enum EnclaveHelper {
                 switch args[i] {
                 case "--mode":
                     guard i + 1 < args.count, let parsed = SealMode(rawValue: args[i + 1]) else {
-                        fail(.usage, "--mode requires biometry or session")
+                        fail(.usage, "--mode requires biometry, biometry-or-watch, or session")
                     }
                     mode = parsed
                     i += 2
@@ -704,7 +745,7 @@ private enum EnclaveHelper {
                 switch args[i] {
                 case "--mode":
                     guard i + 1 < args.count, let parsed = SealMode(rawValue: args[i + 1]) else {
-                        fail(.usage, "--mode requires biometry or session")
+                        fail(.usage, "--mode requires biometry, biometry-or-watch, or session")
                     }
                     mode = parsed
                     i += 2

@@ -475,7 +475,11 @@ enum DaemonCommand {
 #[derive(Subcommand)]
 enum TouchIdCommand {
     /// Enable Touch ID unlock (unlocks the store first if needed).
-    On,
+    On {
+        /// Also allow approval with a nearby Apple Watch.
+        #[arg(long)]
+        watch: bool,
+    },
     /// Disable Touch ID unlock and remove the enrolled key slot.
     Off,
     /// Show whether Touch ID unlock is available, enabled and ready.
@@ -746,14 +750,22 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Commands::TouchId { command } => {
             let status = client::ensure_running(&paths).await?;
             match command.unwrap_or(TouchIdCommand::Status) {
-                TouchIdCommand::On => {
+                TouchIdCommand::On { watch } => {
                     if !status.initialized {
                         bail!("this device is not set up; run `shuvbolt init` or `shuvbolt join`");
                     }
-                    let reply =
-                        request(&paths, Command::TouchIdSet { enabled: true }, from_stdin).await?;
+                    let command = if watch {
+                        Command::TouchIdWatchEnable
+                    } else {
+                        Command::TouchIdSet { enabled: true }
+                    };
+                    let reply = request(&paths, command, from_stdin).await?;
                     reply::done(reply)?;
-                    println!("Touch ID unlock enabled");
+                    if watch {
+                        println!("Touch ID unlock enabled with Apple Watch approval");
+                    } else {
+                        println!("Touch ID unlock enabled");
+                    }
                 }
                 TouchIdCommand::Off => {
                     request(&paths, Command::TouchIdSet { enabled: false }, from_stdin).await?;
@@ -774,6 +786,12 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                         "enabled (enter passphrase once to finish turning on)"
                     };
                     println!("touchid\t{state}");
+                    let watch = if status.apple_watch_available {
+                        "available"
+                    } else {
+                        "unavailable"
+                    };
+                    println!("apple-watch\t{watch}");
                 }
             }
         }

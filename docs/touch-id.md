@@ -1,12 +1,39 @@
-# Touch ID unlock on macOS
+# Touch ID and Apple Watch approval on macOS
 
-Design for unlocking Deadbolt's local store (`crates/cli/src/disk.rs` over `deadbolt-pack`) with Touch ID from the background daemon (`crates/cli`, `Deadbolt.app/Contents/Helpers/deadbolt`).
+Design for unlocking the local store (`crates/cli/src/disk.rs` over `deadbolt-pack`) and verifying passkey ceremonies from the background daemon.
+
+## Enable Apple Watch approval in Shuvbolt
+
+1. In macOS **System Settings → Touch ID & Password** (or **Login Password**),
+   turn on your watch under **Apple Watch**. On macOS 12, look for **Use your
+   Apple Watch to unlock apps and your Mac** in **Security & Privacy**.
+   [Apple's Auto Unlock requirements](https://support.apple.com/en-us/102442)
+   include Wi‑Fi and Bluetooth, the same Apple Account with two-factor
+   authentication, and a passcode on the watch.
+2. Start Shuvbolt from the Mac's logged-in desktop. If a daemon is already
+   running from SSH, quit the app and other clients, run `shuvbolt debug daemon
+   stop` from the local Terminal, then reopen `Shuvbolt.app` so the app starts
+   the daemon in the GUI login session.
+3. Unlock the vault with its passphrase, then run `shuvbolt touchid status`
+   and `shuvbolt touchid on --watch` in the local Terminal. Status reports
+   `apple-watch` availability independently of opt-in. The option replaces an
+   existing Touch ID slot with a newly sealed key; the old key's access policy
+   cannot be edited. Passphrase unlocks continue to refresh the enrolled slot.
+4. Lock the vault and start quick unlock from the app or Terminal. When the
+   watch displays the macOS approval request, double-click its side button.
+   Passkey user verification can use the same approval while the vault is open.
+
+The watch must be near the Mac (within Bluetooth range), unlocked, and on your
+wrist. Apple Watch approval does not work remotely over the internet. To drop
+Watch approval while keeping Touch ID, run `shuvbolt touchid on` while unlocked
+on a Mac with usable Touch ID. `shuvbolt touchid off` removes the whole slot.
 
 ## Summary
 
 Deadbolt uses a **Secure Enclave P-256 key (`CryptoKit.SecureEnclave.P256.KeyAgreement.PrivateKey`) whose hardware-sealed `dataRepresentation` blob is stored in `device/biometric.slot`** alongside the AEAD-wrapped 256-bit device root.
 
 - **Hardware-bound to Touch ID:** the private key is generated inside the Secure Enclave with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` and `[.privateKeyUsage, .biometryCurrentSet]`. The private scalar never leaves the Secure Enclave; decrypting the store's wrapping key requires a live Touch ID match from the currently enrolled fingerprint set.
+- **Opt-in Watch approval:** the Secure Enclave key uses `[.privateKeyUsage, .or, .biometryCurrentSet, .watch]` (macOS 15 and later name `.watch` `.companion`). When no enrolled fingerprint state is available at enrollment, it uses `[.privateKeyUsage, .watch]`; Touch ID is not an option on that slot. In both cases macOS authorizes the ECDH operation itself. There is no Mac login password fallback.
 - **No Keychain state, no restricted entitlements, no provisioning profile:** unlike `kSecUseDataProtectionKeychain` (which stores items in `secd` and fails with `errSecMissingEntitlement = -34018` or gets `SIGKILL`ed by `amfid` unless every executable is wrapped in an `.app` bundle with an Apple-issued `Contents/embedded.provisionprofile`), `CryptoKit.SecureEnclave`'s `dataRepresentation` is an opaque blob encrypted by the Secure Enclave's hardware UID key and stored in `device/biometric.slot`.
 - **Authenticated helper beside the daemon:** a small Swift helper (`deadbolt-enclave`, ~50 KB stripped, `CFBundleIdentifier = "anomaly.deadbolt.enclave"`) is compiled once, signed, pinned by the SHA-256 digest of those exact signed bytes (`DEADBOLT_ENCLAVE_SHA256`) inside `deadbolt` and `deadbolt-ui`, and shipped next to the daemon: at `Deadbolt.app/Contents/Helpers/deadbolt-enclave`, and beside `deadbolt` in the macOS CLI tarballs (install script, Homebrew formula). A `deadbolt` without its helper beside it reports `touch_id_available = false` unless talking to a running `Deadbolt.app` daemon over the control socket.
 - **Zero `unsafe` in Rust and zero new crate dependencies:** the daemon verifies the helper's SHA-256 before spawning it and reads the 32-byte key from `stdout` directly into a fixed `Zeroizing<[u8; 32]>` buffer.
@@ -98,10 +125,11 @@ There are two ways to persist the Secure Enclave key handle on macOS:
 
 ---
 
-## Why `.biometryCurrentSet` only (no `.devicePasscode`)
+## Fingerprint and Apple Watch invalidation
 
-- **Use `.biometryCurrentSet`, not `.biometryAny`:** enrolling a new fingerprint in macOS System Settings only requires the user's macOS login password. With `.biometryCurrentSet`, adding or removing a fingerprint changes the SEP's biometric database digest and immediately invalidates the Secure Enclave key in hardware.
-- **Do not add `.or | .devicePasscode`:** allowing the macOS login password to satisfy the access control would reduce the vault's security to the user's macOS login password. Deadbolt's fallback is always the **vault passphrase**. We set `LAContext.localizedFallbackTitle = ""` so the macOS Touch ID sheet shows only **Cancel**.
+- **Touch ID:** adding or removing a fingerprint changes the SEP's biometric database digest. A fingerprint-only slot is invalidated and reset. The Watch-enabled slot still binds its fingerprint branch to `.biometryCurrentSet`; it leaves availability of the companion branch to macOS and does not reset the whole slot on a fingerprint change.
+- **Apple Watch:** the hardware policy requires a companion authorized by macOS. Turning off Auto Unlock or removing the watch removes that approval path until an eligible companion is enabled again. The slot does not pin a particular watch or record a companion-set digest. A watch going out of range, being locked, or being taken off your wrist does not wipe enrollment. The usual passphrase cadence, passphrase change, opt-out and device removal rules still apply. As with Touch ID-only slots, an old copy of the slot cannot be revoked just by deleting the current file.
+- **Vault passphrase fallback:** the key's access control does not include `.devicePasscode`. `LAContext.localizedFallbackTitle = ""` hides the Mac login password fallback.
 
 ---
 
@@ -127,10 +155,11 @@ An optional `0600` file in `<data>/device/`, created and deleted whole, storing 
 ```text
 magic           "DBSE" (4 bytes)
 version         1 (u8)
-flags           bit 0 = biometryCurrentSet (u8)
+flags           bit 0 = Touch ID only, bit 1 = With this Mac, bit 2 = Touch ID or Apple Watch (u8)
 created_at      Unix seconds when enrolled (u64 LE, 8 bytes)
-state_hash_len  length of LAContext.domainState.biometry.stateHash (u8, 32 bytes)
-state_hash      biometry stateHash at enrollment (fallback evaluatedPolicyDomainState)
+state_hash_len  length of enrollment state (u8; zero for Watch-only)
+state_hash      biometry stateHash at enrollment (fallback evaluatedPolicyDomainState),
+                or the boot UUID for With this Mac
 se_len          length of SecureEnclave.P256.KeyAgreement.PrivateKey.dataRepresentation (u16 LE)
 se_blob         SEP-sealed P-256 private key (~569 bytes)
 eph_pub         ephemeral P-256 public key, X9.63 uncompressed (65 bytes)
@@ -143,9 +172,10 @@ aes_gcm_box     AES-256-GCM(hkdf_key, nonce (12) ‖ ciphertext (32) ‖ tag (16
 #### In `config.toml` (`crates/cli/src/config.rs`)
 
 ```toml
-# Unlock with Touch ID on macOS after unlocking once with your passphrase
-# (default false).
-touch_id = true
+# Unlock with Touch ID on macOS after unlocking once with your passphrase.
+unlock_method = "touch-id"
+# Optional; set by `shuvbolt touchid on --watch` when renewing the hardware key.
+touch_id_watch = true
 ```
 
 ### 2. Helper authentication and packaging
@@ -162,13 +192,13 @@ touch_id = true
 
 | Event | What happens to `device/biometric.slot` |
 | --- | --- |
-| **Opt-in while unlocked** (`Command::TouchIdSet { enabled: true }` or `deadbolt touchid on`) | Enrolls a fresh Secure Enclave key and writes `device/biometric.slot` (no finger prompt needed to generate the key and encrypt to its public key), then writes `touch_id = true` to `config.toml`. |
-| **Passphrase unlock while `touch_id = true`** | Rotates the Secure Enclave key and `biometric_key`, refreshing `created_at` and `state_hash`. |
+| **Opt-in while unlocked** (`shuvbolt touchid on` or `shuvbolt touchid on --watch`) | Enrolls a fresh Secure Enclave key and writes `device/biometric.slot` without an approval prompt, then writes the selected policy to `config.toml`. |
+| **Passphrase unlock while quick unlock is enabled** | When macOS reports the configured policy is available, rotates the Secure Enclave key and `biometric_key`, refreshing `created_at` and the enrollment state. |
 | **Normal lock** (`deadbolt lock`, ⌘L, idle timeout, sleep, screen lock, daemon restart, Mac reboot) | **Kept** on disk. `Session` and `Unlocked` are dropped and zeroized in RAM; the next unlock can use Touch ID. |
 | **14 days since last passphrase unlock** (`now < created_at` or `now - created_at > 14d`) | **Wiped**. A "don't forget your passphrase" rule enforced against wall-clock `SystemTime` (`created_at <= now <= created_at + 14d`): requires entering the passphrase at least once every 14 days (and if the system clock moves backward past `created_at`), which automatically re-enrolls Touch ID. |
-| **Fingerprint added or removed in System Settings** (`stateHash` mismatch) | `deadbolt-enclave` compares `LAContext.domainState.biometry.stateHash` (fallback `evaluatedPolicyDomainState`) against the `state_hash` recorded at enrollment. On mismatch, exits with code `12` (`invalidated`), and the daemon **wipes** the slot and sets `touch_id_reset = true` so the UI explains *"Touch ID was reset; enter your passphrase"*. Upgrading across macOS 14 → macOS 15 transitions the fallback `evaluatedPolicyDomainState` to `domainState.biometry.stateHash`, causing a one-time slot reset on the first unlock after the OS upgrade. |
+| **Fingerprint added or removed in System Settings** (`stateHash` mismatch) | For Touch ID-only slots, `deadbolt-enclave` compares `LAContext.domainState.biometry.stateHash` (fallback `evaluatedPolicyDomainState`) against the `state_hash` recorded at enrollment. On mismatch, exits with code `12` (`invalidated`), and the daemon **wipes** the slot and sets `touch_id_reset = true`. Upgrading from macOS 14 to macOS 15 also changes the source of the hash and can cause this reset once. For Watch-enabled slots the Secure Enclave enforces the stored fingerprint set without an early reset. |
 | **Passphrase changed** (`Unlocked::change_passphrase_with_params` with `old != new`) | **Deleted** when rewriting the passphrase slot in `device/local-<m>.sealed`. |
-| **Settings toggle off** (`Command::TouchIdSet { enabled: false }` or `deadbolt touchid off`) | **Deleted** immediately (works whether the store is currently unlocked or locked) and sets `touch_id = false` in `config.toml`. |
+| **Settings toggle off** (`Command::TouchIdSet { enabled: false }` or `shuvbolt touchid off`) | **Deleted** immediately (works whether the store is currently unlocked or locked) and clears the opt-in in `config.toml`. |
 | **This device removed from all its vaults** | **Deleted** when the daemon's vault list is non-empty and this device is no longer a member of any vault in `session.vaults`. |
 | **User cancels prompt, lid closed, lockout, failed finger tap, or unknown error** | **Kept** on disk (`exit 10` / `exit 11` / `exit 14`). Never wipes enrollment. |
 
@@ -177,9 +207,11 @@ touch_id = true
 - **Protocol (`crates/proto/src/daemon/`, re-exported as `deadbolt_client::protocol`):**
   - `Command::UnlockBiometric { timeout_secs: Option<u64> }`
   - `Command::TouchIdSet { enabled: bool }`
+  - `Command::TouchIdWatchEnable`
   - `Status` adds:
-    - `touch_id_available: bool` (cached with a 60 s TTL when available and 2 s when unavailable or on probe error, warmed at daemon startup and refreshed in the background via `spawn_blocking` when stale, as well as on passphrase unlock and `TouchIdSet`, so `status()` never blocks on a subprocess and waking from clamshell mode or reconnecting a Magic Keyboard with Touch ID recovers without restarting the daemon)
-    - `touch_id_enabled: bool` (`touch_id = true` in `config.toml` and `touch_id_available`)
+    - `touch_id_available: bool` (whether the configured Touch ID/Watch policy can be used)
+    - `apple_watch_available: bool` (whether macOS can evaluate its Watch/companion-only policy, even without Shuvbolt opt-in)
+    - `touch_id_enabled: bool` (`unlock_method = "touch-id"` in `config.toml` and `touch_id_available`)
     - `touch_id_ready: bool` (`touch_id_enabled` and a valid non-expired token is in `device/biometric.slot`, tracked in daemon memory so `status()` never opens the store)
     - `touch_id_reset: bool` (true when `touch_id_enabled` is true on an initialized store that previously had a biometric slot enrolled whose slot has since expired or been invalidated/wiped, so the UI shows *"Touch ID was reset; enter your passphrase"* rather than the first-time *"Enter your passphrase once to finish turning on Touch ID"*)
 - **Concurrency, timeout, and cancellation (`crates/cli/src/daemon`):**
@@ -189,7 +221,7 @@ touch_id = true
   - While unlocked, `Unlock` and `UnlockBiometric` set a shorter idle timeout at once; a longer one, or never, only with the right passphrase or after a Touch ID prompt succeeds. A request joining another's prompt may only shorten the timeout that request set.
   - After a user-cancelled prompt, a 2 s cooldown prevents rapid window-focus or summon events from immediately re-prompting; programmatic cancellations do not arm the cooldown.
 - **CLI (`crates/cli`):**
-  - `deadbolt touchid on` / `deadbolt touchid off` / `deadbolt touchid status`.
+  - `shuvbolt touchid on [--watch]` / `shuvbolt touchid off` / `shuvbolt touchid status`.
   - Interactive `deadbolt unlock` (and automatic unlock on interactive commands) tries `Command::UnlockBiometric` first when `status.touch_id_ready` is true, stdin is a TTY, `SSH_CONNECTION` is not set, and neither `DEADBOLT_PASSPHRASE` nor `--passphrase-stdin` was given; on cancel or unavailability, falls back cleanly to the terminal passphrase prompt (printing the error reason on non-cancel failures).
 - **App (`crates/app`):**
   - **Auto-prompt rule:** The app auto-triggers `Job::UnlockBiometric` when it launches (and is focused) into a locked store with `touch_id_ready = true`, when the quick panel is summoned while locked, or when the locked main window gains focus after a background lock event (such as locking while another app was active or after sleep/screen-lock unfocused the window). If the store locks while the main window remains focused (e.g. clicking Lock / `⌘L`, or an idle timeout while Deadbolt is still the frontmost focused window), it stays at rest until the user clicks **Touch ID**, presses `⏎` on an empty passphrase field, or switches away and focuses Deadbolt again.

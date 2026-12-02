@@ -278,7 +278,7 @@ mod tests {
                 .is_err()
         );
         // Without Touch ID the pick in the browser is the user's say.
-        crate::config::set_touch_id(&f.daemon.paths.config, false).unwrap();
+        crate::config::set_touch_id(&f.daemon.paths.config, false, false).unwrap();
         *f.daemon.biometric_hook.lock().unwrap() = Some(Arc::new(|_| unreachable!()));
         let reply = f
             .daemon

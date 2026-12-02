@@ -71,6 +71,8 @@ pub enum Command {
     TouchIdSet {
         enabled: bool,
     },
+    /// Enrolls Touch ID or Apple Watch quick unlock (requires the store unlocked).
+    TouchIdWatchEnable,
     Lock,
     /// Streams [`crate::daemon::Change`]s until the client hangs up or the
     /// daemon stops.
@@ -745,6 +747,7 @@ impl Command {
             },
             Self::UnlockBiometric { .. }
             | Self::TouchIdSet { .. }
+            | Self::TouchIdWatchEnable
             | Self::Lock
             | Self::Watch { .. }
             | Self::VaultCreate { .. }
@@ -811,6 +814,7 @@ impl Command {
             Self::Unlock { .. } => "unlock",
             Self::UnlockBiometric { .. } => "unlock-biometric",
             Self::TouchIdSet { .. } => "touch-id-set",
+            Self::TouchIdWatchEnable => "touch-id-watch-enable",
             Self::Lock => "lock",
             Self::Watch { .. } => "watch",
             Self::AppActivate { .. } => "app-activate",
