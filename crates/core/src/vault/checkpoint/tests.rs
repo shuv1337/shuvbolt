@@ -447,3 +447,81 @@ fn maximum_frontier_is_rejected_and_removal_does_not_overflow() {
     let result = v.transact(|w| w.remove(&a, b.id()), |_, _| Ok::<_, Error>(()));
     assert!(result.is_ok());
 }
+
+/// Signs a checkpoint as builds before #317 did: the same payload without
+/// `meta_mac`, so it ends `state_mac`, `pack_hash`, `pack_len`.
+fn legacy_checkpoint(v: &mut Vault, a: &Author) -> FrameId {
+    v.transact(
+        |w| {
+            let me = a.id();
+            let (epoch, key) = w.write_epoch(a.keys().sign_key())?;
+            let (seq, prev) = w.position(&me, LogKind::Data);
+            let ctx = w.fold_ctx();
+            let pack = crate::v2::compact(&ctx, w.base.as_ref(), w.fold_inputs())
+                .map_err(super::frame_err)?;
+            // As `checkpoint` above: the "sealed" bytes are the plaintext records.
+            let records = pack.split().map_err(super::frame_err)?;
+            let mut sealed = records.meta.to_vec();
+            for item in records.items {
+                sealed.extend_from_slice(&item.head);
+                sealed.extend_from_slice(&item.secret);
+            }
+            let k_mac = key.mac_key(&w.id, &epoch);
+            let mut payload = crate::v2::build_checkpoint(
+                &k_mac,
+                &pack,
+                crate::v2::PackCommitment::of(&sealed),
+                w.mheads(),
+                a.now_ms(),
+            )
+            .map_err(super::frame_err)?;
+            payload.meta_mac = None;
+            let frame = payload
+                .seal(a.keys().sign_key(), w.id, seq, prev, epoch, &key)
+                .map_err(super::frame_err)?;
+            Ok(w.stage(vec![frame], None)?[0])
+        },
+        |_, _| Ok::<_, Error>(()),
+    )
+    .unwrap()
+}
+
+/// A checkpoint from before #317 has no `meta_mac`. It must still open and
+/// link its author's data stream: the frames after it fold (deletes,
+/// later imports), it is never a base, and no judge disputes it.
+#[test]
+fn a_pre_317_checkpoint_links_the_stream_but_is_never_a_base_or_disputed() {
+    let (a, mut v, b, mut vb) = two();
+    fill(&mut v, &a, 3);
+    let legacy = legacy_checkpoint(&mut v, &a);
+    fill(&mut v, &a, 2);
+    let doomed = v.items()[0].id;
+    v.write(&a, vec![crate::ops::DataOp::delete(doomed)])
+        .unwrap();
+    assert_eq!(v.sealed_count(), 0, "the legacy checkpoint opens");
+    assert_eq!(v.items().len(), 4);
+    assert_eq!(v.deleted().len(), 1);
+
+    // Another device folds the whole stream past it from genesis.
+    give(&v, &mut vb, b.keys().kem_key());
+    assert_eq!(vb.sealed_count(), 0);
+    assert_eq!(vb.items(), v.items());
+    assert_eq!(vb.deleted().len(), 1);
+
+    // It is not a checkpoint anyone counts, adopts or disputes.
+    assert!(vb.checkpoints().all(|(f, _)| f.id != legacy));
+    let disputed = vb
+        .transact(|w| w.judge_checkpoints(&b), |_, _| Ok::<_, Error>(()))
+        .unwrap();
+    assert_eq!(disputed, 0);
+    let frames: Vec<_> = v.frames().cloned().collect();
+    let reopened = Vault::open(a.keys(), frames).unwrap();
+    assert_eq!(reopened.items(), v.items());
+    assert!(reopened.base_checkpoint().is_none());
+
+    // A current checkpoint on top still works as a base.
+    let made = checkpoint(&mut v, &a);
+    assert_eq!(v.adopt_local_base(made.pack), Some(made.frame));
+    assert_eq!(v.items().len(), 4);
+    assert_eq!(v.deleted().len(), 1);
+}

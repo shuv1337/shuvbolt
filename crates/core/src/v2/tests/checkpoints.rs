@@ -294,3 +294,30 @@ fn incremental_checkpoint_restores_previously_uncompacted_causality() {
         .meta_mac
     );
 }
+
+/// A payload written before #317 has no `meta_mac`: it decodes as `None`,
+/// re-encodes to the same bytes, and matches no pack, so nothing adopts it.
+#[test]
+fn a_pre_317_payload_decodes_without_meta_mac_and_matches_no_pack() {
+    let current = CheckpointPayload {
+        frontier: vec![],
+        mheads: vec![],
+        timestamp_ms: 7,
+        state_mac: [1; 32],
+        meta_mac: Some([2; 32]),
+        pack_hash: [3; 32],
+        pack_len: 9,
+    };
+    let bytes = current.encode().unwrap();
+    // The old layout is the current one without the 32 `meta_mac` bytes.
+    let at = bytes.len() - (32 + 8) - 32;
+    let legacy_bytes = [&bytes[..at], &bytes[at + 32..]].concat();
+    let legacy = CheckpointPayload::decode(&legacy_bytes).unwrap();
+    assert_eq!(legacy.meta_mac, None);
+    assert_eq!(legacy.pack_hash, [3; 32]);
+    assert_eq!(legacy.pack_len, 9);
+    assert_eq!(legacy.encode().unwrap(), legacy_bytes);
+    assert_eq!(CheckpointPayload::decode(&bytes).unwrap(), current);
+    // A truncated current payload is still refused.
+    assert!(CheckpointPayload::decode(&bytes[..bytes.len() - 1]).is_err());
+}
