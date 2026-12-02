@@ -351,6 +351,46 @@ async fn a_sleep_past_the_idle_deadline_locks_at_once() {
     );
 }
 
+#[tokio::test]
+async fn system_events_clear_passkey_grace_even_with_lock_on_sleep_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = daemon(dir.path());
+    std::fs::write(
+        &daemon.paths.config,
+        "lock_on_sleep = false\npasskey_verify_grace = \"5m\"\n",
+    )
+    .unwrap();
+    daemon.setup(passphrase(), "device".into()).await.unwrap();
+    daemon.with(|s| s.create_vault("personal")).unwrap();
+    for event in [
+        SystemEvent::Sleep,
+        SystemEvent::Slept(Duration::from_secs(5)),
+        SystemEvent::ScreenLocked,
+        SystemEvent::WatcherLost,
+    ] {
+        daemon.lock().await;
+        daemon.unlock(passphrase(), Some(3600)).await.unwrap();
+        assert!(
+            !daemon
+                .with(|s| Ok(s.passkey_verified_at.is_empty()))
+                .unwrap()
+        );
+
+        let (tx, rx) = mpsc::channel(1);
+        tx.try_send(event).unwrap();
+        drop(tx);
+        daemon.clone().follow_system(rx).await;
+
+        assert!(
+            daemon
+                .with(|s| Ok(s.passkey_verified_at.is_empty()))
+                .unwrap(),
+            "{event:?} clears grace and leaves the vault unlocked"
+        );
+    }
+    daemon.lock().await;
+}
+
 /// One request over a socket pair, and its reply.
 async fn ask(daemon: &Arc<Daemon>, command: Command) -> Reply {
     let (server, client) = UnixStream::pair().unwrap();

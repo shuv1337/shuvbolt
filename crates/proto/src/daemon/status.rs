@@ -12,6 +12,9 @@ pub const DEFAULT_CLIPBOARD_CLEAR_SECS: u64 = 30;
 /// Default idle auto-lock timeout when `unlock_timeout` is omitted (10 minutes).
 pub const DEFAULT_UNLOCK_TIMEOUT_SECS: u64 = 10 * 60;
 
+/// Hard ceiling for reusing passkey user verification (one hour).
+pub const MAX_PASSKEY_VERIFY_GRACE_SECS: u64 = 60 * 60;
+
 /// Default passphrase confirmation cadence for Touch ID unlock (14 days).
 pub const DEFAULT_TOUCH_ID_PASSPHRASE_AFTER_SECS: u64 = 14 * 24 * 60 * 60;
 
@@ -66,6 +69,9 @@ pub struct Status {
     /// changes it, and the daemon applies it to the open vault at once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unlock_timeout_secs: Option<u64>,
+    /// How long supported passkey ceremonies can reuse user verification (0 = off).
+    #[serde(default)]
+    pub passkey_verify_grace_secs: u64,
     /// Whether the vault locks when this computer sleeps or its screen locks.
     #[serde(default)]
     pub lock_on_sleep: bool,

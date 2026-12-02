@@ -372,6 +372,9 @@ pub enum Reply {
         /// can still get it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         can_verify_passphrase: bool,
+        /// Whether registration in the default vault can reuse recent verification.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        verified: bool,
     },
     /// A new passkey's registration. Binary values are base64url.
     PasskeyCreated {

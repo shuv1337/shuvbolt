@@ -2,20 +2,22 @@
 //! authenticator ([`deadbolt_engine::passkeys`]).
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use deadbolt_client::telemetry;
+use deadbolt_core::VaultId;
 #[cfg(test)]
 use zeroize::Zeroizing;
 
 pub use deadbolt_engine::passkeys::*;
 
-use super::commands::finish;
-use super::session;
-use super::{Conversation, Daemon, biometric};
+use super::commands::{ReqCtx, finish};
+use super::session::{self, Session, unhex};
+use super::{Conversation, Daemon, biometric, fail};
 use crate::config::Config;
 use crate::lock;
-use crate::protocol::{Command, Reply, Secret, Verify};
+use crate::protocol::{CallerClass, CallerInfo, Check, Command, ErrorCode, Reply, Secret, Verify};
 use crate::webauthn;
 
 /// Owns `passkey_prompt` for one ceremony: however the task ends, aborted
@@ -55,15 +57,62 @@ impl Drop for PasskeyPromptGuard<'_> {
     }
 }
 
+impl Session {
+    fn recently_verified(&self, vault: VaultId, grace: Duration, now: Instant) -> bool {
+        self.passkey_verified_at
+            .get(&vault)
+            .is_some_and(|&(at, stored_grace)| now.duration_since(at) < stored_grace.min(grace))
+    }
+
+    pub(super) fn record_passkey_verification(&mut self, vault: VaultId, grace: Duration) {
+        if !grace.is_zero() {
+            self.passkey_verified_at
+                .insert(vault, (Instant::now(), grace));
+        }
+    }
+
+    pub(super) fn check_passkey_epoch(&self, epoch: u64) -> Result<()> {
+        if self.epoch != epoch {
+            return Err(fail(
+                ErrorCode::Cancelled,
+                "the vault locked during verification",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn can_reuse_passkey_verification(caller: &CallerInfo) -> bool {
+    caller.class == CallerClass::BrowserHost
+        || (cfg!(target_os = "linux") && matches!(caller.check, Check::Unverified | Check::None))
+}
+
 impl Daemon {
     pub(super) async fn passkey(
         self: Arc<Self>,
         command: Command,
-        conv: &Conversation,
+        ctx: &ReqCtx<'_>,
     ) -> Result<Reply> {
         match command {
             Command::PasskeyList { origin, rp_id } => {
-                let (rp_id, passkeys) = self.with(|s| list(s, &origin, rp_id.as_deref()))?;
+                let (rp_id, passkeys, verified) = self.with(|s| {
+                    let (rp_id, mut passkeys) = list(s, &origin, rp_id.as_deref())?;
+                    let grace = if can_reuse_passkey_verification(ctx.caller) {
+                        self.passkey_verify_grace()
+                    } else {
+                        Duration::ZERO
+                    };
+                    let now = Instant::now();
+                    let verified = s
+                        .resolve(None)
+                        .is_ok_and(|vault| s.recently_verified(vault, grace, now));
+                    for key in &mut passkeys {
+                        key.verified = unhex(&key.passkey.vault).is_ok_and(|id| {
+                            s.recently_verified(VaultId::from_bytes(id), grace, now)
+                        });
+                    }
+                    Ok((rp_id, passkeys, verified))
+                })?;
                 let can_verify = self.can_verify();
                 Ok(Reply::Passkeys {
                     rp_id,
@@ -72,6 +121,7 @@ impl Daemon {
                     // Without Touch ID to offer, the vault's passphrase is
                     // how a site that requires verification still gets it.
                     can_verify_passphrase: !can_verify,
+                    verified,
                 })
             }
             Command::PasskeyCreate {
@@ -85,8 +135,8 @@ impl Daemon {
                 verify,
                 passphrase,
             } => {
-                let mut new = self.with(|s| {
-                    check_create(
+                let (mut new, target) = self.with(|s| {
+                    let new = check_create(
                         s,
                         &origin,
                         rp_id.as_deref(),
@@ -94,14 +144,26 @@ impl Daemon {
                         &user_id,
                         &user_name,
                         &exclude,
-                    )
+                    )?;
+                    Ok((new, (s.epoch, s.resolve(None)?)))
                 })?;
                 new.display_name = user_text(&user_display_name);
                 let reason = format!("save a passkey for {}", new.rp_id);
-                let verified = self.verify_user(conv, verify, &reason, passphrase).await?;
+                let verified = self
+                    .verify_passkey(ctx, verify, &reason, passphrase, target, false)
+                    .await?;
                 let now = i64::try_from(session::now()).unwrap_or(i64::MAX);
                 let mut sign = telemetry::child("daemon.passkey.sign");
-                let made = self.with(|s| create_passkey(s, &new, verified, now));
+                let made = self.with(|s| {
+                    s.check_passkey_epoch(target.0)?;
+                    if verified && s.resolve(None)? != target.1 {
+                        return Err(fail(
+                            ErrorCode::Cancelled,
+                            "the default vault changed during verification",
+                        ));
+                    }
+                    create_passkey(s, &new, verified, now)
+                });
                 finish(&mut sign, &made);
                 sign.end();
                 let made = made?;
@@ -122,15 +184,21 @@ impl Daemon {
                 passkey,
                 challenge,
                 verify,
+                fresh_verification,
                 passphrase,
             } => {
                 let rp = self::rp_id(&origin, rp_id.as_deref())?;
                 webauthn::challenge(&challenge)?;
-                self.with(|s| find(s, &passkey, &rp).map(drop))?;
+                let target = self.with(|s| Ok((s.epoch, find(s, &passkey, &rp)?.0)))?;
                 let reason = format!("sign in to {rp} with a passkey");
-                let verified = self.verify_user(conv, verify, &reason, passphrase).await?;
+                let verified = self
+                    .verify_passkey(ctx, verify, &reason, passphrase, target, fresh_verification)
+                    .await?;
                 let mut span = telemetry::child("daemon.passkey.sign");
-                let signed = self.with(|s| sign(s, &origin, &rp, &passkey, &challenge, verified));
+                let signed = self.with(|s| {
+                    s.check_passkey_epoch(target.0)?;
+                    sign(s, &origin, &rp, &passkey, &challenge, verified)
+                });
                 finish(&mut span, &signed);
                 span.end();
                 let signed = signed?;
@@ -145,6 +213,57 @@ impl Daemon {
             }
             _ => Err(anyhow!("not a passkey request")),
         }
+    }
+
+    pub(super) fn passkey_verify_grace(&self) -> Duration {
+        Config::load(&self.paths.config)
+            .and_then(|config| config.passkey_verify_grace())
+            .unwrap_or_default()
+    }
+
+    /// Reuse UV for browser ceremonies; the extension requests fresh UV
+    /// for automatic sign-in, and caller classification is advisory on Linux.
+    async fn verify_passkey(
+        &self,
+        ctx: &ReqCtx<'_>,
+        verify: Verify,
+        reason: &str,
+        passphrase: Option<Secret>,
+        (epoch, vault): (u64, VaultId),
+        fresh_verification: bool,
+    ) -> Result<bool> {
+        if verify == Verify::Discouraged {
+            if fresh_verification {
+                return Err(anyhow!("fresh verification cannot be discouraged"));
+            }
+            return Ok(false);
+        }
+        if !fresh_verification
+            && passphrase.is_none()
+            && can_reuse_passkey_verification(ctx.caller)
+            && self.with(|s| {
+                s.check_passkey_epoch(epoch)?;
+                Ok(s.recently_verified(vault, self.passkey_verify_grace(), Instant::now()))
+            })?
+        {
+            return Ok(true);
+        }
+        let verify = if fresh_verification {
+            Verify::Required
+        } else {
+            verify
+        };
+        let verified = self
+            .verify_user(ctx.conv, verify, reason, passphrase)
+            .await?;
+        if verified {
+            self.with(|s| {
+                s.check_passkey_epoch(epoch)?;
+                s.record_passkey_verification(vault, self.passkey_verify_grace());
+                Ok(())
+            })?;
+        }
+        Ok(verified)
     }
 
     /// Whether a ceremony can verify the user with a current enrollment.
@@ -166,13 +285,12 @@ impl Daemon {
             .then_some((token, mode, max_age))
     }
 
-    /// Verifies the user for a passkey ceremony, as unlock does: with Touch
-    /// ID when it's on and set up for this store, else with `passphrase`,
-    /// the vault's, checked against the same rate-limited KDF and guess
-    /// backoff as unlock. `true` only then, which is what sets the WebAuthn
+    /// Verifies the user for a passkey ceremony with Touch ID or an opted-in
+    /// Apple Watch, or with the vault's `passphrase` using unlock's rate-limited
+    /// KDF and guess backoff. `true` only then, which is what sets the WebAuthn
     /// UV flag. `false`, without asking, when the site discourages it, or
-    /// when it merely prefers it and there is no Touch ID or passphrase to
-    /// offer; an error if the site requires it then, if the passphrase is
+    /// when it merely prefers it and no verification method is available.
+    /// Returns an error if the site requires it then, if the passphrase is
     /// wrong, if the user cancels, or if the client hangs up.
     pub(super) async fn verify_user(
         &self,
@@ -588,7 +706,7 @@ pub(super) mod tests {
             daemon
                 .biometric_was_enrolled
                 .store(true, std::sync::atomic::Ordering::SeqCst);
-            *daemon.touch_id_available_override.lock().unwrap() = Some(true);
+            daemon.mock_touch_id_available();
             crate::config::set_touch_id(&daemon.paths.config, true, false).unwrap();
             let node = Node::spawn(
                 NodeConfig::local_only(secret),
@@ -646,6 +764,7 @@ pub(super) mod tests {
                 passkey: passkey.clone(),
                 challenge: webauthn::b64(&[4; 32]),
                 verify,
+                fresh_verification: false,
                 passphrase: passphrase.map(Secret::new),
             }
         }
@@ -674,36 +793,441 @@ pub(super) mod tests {
                 .unwrap()
         }
 
+        fn browser_caller() -> CallerInfo {
+            let mut caller = CallerInfo::unverified("browser host");
+            caller.class = CallerClass::BrowserHost;
+            caller.check = Check::Signature;
+            caller
+        }
+
         #[tokio::test]
-        async fn watch_capable_slot_verifies_user_only_after_opt_in() {
+        async fn passkey_verification_grace_is_per_vault_and_never_slides() {
             let f = unlocked().await;
+            let daemon = &f.daemon;
             let (conv, _closed) = conversation();
+            let caller = browser_caller();
+            let ctx = ReqCtx {
+                caller: &caller,
+                ..ReqCtx::for_tests(&conv)
+            };
+            crate::config::set_touch_id(&daemon.paths.config, false, false).unwrap();
+            let list = || {
+                daemon.clone().run(
+                    Command::PasskeyList {
+                        origin: "https://example.com".into(),
+                        rp_id: None,
+                    },
+                    &ctx,
+                )
+            };
+            let patch = |seconds| crate::config::SettingsPatch {
+                passkey_verify_grace_secs: Some(seconds),
+                ..Default::default()
+            };
+            daemon.set_settings(patch(300)).await.unwrap();
+            assert_eq!(daemon.status().passkey_verify_grace_secs, 300);
+            assert!(matches!(
+                list().await.unwrap(),
+                Reply::Passkeys {
+                    verified: false,
+                    ..
+                }
+            ));
+            let made = daemon
+                .clone()
+                .run(
+                    passphrase_create(Verify::Required, "alex", Some("test")),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            let Reply::PasskeyCreated { passkey, .. } = made else {
+                unreachable!()
+            };
+            let other = daemon.with(|s| s.create_vault("work")).unwrap();
+            let vault = VaultId::from_bytes(unhex(&passkey.vault).unwrap());
+            let window = Duration::from_secs(300);
+            let (verified_at, stored) = daemon.with(|s| Ok(s.passkey_verified_at[&vault])).unwrap();
+            assert_eq!(stored, window);
+            daemon
+                .with(|s| {
+                    assert!(s.recently_verified(
+                        vault,
+                        window,
+                        verified_at + window - Duration::from_secs(1)
+                    ));
+                    assert!(!s.recently_verified(vault, window, verified_at + window));
+                    assert!(!s.recently_verified(vault, window * 2, verified_at + window));
+                    assert!(!s.recently_verified(vault, window / 2, verified_at + window / 2));
+                    assert!(!s.recently_verified(other, window, verified_at));
+                    Ok(())
+                })
+                .unwrap();
+            assert!(matches!(
+                list().await.unwrap(),
+                Reply::Passkeys { verified: true, passkeys, .. } if passkeys[0].verified
+            ));
+            let get = |verify| passphrase_get(&passkey, verify, None);
+            for verify in [Verify::Required, Verify::Preferred] {
+                let signing = daemon.clone().run(get(verify), &ctx).await.unwrap();
+                assert_eq!(flags(&signing), (0x1d, true));
+            }
+            let registered = daemon
+                .clone()
+                .run(create(Verify::Required, "bob"), &ctx)
+                .await
+                .unwrap();
+            assert_eq!(flags(&registered), (0x5d, true));
+            let discouraged = daemon
+                .clone()
+                .run(get(Verify::Discouraged), &ctx)
+                .await
+                .unwrap();
+            assert_eq!(flags(&discouraged), (0x19, false));
+            let mut automatic = get(Verify::Preferred);
+            if let Command::PasskeyGet {
+                fresh_verification, ..
+            } = &mut automatic
+            {
+                *fresh_verification = true;
+            }
+            assert!(daemon.clone().run(automatic, &ctx).await.is_err());
+            daemon
+                .with(|s| {
+                    assert_eq!(s.passkey_verified_at[&vault], (verified_at, window));
+                    s.passkey_verified_at
+                        .insert(vault, (verified_at - window, window));
+                    Ok(())
+                })
+                .unwrap();
+            assert!(matches!(
+                list().await.unwrap(),
+                Reply::Passkeys { verified: false, passkeys, .. } if passkeys.iter().all(|p| !p.verified)
+            ));
+            assert!(
+                daemon
+                    .clone()
+                    .run(get(Verify::Required), &ctx)
+                    .await
+                    .is_err()
+            );
+
+            daemon.lock().await;
+            assert_eq!(code(&list().await.unwrap_err()), Some(ErrorCode::Locked));
+            daemon
+                .unlock(Zeroizing::new("test".into()), None)
+                .await
+                .unwrap();
+            assert!(matches!(
+                list().await.unwrap(),
+                Reply::Passkeys { verified: true, passkeys, .. } if passkeys.iter().all(|p| p.verified)
+            ));
+            daemon.set_settings(patch(0)).await.unwrap();
+            assert!(matches!(
+                list().await.unwrap(),
+                Reply::Passkeys {
+                    verified: false,
+                    ..
+                }
+            ));
+            assert!(
+                daemon
+                    .clone()
+                    .run(get(Verify::Required), &ctx)
+                    .await
+                    .is_err()
+            );
+            daemon.lock().await;
+        }
+
+        #[tokio::test]
+        async fn changing_passkey_grace_requires_fresh_verification() {
+            let f = unlocked().await;
+            let daemon = &f.daemon;
+            let (conv, _closed) = conversation();
+            let caller = browser_caller();
+            let ctx = ReqCtx {
+                caller: &caller,
+                ..ReqCtx::for_tests(&conv)
+            };
+            let made = daemon
+                .with(|s| Ok(register(s, "https://example.com", None, "alex")))
+                .unwrap();
+            let get = || passphrase_get(&made.passkey, Verify::Required, None);
+            let patch = |seconds| crate::config::SettingsPatch {
+                passkey_verify_grace_secs: Some(seconds),
+                ..Default::default()
+            };
+            let prompts = Arc::new(AtomicUsize::new(0));
+            let (key, seen) = (f.key, prompts.clone());
+            *daemon.biometric_hook.lock().unwrap() = Some(Arc::new(move |_| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                Ok(Zeroizing::new(key))
+            }));
+
+            // Keep the mocked slot when the passphrase unlocks the store.
+            crate::config::set_touch_id(&daemon.paths.config, false, false).unwrap();
+            daemon.lock().await;
+            daemon
+                .unlock(Zeroizing::new("test".into()), None)
+                .await
+                .unwrap();
+            crate::config::set_touch_id(&daemon.paths.config, true, false).unwrap();
+            assert!(
+                daemon
+                    .with(|s| Ok(s.passkey_verified_at.is_empty()))
+                    .unwrap()
+            );
+            daemon.set_settings(patch(3600)).await.unwrap();
+            assert_eq!(
+                flags(&daemon.clone().run(get(), &ctx).await.unwrap()),
+                (0x1d, true)
+            );
+            assert_eq!(
+                prompts.load(Ordering::SeqCst),
+                1,
+                "enabling grace doesn't reuse the unlock"
+            );
+
+            daemon.set_settings(patch(3600)).await.unwrap();
+            daemon.clone().run(get(), &ctx).await.unwrap();
+            assert_eq!(
+                prompts.load(Ordering::SeqCst),
+                1,
+                "an unchanged duration preserves grace"
+            );
+
+            daemon.set_settings(patch(300)).await.unwrap();
+            daemon.clone().run(get(), &ctx).await.unwrap();
+            assert_eq!(
+                prompts.load(Ordering::SeqCst),
+                2,
+                "changing the duration clears grace"
+            );
+            daemon.lock().await;
+        }
+
+        #[tokio::test]
+        async fn passkey_grace_is_restricted_by_daemon_caller_identity() {
+            let f = unlocked().await;
+            let daemon = &f.daemon;
+            let (conv, _closed) = conversation();
+            crate::config::set_touch_id(&daemon.paths.config, false, false).unwrap();
+            daemon
+                .set_settings(crate::config::SettingsPatch {
+                    passkey_verify_grace_secs: Some(300),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let made = daemon
+                .with(|s| Ok(register(s, "https://example.com", None, "alex")))
+                .unwrap();
+            daemon.lock().await;
+            daemon
+                .unlock(Zeroizing::new("test".into()), None)
+                .await
+                .unwrap();
+
+            for (class, check, allowed) in [
+                (CallerClass::BrowserHost, Check::Signature, true),
+                (CallerClass::Caller, Check::Signature, false),
+                (CallerClass::App, Check::Signature, false),
+                (CallerClass::AutoFill, Check::Signature, false),
+                (
+                    CallerClass::Caller,
+                    Check::Unverified,
+                    cfg!(target_os = "linux"),
+                ),
+                (CallerClass::Caller, Check::None, cfg!(target_os = "linux")),
+            ] {
+                let mut caller = CallerInfo::unverified("test");
+                caller.class = class;
+                caller.check = check;
+                let ctx = ReqCtx {
+                    caller: &caller,
+                    ..ReqCtx::for_tests(&conv)
+                };
+                let listed = daemon
+                    .clone()
+                    .run(
+                        Command::PasskeyList {
+                            origin: "https://example.com".into(),
+                            rp_id: None,
+                        },
+                        &ctx,
+                    )
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(
+                        listed,
+                        Reply::Passkeys { verified, passkeys, .. }
+                            if verified == allowed && passkeys[0].verified == allowed
+                    ),
+                    "{class:?}/{check:?}"
+                );
+                let signed = daemon
+                    .clone()
+                    .run(passphrase_get(&made.passkey, Verify::Preferred, None), &ctx)
+                    .await
+                    .unwrap();
+                assert_eq!(flags(&signed).1, allowed, "{class:?}/{check:?}");
+            }
+            daemon.lock().await;
+        }
+
+        #[tokio::test]
+        async fn touch_id_but_not_device_session_unlock_starts_passkey_grace() {
+            use crate::protocol::UnlockMethod;
+
+            let f = unlocked().await;
+            let daemon = &f.daemon;
+            let key = f.key;
+            *daemon.biometric_hook.lock().unwrap() =
+                Some(Arc::new(move |_| Ok(Zeroizing::new(key))));
+            let vault = daemon.with(|s| s.resolve(None)).unwrap();
+            daemon
+                .set_settings(crate::config::SettingsPatch {
+                    passkey_verify_grace_secs: Some(300),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+
+            daemon.lock().await;
+            assert!(
+                daemon
+                    .unlock_biometric_with_reason(None, "test")
+                    .await
+                    .unwrap()
+            );
+            let grace = daemon.passkey_verify_grace();
+            assert!(
+                daemon
+                    .with(|s| Ok(s.recently_verified(vault, grace, Instant::now())))
+                    .unwrap()
+            );
+
+            // Install a device-session fixture for the mocked unseal.
+            let mut token = b"DBSE\x01\x02".to_vec();
+            token.extend_from_slice(&session::now().to_le_bytes());
+            token.push(16);
+            token.extend_from_slice(&daemon.biometric_status().boot_uuid.unwrap());
+            token.extend_from_slice(b"payload");
+            daemon
+                .with(|s| Ok(s.store.set_biometric(&key, &token)?))
+                .unwrap();
+            crate::config::set_settings(
+                &daemon.paths.config,
+                crate::config::SettingsPatch {
+                    unlock_method: Some(UnlockMethod::DeviceSession),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+            daemon.lock().await;
+            assert!(
+                !daemon
+                    .unlock_biometric_with_reason(None, "test")
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                daemon
+                    .with(|s| Ok(s.passkey_verified_at.is_empty()))
+                    .unwrap()
+            );
+            daemon.lock().await;
+        }
+
+        #[tokio::test]
+        async fn watch_approval_starts_passkey_grace_after_opt_in() {
+            let f = unlocked().await;
+            let daemon = &f.daemon;
+            let (conv, _closed) = conversation();
+            let caller = browser_caller();
+            let ctx = ReqCtx {
+                caller: &caller,
+                ..ReqCtx::for_tests(&conv)
+            };
             let mut token = b"DBSE\x01\x04".to_vec();
             token.extend_from_slice(&session::now().to_le_bytes());
+            token.push(0); // No enrolled fingerprint state.
             token.extend_from_slice(b"payload");
-            f.daemon
+            *lock(&daemon.biometric_status_override) = Some(biometric::BiometricStatus {
+                enclave: true,
+                watch: true,
+                companion: true,
+                biometrics_or_watch: true,
+                console_unlocked: true,
+                ..Default::default()
+            });
+            daemon
                 .with(|s| Ok(s.store.set_biometric(&f.key, &token)?))
                 .unwrap();
-            assert!(!f.daemon.can_verify());
+            assert!(!daemon.can_verify());
 
-            crate::config::set_touch_id(&f.daemon.paths.config, true, true).unwrap();
-            assert!(f.daemon.can_verify());
+            crate::config::set_touch_id(&daemon.paths.config, true, true).unwrap();
+            assert!(daemon.can_verify());
             let key = f.key;
-            *f.daemon.biometric_hook.lock().unwrap() =
+            *daemon.biometric_hook.lock().unwrap() =
                 Some(Arc::new(move |_| Ok(Zeroizing::new(key))));
-            let made = f
-                .daemon
+            let grace_on = crate::config::SettingsPatch {
+                passkey_verify_grace_secs: Some(300),
+                ..Default::default()
+            };
+            daemon.set_settings(grace_on).await.unwrap();
+            let vault = daemon.with(|s| s.resolve(None)).unwrap();
+            let grace = daemon.passkey_verify_grace();
+            let recent = || {
+                daemon
+                    .with(|s| Ok(s.recently_verified(vault, grace, Instant::now())))
+                    .unwrap()
+            };
+            assert!(!recent());
+            let made = daemon
                 .clone()
-                .passkey(create(Verify::Required, "alex"), &conv)
+                .run(create(Verify::Required, "alex"), &ctx)
                 .await
                 .unwrap();
             assert_eq!(flags(&made), (0x5d, true));
+            assert!(recent(), "the watch-approved ceremony starts grace");
+
+            daemon.lock().await;
+            assert!(
+                daemon
+                    .unlock_biometric_with_reason(Some(60), "test")
+                    .await
+                    .unwrap()
+            );
+            assert!(recent(), "a watch-approved unlock starts grace");
+
+            daemon
+                .with(|s| {
+                    s.passkey_verified_at.clear();
+                    Ok(())
+                })
+                .unwrap();
+            assert!(
+                daemon
+                    .unlock_biometric_with_reason(Some(120), "test")
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                recent(),
+                "a fresh watch approval while unlocked starts grace"
+            );
+            daemon.lock().await;
         }
 
         #[tokio::test]
         async fn user_verified_is_set_only_after_touch_id() {
             let f = unlocked().await;
             let (conv, _closed) = conversation();
+            let ctx = ReqCtx::for_tests(&conv);
             let calls = Arc::new(AtomicUsize::new(0));
             let (key, seen) = (f.key, calls.clone());
             *f.daemon.biometric_hook.lock().unwrap() = Some(Arc::new(move |_| {
@@ -714,7 +1238,7 @@ pub(super) mod tests {
             let made = f
                 .daemon
                 .clone()
-                .passkey(create(Verify::Preferred, "alex"), &conv)
+                .run(create(Verify::Preferred, "alex"), &ctx)
                 .await
                 .unwrap();
             assert_eq!(flags(&made), (0x5d, true), "UV after Touch ID");
@@ -728,12 +1252,13 @@ pub(super) mod tests {
                 passkey: passkey.clone(),
                 challenge: webauthn::b64(&[4; 32]),
                 verify,
+                fresh_verification: false,
                 passphrase: None,
             };
             let signed = f
                 .daemon
                 .clone()
-                .passkey(get(Verify::Required), &conv)
+                .run(get(Verify::Required), &ctx)
                 .await
                 .unwrap();
             assert_eq!(flags(&signed), (0x1d, true));
@@ -742,7 +1267,7 @@ pub(super) mod tests {
             let signed = f
                 .daemon
                 .clone()
-                .passkey(get(Verify::Discouraged), &conv)
+                .run(get(Verify::Discouraged), &ctx)
                 .await
                 .unwrap();
             assert_eq!(flags(&signed), (0x19, false));
@@ -754,7 +1279,7 @@ pub(super) mod tests {
             assert!(
                 f.daemon
                     .clone()
-                    .passkey(get(Verify::Preferred), &conv)
+                    .run(get(Verify::Preferred), &ctx)
                     .await
                     .is_err()
             );
@@ -763,7 +1288,7 @@ pub(super) mod tests {
             *f.daemon.biometric_hook.lock().unwrap() =
                 Some(Arc::new(|_| Err(biometric::UnlockError::Cancelled)));
             let bob = create(Verify::Preferred, "bob");
-            assert!(f.daemon.clone().passkey(bob, &conv).await.is_err());
+            assert!(f.daemon.clone().run(bob, &ctx).await.is_err());
             assert_eq!(count(&f.daemon), 1);
 
             // Without Touch ID, `preferred` gets no UV and `required` fails
@@ -773,14 +1298,14 @@ pub(super) mod tests {
             let signed = f
                 .daemon
                 .clone()
-                .passkey(get(Verify::Preferred), &conv)
+                .run(get(Verify::Preferred), &ctx)
                 .await
                 .unwrap();
             assert_eq!(flags(&signed), (0x19, false));
             assert!(
                 f.daemon
                     .clone()
-                    .passkey(get(Verify::Required), &conv)
+                    .run(get(Verify::Required), &ctx)
                     .await
                     .is_err()
             );
@@ -788,7 +1313,7 @@ pub(super) mod tests {
             assert!(
                 f.daemon
                     .clone()
-                    .passkey(bob(Verify::Required), &conv)
+                    .run(bob(Verify::Required), &ctx)
                     .await
                     .is_err()
             );
@@ -796,7 +1321,7 @@ pub(super) mod tests {
             let made = f
                 .daemon
                 .clone()
-                .passkey(bob(Verify::Preferred), &conv)
+                .run(bob(Verify::Preferred), &ctx)
                 .await
                 .unwrap();
             assert_eq!(flags(&made), (0x59, false));
@@ -810,17 +1335,18 @@ pub(super) mod tests {
         async fn required_verification_without_touch_id_takes_the_passphrase() {
             let f = unlocked().await;
             let (conv, _closed) = conversation();
+            let ctx = ReqCtx::for_tests(&conv);
             crate::config::set_touch_id(&f.daemon.paths.config, false, false).unwrap();
             // The listing says so, so the extension knows to ask.
             let listed = f
                 .daemon
                 .clone()
-                .passkey(
+                .run(
                     Command::PasskeyList {
                         origin: "https://example.com".into(),
                         rp_id: None,
                     },
-                    &conv,
+                    &ctx,
                 )
                 .await
                 .unwrap();
@@ -837,9 +1363,9 @@ pub(super) mod tests {
             let made = f
                 .daemon
                 .clone()
-                .passkey(
+                .run(
                     passphrase_create(Verify::Required, "alex", Some("test")),
-                    &conv,
+                    &ctx,
                 )
                 .await
                 .unwrap();
@@ -850,9 +1376,9 @@ pub(super) mod tests {
             let signed = f
                 .daemon
                 .clone()
-                .passkey(
+                .run(
                     passphrase_get(&passkey, Verify::Required, Some("test")),
-                    &conv,
+                    &ctx,
                 )
                 .await
                 .unwrap();
@@ -860,10 +1386,15 @@ pub(super) mod tests {
 
             // Required with no passphrase fails before anything is stored or
             // signed, and says what to do.
+            assert!(
+                f.daemon
+                    .with(|s| Ok(s.passkey_verified_at.is_empty()))
+                    .unwrap()
+            );
             let error = f
                 .daemon
                 .clone()
-                .passkey(passphrase_create(Verify::Required, "bob", None), &conv)
+                .run(passphrase_create(Verify::Required, "bob", None), &ctx)
                 .await
                 .unwrap_err();
             assert!(
@@ -876,7 +1407,7 @@ pub(super) mod tests {
             assert!(
                 f.daemon
                     .clone()
-                    .passkey(passphrase_get(&passkey, Verify::Required, None), &conv)
+                    .run(passphrase_get(&passkey, Verify::Required, None), &ctx)
                     .await
                     .is_err()
             );
@@ -885,7 +1416,7 @@ pub(super) mod tests {
             let made = f
                 .daemon
                 .clone()
-                .passkey(passphrase_create(Verify::Preferred, "bob", None), &conv)
+                .run(passphrase_create(Verify::Preferred, "bob", None), &ctx)
                 .await
                 .unwrap();
             assert_eq!(flags(&made), (0x59, false));
@@ -893,7 +1424,7 @@ pub(super) mod tests {
             let signed = f
                 .daemon
                 .clone()
-                .passkey(passphrase_get(&passkey, Verify::Preferred, None), &conv)
+                .run(passphrase_get(&passkey, Verify::Preferred, None), &ctx)
                 .await
                 .unwrap();
             assert_eq!(flags(&signed), (0x19, false));
@@ -907,13 +1438,14 @@ pub(super) mod tests {
 
             let f = unlocked().await;
             let (conv, _closed) = conversation();
+            let ctx = ReqCtx::for_tests(&conv);
             crate::config::set_touch_id(&f.daemon.paths.config, false, false).unwrap();
             let made = f
                 .daemon
                 .clone()
-                .passkey(
+                .run(
                     passphrase_create(Verify::Required, "alex", Some("test")),
-                    &conv,
+                    &ctx,
                 )
                 .await
                 .unwrap();
@@ -924,9 +1456,9 @@ pub(super) mod tests {
             let error = f
                 .daemon
                 .clone()
-                .passkey(
+                .run(
                     passphrase_create(Verify::Required, "bob", Some("nope")),
-                    &conv,
+                    &ctx,
                 )
                 .await
                 .unwrap_err();
@@ -935,9 +1467,9 @@ pub(super) mod tests {
             assert!(
                 f.daemon
                     .clone()
-                    .passkey(
+                    .run(
                         passphrase_get(&passkey, Verify::Required, Some("nope")),
-                        &conv
+                        &ctx
                     )
                     .await
                     .is_err()
@@ -949,9 +1481,9 @@ pub(super) mod tests {
                 let error = f
                     .daemon
                     .clone()
-                    .passkey(
+                    .run(
                         passphrase_get(&passkey, Verify::Required, Some("nope")),
-                        &conv,
+                        &ctx,
                     )
                     .await
                     .unwrap_err();
@@ -1080,7 +1612,7 @@ pub(super) mod tests {
             let daemon = f.daemon.clone();
             let request = tokio::spawn(async move {
                 let result = daemon
-                    .passkey(create(Verify::Required, "alex"), &conv)
+                    .run(create(Verify::Required, "alex"), &ReqCtx::for_tests(&conv))
                     .await;
                 result.map(drop)
             });

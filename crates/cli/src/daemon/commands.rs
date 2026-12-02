@@ -159,6 +159,7 @@ impl Daemon {
             }
             Command::SettingsSet {
                 unlock_timeout_secs,
+                passkey_verify_grace_secs,
                 lock_on_sleep,
                 clipboard_clear_secs,
                 unlock_method,
@@ -166,6 +167,7 @@ impl Daemon {
             } => {
                 self.set_settings(crate::config::SettingsPatch {
                     unlock_timeout_secs,
+                    passkey_verify_grace_secs,
                     lock_on_sleep,
                     clipboard_clear_secs,
                     unlock_method,
@@ -551,7 +553,7 @@ impl Daemon {
             } => self.form_fill(&origin, &item, &fields, ctx.conv).await,
             command @ (Command::PasskeyList { .. }
             | Command::PasskeyCreate { .. }
-            | Command::PasskeyGet { .. }) => self.passkey(command, ctx.conv).await,
+            | Command::PasskeyGet { .. }) => self.passkey(command, ctx).await,
             Command::RunTaint | Command::RunUntaint { .. } => {
                 bail!("runs are answered with the caller")
             }

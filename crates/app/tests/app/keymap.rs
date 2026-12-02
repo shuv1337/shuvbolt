@@ -435,6 +435,17 @@ fn command_comma_opens_settings_and_its_rows_take_the_keys() {
     text(&mut rt, " ");
     assert_eq!(rt.state.clear_after, after, "Space steps too");
 
+    let grace = rows
+        .iter()
+        .position(|r| *r == deadbolt_app::settings::Row::PasskeyGrace)
+        .unwrap();
+    rt.update(move |s, _| s.nav.row = grace);
+    assert_eq!(rt.state.passkey_verify_grace_secs(), 0);
+    tap(&mut rt, Key::Right);
+    assert_eq!(rt.state.passkey_verify_grace_secs(), 60);
+    tap(&mut rt, Key::Left);
+    assert_eq!(rt.state.passkey_verify_grace_secs(), 0);
+
     // ↵ on the shortcut's row starts recording.
     let shortcut = rows
         .iter()
@@ -673,6 +684,8 @@ fn clicking_the_shortcut_recorder_syncs_row_selection_and_clears_focus() {
     assert!(rt.state.settings_open());
     assert_eq!(rt.state.nav.row, 0);
 
+    rt.update(|_, tx| tx.scroll_into_view("set-shortcut"));
+    settle(&mut rt, 0.1);
     let (x, y) = rt.find("recorder").expect("the shortcut recorder");
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);

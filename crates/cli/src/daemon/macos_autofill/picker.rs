@@ -187,6 +187,7 @@ pub(super) fn list_for_picker(
                             .is_some_and(|id| allowed_credentials.iter().any(|c| c == id))
                 })
                 .map(|(vault, item)| SitePasskey {
+                    verified: false,
                     passkey: login_ref(&vault, &item.id),
                     vault: s.vault(&vault).name().to_string(),
                     credential_id: value(&item, "credential-id").unwrap_or_default().into(),

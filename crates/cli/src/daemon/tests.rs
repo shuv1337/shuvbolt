@@ -652,7 +652,7 @@ async fn touch_id_cannot_unlock_or_extend_a_session_with_pending_kits() {
     drop(loaded);
     let daemon = Daemon::new(test_paths(dir.path()), true, fast);
     crate::config::set_touch_id(&daemon.paths.config, true, false).unwrap();
-    *daemon.touch_id_available_override.lock().unwrap() = Some(true);
+    daemon.mock_touch_id_available();
     let key_copy = *bio_key;
     *daemon.biometric_hook.lock().unwrap() = Some(Arc::new(move |_| Ok(Zeroizing::new(key_copy))));
     let changes = daemon.watchers.subscribe(false);
@@ -808,7 +808,7 @@ async fn touch_id_set_off_clears_slot_and_updates_status() {
     drop(loaded);
 
     let daemon = locked_daemon(dir.path());
-    *daemon.touch_id_available_override.lock().unwrap() = Some(true);
+    daemon.mock_touch_id_available();
     crate::config::set_touch_id(&daemon.paths.config, true, false).unwrap();
 
     // While another handle holds the sealed store open, `daemon.status()` still
@@ -857,7 +857,7 @@ fn touch_id_watch_status_distinguishes_enrollment_from_availability() {
     let daemon = locked_daemon(dir.path());
     // Touch ID is available, but the slot was enrolled without fingerprints
     // and there is no available companion.
-    *daemon.touch_id_available_override.lock().unwrap() = Some(true);
+    daemon.mock_touch_id_available();
     assert!(!daemon.status().touch_id_watch);
     crate::config::set_touch_id(&daemon.paths.config, true, true).unwrap();
     let st = daemon.status();
@@ -1098,7 +1098,7 @@ async fn touch_id_coalesces_overlapping_requests_and_cancels_on_passphrase_unloc
     drop(loaded);
 
     let daemon = Daemon::new(test_paths(dir.path()), true, fast);
-    *daemon.touch_id_available_override.lock().unwrap() = Some(true);
+    daemon.mock_touch_id_available();
     crate::config::set_touch_id(&daemon.paths.config, true, false).unwrap();
 
     // 1. Two overlapping `unlock_biometric` calls coalesce onto one unseal invocation.
@@ -1200,7 +1200,7 @@ async fn touch_id_coalesces_overlapping_requests_and_cancels_on_passphrase_unloc
     let never_dir = tempfile::tempdir().unwrap();
     drop(Loaded::setup(never_dir.path(), b"test", "device", fast).unwrap());
     let never_daemon = Daemon::new(test_paths(never_dir.path()), true, fast);
-    *never_daemon.touch_id_available_override.lock().unwrap() = Some(true);
+    never_daemon.mock_touch_id_available();
     crate::config::set_touch_id(&never_daemon.paths.config, true, false).unwrap();
     let never_st = never_daemon.status();
     assert!(never_st.touch_id_enabled);
@@ -1267,7 +1267,7 @@ async fn an_unverified_unlock_only_shortens_the_idle_timeout() {
     loaded.store.set_biometric(&bio_key, &token).unwrap();
     drop(loaded);
     let daemon = Daemon::new(test_paths(dir.path()), true, fast);
-    *daemon.touch_id_available_override.lock().unwrap() = Some(true);
+    daemon.mock_touch_id_available();
     crate::config::set_touch_id(&daemon.paths.config, true, false).unwrap();
 
     let prompts = Arc::new(AtomicUsize::new(0));
@@ -1425,7 +1425,7 @@ async fn a_disconnected_leader_caller_does_not_cancel_a_coalesced_waiter() {
     drop(loaded);
 
     let daemon = Daemon::new(test_paths(dir.path()), true, fast);
-    *daemon.touch_id_available_override.lock().unwrap() = Some(true);
+    daemon.mock_touch_id_available();
     crate::config::set_touch_id(&daemon.paths.config, true, false).unwrap();
 
     let entered = Arc::new(AtomicBool::new(false));

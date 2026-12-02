@@ -54,7 +54,10 @@ export function passkeyCard(prompt: PasskeyPrompt, tabId: number | undefined, ho
   }
   const choose = async (choice: PasskeyChoice) => {
     if (tabId === undefined) return
-    if (passphrase && (choice.action === "save" || choice.action === "use")) {
+    const ref = choice.action === "use" ? choice.ref : undefined
+    const reusesVerification = prompt.kind === "get" && prompt.passkeys.some((k) => k.ref === ref && k.verified)
+    if (passphrase && !reusesVerification && (choice.action === "save" || choice.action === "use")) {
+      if (field) field.hidden = false
       if (!passphrase.value) return retry("Enter your passphrase.")
       choice = { ...choice, passphrase: passphrase.value }
     }
@@ -72,13 +75,17 @@ export function passkeyCard(prompt: PasskeyPrompt, tabId: number | undefined, ho
   }
   const button = (label: string, choice: PasskeyChoice, isPrimary = false) => {
     const b = h("button", { class: `btn${isPrimary ? " primary" : ""}`, type: "button" }, label)
-    b.addEventListener("click", () => void choose(choice))
+    b.addEventListener("click", () => {
+      if (choice.action === "use") primary = b
+      void choose(choice)
+    })
     buttons.push(b)
     if (isPrimary) primary = b
     return b
   }
   /** The passphrase box, above the choices it goes with. */
   const field = passphrase ? h("label", { class: "field" }, h("span", { class: "muted" }, "Passphrase"), passphrase) : null
+  if (field && prompt.kind === "get") field.hidden = prompt.passkeys.some((k) => k.verified)
   if (passphrase) {
     passphrase.addEventListener("keydown", (event) => {
       if (event.key !== "Enter") return
@@ -133,6 +140,6 @@ export function passkeyCard(prompt: PasskeyPrompt, tabId: number | undefined, ho
     )
   }
   // The popup puts the card in place after this returns: focus it then.
-  if (passphrase) requestAnimationFrame(() => passphrase.isConnected && passphrase.focus({ preventScroll: true }))
+  if (passphrase && !field?.hidden) requestAnimationFrame(() => passphrase.isConnected && passphrase.focus({ preventScroll: true }))
   return card
 }

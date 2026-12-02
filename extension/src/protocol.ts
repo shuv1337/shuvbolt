@@ -127,7 +127,7 @@ export const isB64url = (v: unknown, max = 1 << 16): v is string => typeof v ===
 
 function passkey(v: unknown): Passkey | null {
   if (!isObject(v) || !isRef(v.ref) || !isB64url(v.credentialId, 1364)) return null
-  return { ref: v.ref, vault: str(v.vault, 500) ?? "", credentialId: v.credentialId, username: str(v.username, 1024), created: str(v.created, 64) }
+  return { ref: v.ref, vault: str(v.vault, 500) ?? "", credentialId: v.credentialId, username: str(v.username, 1024), created: str(v.created, 64), ...(v.verified === true ? { verified: true } : {}) }
 }
 
 /** The named fields, if every one is base64url. */
@@ -286,7 +286,7 @@ export function parseReply(raw: Record<string, unknown>): Reply | null {
     case "passkeys": {
       if (!Array.isArray(raw.passkeys) || typeof raw.rpId !== "string") return null
       const passkeys = raw.passkeys.map(passkey).filter((p): p is Passkey => p !== null)
-      return { type: "passkeys", rpId: raw.rpId, canVerify: raw.canVerify === true, canVerifyPassphrase: raw.canVerifyPassphrase === true, passkeys }
+      return { type: "passkeys", rpId: raw.rpId, canVerify: raw.canVerify === true, canVerifyPassphrase: raw.canVerifyPassphrase === true, ...(raw.verified === true ? { verified: true } : {}), passkeys }
     }
     case "passkey-created": {
       const f = b64Fields(raw, ["credentialId", "clientDataJSON", "attestationObject", "authenticatorData", "publicKey"] as const)

@@ -274,6 +274,7 @@ async fn run(paths: &Paths, launch: &Launch, job: Job) -> Done {
         Job::SettingsSet {
             key,
             unlock_timeout_secs,
+            passkey_verify_grace_secs,
             lock_on_sleep,
             clipboard_clear_secs,
             unlock_method,
@@ -285,6 +286,7 @@ async fn run(paths: &Paths, launch: &Launch, job: Job) -> Done {
                 None,
                 Command::SettingsSet {
                     unlock_timeout_secs,
+                    passkey_verify_grace_secs,
                     lock_on_sleep,
                     clipboard_clear_secs,
                     unlock_method,

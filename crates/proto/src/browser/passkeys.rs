@@ -62,6 +62,10 @@ pub struct PasskeyGet {
     pub passkey: String,
     pub challenge: String,
     pub user_verification: Verify,
+    /// An automatic sign-in requires fresh verification for user presence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub fresh_verification: bool,
     /// The vault passphrase, as for `PasskeyCreate`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -86,6 +90,10 @@ pub struct Passkeys {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub can_verify_passphrase: bool,
+    /// Whether registration in the default vault can reuse recent verification.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub verified: bool,
     pub passkeys: Vec<Passkey>,
 }
 
@@ -93,6 +101,10 @@ pub struct Passkeys {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct Passkey {
+    /// Whether using this passkey can reuse recent verification for its vault.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub verified: bool,
     #[serde(rename = "ref")]
     pub passkey: String,
     pub vault: String,
@@ -109,6 +121,7 @@ pub struct Passkey {
 impl From<SitePasskey> for Passkey {
     fn from(p: SitePasskey) -> Self {
         Self {
+            verified: p.verified,
             passkey: format_ref(&p.passkey),
             vault: p.vault,
             credential_id: p.credential_id,

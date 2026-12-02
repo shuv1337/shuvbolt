@@ -250,6 +250,8 @@ pub struct Session {
     pub(super) health_task: Option<super::AbortOnDrop>,
     /// Passwords made for web forms, until saved; locking drops them.
     pub generated: deadbolt_engine::generate::Pending,
+    /// The last real user verification and its grace duration per vault.
+    pub(super) passkey_verified_at: BTreeMap<VaultId, (Instant, Duration)>,
     /// When this session began: the epoch of [`Session::elapsed`].
     started: Instant,
 }
@@ -276,6 +278,7 @@ impl Session {
             sync_task: None,
             health_task: None,
             generated: Default::default(),
+            passkey_verified_at: BTreeMap::new(),
             started: Instant::now(),
         }
     }
@@ -287,6 +290,14 @@ impl Session {
     /// Monotonic time since the session began.
     pub fn elapsed(&self) -> Duration {
         self.started.elapsed()
+    }
+
+    /// The passphrase or Touch ID unlocked every vault in this session.
+    pub(super) fn record_passkey_unlock(&mut self, grace: Duration) {
+        if !grace.is_zero() {
+            let now = Instant::now();
+            self.passkey_verified_at = self.vaults.keys().map(|id| (*id, (now, grace))).collect();
+        }
     }
 }
 

@@ -108,7 +108,7 @@ function passkeyHost(canVerify = false, canVerifyPassphrase = false) {
   let hold = false
   const gates: { connect?: Promise<void>; list?: Promise<void> } = {}
   /** `logins`: how many logins the site has; `passkeys`: whether it has the passkey. */
-  const answers: { crossOrigin?: boolean; createError?: HostError; logins?: number; passkeys?: boolean } = {}
+  const answers: { crossOrigin?: boolean; createError?: HostError; logins?: number; passkeys?: boolean; verified?: boolean } = {}
   const host = {
     status: { state: "ready", version: "0.0.0" },
     capabilities: ["list", "fill", "check", "save", "passkeys"],
@@ -122,16 +122,16 @@ function passkeyHost(canVerify = false, canVerifyPassphrase = false) {
         case "passkey-list":
           await gates.list
           if (req.rpId === "elsewhere.com") throw new HostError("domain_mismatch", "no")
-          return { type: "passkeys", rpId: req.rpId ?? "www.example.com", canVerify, canVerifyPassphrase, passkeys: answers.passkeys === false ? [] : [{ ref: REF, vault: "Personal", credentialId: "Y3JlZA", username: "alex" }] }
+          return { type: "passkeys", rpId: req.rpId ?? "www.example.com", canVerify, canVerifyPassphrase, verified: answers.verified, passkeys: answers.passkeys === false ? [] : [{ ref: REF, vault: "Personal", credentialId: "Y3JlZA", username: "alex", verified: answers.verified }] }
         case "list":
           return { type: "list", site: "example.com", accounts: Array.from({ length: answers.logins ?? 0 }, (_, i) => ({ ref: `${"b".repeat(64)}:${i}`, username: "alex", hasPassword: true })) }
         case "passkey-create":
           if (answers.createError) throw answers.createError
           // Without Touch ID, only the vault's passphrase verifies.
-          if (canVerifyPassphrase && !canVerify && req.passphrase !== PASSPHRASE) throw new HostError("wrong_passphrase", "wrong passphrase")
+          if (!answers.verified && canVerifyPassphrase && !canVerify && req.passphrase !== PASSPHRASE) throw new HostError("wrong_passphrase", "wrong passphrase")
           return { type: "passkey-created", ref: OTHER, credentialId: "bmV3", clientDataJSON: clientData("webauthn.create", req.origin, answers.crossOrigin), attestationObject: "YW8", authenticatorData: "YWQ", publicKey: "cGs", verified: !!req.passphrase }
         case "passkey-get":
-          if (canVerifyPassphrase && !canVerify && req.passphrase !== PASSPHRASE) throw new HostError("wrong_passphrase", "wrong passphrase")
+          if (!answers.verified && canVerifyPassphrase && !canVerify && req.passphrase !== PASSPHRASE) throw new HostError("wrong_passphrase", "wrong passphrase")
           return { type: "passkey-assertion", credentialId: "Y3JlZA", clientDataJSON: clientData("webauthn.get", req.origin, answers.crossOrigin), authenticatorData: "YWQ", signature: "c2ln", userHandle: "YWxleA", verified: !!req.passphrase }
         case "passkey-cancel":
           ceremony?.reject(new HostError("cancelled", "cancelled"))
@@ -775,7 +775,9 @@ describe("user verification", () => {
 
   test("a provider chain signs without a prompt only where the daemon verifies the person", async () => {
     const ended = chained(true)
+    h.answers.verified = true
     expect(await call("get", pageSender(), 1, get({ userVerification: "preferred" }))).toMatchObject({ credential: { credentialId: "Y3JlZA" } })
+    expect(h.requests.at(-1)).toMatchObject({ type: "passkey-get", freshVerification: true })
     expect(ended).toEqual([])
     expect(passkeys.prompt(1)).toBeUndefined()
   })
@@ -904,6 +906,47 @@ describe("what a reload waits for", () => {
   })
 })
 
+describe("recent passkey verification", () => {
+  test.each([
+    ["create", false],
+    ["get", false],
+    ["get", true],
+  ] as const)("%s with Touch ID available=%s still asks for a click without extra verification", async (kind, touchId) => {
+    h = passkeyHost(touchId, !touchId)
+    h.answers.verified = true
+    passkeys = new Passkeys(h.host, { openPopup: async () => {} })
+    const reply = call(kind, pageSender(), 1, (kind === "create" ? create : get)({ userVerification: "required" }))
+    const prompt = await prompted()
+    const card = passkeyCard(prompt, 1, { chosen: () => {}, ended: () => {} })
+    expect(card.querySelector("input[type=password]")).toBeNull()
+    expect(card.textContent).not.toContain("Touch ID")
+    expect(kinds()).toEqual(["passkey-list"])
+    expect(await passkeys.choose(1, prompt.id, kind === "create" ? { action: "save" } : { action: "use", ref: REF })).toEqual({ ok: true })
+    expect(await reply).toMatchObject({ credential: { credentialId: kind === "create" ? "bmV3" : "Y3JlZA" } })
+    expect(h.requests.at(-1)).not.toHaveProperty("passphrase")
+  })
+
+  test.each([true, false])("an inline pick checks whether the window is still active: %s", async (active) => {
+    h = passkeyHost(false, true)
+    h.answers.verified = true
+    passkeys = new Passkeys(h.host, { openPopup: async () => {} })
+    const target = { tabId: 1, frameId: 0, documentId: "top-doc", origin: "https://www.example.com" }
+    const reply = call("get", pageSender(), 1, get({ userVerification: "required", mediation: "conditional" }))
+    for (let i = 0; i < 20 && !passkeys.menuPasskeys(target, "username").length; i++) await tick()
+    h.answers.verified = active
+    expect(await passkeys.menuPick(target, REF)).toEqual({ ok: true })
+    if (active) {
+      expect(passkeys.prompt(1)).toBeUndefined()
+      expect(h.requests.at(-1)).not.toHaveProperty("passphrase")
+    } else {
+      const prompt = await prompted()
+      expect(prompt.passphrase).toBe(true)
+      await passkeys.choose(1, prompt.id, { action: "use", ref: REF, passphrase: PASSPHRASE })
+    }
+    expect(await reply).toMatchObject({ credential: { credentialId: "Y3JlZA" } })
+  })
+})
+
 describe("the popup's passphrase prompt", () => {
   const prompt: PasskeyPrompt = { id: "p1", rpId: "example.com", kind: "create", username: "alex", registered: false, verify: false, passphrase: true }
 
@@ -961,6 +1004,9 @@ describe("host replies", () => {
     })
     expect(parseHostMessage({ id: 2, type: "passkeys", rpId: "example.com", canVerify: false, canVerifyPassphrase: true, passkeys: [] })).toMatchObject({
       reply: { canVerify: false, canVerifyPassphrase: true },
+    })
+    expect(parseHostMessage({ id: 3, type: "passkeys", rpId: "example.com", verified: true, passkeys: [{ ref: REF, credentialId: "Y3JlZA", verified: true }] })).toMatchObject({
+      reply: { verified: true, passkeys: [{ ref: REF, verified: true }] },
     })
     // The retired browser-only vault's asksPassphrase isn't in the protocol: it's dropped.
     expect(parseHostMessage({ id: 1, type: "passkeys", rpId: "example.com", canVerify: false, asksPassphrase: true, passkeys: [] })).not.toHaveProperty("reply.asksPassphrase")

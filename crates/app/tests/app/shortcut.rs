@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use deadbolt_app::model::{App, VaultPane};
+use deadbolt_app::model::App;
 use deadbolt_app::panel::window::{FLAG, OPEN};
 use deadbolt_app::shortcut::{self, Hotkey};
 use rune::{
@@ -38,6 +38,14 @@ fn settle(rt: &mut Runtime<App>, seconds: f64) {
     for _ in 0..(seconds / FRAME).round() as usize {
         rt.frame(FRAME);
     }
+}
+
+fn open_shortcut_settings(rt: &mut Runtime<App>) {
+    rt.update(|s, _| s.open_settings());
+    settle(rt, 0.5);
+    // The Security rows can put the recorder below the viewport.
+    rt.update(|_, tx| tx.scroll_into_view("set-shortcut"));
+    settle(rt, 0.1);
 }
 
 fn shows(rt: &Runtime<App>, s: &str) -> bool {
@@ -146,8 +154,7 @@ fn a_known_holder_is_named() {
         &rt,
         "Spotlight is using it, so the quick panel can't open from anywhere."
     ));
-    rt.update(|s, _| s.pane = VaultPane::Settings);
-    settle(&mut rt, 0.5);
+    open_shortcut_settings(&mut rt);
     let in_use = |chord| format!("{} is in use by Spotlight.", shortcut::name(chord));
     assert!(shows(&rt, &in_use(&default)), "Settings says who");
 
@@ -171,8 +178,7 @@ fn the_recorder_changes_saves_and_resets_the_shortcut() {
     let taken = parse("ctrl+alt+j");
     let hotkey = Hotkey::new(shortcut::load(&file), vec![taken.clone()]).saving_to(file.clone());
     let mut rt = main_window(hotkey);
-    rt.update(|s, _| s.pane = VaultPane::Settings);
-    settle(&mut rt, 0.5);
+    open_shortcut_settings(&mut rt);
     assert!(
         rt.find("reset").is_none(),
         "the default has nothing to reset"
@@ -244,8 +250,7 @@ fn the_recorder_refuses_a_chord_without_a_modifier() {
     let file = dir.path().join("app-shortcut");
     let hotkey = Hotkey::new(Some(shortcut::default()), Vec::new()).saving_to(file.clone());
     let mut rt = main_window(hotkey);
-    rt.update(|s, _| s.pane = VaultPane::Settings);
-    settle(&mut rt, 0.5);
+    open_shortcut_settings(&mut rt);
     press(&mut rt, "recorder");
     let shift = Mods {
         shift: true,
@@ -283,8 +288,7 @@ fn the_recorder_takes_a_function_key_alone() {
     let file = dir.path().join("app-shortcut");
     let hotkey = Hotkey::new(Some(shortcut::default()), Vec::new()).saving_to(file.clone());
     let mut rt = main_window(hotkey);
-    rt.update(|s, _| s.pane = VaultPane::Settings);
-    settle(&mut rt, 0.5);
+    open_shortcut_settings(&mut rt);
     for key in [
         PhysicalKeyCode::F1,
         PhysicalKeyCode::F13,
@@ -306,8 +310,7 @@ fn the_recorder_takes_a_function_key_alone() {
 fn a_shortcut_taken_at_launch_can_be_tried_again() {
     let default = shortcut::default();
     let mut rt = main_window(Hotkey::new(Some(default.clone()), vec![default.clone()]));
-    rt.update(|s, _| s.pane = VaultPane::Settings);
-    settle(&mut rt, 0.5);
+    open_shortcut_settings(&mut rt);
     let in_use = format!("{} is in use by another app.", shortcut::name(&default));
     assert!(shows(&rt, &in_use), "Settings says why");
     assert_eq!(
@@ -335,8 +338,7 @@ fn a_shortcut_taken_at_launch_can_be_tried_again() {
 
     // Try again does the same.
     let mut rt = main_window(Hotkey::new(Some(default.clone()), vec![default.clone()]));
-    rt.update(|s, _| s.pane = VaultPane::Settings);
-    settle(&mut rt, 0.5);
+    open_shortcut_settings(&mut rt);
     rt.state.hotkey.set_taken(Vec::new());
     press(&mut rt, "retry");
     assert!(rt.state.hotkey.registered());
@@ -372,8 +374,7 @@ fn the_shortcut_rows_ways_back_are_keys() {
     // ⇧⌘Space was taken at launch: T tries it again once it's free.
     let default = shortcut::default();
     let mut rt = main_window(Hotkey::new(Some(default.clone()), vec![default.clone()]));
-    rt.update(|s, _| s.pane = VaultPane::Settings);
-    settle(&mut rt, 0.5);
+    open_shortcut_settings(&mut rt);
     on_shortcut_row(&mut rt);
     assert!(rt.find("retry").is_some());
     rt.state.hotkey.set_taken(Vec::new());
@@ -387,8 +388,7 @@ fn the_shortcut_rows_ways_back_are_keys() {
     // Another chord is chosen: R brings ⇧⌘Space back.
     let other = parse("ctrl+alt+k");
     let mut rt = main_window(Hotkey::new(Some(other), Vec::new()));
-    rt.update(|s, _| s.pane = VaultPane::Settings);
-    settle(&mut rt, 0.5);
+    open_shortcut_settings(&mut rt);
     on_shortcut_row(&mut rt);
     assert!(rt.find("reset").is_some());
     letter(&mut rt, "r");
@@ -408,8 +408,7 @@ fn a_refused_reset_says_why_until_recording_starts() {
     let default = shortcut::default();
     let other = parse("ctrl+alt+k");
     let mut rt = main_window(Hotkey::new(Some(other), vec![default.clone()]));
-    rt.update(|s, _| s.pane = VaultPane::Settings);
-    settle(&mut rt, 0.5);
+    open_shortcut_settings(&mut rt);
     press(&mut rt, "reset");
     let in_use = format!("{} is in use by another app.", shortcut::name(&default));
     assert!(shows(&rt, &in_use));
@@ -424,8 +423,7 @@ fn a_refused_reset_says_why_until_recording_starts() {
 #[test]
 fn escape_cancels_a_recording_before_it_closes_settings() {
     let mut rt = main_window(Hotkey::new(Some(shortcut::default()), Vec::new()));
-    rt.update(|s, _| s.pane = VaultPane::Settings);
-    settle(&mut rt, 0.5);
+    open_shortcut_settings(&mut rt);
     press(&mut rt, "recorder");
     assert!(rt.state.hotkey.recorder.is_recording());
     physical(&mut rt, PhysicalKeyCode::Escape, Mods::default());

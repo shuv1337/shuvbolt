@@ -439,6 +439,10 @@ main {
   letter-spacing: var(--tracking-small);
 }
 
+.passkey-prompt .field[hidden] {
+  display: none;
+}
+
 .passkey-prompt .passphrase {
   height: 30px;
   padding: 0 10px;

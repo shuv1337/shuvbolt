@@ -421,6 +421,7 @@ fn site_login(login: proto::SiteLogin) -> SiteLogin {
 
 fn site_passkey(passkey: proto::SitePasskey) -> SitePasskey {
     let proto::SitePasskey {
+        verified: _,
         passkey,
         vault,
         credential_id,

@@ -110,6 +110,11 @@ pub(crate) async fn daemon_status(paths: &Paths, json: bool) -> Result<ExitCode>
         status.peers_online, status.peers
     )?;
     writeln!(out, "  touch id\t{}", touch_id(&status))?;
+    let grace = match status.passkey_verify_grace_secs {
+        0 => "off".to_owned(),
+        secs => duration_words(secs),
+    };
+    writeln!(out, "  passkey verification grace\t{grace}")?;
     writeln!(out, "  caller\t{}", caller(&status))?;
     if let Some(device) = &status.device {
         writeln!(

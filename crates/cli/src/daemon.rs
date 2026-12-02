@@ -278,7 +278,7 @@ pub struct Daemon {
     /// the unlock prompt.
     passkey_prompt: Mutex<Option<Arc<biometric::CancelHandle>>>,
     #[cfg(test)]
-    touch_id_available_override: Mutex<Option<bool>>,
+    biometric_status_override: Mutex<Option<biometric::BiometricStatus>>,
     #[cfg(test)]
     biometric_hook: Mutex<Option<BiometricUnsealHook>>,
     idle: Mutex<Idle>,
@@ -335,7 +335,7 @@ impl Daemon {
             biometric_cooldown_until: Mutex::default(),
             passkey_prompt: Mutex::default(),
             #[cfg(test)]
-            touch_id_available_override: Mutex::default(),
+            biometric_status_override: Mutex::default(),
             #[cfg(test)]
             biometric_hook: Mutex::default(),
             idle: Mutex::default(),
@@ -440,7 +440,8 @@ fn wrong_passphrase(error: &anyhow::Error) -> bool {
 
 impl Daemon {
     /// Locks on each sleep or screen-lock event unless `lock_on_sleep` is
-    /// off. With it off, time asleep still counts against the idle timeout:
+    /// off. With it off, these events still clear passkey verification grace,
+    /// and time asleep still counts against the idle timeout:
     /// the monotonic clock the timeout runs on stops while the machine
     /// sleeps, the wall clock doesn't, and the difference is the sleep.
     async fn follow_system(self: Arc<Self>, mut events: mpsc::Receiver<SystemEvent>) {
@@ -480,11 +481,16 @@ impl Daemon {
             if enabled {
                 info!(?event, "locking");
                 self.lock_if_epoch(epoch).await;
-            } else if let SystemEvent::Slept(slept) = event {
-                // A deadline the sleep carried past locks now, not at the
-                // next periodic check.
-                self.advance_idle(slept, epoch);
-                self.check_idle().await;
+            } else {
+                if let Some(session) = lock(&self.session).as_mut().filter(|s| s.epoch == epoch) {
+                    session.passkey_verified_at.clear();
+                }
+                if let SystemEvent::Slept(slept) = event {
+                    // A deadline the sleep carried past locks now, not at the
+                    // next periodic check.
+                    self.advance_idle(slept, epoch);
+                    self.check_idle().await;
+                }
             }
         }
     }
@@ -519,7 +525,7 @@ impl Daemon {
         self.biometric_was_enrolled.store(false, Ordering::SeqCst);
         self.mark_touch_id_enrolled();
         self.remember_slot(None);
-        self.start(loaded, None, &_transition).await
+        self.start(loaded, None, false, &_transition).await
     }
 
     /// First run through a join: creates the store with the device key that
@@ -549,7 +555,7 @@ impl Daemon {
         self.biometric_was_enrolled.store(false, Ordering::SeqCst);
         self.mark_touch_id_enrolled();
         self.remember_slot(None);
-        self.start(loaded, None, &_transition).await?;
+        self.start(loaded, None, false, &_transition).await?;
         Ok(vault)
     }
 
@@ -601,7 +607,9 @@ impl Daemon {
             }
             return self.with(|s| {
                 self.set_timeout(timeout_secs)?;
-                upgrade::pending(s)
+                let migrated = upgrade::pending(s)?;
+                s.record_passkey_unlock(self.passkey_verify_grace());
+                Ok(migrated)
             });
         }
         if !set_up(&self.paths.data) {
@@ -695,7 +703,7 @@ impl Daemon {
         let (loaded, slot_meta, migrated) = opened?;
         self.cancel_biometric_prompt();
         self.remember_slot(slot_meta);
-        self.start(loaded, timeout_secs, &_transition).await?;
+        self.start(loaded, timeout_secs, true, &_transition).await?;
         Ok(migrated)
     }
 
@@ -713,7 +721,7 @@ impl Daemon {
     /// A Touch ID unlock for a request that may hang up while the sheet is up:
     /// a closed connection ends the wait as a cancel, and a prompt the user
     /// cancelled or left unanswered reads as one too. `Ok(true)` when this
-    /// call's own prompt unsealed the key.
+    /// call's own prompt verified the user and unsealed the key.
     pub(super) async fn unlock_biometric_for(
         self: &Arc<Self>,
         conv: &Conversation,
@@ -736,9 +744,8 @@ impl Daemon {
     }
 
     /// Like [`Daemon::unlock_biometric`], with a custom `reason` on the Touch ID
-    /// sheet. Returns `Ok(true)` only when this call's own Touch ID prompt
-    /// unsealed the biometric key (as opposed to returning early while already
-    /// unlocked or coalescing onto another caller's prompt).
+    /// sheet. Returns `Ok(true)` only when this call's own Touch ID or Watch
+    /// prompt unsealed the biometric key.
     pub(super) async fn unlock_biometric_with_reason(
         self: &Arc<Self>,
         timeout_secs: Option<u64>,
@@ -1059,12 +1066,15 @@ impl Daemon {
                 let valid = s.store.check_biometric(&key)?;
                 if valid {
                     self.set_timeout(timeout_secs)?;
+                    if mode.verifies_user() {
+                        s.record_passkey_unlock(self.passkey_verify_grace());
+                    }
                 } else {
                     self.tighten_timeout(timeout_secs)?;
                 }
                 Ok(valid)
             })?;
-            return Ok(valid);
+            return Ok(valid && mode.verifies_user());
         }
         if cancel.is_cancelled() {
             return Err(biometric::UnlockError::Cancelled.into());
@@ -1109,10 +1119,12 @@ impl Daemon {
 
         upgrade::require_collected(&loaded)?;
         self.remember_slot(meta);
-        self.start(loaded, timeout_secs, &_transition).await?;
         // A successful Touch ID or Watch prompt satisfies WebAuthn UV.
         // `With this Mac` can unlock the vault without verifying the user.
-        Ok(mode.verifies_user())
+        let verified = mode.verifies_user();
+        self.start(loaded, timeout_secs, verified, &_transition)
+            .await?;
+        Ok(verified)
     }
 
     async fn clear_enrolled_slot(&self) -> Result<()> {
@@ -1215,7 +1227,15 @@ impl Daemon {
             .map(|secs| self.requested_timeout(Some(secs)))
             .transpose()?;
         // Pre-validate config rules before touching hardware or disk slots.
+        if let Some(secs) = patch.passkey_verify_grace_secs {
+            crate::config::ensure_passkey_verify_grace(secs)?;
+        }
         let current = Config::load(&self.paths.config)?;
+        let grace_changed = if let Some(secs) = patch.passkey_verify_grace_secs {
+            Duration::from_secs(secs) != current.passkey_verify_grace()?
+        } else {
+            false
+        };
         let target_method = patch
             .unlock_method
             .unwrap_or_else(|| current.unlock_method());
@@ -1238,17 +1258,23 @@ impl Daemon {
             },
             None => None,
         };
-        if let Some(sealed) = sealed {
-            self.with(|s| {
+        // Readers check the duration and cached verification under the same
+        // session lock, so a new duration never sees the old cache.
+        self.with(|s| {
+            if let Some(sealed) = &sealed {
                 s.store
                     .set_biometric(&sealed.key, &sealed.token)
                     .context("saving quick unlock key slot")?;
-                crate::config::set_settings(&self.paths.config, patch)
-                    .context("updating config.toml")
-            })?;
+            }
+            crate::config::set_settings(&self.paths.config, patch)
+                .context("updating config.toml")?;
+            if grace_changed {
+                s.passkey_verified_at.clear();
+            }
+            Ok(())
+        })?;
+        if let Some(sealed) = sealed {
             self.remember_slot(Some(sealed.meta));
-        } else {
-            crate::config::set_settings(&self.paths.config, patch)?;
         }
         if let Some(timeout) = timeout {
             self.apply_timeout(timeout);
@@ -1270,6 +1296,7 @@ impl Daemon {
         self: &Arc<Self>,
         loaded: Loaded,
         timeout_secs: Option<u64>,
+        verified_unlock: bool,
         transition: &tokio::sync::MutexGuard<'_, ()>,
     ) -> Result<()> {
         loaded.ensure_usable()?;
@@ -1289,7 +1316,10 @@ impl Daemon {
         });
         self.ready.send_replace(false);
         let node = Node::spawn(config, gate, sync::Handler(self.clone())).await?;
-        let session = Session::new(loaded, node, self.next_epoch());
+        let mut session = Session::new(loaded, node, self.next_epoch());
+        if verified_unlock {
+            session.record_passkey_unlock(self.passkey_verify_grace());
+        }
         self.refresh(&session);
         self.ready.send_replace(session.peer_set().is_empty());
         let id: DeviceId = session.id;

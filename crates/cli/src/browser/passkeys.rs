@@ -77,6 +77,7 @@ pub async fn list(paths: &Paths, list: PasskeyList) -> Result<Body, Refusal> {
         passkeys,
         can_verify,
         can_verify_passphrase,
+        verified,
     } = call(
         paths,
         Command::PasskeyList {
@@ -92,6 +93,7 @@ pub async fn list(paths: &Paths, list: PasskeyList) -> Result<Body, Refusal> {
         rp_id,
         can_verify,
         can_verify_passphrase,
+        verified,
         passkeys: passkeys.into_iter().map(Into::into).collect(),
     }))
 }
@@ -136,6 +138,7 @@ pub fn get_command(get: PasskeyGet) -> Result<Command, Refusal> {
         passkey: parse_ref(&get.passkey)?,
         challenge: get.challenge,
         verify: get.user_verification,
+        fresh_verification: get.fresh_verification,
         passphrase: check_passphrase(get.passphrase)?,
     })
 }

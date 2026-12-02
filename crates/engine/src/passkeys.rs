@@ -57,6 +57,7 @@ pub fn list(s: &Engine, origin: &str, rp: Option<&str>) -> Result<(String, Vec<S
             (
                 item.favorite,
                 SitePasskey {
+                    verified: false,
                     passkey: login_ref(&vault, &item.id),
                     vault: s.vault(&vault).name().to_string(),
                     credential_id: value(&item, "credential-id").unwrap_or_default().into(),

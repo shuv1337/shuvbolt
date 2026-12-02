@@ -71,6 +71,9 @@ pub enum Verify {
 /// A passkey saved for a relying party, without its key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SitePasskey {
+    /// Whether using this passkey can reuse recent verification for its vault.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verified: bool,
     pub passkey: LoginRef,
     /// The name of its vault.
     pub vault: String,

@@ -234,9 +234,11 @@ touch_id_watch = true
 
 ### 5. What a Watch approval authorizes
 
-When a Watch-enabled slot is ready, a Watch approval can satisfy the same
-`verify_user` checks as Touch ID:
+When a Watch-enabled slot is ready, a Watch approval can authorize the same
+actions as Touch ID:
 
+- Vault unlock, which starts the [passkey verification grace window](autofill.md#passkeys)
+  when enabled.
 - Passkey creation and sign-in that request user verification (`daemon/passkeys.rs`).
 - The broker's fallback approval when it cannot use the app prompt (`daemon/ask.rs`).
 - Browser card fills (`daemon/forms.rs`).

@@ -7,7 +7,7 @@
 // adds the TypeScript-only helpers and the checks on what the host sends.
 
 export const NATIVE_HOST = "anomaly.deadbolt.browser"
-export const PROTOCOL = 3
+export const PROTOCOL = 4
 
 /** An identity's fields a form may ask for, named after the HTML autocomplete tokens (`city` is `address-level2`, `region` `address-level1`). */
 export const IDENTITY_FIELDS = ["honorific", "given-name", "additional-name", "family-name", "nickname", "organization", "job-title", "email", "phone", "address-line1", "address-line2", "address-line3", "city", "region", "postal-code", "country", "birthday"] as const
@@ -138,6 +138,8 @@ export type PasskeyGet = {
   ref: string
   challenge: string
   userVerification: UserVerification
+  /** An automatic sign-in requires fresh verification for user presence. */
+  freshVerification?: boolean
   /** The vault passphrase, as for `PasskeyCreate`. */
   passphrase?: Secret
 }
@@ -300,6 +302,8 @@ export type FormCard = {
 
 /** A passkey saved for the relying party; never its private key. */
 export type Passkey = {
+  /** Whether using this passkey can reuse recent verification for its vault. */
+  verified?: boolean
   ref: string
   vault: string
   credentialId: string
@@ -317,6 +321,8 @@ export type Passkeys = {
    * instead: this Mac has no Touch ID to offer.
    */
   canVerifyPassphrase?: boolean
+  /** Whether registration in the default vault can reuse recent verification. */
+  verified?: boolean
   passkeys: Passkey[]
 }
 

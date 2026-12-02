@@ -115,34 +115,30 @@ impl Daemon {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn mock_touch_id_available(&self) {
+        *lock(&self.biometric_status_override) = Some(biometric::BiometricStatus {
+            enclave: true,
+            biometrics: true,
+            biometrics_or_watch: true,
+            console_unlocked: true,
+            boot_uuid: Some([0x5a; 16]),
+            ..Default::default()
+        });
+    }
+
     pub(super) fn biometric_status(&self) -> biometric::BiometricStatus {
         #[cfg(test)]
-        if let Some(override_val) = *lock(&self.touch_id_available_override) {
-            return biometric::BiometricStatus {
-                enclave: override_val,
-                biometrics: override_val,
-                watch: false,
-                companion: false,
-                biometrics_or_watch: override_val,
-                console_unlocked: override_val,
-                boot_uuid: override_val.then_some([0x5a; 16]),
-            };
+        if let Some(status) = *lock(&self.biometric_status_override) {
+            return status;
         }
         biometric::cached_status()
     }
 
     pub(super) async fn refresh_biometric_status(&self) -> biometric::BiometricStatus {
         #[cfg(test)]
-        if let Some(override_val) = *lock(&self.touch_id_available_override) {
-            return biometric::BiometricStatus {
-                enclave: override_val,
-                biometrics: override_val,
-                watch: false,
-                companion: false,
-                biometrics_or_watch: override_val,
-                console_unlocked: override_val,
-                boot_uuid: override_val.then_some([0x5a; 16]),
-            };
+        if let Some(status) = *lock(&self.biometric_status_override) {
+            return status;
         }
         tokio::task::spawn_blocking(biometric::refresh_status)
             .await
@@ -232,6 +228,7 @@ impl Daemon {
                 .filter(|_| unlocked)
                 .map(|d| d.saturating_duration_since(Instant::now()).as_secs()),
             unlock_timeout_secs,
+            passkey_verify_grace_secs: config.passkey_verify_grace().unwrap_or_default().as_secs(),
             lock_on_sleep: config.lock_on_sleep(),
             breach_checks_enabled: config.breach_checks(),
             clipboard_clear_secs: config.clipboard_clear_secs(),
@@ -354,8 +351,8 @@ impl Daemon {
 
     /// Sets the idle timeout `timeout_secs` asks for if it's no longer than
     /// the current one, returning whether it did. An unlock request while
-    /// unlocked may always shorten it; only a verified passphrase or finger
-    /// may lengthen it or make it never.
+    /// unlocked may always shorten it; lengthening it or setting it to never
+    /// requires a verified passphrase or a successful quick-unlock prompt.
     pub(super) fn tighten_timeout(&self, timeout_secs: Option<u64>) -> Result<bool> {
         let timeout = self.requested_timeout(timeout_secs)?;
         let mut idle = lock(&self.idle);
