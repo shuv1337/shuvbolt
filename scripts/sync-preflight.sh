@@ -102,11 +102,18 @@ fi
 
 base=$(git merge-base "$FORK" "$up")
 changed=$(git diff --name-only "$base" "$up")
-# Persisted and wire encodings: an upstream change that adds, drops or reorders
-# a field read or written here breaks stored frames unless it keeps a fallback
-# (#317's checkpoint `meta_mac` left every older checkpoint unreadable).
-wire=$(git diff --name-only -G'(^|[^a-z_])(r|w|reader|writer)\.(u8|u16|u32|u64|bytes|array|count|device|frame_id)[(:<]' \
-  "$base" "$up" -- crates/core/src/v2 crates/pack/src crates/proto/src)
+# Persisted and wire encodings. A change that adds, drops or reorders a field
+# breaks stored frames unless it keeps a fallback (#317's checkpoint
+# `meta_mac` left every older checkpoint unreadable). Every production change
+# to the files that encode them counts, plus (heuristically) any field read or
+# write elsewhere in core v2, pack and proto; serde schemas in crates/proto are
+# already sensitive above.
+encodings='^crates/core/src/v2/(checkpoint|data|frame|member|pack|wire|epoch|wrap)[a-z_]*\.rs$|^crates/pack/src/[a-z_]+\.rs$'
+wire=$( {
+  grep -E "$encodings" <<<"$changed" || true
+  git diff --name-only -G'(^|[^a-z_])(r|w|reader|writer|out|buf)\.(u8|u16|u32|u64|bytes|array|count|device|frame_id|extend_from_slice|push)[(:<]' \
+    "$base" "$up" -- crates/core/src/v2 crates/pack/src crates/proto/src
+} | grep -vE '(^|/)tests?(/|\.rs$)|_tests\.rs$' | sort -u)
 set +e
 forecast=$(git merge-tree --write-tree --name-only "$FORK" "$up" 2>.sync/merge-tree.err)
 clean=$?

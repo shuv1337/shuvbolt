@@ -321,3 +321,50 @@ fn a_pre_317_payload_decodes_without_meta_mac_and_matches_no_pack() {
     // A truncated current payload is still refused.
     assert!(CheckpointPayload::decode(&bytes[..bytes.len() - 1]).is_err());
 }
+
+/// The same honest checkpoint, with only `meta_mac` cleared as a pre-#317
+/// one has it: the current payload agrees and matches its pack; the legacy
+/// one matches no pack and draws `Invalidated`, never a dispute.
+#[test]
+fn a_pre_317_checkpoint_is_invalidated_not_disputed_and_matches_no_pack() {
+    let mut sim = Sim::new(2);
+    let membership = membership(2, None);
+    let adders = adders(2);
+    let ctx = FoldContext {
+        membership: &membership,
+        adders: &adders,
+    };
+    sim.write(1, vec![op(1, 2, (4, 0, 0, 0, 0))]);
+    sim.sync(0, 1);
+    sim.write(0, vec![op(0, 2, (4, 1, 0, 0, 0))]);
+    let (pack, bytes, index) = sim.checkpoint(0, &ctx, None);
+    let frame = &sim.frames[index];
+    let DataBody::Checkpoint(current) = &frame.body else {
+        unreachable!()
+    };
+    let seen = PackCommitment::of(&sealed(&bytes));
+    let verdict = |payload: &CheckpointPayload| {
+        verify_checkpoint(
+            &K_MAC,
+            &ctx,
+            frame.id,
+            payload,
+            Some((&pack, seen)),
+            sim.frames.iter(),
+        )
+        .unwrap()
+    };
+    assert!(super::super::checkpoint::content_matches(
+        &K_MAC, current, &pack
+    ));
+    assert_eq!(verdict(current), CheckpointVerdict::Agreed);
+
+    let legacy = CheckpointPayload {
+        meta_mac: None,
+        ..current.clone()
+    };
+    assert!(!super::super::checkpoint::content_matches(
+        &K_MAC, &legacy, &pack
+    ));
+    assert_eq!(verdict(&legacy), CheckpointVerdict::Invalidated);
+}
