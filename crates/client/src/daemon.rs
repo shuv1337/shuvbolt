@@ -733,6 +733,7 @@ mod tests {
             peers: 0,
             touch_id_available: false,
             apple_watch_available: false,
+            touch_id_watch: false,
             enclave_available: false,
             unlock_method: deadbolt_proto::daemon::UnlockMethod::Passphrase,
             passphrase_after_secs: None,

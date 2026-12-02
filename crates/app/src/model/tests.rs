@@ -464,7 +464,13 @@ fn settings_touch_id_toggle_sends_command_and_reverts_on_failure() {
     rt.update(|s, _| s.toggle_touch_id());
     assert!(!rt.state.touch_id_enabled());
     assert!(rt.state.touch_id_busy);
-    assert!(jobs.try_iter().any(|j| matches!(j, Job::TouchIdSet(false))));
+    assert!(jobs.try_iter().any(|j| matches!(
+        j,
+        Job::TouchIdSet {
+            enabled: false,
+            watch: false
+        }
+    )));
 
     // While `touch_id_busy` is true, an incoming Status reply (e.g. from watch)
     // must not flip the switch back to its pre-toggle value.
@@ -496,6 +502,58 @@ fn settings_touch_id_toggle_sends_command_and_reverts_on_failure() {
     // "Touch ID failed." is the failure as a sentence, not the daemon's
     // raw line (a TOML path or an OS error).
     assert_eq!(rt.state.touch_id_error.as_deref(), Some("Touch ID failed."));
+}
+
+#[test]
+fn settings_quick_unlock_uses_and_remembers_watch_approval() {
+    use crate::daemon::{Daemon, Job};
+    use deadbolt_proto::daemon::UnlockMethod;
+
+    let mut rt = main("settings-touch-id");
+    let (daemon, jobs, _replies) = Daemon::scripted();
+    rt.state.daemon = daemon;
+    let mut off = rt.state.status.clone().unwrap();
+    off.unlock_method = UnlockMethod::Passphrase;
+    off.touch_id_enabled = false;
+    off.touch_id_available = false;
+    off.apple_watch_available = true;
+    let mut enrolled = off.clone();
+    enrolled.unlock_method = UnlockMethod::TouchId;
+    enrolled.touch_id_watch = true;
+    enrolled.touch_id_available = true;
+    enrolled.touch_id_enabled = true;
+
+    rt.update(|s, tx| s.on_status(off.clone(), tx));
+    rt.update(|s, _| s.step_unlock_method(1));
+    assert!(jobs.try_iter().any(|job| matches!(
+        job,
+        Job::TouchIdSet {
+            enabled: true,
+            watch: true
+        }
+    )));
+    rt.update(|s, tx| s.on_touch_id_set(true, Ok(enrolled), tx));
+    rt.update(|s, _| s.step_unlock_method(-1));
+    assert!(jobs.try_iter().any(|job| matches!(
+        job,
+        Job::TouchIdSet {
+            enabled: false,
+            watch: false
+        }
+    )));
+
+    // Even with a fingerprint enrolled after turning it off, retain the
+    // prior opt-in when the app turns Touch ID back on.
+    off.touch_id_available = true;
+    rt.update(|s, tx| s.on_touch_id_set(false, Ok(off), tx));
+    rt.update(|s, _| s.step_unlock_method(1));
+    assert!(jobs.try_iter().any(|job| matches!(
+        job,
+        Job::TouchIdSet {
+            enabled: true,
+            watch: true
+        }
+    )));
 }
 
 #[test]

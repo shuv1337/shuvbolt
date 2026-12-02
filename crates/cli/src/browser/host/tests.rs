@@ -958,6 +958,7 @@ fn locked(touch_id_ready: bool) -> Message {
             peers: 0,
             touch_id_available: touch_id_ready,
             apple_watch_available: false,
+            touch_id_watch: false,
             enclave_available: touch_id_ready,
             unlock_method: if touch_id_ready {
                 crate::protocol::UnlockMethod::TouchId

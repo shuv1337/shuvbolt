@@ -133,6 +133,13 @@ private func watchConstraint() -> SecAccessControlCreateFlags {
     return .watch
 }
 
+private func isAppleWatchAvailable(_ context: LAContext, companionAvailable: Bool) -> Bool {
+    if #available(macOS 15.0, *) {
+        return companionAvailable && context.domainState.companion.availableCompanionTypes.contains(.watch)
+    }
+    return companionAvailable
+}
+
 private func isBiometrySetChanged(recordedStateHash: Data, requireBiometry: Bool) -> Bool {
     guard !recordedStateHash.isEmpty else {
         return false
@@ -276,11 +283,14 @@ private func systemIdleSeconds() -> UInt64 {
 private func runStatus() -> Never {
     let enclave = isEnclaveAvailable()
     let bio = enclave && currentBiometryState().hash != nil
-    let watch = enclave && LAContext().canEvaluatePolicy(watchPolicy(allowBiometry: false), error: nil)
+    let context = LAContext()
+    let companion = enclave && context.canEvaluatePolicy(watchPolicy(allowBiometry: false), error: nil)
+    let watch = isAppleWatchAvailable(context, companionAvailable: companion)
     let either = enclave && LAContext().canEvaluatePolicy(watchPolicy(allowBiometry: true), error: nil)
     let consoleUnlocked = isConsoleUnlocked()
     var out = "enclave=\(enclave ? 1 : 0)\nbiometrics=\(bio ? 1 : 0)\nwatch=\(watch ? 1 : 0)\n"
-    out += "biometrics_or_watch=\(either ? 1 : 0)\nconsole_unlocked=\(consoleUnlocked ? 1 : 0)\n"
+    out += "companion=\(companion ? 1 : 0)\nbiometrics_or_watch=\(either ? 1 : 0)\n"
+    out += "console_unlocked=\(consoleUnlocked ? 1 : 0)\n"
     if let bootUUID = currentBootUUID() {
         out += "boot_uuid=\(hexEncode(bootUUID))\n"
     }

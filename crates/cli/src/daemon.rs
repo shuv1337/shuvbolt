@@ -1138,18 +1138,6 @@ impl Daemon {
     }
 
     async fn enroll_method(&self, mode: biometric::SlotMode) -> Result<biometric::SealedBiometric> {
-        let bio = self.refresh_biometric_status().await;
-        if !bio.is_available_for(mode) {
-            bail!(match mode {
-                biometric::SlotMode::Biometry => "Touch ID is not available on this Mac",
-                biometric::SlotMode::BiometryOrWatch => {
-                    "Touch ID and Apple Watch approval are unavailable; check System Settings"
-                }
-                biometric::SlotMode::DeviceSession => {
-                    "With this Mac unlock requires a Mac with a Secure Enclave"
-                }
-            });
-        }
         if lock(&self.session).is_none() {
             return Err(if set_up(&self.paths.data) {
                 fail(ErrorCode::Locked, "locked: run `shuvbolt unlock`")
@@ -1158,6 +1146,18 @@ impl Daemon {
                     ErrorCode::NotInitialized,
                     "this device is not set up; run `shuvbolt init` or `shuvbolt join`",
                 )
+            });
+        }
+        let bio = self.refresh_biometric_status().await;
+        if !bio.is_available_for(mode) {
+            bail!(match mode {
+                biometric::SlotMode::Biometry => "Touch ID is not available on this Mac",
+                biometric::SlotMode::BiometryOrWatch => {
+                    "Touch ID and companion approval are unavailable; check System Settings"
+                }
+                biometric::SlotMode::DeviceSession => {
+                    "With this Mac unlock requires a Mac with a Secure Enclave"
+                }
             });
         }
         let now = session::now();

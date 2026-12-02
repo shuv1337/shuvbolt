@@ -122,6 +122,7 @@ impl Daemon {
                 enclave: override_val,
                 biometrics: override_val,
                 watch: false,
+                companion: false,
                 biometrics_or_watch: override_val,
                 console_unlocked: override_val,
                 boot_uuid: override_val.then_some([0x5a; 16]),
@@ -137,6 +138,7 @@ impl Daemon {
                 enclave: override_val,
                 biometrics: override_val,
                 watch: false,
+                companion: false,
                 biometrics_or_watch: override_val,
                 console_unlocked: override_val,
                 boot_uuid: override_val.then_some([0x5a; 16]),
@@ -159,6 +161,8 @@ impl Daemon {
         let unlock_method = config.unlock_method();
         let touch_id_mode = biometric::SlotMode::touch_id(config.touch_id_watch());
         let slot = *lock(&self.biometric_slot);
+        let touch_id_watch =
+            config.touch_id_watch() && slot.is_some_and(|meta| meta.matches_mode(touch_id_mode));
         let touch_id_available = match slot {
             Some(meta) => bio.can_use(touch_id_mode, meta),
             None => bio.is_available_for(touch_id_mode),
@@ -240,6 +244,7 @@ impl Daemon {
             peers: peers.len(),
             touch_id_available,
             apple_watch_available: bio.enclave && bio.watch,
+            touch_id_watch,
             enclave_available,
             unlock_method,
             passphrase_after_secs,

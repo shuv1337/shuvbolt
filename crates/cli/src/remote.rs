@@ -406,7 +406,19 @@ pub async fn status(
             println!("  parked: {}", reason.message);
         }
     }
+    print_apple_watch_status(&status);
     Ok(())
+}
+
+pub(crate) fn print_apple_watch_status(status: &crate::protocol::Status) {
+    let watch = if status.touch_id_watch {
+        "enabled"
+    } else if status.apple_watch_available {
+        "available"
+    } else {
+        "unavailable"
+    };
+    println!("apple-watch\t{watch}");
 }
 
 #[cfg(test)]

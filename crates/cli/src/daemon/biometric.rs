@@ -50,7 +50,8 @@ const HEADER_LEN: usize = 4 + 1 + 1 + 8;
 pub enum SlotMode {
     /// Touch ID (`.biometryCurrentSet`).
     Biometry,
-    /// Touch ID or an Apple Watch, or just Apple Watch if Touch ID isn't enrolled.
+    /// Touch ID or a companion (Apple Watch on macOS 12–14), or just a
+    /// companion if Touch ID isn't enrolled.
     BiometryOrWatch,
     /// `With this Mac` (Secure Enclave key bound to `kern.bootsessionuuid` +
     /// unlocked macOS console).
@@ -129,6 +130,7 @@ pub struct BiometricStatus {
     pub enclave: bool,
     pub biometrics: bool,
     pub watch: bool,
+    pub companion: bool,
     pub biometrics_or_watch: bool,
     pub console_unlocked: bool,
     pub boot_uuid: Option<[u8; 16]>,
@@ -139,14 +141,14 @@ impl BiometricStatus {
         self.enclave
             && match mode {
                 SlotMode::Biometry => self.biometrics,
-                SlotMode::BiometryOrWatch => self.biometrics_or_watch || self.watch,
+                SlotMode::BiometryOrWatch => self.biometrics_or_watch || self.companion,
                 SlotMode::DeviceSession => self.boot_uuid.is_some(),
             }
     }
 
     pub fn can_use(self, mode: SlotMode, token: TokenMeta) -> bool {
         if mode == SlotMode::BiometryOrWatch && token.watch_only {
-            return self.enclave && self.watch;
+            return self.enclave && self.companion;
         }
         self.is_available_for(mode)
     }
@@ -170,6 +172,10 @@ pub struct TokenMeta {
 }
 
 impl TokenMeta {
+    pub fn matches_mode(self, mode: SlotMode) -> bool {
+        self.flags == mode.flag()
+    }
+
     /// Whether this token matches `mode`, is within `max_age_secs` (when set),
     /// and (for `DeviceSession`) matches `current_boot_uuid`.
     pub fn is_ready_for(
@@ -179,7 +185,7 @@ impl TokenMeta {
         current_boot_uuid: Option<[u8; 16]>,
         now_secs: u64,
     ) -> bool {
-        if self.flags != mode.flag() || now_secs < self.created_at {
+        if !self.matches_mode(mode) || now_secs < self.created_at {
             return false;
         }
         if let Some(max) = max_age_secs
@@ -635,7 +641,7 @@ pub fn validate_token_for(
     }
     let headless_test =
         cfg!(test) && mode == SlotMode::Biometry && !require_biometry && parsed.meta.flags == 0;
-    if parsed.meta.flags != mode.flag() && !headless_test {
+    if !parsed.meta.matches_mode(mode) && !headless_test {
         return Err(UnlockError::Invalidated(
             "token was enrolled for a different quick-unlock method".into(),
         ));
@@ -982,6 +988,8 @@ mod macos {
                 status.biometrics = v.trim() == "1";
             } else if let Some(v) = line.strip_prefix("watch=") {
                 status.watch = v.trim() == "1";
+            } else if let Some(v) = line.strip_prefix("companion=") {
+                status.companion = v.trim() == "1";
             } else if let Some(v) = line.strip_prefix("biometrics_or_watch=") {
                 status.biometrics_or_watch = v.trim() == "1";
             } else if let Some(v) = line.strip_prefix("console_unlocked=") {

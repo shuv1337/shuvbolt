@@ -884,6 +884,38 @@ mod tests {
     }
 
     #[test]
+    fn touch_id_watch_opt_in_is_written_and_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+
+        set_touch_id(&path, true, true).unwrap();
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("touch_id_watch = true")
+        );
+        assert!(Config::load(&path).unwrap().touch_id_watch());
+
+        set_touch_id(&path, false, false).unwrap();
+        assert_eq!(Config::load(&path).unwrap().touch_id_watch, None);
+
+        for method in [UnlockMethod::Passphrase, UnlockMethod::DeviceSession] {
+            set_touch_id(&path, true, true).unwrap();
+            set_settings(
+                &path,
+                SettingsPatch {
+                    unlock_method: Some(method),
+                    ..SettingsPatch::default()
+                },
+            )
+            .unwrap();
+            let config = Config::load(&path).unwrap();
+            assert_eq!(config.unlock_method(), method);
+            assert_eq!(config.touch_id_watch, None);
+        }
+    }
+
+    #[test]
     fn unlock_method_passphrase_after_and_default_timeout() {
         // Default idle timeout matches 1Password 8 (10 minutes).
         let default = Config::default();
@@ -897,6 +929,7 @@ mod tests {
         // Legacy touch_id = true migrates cleanly on load and persists across unrelated writes.
         let legacy = Config::parse("touch_id = true\n").unwrap();
         assert_eq!(legacy.unlock_method(), UnlockMethod::TouchId);
+        assert!(!legacy.touch_id_watch());
         assert_eq!(
             legacy.passphrase_after().unwrap(),
             Some(Duration::from_secs(DEFAULT_TOUCH_ID_PASSPHRASE_AFTER_SECS))

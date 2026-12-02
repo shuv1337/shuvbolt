@@ -476,7 +476,7 @@ enum DaemonCommand {
 enum TouchIdCommand {
     /// Enable Touch ID unlock (unlocks the store first if needed).
     On {
-        /// Also allow approval with a nearby Apple Watch.
+        /// Also allow approval with an Apple Watch (or other paired companion device).
         #[arg(long)]
         watch: bool,
     },
@@ -762,7 +762,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     let reply = request(&paths, command, from_stdin).await?;
                     reply::done(reply)?;
                     if watch {
-                        println!("Touch ID unlock enabled with Apple Watch approval");
+                        println!(
+                            "Quick unlock enabled with approval from an Apple Watch (or other paired companion device)"
+                        );
                     } else {
                         println!("Touch ID unlock enabled");
                     }
@@ -786,12 +788,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                         "enabled (enter passphrase once to finish turning on)"
                     };
                     println!("touchid\t{state}");
-                    let watch = if status.apple_watch_available {
-                        "available"
-                    } else {
-                        "unavailable"
-                    };
-                    println!("apple-watch\t{watch}");
+                    remote::print_apple_watch_status(&status);
                 }
             }
         }

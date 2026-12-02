@@ -33,18 +33,18 @@ fn watch_slots_match_only_watch_opt_in_and_need_an_enrolled_factor() {
         biometrics_or_watch: true,
         ..BiometricStatus::default()
     };
-    let watch_available = BiometricStatus {
+    let companion_available = BiometricStatus {
         enclave: true,
-        watch: true,
+        companion: true,
         ..BiometricStatus::default()
     };
-    assert!(!watch_available.is_available_for(SlotMode::Biometry));
+    assert!(!companion_available.is_available_for(SlotMode::Biometry));
     for has_fingerprints in [false, true] {
         let mut token = encode_header_with_flags(watch_mode.flag(), now).to_vec();
         token.extend_from_slice(&[u8::from(has_fingerprints), 0, 0, 0]);
         let meta = token_meta(Some(&token)).unwrap();
         assert!(meta.is_ready_for(watch_mode, None, None, now));
-        assert!(watch_available.can_use(watch_mode, meta));
+        assert!(companion_available.can_use(watch_mode, meta));
         assert_eq!(touch_id_only.can_use(watch_mode, meta), has_fingerprints);
         for other in [SlotMode::Biometry, SlotMode::DeviceSession] {
             assert!(!meta.is_ready_for(other, None, None, now));

@@ -832,6 +832,90 @@ async fn touch_id_set_off_clears_slot_and_updates_status() {
     assert!(!st.touch_id_reset);
 }
 
+#[test]
+fn touch_id_watch_status_distinguishes_enrollment_from_availability() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = session::now();
+    let mut token = make_valid_biometric_token(now);
+    token[5] = 1 << 2; // FLAG_BIOMETRY_OR_WATCH
+    token[14] = 0; // no enrolled fingerprint state
+    let loaded = Loaded::setup(
+        dir.path(),
+        b"test",
+        "device",
+        crate::disk::KdfParams {
+            m_cost_kib: 64,
+            t_cost: 1,
+            p_cost: 1,
+        },
+    )
+    .unwrap();
+    let key = crate::disk::generate_biometric_key().unwrap();
+    loaded.store.set_biometric(&key, &token).unwrap();
+    drop(loaded);
+
+    let daemon = locked_daemon(dir.path());
+    // Touch ID is available, but the slot was enrolled without fingerprints
+    // and there is no available companion.
+    *daemon.touch_id_available_override.lock().unwrap() = Some(true);
+    assert!(!daemon.status().touch_id_watch);
+    crate::config::set_touch_id(&daemon.paths.config, true, true).unwrap();
+    let st = daemon.status();
+    assert!(st.touch_id_watch);
+    assert!(!st.apple_watch_available);
+    assert!(!st.touch_id_available);
+    assert!(!st.touch_id_ready);
+    assert!(!st.touch_id_reset);
+
+    daemon.remember_slot(biometric::token_meta(Some(&make_valid_biometric_token(
+        now,
+    ))));
+    let st = daemon.status();
+    assert!(!st.touch_id_watch);
+    assert!(!st.touch_id_ready);
+    assert!(st.touch_id_reset);
+}
+
+#[tokio::test]
+async fn touch_id_watch_enable_requires_an_unlocked_vault() {
+    let dir = tempfile::tempdir().unwrap();
+    let loaded = Loaded::setup(
+        dir.path(),
+        b"test",
+        "device",
+        crate::disk::KdfParams {
+            m_cost_kib: 64,
+            t_cost: 1,
+            p_cost: 1,
+        },
+    )
+    .unwrap();
+    drop(loaded);
+
+    let daemon = locked_daemon(dir.path());
+    let (server, mut client) = UnixStream::pair().unwrap();
+    let mut request = serde_json::to_vec(&Request {
+        v: PROTOCOL_VERSION,
+        trace: None,
+        command: Command::TouchIdWatchEnable,
+    })
+    .unwrap();
+    request.push(b'\n');
+    client.write_all(&request).await.unwrap();
+    daemon.clone().handle(server, MAX_LINE).await.unwrap();
+    let mut reply = String::new();
+    client.read_to_string(&mut reply).await.unwrap();
+    assert!(matches!(
+        serde_json::from_str::<Message>(&reply).unwrap(),
+        Message::Error {
+            code: ErrorCode::Locked,
+            ..
+        }
+    ));
+    assert!(!daemon.paths.config.exists());
+    assert!(crate::disk::biometric_token(dir.path()).unwrap().is_none());
+}
+
 /// Settings are written to `config.toml` and a new idle timeout applies to
 /// the open vault at once; a status says what the file says.
 #[tokio::test]
