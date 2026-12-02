@@ -340,6 +340,38 @@ fn biometry_current_set_never_prompts_when_non_interactive() {
 }
 
 #[test]
+fn watch_slot_cannot_unseal_without_user_interaction() {
+    if !refresh_status().enclave {
+        eprintln!("skipping Apple Watch test: no Secure Enclave on this macOS host");
+        return;
+    }
+    let mode = SlotMode::BiometryOrWatch;
+    let sealed = match seal_new_for(mode, 1_700_000_000) {
+        Ok(sealed) => sealed,
+        Err(UnlockError::Unavailable(msg)) => {
+            eprintln!("skipping Apple Watch test: Secure Enclave unavailable ({msg})");
+            return;
+        }
+        Err(err) => panic!("unexpected Apple Watch enrollment failure: {err:?}"),
+    };
+    let parsed = parse_token(&sealed.token).unwrap();
+    assert!(matches!(
+        macos::unseal(
+            parsed.header_aad,
+            parsed.enclave_blob,
+            mode,
+            true,
+            false,
+            0,
+            "",
+            &CancelHandle::default(),
+            PROMPT_TIMEOUT,
+        ),
+        Err(UnlockError::Unavailable(_))
+    ));
+}
+
+#[test]
 fn device_session_roundtrip_console_lock_and_reboot_invalidation() {
     let cap = refresh_status();
     if !cap.is_session_available() {

@@ -613,15 +613,11 @@ impl Daemon {
         let dir = self.paths.data.clone();
         let want_mode = Config::load(&self.paths.config)
             .ok()
-            .and_then(|c| biometric::SlotMode::of(c.unlock_method()));
+            .and_then(|c| biometric::SlotMode::of(c.unlock_method(), c.touch_id_watch()));
         let enroll_mode = match want_mode {
             Some(mode) => {
                 let bio = self.refresh_biometric_status().await;
-                let ok = match mode {
-                    biometric::SlotMode::Biometry => bio.is_available(),
-                    biometric::SlotMode::DeviceSession => bio.is_session_available(),
-                };
-                ok.then_some(mode)
+                bio.is_available_for(mode).then_some(mode)
             }
             None => None,
         };
@@ -778,7 +774,8 @@ impl Daemon {
             ));
         }
         let config = Config::load(&self.paths.config)?;
-        let Some(mode) = biometric::SlotMode::of(config.unlock_method()) else {
+        let Some(mode) = biometric::SlotMode::of(config.unlock_method(), config.touch_id_watch())
+        else {
             bail!(
                 "Quick unlock is not enabled; turn it on in Settings or run `shuvbolt touchid on`"
             );
@@ -1113,9 +1110,9 @@ impl Daemon {
         upgrade::require_collected(&loaded)?;
         self.remember_slot(meta);
         self.start(loaded, timeout_secs, &_transition).await?;
-        // Only a real Touch ID finger tap satisfies WebAuthn user verification;
-        // `With this Mac` unlocks the vault without claiming UV.
-        Ok(mode == biometric::SlotMode::Biometry)
+        // A successful Touch ID or Watch prompt satisfies WebAuthn UV.
+        // `With this Mac` can unlock the vault without verifying the user.
+        Ok(mode.verifies_user())
     }
 
     async fn clear_enrolled_slot(&self) -> Result<()> {
@@ -1141,16 +1138,6 @@ impl Daemon {
     }
 
     async fn enroll_method(&self, mode: biometric::SlotMode) -> Result<biometric::SealedBiometric> {
-        let bio = self.refresh_biometric_status().await;
-        match mode {
-            biometric::SlotMode::Biometry if !bio.is_available() => {
-                bail!("Touch ID is not available on this Mac");
-            }
-            biometric::SlotMode::DeviceSession if !bio.is_session_available() => {
-                bail!("With this Mac unlock requires a Mac with a Secure Enclave");
-            }
-            _ => {}
-        }
         if lock(&self.session).is_none() {
             return Err(if set_up(&self.paths.data) {
                 fail(ErrorCode::Locked, "locked: run `shuvbolt unlock`")
@@ -1161,24 +1148,38 @@ impl Daemon {
                 )
             });
         }
+        let bio = self.refresh_biometric_status().await;
+        if !bio.is_available_for(mode) {
+            bail!(match mode {
+                biometric::SlotMode::Biometry => "Touch ID is not available on this Mac",
+                biometric::SlotMode::BiometryOrWatch => {
+                    "Touch ID and companion approval are unavailable; check System Settings"
+                }
+                biometric::SlotMode::DeviceSession => {
+                    "With this Mac unlock requires a Mac with a Secure Enclave"
+                }
+            });
+        }
         let now = session::now();
         let sealed =
             tokio::task::spawn_blocking(move || biometric::seal_new_for(mode, now)).await??;
         Ok(sealed)
     }
 
-    async fn set_touch_id(&self, enabled: bool) -> Result<()> {
+    async fn set_touch_id(&self, enabled: bool, watch: bool) -> Result<()> {
         self.cancel_biometric_prompt();
         let _transition = self.transition.lock().await;
         self.settle_activity(true);
         *lock(&self.biometric_cooldown_until) = None;
         if enabled {
-            let sealed = self.enroll_method(biometric::SlotMode::Biometry).await?;
+            let sealed = self
+                .enroll_method(biometric::SlotMode::touch_id(watch))
+                .await?;
             self.with(|s| {
                 s.store
                     .set_biometric(&sealed.key, &sealed.token)
                     .context("saving Touch ID key slot")?;
-                crate::config::set_touch_id(&self.paths.config, true)
+                crate::config::set_touch_id(&self.paths.config, true, watch)
                     .context("updating config.toml")
             })?;
             self.remember_slot(Some(sealed.meta));
@@ -1189,7 +1190,7 @@ impl Daemon {
             // unwritable or malformed `config.toml` must never leave a key
             // that unlocks the vault live behind a switch that says off.
             self.clear_enrolled_slot().await?;
-            crate::config::set_touch_id(&self.paths.config, false)
+            crate::config::set_touch_id(&self.paths.config, false, false)
                 .context("updating config.toml")?;
             self.watchers.settings();
             Ok(())
@@ -1231,7 +1232,7 @@ impl Daemon {
                 self.clear_enrolled_slot().await?;
                 None
             }
-            Some(method) => match biometric::SlotMode::of(method) {
+            Some(method) => match biometric::SlotMode::of(method, current.touch_id_watch()) {
                 Some(mode) => Some(self.enroll_method(mode).await?),
                 None => None,
             },

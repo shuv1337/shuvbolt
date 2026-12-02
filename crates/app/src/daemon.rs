@@ -41,7 +41,10 @@ pub enum Job {
     Status,
     Unlock(Zeroizing<String>),
     UnlockBiometric,
-    TouchIdSet(bool),
+    TouchIdSet {
+        enabled: bool,
+        watch: bool,
+    },
     Lock,
     /// The list; `generation` tells a reply from before a lock from a current one.
     List {

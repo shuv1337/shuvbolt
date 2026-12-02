@@ -150,7 +150,11 @@ impl Daemon {
                 Ok(Reply::Done)
             }
             Command::TouchIdSet { enabled } => {
-                self.set_touch_id(enabled).await?;
+                self.set_touch_id(enabled, false).await?;
+                Ok(Reply::Done)
+            }
+            Command::TouchIdWatchEnable => {
+                self.set_touch_id(true, true).await?;
                 Ok(Reply::Done)
             }
             Command::SettingsSet {
