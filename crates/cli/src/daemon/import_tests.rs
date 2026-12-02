@@ -59,6 +59,50 @@ fn imports_skip_duplicates_and_a_dry_run_writes_nothing() {
     assert_eq!(count(&s), 8);
 }
 
+#[test]
+fn passkey_import_dedupes_on_relying_party_and_credential_id() {
+    use deadbolt_core::webauthn;
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = loaded(dir.path());
+    let key = webauthn::b64(&webauthn::generate().unwrap().private_key);
+    let passkey = |rp: &str, id: &str, user: &str| {
+        json!({
+            "credentialId": id, "keyValue": key, "rpId": rp,
+            "userHandle": "dXNlcg", "userName": user, "counter": "0",
+        })
+    };
+    let export = |credentials| {
+        json!({
+            "encrypted": false, "items": [{"type": 1, "name": "Example",
+                "login": {"username": "kit", "password": "pw", "fido2Credentials": credentials}}],
+        })
+        .to_string()
+    };
+    let guid = "00112233-4455-6677-8899-aabbccddeeff";
+    let encoded = "b64.ABEiM0RVZneImaq7zN3u_w";
+    let first = export(vec![
+        passkey("example.com", guid, "kit"),
+        passkey("example.com", encoded, "renamed"),
+    ]);
+    let report = import(&mut s, &first, true);
+    assert_eq!((report.count("passkey"), report.duplicates), (1, 1));
+    assert_eq!(count(&s), 2);
+
+    let more = export(vec![
+        passkey("example.com", encoded, "renamed"),
+        passkey("example.com", "b64.AQID", "kit"),
+        passkey("example.org", encoded, "kit"),
+    ]);
+    let report = import(&mut s, &more, true);
+    assert_eq!((report.count("passkey"), report.duplicates), (2, 2));
+    assert_eq!(count(&s), 4);
+    let again = import(&mut s, &more, true);
+    assert_eq!((again.total(), again.duplicates), (0, 4));
+    assert_eq!(count(&s), 4);
+}
+
 /// A 1PUX with "Sign in with" logins: one linked to an account later
 /// in the export, one without a link, one linked to an item not in it.
 fn sign_in_export(with_account: bool, with_rest: bool) -> String {

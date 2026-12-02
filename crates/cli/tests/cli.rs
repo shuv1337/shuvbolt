@@ -3964,6 +3964,8 @@ mod broker;
 mod health;
 #[path = "cli/mcp.rs"]
 mod mcp;
+#[path = "cli/passkey_import.rs"]
+mod passkey_import;
 // DELETABLE(v1-migrate): remove once existing v1 users have migrated to v2.
 #[cfg(feature = "v1-migrate")]
 #[path = "cli/migrate_v1.rs"]
