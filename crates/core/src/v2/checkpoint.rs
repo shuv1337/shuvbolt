@@ -49,6 +49,10 @@ impl PackCommitment {
     }
 }
 
+/// Bytes left after `state_mac` in a payload written before `meta_mac`
+/// (#317): `pack_hash` and `pack_len`.
+const LEGACY_TAIL: usize = 32 + 8;
+
 /// Decrypted plaintext of a `Checkpoint` frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckpointPayload {
@@ -58,8 +62,11 @@ pub struct CheckpointPayload {
     pub timestamp_ms: u64,
     /// `BLAKE3::keyed_hash(K_mac(epoch), canonical fold at frontier)`.
     pub state_mac: [u8; 32],
-    /// Keyed commitment to the canonical causal metadata.
-    pub meta_mac: [u8; 32],
+    /// Keyed commitment to the canonical causal metadata. None for a
+    /// checkpoint written before it existed (#317): one no device can check,
+    /// which still links its author's data stream but is never adopted,
+    /// covered or disputed.
+    pub meta_mac: Option<[u8; 32]>,
     /// `BLAKE3` of the encrypted `DBPK` pack file.
     pub pack_hash: [u8; 32],
     /// Byte length of the encrypted `DBPK` pack file.
@@ -82,7 +89,9 @@ impl CheckpointPayload {
         encode_mheads(&mut w, &self.mheads)?;
         w.u64(self.timestamp_ms);
         w.bytes(&self.state_mac);
-        w.bytes(&self.meta_mac);
+        if let Some(meta_mac) = &self.meta_mac {
+            w.bytes(meta_mac);
+        }
         w.bytes(&self.pack_hash);
         w.u64(self.pack_len);
         Ok(w.into_bytes())
@@ -103,7 +112,12 @@ impl CheckpointPayload {
             mheads: decode_mheads(&mut r)?,
             timestamp_ms: r.u64()?,
             state_mac: r.array::<32>()?,
-            meta_mac: r.array::<32>()?,
+            // Before #317 the payload ended `pack_hash`, `pack_len` here.
+            meta_mac: if r.remaining() == LEGACY_TAIL {
+                None
+            } else {
+                Some(r.array::<32>()?)
+            },
             pack_hash: r.array::<32>()?,
             pack_len: r.u64()?,
         };
@@ -164,7 +178,7 @@ pub fn build_checkpoint(
         mheads,
         timestamp_ms,
         state_mac: state_mac(k_mac, &pack.state)?,
-        meta_mac: meta_mac(k_mac, pack)?,
+        meta_mac: Some(meta_mac(k_mac, pack)?),
         pack_hash: sealed.hash,
         pack_len: sealed.len,
     })
@@ -178,7 +192,8 @@ pub enum CheckpointVerdict {
     /// Mismatch: emit `dispute` and never cover, adopt or GC behind this checkpoint.
     Disputed { dispute: DataOp },
     /// The membership no longer counts a frame the checkpoint covered (a later removal), so
-    /// the folds differ without anyone cheating: do not adopt it, and do not dispute it.
+    /// the folds differ without anyone cheating; or the checkpoint predates `meta_mac` (#317),
+    /// so nothing can be checked. Either way: do not adopt it, and do not dispute it.
     Invalidated,
     /// This peer lacks frames up to the frontier, so it cannot judge.
     Unverifiable,
@@ -253,6 +268,12 @@ pub fn verify_checkpoint<'f>(
     pack: Option<(&Pack, PackCommitment)>,
     frames: impl IntoIterator<Item = &'f DataFrame>,
 ) -> Result<CheckpointVerdict, PayloadError> {
+    // A pre-#317 checkpoint commits to no metadata, so nothing can be checked
+    // against it: never adopt or cover it, and never dispute it either, as its
+    // author wrote it honestly under the old format.
+    let Some(payload_meta_mac) = payload.meta_mac else {
+        return Ok(CheckpointVerdict::Invalidated);
+    };
     let frontier = payload.frontier_map();
     let frames: Vec<_> = frames.into_iter().collect();
     let Some((ours, covered)) = fold_covered(ctx, frames.iter().copied(), &frontier) else {
@@ -267,7 +288,7 @@ pub fn verify_checkpoint<'f>(
     let meta_ok = super::fold::compact_at(ctx, None, usable, Some(&frontier))
         .ok()
         .and_then(|ours| meta_mac(k_mac, &ours).ok())
-        .is_some_and(|mac| mac_eq(&mac, &payload.meta_mac));
+        .is_some_and(|mac| mac_eq(&mac, &payload_meta_mac));
     if mac_eq(&expected_state_mac, &payload.state_mac) && meta_ok && pack_ok {
         return Ok(CheckpointVerdict::Agreed);
     }
@@ -312,6 +333,8 @@ fn meta_mac(k_mac: &[u8; 32], pack: &Pack) -> Result<[u8; 32], PayloadError> {
 pub fn content_matches(k_mac: &[u8; 32], payload: &CheckpointPayload, pack: &Pack) -> bool {
     pack.meta.validate(&pack.state).is_ok()
         && pack.meta.frontier == payload.frontier_map()
-        && meta_mac(k_mac, pack).is_ok_and(|mac| mac_eq(&mac, &payload.meta_mac))
+        && payload
+            .meta_mac
+            .is_some_and(|want| meta_mac(k_mac, pack).is_ok_and(|mac| mac_eq(&mac, &want)))
         && state_mac(k_mac, &pack.state).is_ok_and(|mac| mac_eq(&mac, &payload.state_mac))
 }

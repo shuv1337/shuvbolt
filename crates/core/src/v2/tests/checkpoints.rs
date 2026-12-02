@@ -294,3 +294,81 @@ fn incremental_checkpoint_restores_previously_uncompacted_causality() {
         .meta_mac
     );
 }
+
+/// A payload written before #317 has no `meta_mac`: it decodes as `None`,
+/// re-encodes to the same bytes, and matches no pack, so nothing adopts it.
+#[test]
+fn a_pre_317_payload_decodes_without_meta_mac_and_matches_no_pack() {
+    let current = CheckpointPayload {
+        frontier: vec![],
+        mheads: vec![],
+        timestamp_ms: 7,
+        state_mac: [1; 32],
+        meta_mac: Some([2; 32]),
+        pack_hash: [3; 32],
+        pack_len: 9,
+    };
+    let bytes = current.encode().unwrap();
+    // The old layout is the current one without the 32 `meta_mac` bytes.
+    let at = bytes.len() - (32 + 8) - 32;
+    let legacy_bytes = [&bytes[..at], &bytes[at + 32..]].concat();
+    let legacy = CheckpointPayload::decode(&legacy_bytes).unwrap();
+    assert_eq!(legacy.meta_mac, None);
+    assert_eq!(legacy.pack_hash, [3; 32]);
+    assert_eq!(legacy.pack_len, 9);
+    assert_eq!(legacy.encode().unwrap(), legacy_bytes);
+    assert_eq!(CheckpointPayload::decode(&bytes).unwrap(), current);
+    // Only the two exact layouts decode: 40 or 72 bytes after `state_mac`.
+    for tail in [39, 41, 71, 73] {
+        let mut odd = bytes[..at].to_vec();
+        odd.resize(at + tail, 0);
+        assert!(CheckpointPayload::decode(&odd).is_err(), "{tail} bytes");
+    }
+}
+
+/// The same honest checkpoint, with only `meta_mac` cleared as a pre-#317
+/// one has it: the current payload agrees and matches its pack; the legacy
+/// one matches no pack and draws `Invalidated`, never a dispute.
+#[test]
+fn a_pre_317_checkpoint_is_invalidated_not_disputed_and_matches_no_pack() {
+    let mut sim = Sim::new(2);
+    let membership = membership(2, None);
+    let adders = adders(2);
+    let ctx = FoldContext {
+        membership: &membership,
+        adders: &adders,
+    };
+    sim.write(1, vec![op(1, 2, (4, 0, 0, 0, 0))]);
+    sim.sync(0, 1);
+    sim.write(0, vec![op(0, 2, (4, 1, 0, 0, 0))]);
+    let (pack, bytes, index) = sim.checkpoint(0, &ctx, None);
+    let frame = &sim.frames[index];
+    let DataBody::Checkpoint(current) = &frame.body else {
+        unreachable!()
+    };
+    let seen = PackCommitment::of(&sealed(&bytes));
+    let verdict = |payload: &CheckpointPayload| {
+        verify_checkpoint(
+            &K_MAC,
+            &ctx,
+            frame.id,
+            payload,
+            Some((&pack, seen)),
+            sim.frames.iter(),
+        )
+        .unwrap()
+    };
+    assert!(super::super::checkpoint::content_matches(
+        &K_MAC, current, &pack
+    ));
+    assert_eq!(verdict(current), CheckpointVerdict::Agreed);
+
+    let legacy = CheckpointPayload {
+        meta_mac: None,
+        ..current.clone()
+    };
+    assert!(!super::super::checkpoint::content_matches(
+        &K_MAC, &legacy, &pack
+    ));
+    assert_eq!(verdict(&legacy), CheckpointVerdict::Invalidated);
+}

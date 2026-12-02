@@ -102,6 +102,18 @@ fi
 
 base=$(git merge-base "$FORK" "$up")
 changed=$(git diff --name-only "$base" "$up")
+# Persisted and wire encodings. A change that adds, drops or reorders a field
+# breaks stored frames unless it keeps a fallback (#317's checkpoint
+# `meta_mac` left every older checkpoint unreadable). Every production change
+# to the files that encode them counts, plus (heuristically) any field read or
+# write elsewhere in core v2, pack and proto; serde schemas in crates/proto are
+# already sensitive above.
+encodings='^crates/core/src/v2/(checkpoint|codec|crypto|data|frame|member|pack|wire|epoch|wrap)[a-z_]*(\.rs$|/)|^crates/(pack|remote|viewer|send)/src/|^crates/cli/src/disk'
+wire=$( {
+  grep -E "$encodings" <<<"$changed" || true
+  git diff --name-only -G'(^|[^a-z_])(r|w|reader|writer|out|buf)\.(u8|u16|u32|u64|bytes|array|count|count_bounded|device|frame_id|str|item|take|remaining|finish|extend_from_slice|push)[(:<]' \
+    "$base" "$up" -- crates/core/src/v2 crates/pack/src crates/proto/src
+} | awk '!/(^|\/)tests?(\/|\.rs$)|_tests\.rs$/' | sort -u)
 set +e
 forecast=$(git merge-tree --write-tree --name-only "$FORK" "$up" 2>.sync/merge-tree.err)
 clean=$?
@@ -123,11 +135,11 @@ mechanical='(Cargo\.toml|Cargo\.lock|README\.md|^extension/test/|/tests?/|\.test
 # into the UI, the Ask approval path or user-facing copy still needs a pass
 # for keycaps, names and program checks, so those changes are never T0.
 touchy="$ui|^crates/cli/src/|^extension/static/"
-if ((n_conflicts == 0)) && ! grep -qE "$sensitive|$touchy" <<<"$changed"; then
+if ((n_conflicts == 0)) && [[ -z $wire ]] && ! grep -qE "$sensitive|$touchy" <<<"$changed"; then
   tier=T0
 elif grep -qE "$ui" <<<"$conflicts"; then
   tier=T3
-elif ((n_conflicts > 0)) && ! grep -vqE "$mechanical" <<<"$conflicts" && ! grep -qE "$sensitive|$touchy" <<<"$changed"; then
+elif ((n_conflicts > 0)) && ! grep -vqE "$mechanical" <<<"$conflicts" && [[ -z $wire ]] && ! grep -qE "$sensitive|$touchy" <<<"$changed"; then
   tier=T1
 else
   tier=T2
@@ -144,6 +156,9 @@ fi
   echo
   echo "## Sensitive paths changed upstream"
   grep -E "$sensitive" <<<"$changed" | sed 's/^/- /' || echo "- none"
+  echo
+  echo "## Encoding changes (check old data still decodes)"
+  [[ -n $wire ]] && sed 's/^/- /' <<<"$wire" || echo "- none"
   echo
   echo "## Conflicted files"
   [[ -n $conflicts ]] && sed 's/^/- /' <<<"$conflicts" || echo "- none"

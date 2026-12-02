@@ -224,6 +224,11 @@ impl<'a> Reader<'a> {
         String::from_utf8(raw.to_vec()).map_err(|_| PayloadError::InvalidUtf8(what))
     }
 
+    /// Bytes not yet read.
+    pub(crate) fn remaining(&self) -> usize {
+        self.0.len()
+    }
+
     pub(crate) fn finish(self) -> Result<(), PayloadError> {
         if self.0.is_empty() {
             Ok(())

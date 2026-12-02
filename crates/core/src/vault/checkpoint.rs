@@ -178,12 +178,16 @@ impl Vault {
 
     /// Every checkpoint frame this vault holds, opened and counts (signed
     /// by a principal at a seq its membership counts, under an authorized
-    /// epoch), with its payload. A removed device's later checkpoint, or
-    /// one sealed under a throwaway key, is never among them.
+    /// epoch), with its payload. A removed device's later checkpoint, one
+    /// sealed under a throwaway key, or one from before #317 (no
+    /// `meta_mac`, so nothing can check it) is never among them: a legacy
+    /// checkpoint links its author's stream and its frontier counts as that
+    /// author's own ack, but it is never adopted, covered, collected behind
+    /// or judged (`judge_checkpoints`, `contradicts`).
     pub fn checkpoints(&self) -> impl Iterator<Item = (&v2::DataFrame, &v2::CheckpointPayload)> {
         let ctx = self.fold_ctx();
         self.opened.values().filter_map(move |f| match &f.body {
-            DataBody::Checkpoint(p) if ctx.counts(f) => Some((f, p)),
+            DataBody::Checkpoint(p) if p.meta_mac.is_some() && ctx.counts(f) => Some((f, p)),
             _ => None,
         })
     }
