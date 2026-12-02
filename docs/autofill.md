@@ -1597,7 +1597,8 @@ page ── passkey-hook (MAIN world) ══ one acked MessagePort ══ conten
   `pubKeyCredParams` lacks it goes to the browser.
 - **Attestation:** `none`, with a fixed AAGUID
   (`3a31ecda-fefc-f251-1f3e-a11bfdc1de5f`) and canonical CBOR (RFC 8949
-  core deterministic encoding). Credential ids are 16 random bytes.
+  core deterministic encoding). New credential ids are 16 random bytes.
+  Imported passkeys keep the original credential id bytes.
 - **Sign counter: always 0.** The vault syncs, so the same passkey signs on
   several devices with no shared counter; any count would go backwards
   sometimes and look like a cloned key. WebAuthn lets an authenticator that
@@ -2763,7 +2764,11 @@ Pushes carry no id and no values. Refetch what's on screen.
 
 - **Passkeys:** ES256 only, no attestation other than `none`, no
   extensions (`prf`, `largeBlob`, `credProps`), no editing a passkey, and no
-  import or export. A passkey from another manager can't be brought over.
+  export. `shuvbolt import` brings over usable ES256 passkeys from Bitwarden's
+  unencrypted JSON export as separate items, keeping each credential id,
+  user handle, and signing key. A passkey with a nonzero sign counter imports
+  with a warning: the counter starts at zero and its site may refuse it.
+  1Password's exports and `op`, and Apple Passwords' CSV, omit passkey keys.
 - **"Sign in with…" (SSO):** remembering which identity provider a site uses
   isn't supported.
 - **Firefox and Safari:** Firefox passes different host arguments and uses a

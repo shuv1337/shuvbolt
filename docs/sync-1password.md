@@ -3,8 +3,8 @@
 Deadbolt reads 1Password once, from an export:
 
 ```sh
-deadbolt import ~/Downloads/1PasswordExport.1pux   # File › Export › (account) › 1PUX
-deadbolt import --dry-run ~/Downloads/1PasswordExport.1pux
+shuvbolt import ~/Downloads/1PasswordExport.1pux   # File › Export › (account) › 1PUX
+shuvbolt import --dry-run ~/Downloads/1PasswordExport.1pux
 ```
 
 Categories map to Deadbolt's item types, documents and attachments come along
@@ -12,6 +12,10 @@ Categories map to Deadbolt's item types, documents and attachments come along
 the same export again adds only what's new. Each imported item records which
 1Password item it came from in its hidden `source` register. Delete the
 export afterwards: it isn't encrypted.
+
+1Password's `.1pux` and CSV exports omit passkey keys, and `op` does not
+return them either. The login can come over; create a new passkey for the
+site in Shuvbolt.
 
 The live one-way mirror (`deadbolt sync 1password`, through the 1Password
 CLI) was removed: the one-shot import is the only 1Password path left.

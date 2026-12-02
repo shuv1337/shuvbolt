@@ -292,7 +292,14 @@ const BAD_VALUE: Reason = (
     "values that don't fit their fields kept as extra fields",
 );
 const PASSWORD_HISTORY: Reason = ("item's password history", "items' password history");
-const PASSKEYS: Reason = ("item's passkeys", "items' passkeys");
+const BAD_PASSKEY: Reason = (
+    "passkey without a usable relying party, key, id or user handle",
+    "passkeys without a usable relying party, key, id or user handle",
+);
+const PASSKEY_COUNTER: Reason = (
+    "passkey whose sign count restarts at 0, which its site may refuse",
+    "passkeys whose sign count restarts at 0, which their sites may refuse",
+);
 const LINKED_FIELD: Reason = ("linked field", "linked fields");
 const COLUMN: Reason = ("unrecognized column", "unrecognized columns");
 const TRASHED: Reason = ("trashed item", "trashed items");

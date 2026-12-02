@@ -63,9 +63,10 @@ mod key_tests {
 }
 
 /// What makes two items the same to an import: a login's URL host,
-/// username and password, a card's number, an SSH key's private key. A
-/// login without a URL host (a database, a Wi-Fi network) is also told
-/// apart by its name. A secure note or an identity is the same only with
+/// username and password, a card's number, an SSH key's private key, or a
+/// passkey's relying party and credential ID. A login without a URL host
+/// (a database, a Wi-Fi network) is also told apart by its name.
+/// A secure note or an identity is the same only with
 /// the same name and every field the same. Wiped when dropped.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Key {
@@ -80,6 +81,10 @@ enum Key {
     },
     Ssh {
         private_key: String,
+    },
+    Passkey {
+        rp_id: String,
+        credential_id: String,
     },
     /// Everything the item holds, as a digest of its field names and values
     /// and their total length: enough to tell two items apart without
@@ -109,6 +114,13 @@ impl Drop for Key {
             }
             Self::Card { number } => number.zeroize(),
             Self::Ssh { private_key } => private_key.zeroize(),
+            Self::Passkey {
+                rp_id,
+                credential_id,
+            } => {
+                rp_id.zeroize();
+                credential_id.zeroize();
+            }
             Self::Whole { kind, name, .. } => {
                 kind.zeroize();
                 name.zeroize();
@@ -178,6 +190,10 @@ fn key(kind: &str, name: Option<&str>, fields: &BTreeMap<String, Field>) -> Opti
         }),
         "ssh" => Some(Key::Ssh {
             private_key: value("private-key").trim().to_string(),
+        }),
+        "passkey" => Some(Key::Passkey {
+            rp_id: value("rp-id"),
+            credential_id: value("credential-id"),
         }),
         "note" | "identity" | "api" | "database" | "server" | "wifi" | "license" | "bank"
         | "document" | "passport" | "driver-license" | "membership" | "crypto" | "id-document" => {

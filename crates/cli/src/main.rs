@@ -251,8 +251,10 @@ enum Commands {
     /// licenses, bank accounts, documents, passports, driver's licenses,
     /// memberships, crypto wallets, social security numbers); the others
     /// become secure notes with their fields kept. A .1pux's documents and
-    /// attachments come along, up to 10 MiB each. Other item types, tags,
-    /// folders, favorites and password history are skipped and counted.
+    /// attachments come along, up to 10 MiB each. Bitwarden's unencrypted
+    /// JSON brings over usable ES256 passkeys as separate items. 1Password
+    /// and Apple Passwords leave passkeys out of their exports. Other
+    /// unsupported items and fields are skipped and counted.
     /// Items already in the vault are skipped, so importing again changes
     /// nothing. Delete the export file afterwards: it is not encrypted.
     #[command(verbatim_doc_comment)]
