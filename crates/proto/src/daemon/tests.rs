@@ -355,6 +355,7 @@ fn every_command_has_a_policy() {
         },
         challenge: "Y2hhbGxlbmdl".into(),
         verify: Verify::Required,
+        fresh_verification: false,
         passphrase,
     };
     assert!(get(Some(Secret::new("hunter22"))).carries_client_secret());
@@ -381,13 +382,14 @@ fn every_command_has_a_policy() {
     // Settings changes are use, and a field left out keeps its setting:
     // `Some(0)` is how "never" travels.
     let settings: Command = serde_json::from_str(
-        r#"{"cmd":"settings-set","unlock_timeout_secs":0,"lock_on_sleep":false}"#,
+        r#"{"cmd":"settings-set","unlock_timeout_secs":0,"passkey_verify_grace_secs":300,"lock_on_sleep":false}"#,
     )
     .unwrap();
     assert!(matches!(
         settings,
         Command::SettingsSet {
             unlock_timeout_secs: Some(0),
+            passkey_verify_grace_secs: Some(300),
             lock_on_sleep: Some(false),
             clipboard_clear_secs: None,
             unlock_method: None,
@@ -401,6 +403,7 @@ fn every_command_has_a_policy() {
         empty,
         Command::SettingsSet {
             unlock_timeout_secs: None,
+            passkey_verify_grace_secs: None,
             lock_on_sleep: None,
             clipboard_clear_secs: None,
             unlock_method: None,

@@ -948,6 +948,7 @@ fn locked(touch_id_ready: bool) -> Message {
             unlocked: false,
             locks_in_secs: None,
             unlock_timeout_secs: None,
+            passkey_verify_grace_secs: 0,
             lock_on_sleep: true,
             breach_checks_enabled: false,
             clipboard_clear_secs: 30,

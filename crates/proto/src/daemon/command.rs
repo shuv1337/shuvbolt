@@ -388,7 +388,8 @@ pub enum Command {
     /// host or a parent of it on the same site. Says whether a sign-in or
     /// registration now can verify the user with Touch ID (`can_verify`),
     /// or, when it can't, with the vault passphrase
-    /// (`can_verify_passphrase`). Replies `passkeys`. Doesn't count as use
+    /// (`can_verify_passphrase`). Also advertises any verification in the
+    /// grace window. Replies `passkeys`. Doesn't count as use
     /// for the idle lock.
     PasskeyList {
         origin: String,
@@ -431,6 +432,9 @@ pub enum Command {
         passkey: LoginRef,
         challenge: String,
         verify: Verify,
+        /// An automatic sign-in requires fresh verification for user presence.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        fresh_verification: bool,
         /// The vault passphrase, as for `PasskeyCreate`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         passphrase: Option<Secret>,
@@ -603,6 +607,9 @@ pub enum Command {
     SettingsSet {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         unlock_timeout_secs: Option<u64>,
+        /// Passkey verification grace in seconds (`Some(0)` turns it off).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        passkey_verify_grace_secs: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lock_on_sleep: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

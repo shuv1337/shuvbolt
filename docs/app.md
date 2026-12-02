@@ -37,6 +37,11 @@
 | Actions, shortcuts | ⌘K: the selected item's actions (its ⏎, ⇧⏎ and ⌥⏎ copies, Show, Open the site, Edit), then New item, Security, Import, Recently deleted, Settings, Lock and Delete…, each with its key; ↑↓ and ↵, or the key itself, Esc closes (`src/palette.rs`). It opens over the item's place only: Settings, Recently Deleted and Security keep their own keys, and ⌘D too. ?: every shortcut in two columns, over the page (`src/sheet.rs`); an empty search takes ? as the sheet, one being typed as text | |
 | Errors, empty | Can't reach the daemon (with the reason and Try again); an empty vault shows the import drop zone (where 1Password, Apple Passwords and Bitwarden keep their exports, and Choose File…), how to add a login with the CLI and how to add a device; no matches; daemon errors inline | Daemon version mismatch help |
 
+Under **Settings → Security**, **Passkey verification grace** controls how
+long browser passkeys can reuse a recent passphrase or Touch ID check. It
+starts **Off**. See [Passkeys](autofill.md#passkeys) for `passkey_verify_grace`
+and what counts as verification.
+
 ## Keyboard
 
 Search first. The search field has focus while unlocked, and a click on a row gives it back; the keys below work with focus anywhere in the vault, or none. `keys::SHORTCUTS` is the map the ? sheet and Settings show, and `tests/app/keymap.rs` checks it.

@@ -6,6 +6,10 @@
 //! # daemon stop. Units: s, m, h, d.
 //! unlock_timeout = "10m"
 //!
+//! # Reuse passkey user verification for this long after a real verification.
+//! # Default "0" (off), maximum "1h"; same units as unlock_timeout.
+//! passkey_verify_grace = "0"
+//!
 //! # Lock when this computer sleeps or its screen locks (default true; always
 //! # true when `unlock_method = "device-session"`).
 //! # macOS sees both as they happen; Linux sees sleep on wake.
@@ -55,7 +59,8 @@ use anyhow::{Context, Result, bail};
 use deadbolt_client::telemetry;
 use deadbolt_proto::daemon::{
     DEFAULT_SESSION_PASSPHRASE_AFTER_SECS, DEFAULT_TOUCH_ID_PASSPHRASE_AFTER_SECS,
-    DEFAULT_UNLOCK_TIMEOUT_SECS, MAX_SESSION_PASSPHRASE_AFTER_SECS, UnlockMethod,
+    DEFAULT_UNLOCK_TIMEOUT_SECS, MAX_PASSKEY_VERIFY_GRACE_SECS, MAX_SESSION_PASSPHRASE_AFTER_SECS,
+    UnlockMethod,
 };
 use serde::{Deserialize, Serialize};
 
@@ -159,6 +164,8 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unlock_timeout: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passkey_verify_grace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock_on_sleep: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unlock_method: Option<UnlockMethod>,
@@ -241,6 +248,7 @@ impl Config {
         if let Some(timeout) = self.unlock_timeout()? {
             ensure_unlock_timeout(timeout.as_secs())?;
         }
+        let _ = self.passkey_verify_grace()?;
         let _ = self.passphrase_after()?;
         Ok(())
     }
@@ -257,6 +265,15 @@ impl Config {
             Some(text) => parse_timeout(text),
             None => Ok(Some(Duration::from_secs(DEFAULT_UNLOCK_TIMEOUT_SECS))),
         }
+    }
+
+    /// The passkey verification window; zero disables reuse.
+    pub fn passkey_verify_grace(&self) -> Result<Duration> {
+        let grace = parse_timeout(self.passkey_verify_grace.as_deref().unwrap_or("0"))
+            .context("invalid passkey_verify_grace")?
+            .unwrap_or_default();
+        ensure_passkey_verify_grace(grace.as_secs())?;
+        Ok(grace)
     }
 
     /// Whether to lock when the computer sleeps or its screen locks. Always
@@ -441,6 +458,7 @@ pub fn set_telemetry(path: &Path, enabled: bool) -> Result<()> {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SettingsPatch {
     pub unlock_timeout_secs: Option<u64>,
+    pub passkey_verify_grace_secs: Option<u64>,
     pub lock_on_sleep: Option<bool>,
     pub clipboard_clear_secs: Option<u64>,
     pub unlock_method: Option<UnlockMethod>,
@@ -450,6 +468,7 @@ pub struct SettingsPatch {
 impl SettingsPatch {
     pub fn is_empty(&self) -> bool {
         self.unlock_timeout_secs.is_none()
+            && self.passkey_verify_grace_secs.is_none()
             && self.lock_on_sleep.is_none()
             && self.clipboard_clear_secs.is_none()
             && self.unlock_method.is_none()
@@ -470,6 +489,9 @@ pub fn set_settings(path: &Path, patch: SettingsPatch) -> Result<()> {
     if let Some(secs) = patch.unlock_timeout_secs {
         ensure_unlock_timeout(secs)?;
     }
+    if let Some(secs) = patch.passkey_verify_grace_secs {
+        ensure_passkey_verify_grace(secs)?;
+    }
     let current = Config::load(path)?;
     let target_method = patch
         .unlock_method
@@ -483,6 +505,13 @@ pub fn set_settings(path: &Path, patch: SettingsPatch) -> Result<()> {
     change(path, |cfg| {
         if let Some(secs) = patch.unlock_timeout_secs {
             cfg.unlock_timeout = Some(format_timeout(secs));
+        }
+        if let Some(secs) = patch.passkey_verify_grace_secs {
+            cfg.passkey_verify_grace = Some(if secs == 0 {
+                "0".to_owned()
+            } else {
+                format_timeout(secs)
+            });
         }
         if let Some(method) = patch.unlock_method {
             let prev = cfg.unlock_method();
@@ -505,6 +534,13 @@ pub fn set_settings(path: &Path, patch: SettingsPatch) -> Result<()> {
             cfg.clipboard_clear_secs = Some(secs);
         }
     })
+}
+
+pub fn ensure_passkey_verify_grace(secs: u64) -> Result<()> {
+    if secs > MAX_PASSKEY_VERIFY_GRACE_SECS {
+        bail!("passkey_verify_grace is {secs} seconds; it should be at most 1 hour");
+    }
+    Ok(())
 }
 
 /// Refuses an idle timeout past a year, or past what this computer's clock
@@ -657,6 +693,25 @@ mod tests {
         assert!(parse_timeout("m").is_err());
         // Past what the clock can hold, rather than a deadline that panics.
         assert!(parse_timeout("18446744073709551615d").is_err());
+    }
+
+    #[test]
+    fn passkey_verify_grace_defaults_off_and_rejects_more_than_an_hour() {
+        let grace = |text| Config::parse(text).and_then(|config| config.passkey_verify_grace());
+        assert_eq!(grace("").unwrap(), Duration::ZERO);
+        assert_eq!(
+            grace("passkey_verify_grace = \"0\"").unwrap(),
+            Duration::ZERO
+        );
+        assert_eq!(
+            grace("passkey_verify_grace = \"5m\"").unwrap(),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            grace("passkey_verify_grace = \"1h\"").unwrap(),
+            Duration::from_secs(3600)
+        );
+        assert!(grace("passkey_verify_grace = \"3601s\"").is_err());
     }
 
     /// A year is the longest idle timeout a file may hold: a larger one is

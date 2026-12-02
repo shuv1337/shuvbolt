@@ -7,7 +7,7 @@
 
 use deadbolt_proto::daemon::{
     DEFAULT_CLIPBOARD_CLEAR_SECS, DEFAULT_SESSION_PASSPHRASE_AFTER_SECS,
-    DEFAULT_TOUCH_ID_PASSPHRASE_AFTER_SECS, UnlockMethod,
+    DEFAULT_TOUCH_ID_PASSPHRASE_AFTER_SECS, MAX_PASSKEY_VERIFY_GRACE_SECS, UnlockMethod,
 };
 use rune::{Color, El, Key, KeyEvent, Transition, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Keybind, Kit, SegmentedControl, Switch};
@@ -36,6 +36,8 @@ pub const UNLOCK_STEPS: [Option<u64>; 8] = [
     Some(24 * 60 * 60),
     None,
 ];
+
+const PASSKEY_GRACE_STEPS: [u64; 5] = [0, 60, 5 * 60, 15 * 60, MAX_PASSKEY_VERIFY_GRACE_SECS];
 
 /// Passphrase check-in cadence options for Touch ID (None = Never).
 pub const TOUCH_ID_CADENCE_STEPS: [Option<u64>; 4] =
@@ -66,6 +68,7 @@ pub enum Row {
     PassphraseAfter,
     AutoLock,
     LockOnSleep,
+    PasskeyGrace,
     Clear,
     Breaches,
     Shortcut,
@@ -82,6 +85,7 @@ impl Row {
             Row::PassphraseAfter => "passphrase-after",
             Row::AutoLock => "auto-lock",
             Row::LockOnSleep => "lock-on-sleep",
+            Row::PasskeyGrace => "passkey-grace",
             Row::Clear => "clear",
             Row::Breaches => "breaches",
             Row::Shortcut => "shortcut",
@@ -104,6 +108,7 @@ pub fn rows(s: &App) -> Vec<Row> {
     }
     rows.push(Row::AutoLock);
     rows.push(Row::LockOnSleep);
+    rows.push(Row::PasskeyGrace);
     rows.push(Row::Clear);
     rows.push(Row::Breaches);
     rows.push(Row::Shortcut);
@@ -207,6 +212,7 @@ impl App {
             Some(Row::QuickUnlock) => self.step_unlock_method(by),
             Some(Row::PassphraseAfter) => self.step_passphrase_after(by),
             Some(Row::AutoLock) => self.step_unlock_timeout(by),
+            Some(Row::PasskeyGrace) => self.step_passkey_grace(by),
             Some(Row::Clear) => self.step_clear_after(by),
             _ => {}
         }
@@ -219,6 +225,7 @@ impl App {
             Some(Row::PassphraseAfter) => self.step_passphrase_after(1),
             Some(Row::AutoLock) => self.step_unlock_timeout(1),
             Some(Row::LockOnSleep) => self.toggle_lock_on_sleep(),
+            Some(Row::PasskeyGrace) => self.step_passkey_grace(1),
             Some(Row::Clear) => self.step_clear_after(1),
             Some(Row::Breaches) => self.toggle_breach_checks(),
             Some(Row::Shortcut) => {
@@ -256,6 +263,7 @@ impl App {
         self.daemon.send(crate::daemon::Job::SettingsSet {
             key: Row::Clear.key(),
             unlock_timeout_secs: None,
+            passkey_verify_grace_secs: None,
             lock_on_sleep: None,
             clipboard_clear_secs: Some(next),
             unlock_method: None,
@@ -292,6 +300,7 @@ impl App {
         self.daemon.send(crate::daemon::Job::SettingsSet {
             key: Row::QuickUnlock.key(),
             unlock_timeout_secs: None,
+            passkey_verify_grace_secs: None,
             lock_on_sleep: None,
             clipboard_clear_secs: None,
             unlock_method: Some(next),
@@ -318,6 +327,7 @@ impl App {
         self.daemon.send(crate::daemon::Job::SettingsSet {
             key: Row::PassphraseAfter.key(),
             unlock_timeout_secs: None,
+            passkey_verify_grace_secs: None,
             lock_on_sleep: None,
             clipboard_clear_secs: None,
             unlock_method: None,
@@ -340,6 +350,7 @@ impl App {
         self.daemon.send(crate::daemon::Job::SettingsSet {
             key: Row::AutoLock.key(),
             unlock_timeout_secs: Some(next.unwrap_or(0)),
+            passkey_verify_grace_secs: None,
             lock_on_sleep: None,
             clipboard_clear_secs: None,
             unlock_method: None,
@@ -360,6 +371,7 @@ impl App {
         self.daemon.send(crate::daemon::Job::SettingsSet {
             key: Row::LockOnSleep.key(),
             unlock_timeout_secs: None,
+            passkey_verify_grace_secs: None,
             lock_on_sleep: Some(next),
             clipboard_clear_secs: None,
             unlock_method: None,
@@ -370,6 +382,34 @@ impl App {
     /// The idle timeout in force, from the daemon's status.
     pub fn unlock_timeout_secs(&self) -> Option<u64> {
         self.status.as_ref().and_then(|s| s.unlock_timeout_secs)
+    }
+
+    /// How long browser passkeys can reuse verification. Zero is off.
+    pub fn passkey_verify_grace_secs(&self) -> u64 {
+        self.status
+            .as_ref()
+            .map_or(0, |s| s.passkey_verify_grace_secs)
+    }
+
+    fn step_passkey_grace(&mut self, by: isize) {
+        let current = self.passkey_verify_grace_secs();
+        let next = step_value(&PASSKEY_GRACE_STEPS, current, by);
+        if next == current {
+            return;
+        }
+        if let Some(status) = &mut self.status {
+            status.passkey_verify_grace_secs = next;
+        }
+        self.settings_error = None;
+        self.daemon.send(crate::daemon::Job::SettingsSet {
+            key: Row::PasskeyGrace.key(),
+            unlock_timeout_secs: None,
+            passkey_verify_grace_secs: Some(next),
+            lock_on_sleep: None,
+            clipboard_clear_secs: None,
+            unlock_method: None,
+            passphrase_after_secs: None,
+        });
     }
 
     /// Whether the vaults lock on sleep; on unless the daemon says off.
@@ -623,6 +663,32 @@ pub fn page(s: &App, k: &Kit) -> El {
         "Lock on sleep",
         described(Row::LockOnSleep, about(k, sleep_desc)),
         sleep_switch,
+    ));
+    let grace = s.passkey_verify_grace_secs();
+    let grace_label = if grace == 0 {
+        "Off".to_owned()
+    } else {
+        words(grace)
+    };
+    security.push(row_el(
+        Row::PasskeyGrace,
+        "Passkey verification grace",
+        described(
+            Row::PasskeyGrace,
+            about(
+                k,
+                "Reuse recent Touch ID or passphrase verification for browser passkeys.",
+            ),
+        ),
+        stepper(
+            k,
+            Row::PasskeyGrace.key(),
+            &grace_label,
+            on(Row::PasskeyGrace),
+            can_step(&PASSKEY_GRACE_STEPS, grace, -1),
+            can_step(&PASSKEY_GRACE_STEPS, grace, 1),
+            step_passkey_grace,
+        ),
     ));
     let clear = s.clipboard_clear_secs();
     let breach_error = s
@@ -998,6 +1064,11 @@ fn step_cadence(s: &mut App, by: isize) {
 fn step_unlock(s: &mut App, by: isize) {
     s.focus_row(Row::AutoLock);
     s.step_unlock_timeout(by);
+}
+
+fn step_passkey_grace(s: &mut App, by: isize) {
+    s.focus_row(Row::PasskeyGrace);
+    s.step_passkey_grace(by);
 }
 
 /// ← and → on Clear copied secrets, as Auto-lock's.

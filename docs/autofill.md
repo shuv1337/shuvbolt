@@ -1611,9 +1611,9 @@ page ── passkey-hook (MAIN world) ══ one acked MessagePort ══ conten
   Touch ID, when it's on and set up for this store (the Secure Enclave
   released this store's biometric key, the same check unlock makes, and the
   key opened the store), else the vault's passphrase, checked against the
-  same rate-limited KDF and guess backoff as unlock. It asks once per
-  registration or sign-in, one prompt at a time, and closes the prompt if the
-  request is cancelled.
+  same rate-limited KDF and guess backoff as unlock. By default it asks for
+  verification on each ceremony that needs it, one prompt at a time, and
+  closes the prompt if the request is cancelled.
   - `discouraged`: no prompt, UV=0.
   - `preferred` (the default): Touch ID when it's on and set up for this
     store, else UV=0. The passphrase is asked only when a site requires it.
@@ -1630,6 +1630,22 @@ page ── passkey-hook (MAIN world) ══ one acked MessagePort ══ conten
   Clicking Deadbolt's prompt is presence, not verification, so it never sets
   UV on its own; the passphrase is checked by the daemon, never by the page
   or the extension.
+  - **Verification grace (opt-in):** In Shuvbolt's Security settings, set
+    **Passkey verification grace**, or add `passkey_verify_grace = "5m"` to
+    `$XDG_CONFIG_HOME/deadbolt/config.toml` (defaults to `~/.config/deadbolt/config.toml`).
+    It uses the same duration syntax as `unlock_timeout`, up to `1h`. Set it
+    to `"0"` or omit it to disable it. `shuvbolt debug daemon status` shows
+    the configured duration.
+  - With grace enabled, a passphrase or Touch ID vault unlock verifies the
+    vaults it opens. A fresh check during a passkey ceremony verifies that
+    ceremony's vault. Within the window, browser registration and sign-in
+    requests for `required` or `preferred` get UV=1 without a new check.
+    You still choose **Save** or **Sign in**, or pick a passkey in the
+    inline menu. Reusing verification never extends the window. Locking
+    (including idle and sleep locks) or restarting the daemon clears it.
+    **With this Mac** quick unlock does not verify the user. Automatic
+    provider-chain sign-in and native macOS Password AutoFill still use
+    their existing verification rules.
 - **Client data** is built by the daemon from the origin the browser reported
   for the frame (`sender.origin`): `type`, the challenge, that origin, and
   `crossOrigin: false`. Nothing the page says goes into it except the
@@ -1672,7 +1688,7 @@ page ── passkey-hook (MAIN world) ══ one acked MessagePort ══ conten
   passkey?" in the popup, with the site's passkeys (those in
   `allowCredentials`, or all for the relying party), Sign in, Use another
   device and Cancel.
-- **The vault's passphrase, without Touch ID.** Where `passkey-list` says
+- **The vault's passphrase, without Touch ID.** Outside the grace window, where `passkey-list` says
   Touch ID can't verify the user but the passphrase can (a Mac Studio, a
   Linux desktop, a clamshell MacBook), a site that `requires` verification
   gets a passphrase box in that prompt instead: focused first, Enter submits
@@ -2338,7 +2354,7 @@ The host exits when the port closes.
 
 ```json
 { "id": "1", "type": "hello" }
-{ "id": "1", "type": "hello", "protocol": 3, "version": "0.1.0+abc123",
+{ "id": "1", "type": "hello", "protocol": 4, "version": "0.1.0+abc123",
   "status": "ready", "capabilities": ["list", "fill", "check", "save", "generate", "passkeys", "learn", "learn-files", "forms", "save-form", "unlock-prompt", "open-app", "site-recipe"] }
 ```
 
@@ -2578,7 +2594,11 @@ host when left out. `canVerify` says whether Touch ID can verify the user
 now, and `canVerifyPassphrase` (left out when false) whether the vault's
 passphrase can instead, because this Mac has no Touch ID to offer: a site
 that requires verification can still get a real one, asked in Deadbolt's own
-prompt. `username` and `created` are left out when the passkey has none.
+prompt. `verified: true` on the reply means a registration in the default
+vault can reuse recent verification; on a passkey it means an assertion
+with that passkey can do so. This is a snapshot; the daemon checks the
+window again when the user approves the ceremony. `username` and `created`
+are left out when the passkey has none.
 
 ### passkey-create: register a passkey
 
@@ -2595,7 +2615,8 @@ Makes a new ES256 passkey item in the default vault, preserving any existing
 credential for the same `user.id` on that relying party, and fails if one of `exclude` is already
 saved for it (`exists`), checked again just before saving. `userVerification` is `required`, `preferred` or
 `discouraged`; `verified` says whether the daemon verified the user (the UV
-flag), with Touch ID or the passphrase. `passphrase` (up to 1024 bytes) is
+flag), with Touch ID, the passphrase, or recent verification within the
+configured grace window. `passphrase` (up to 1024 bytes) is
 the vault's, sent only when the popup asked for it because `passkey-list`
 said `canVerifyPassphrase`; wrong is `wrong_passphrase` and stores nothing,
 counting against the same guess backoff as unlock. Binary values are
@@ -2618,6 +2639,8 @@ Signs with the passkey `ref`, which must be for that relying party
 (`domain_mismatch`, or `not_found`). `passphrase` is as for
 `passkey-create`; a wrong one signs nothing and answers `wrong_passphrase`,
 which the popup shows without ending the page's call.
+The extension sends `freshVerification: true` for automatic provider-chain
+assertions, which need a fresh check for user presence and never reuse grace.
 
 ### passkey-cancel
 

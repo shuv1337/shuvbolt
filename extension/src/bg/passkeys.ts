@@ -96,7 +96,7 @@ interface Pending extends FrameTarget {
     userVerification: UserVerification
     /** Touch ID can verify the user (never a passphrase: that asks in the popup). */
     canVerify: boolean
-    /** Only the vault's passphrase can verify here (no Touch ID). */
+    /** Whether verification would need a passphrase outside grace. */
     passphrase: boolean
     timeout: number
   }
@@ -315,21 +315,19 @@ export class Passkeys {
     if (!this.host.capabilities.includes("passkeys")) return FALLBACK
     const listed = await this.passkeysFor(p, options.rpId)
     if (!("passkeys" in listed)) return listed
-    // Without Touch ID the daemon can't verify the user, unless the vault's
-    // passphrase can: then the popup asks for it. Only neither is the
-    // browser's to handle.
-    if (options.userVerification === "required" && !listed.canVerify && !listed.canVerifyPassphrase) {
+    const keys = options.kind === "get" ? passkeysAllowed(listed, options) : []
+    const verified = options.kind === "create" ? listed.verified : keys.some((k) => k.verified)
+    if (options.userVerification === "required" && !verified && !listed.canVerify && !listed.canVerifyPassphrase) {
       // A chain must hand off, not open an unsolicited browser-device fallback.
       if (options.kind === "get" && await this.automatic?.(p, []) !== undefined) return fail("NotAllowedError")
       return FALLBACK
     }
     p.rpId = listed.rpId
     if (options.kind === "get") {
-      const keys = options.allow.length ? listed.passkeys.filter((k) => options.allow.includes(k.credentialId)) : listed.passkeys
       const automatic = await this.automaticGet(p, keys, options, listed.canVerify)
       if (automatic !== undefined) return automatic
     }
-    return options.kind === "create" ? this.create(p, options, listed) : this.get(p, options, listed)
+    return options.kind === "create" ? this.create(p, options, listed) : this.get(p, options, listed, keys)
   }
 
   /** The site's passkeys for `p`, or how its call ends without them. */
@@ -376,8 +374,7 @@ export class Passkeys {
       p.rpId = listed.rpId
       canVerify = listed.canVerify
       passphrase = passphraseNeeded(listed, o.userVerification)
-      // Without Touch ID the daemon can't verify the user, unless the passphrase can. A nonempty allow list names the only passkeys the site takes.
-      if (o.userVerification !== "required" || canVerify || passphrase) passkeys = o.allow.length ? listed.passkeys.filter((k) => o.allow.includes(k.credentialId)) : listed.passkeys
+      passkeys = passkeysAllowed(listed, o)
     }
     const automatic = await this.automaticGet(p, passkeys, o, canVerify, true)
     if (automatic !== undefined) return automatic
@@ -440,8 +437,9 @@ export class Passkeys {
   private async create(p: Pending, o: CreateOptions, listed: PasskeysReply): Promise<HookReply> {
     const registered = listed.passkeys.some((k) => o.exclude.includes(k.credentialId))
     // An excluded passkey ends the ceremony before any check: no box to ask in.
-    const passphrase = !registered && passphraseNeeded(listed, o.userVerification)
-    const prompt: PasskeyPrompt = { id: newToken(), kind: "create", rpId: p.rpId, verify: listed.canVerify && o.userVerification !== "discouraged", username: o.user.name, registered, ...(passphrase ? { passphrase: true } : {}) }
+    const passphrase = !registered && !listed.verified && passphraseNeeded(listed, o.userVerification)
+    const verify = !listed.verified && listed.canVerify && o.userVerification !== "discouraged"
+    const prompt: PasskeyPrompt = { id: newToken(), kind: "create", rpId: p.rpId, verify, username: o.user.name, registered, ...(passphrase ? { passphrase: true } : {}) }
     const run = (choice: PasskeyChoice) =>
       registered ? Promise.resolve(fail("InvalidStateError", "A passkey for this account is already saved.")) : this.make(p, o, choice.action === "save" ? choice.passphrase : undefined)
     const choice = await this.ask(p, prompt, o.timeout, passphrase ? run : undefined)
@@ -463,13 +461,11 @@ export class Passkeys {
     return { credential: { credentialId, clientDataJSON, attestationObject, authenticatorData, publicKey } }
   }
 
-  private async get(p: Pending, o: GetOptions, listed: PasskeysReply): Promise<HookReply> {
-    // A nonempty allow list names the only passkeys the site takes.
-    const passkeys = o.allow.length ? listed.passkeys.filter((k) => o.allow.includes(k.credentialId)) : listed.passkeys
+  private async get(p: Pending, o: GetOptions, listed: PasskeysReply, passkeys: Passkey[]): Promise<HookReply> {
     if (!passkeys.length) return FALLBACK
-    const verify = listed.canVerify && o.userVerification !== "discouraged"
-    const passphrase = passphraseNeeded(listed, o.userVerification)
-    const prompt: PasskeyPrompt = { id: newToken(), kind: "get", rpId: p.rpId, verify, passkeys: passkeys.map(({ ref, vault, username, created }) => ({ ref, vault, username, created })), ...(passphrase ? { passphrase: true } : {}) }
+    const verify = passkeys.every((k) => !k.verified) && listed.canVerify && o.userVerification !== "discouraged"
+    const passphrase = passkeys.some((k) => !k.verified) && passphraseNeeded(listed, o.userVerification)
+    const prompt: PasskeyPrompt = { id: newToken(), kind: "get", rpId: p.rpId, verify, passkeys: passkeys.map(({ ref, vault, username, created, verified }) => ({ ref, vault, username, created, verified })), ...(passphrase ? { passphrase: true } : {}) }
     const run = (choice: PasskeyChoice) => {
       if (choice.action !== "use") return Promise.resolve(fail("NotAllowedError"))
       const passkey = passkeys.find((k) => k.ref === choice.ref)
@@ -486,6 +482,7 @@ export class Passkeys {
     await this.ready(p)
     const signed = await this.ceremony(p, {
       type: "passkey-get", origin: p.origin, rpId, ref: passkey.ref, challenge, userVerification,
+      ...(p.automaticUsed ? { freshVerification: true } : {}),
       ...(passphrase ? { passphrase } : {}),
     })
     if (signed.credentialId !== passkey.credentialId) return fail("NotAllowedError")
@@ -705,11 +702,17 @@ export class Passkeys {
     const p = [...this.pending.values()].find((p) => p.tabId === tabId && p.prompt?.id === id)
     const clean = cleanChoice(choice)
     if (!p?.choose || !clean) return { ok: false }
+    const reusesVerification = clean.action === "use" && p.prompt?.kind === "get" &&
+      p.prompt.passkeys.some((k) => k.ref === clean.ref && k.verified)
     if (p.attempt && clean.action !== "fallback" && clean.action !== "cancel") {
       const attempt = p.attempt
       // One check at a time: a second click must not run a second KDF,
       // nor spend a second guess.
       if (p.attempting) return { ok: false, retry: true, message: "Checking your passphrase…" }
+      if (reusesVerification) {
+        p.choose(clean)
+        return { ok: true }
+      }
       if (!clean.passphrase) return { ok: false, retry: true, message: "Enter your passphrase." }
       p.attempting = true
       try {
@@ -744,24 +747,33 @@ export class Passkeys {
     const p = this.conditionalFor(target)
     const passkey = p?.conditional?.passkeys.find((k) => k.ref === ref)
     if (!p?.conditional || !passkey) return null
-    const { challenge, rpId, userVerification, passphrase, timeout } = p.conditional
+    const { challenge, rpId, userVerification, timeout } = p.conditional
+    let { passphrase } = p.conditional
     // Used once: a second pick while this one signs gets nothing.
     p.conditional = undefined
-    // Only the vault's passphrase can verify here: the popup asks for it
-    // (as a modal call does) and signs with the key the menu picked, while
-    // the page's call keeps waiting.
-    if (passphrase) {
-      const prompt: PasskeyPrompt = { id: newToken(), kind: "get", rpId: p.rpId, verify: false, passphrase: true, passkeys: [{ ref: passkey.ref, vault: passkey.vault, username: passkey.username, created: passkey.created }] }
-      const run = (choice: PasskeyChoice) =>
-        choice.action === "use" ? this.assert(p, passkey, challenge, rpId, userVerification, choice.passphrase) : Promise.resolve(fail("NotAllowedError"))
-      void this.ask(p, prompt, timeout, run).then((choice) => {
-        // Anything but a passphrase ends it: the menu's pick signed nothing.
-        if (choice.action === "fallback") this.finish(p, FALLBACK)
-        else if (choice.action === "cancel") this.finish(p, fail("NotAllowedError"))
-      }, (err) => this.finish(p, err === GONE ? fail("NotAllowedError") : errorReply(err)))
-      return { ok: true }
-    }
     try {
+      if (userVerification === "required" && (passphrase || passkey.verified)) {
+        // A conditional call can wait in a page longer than the grace window.
+        await this.ready(p)
+        const listed = await this.host.send({ type: "passkey-list", origin: p.origin, rpId })
+        this.live(p)
+        const current = listed.passkeys.find((k) => k.ref === ref && k.credentialId === passkey.credentialId)
+        if (!current) throw GONE
+        passphrase = !current.verified && passphraseNeeded(listed, userVerification)
+      }
+      // If the vault's passphrase is needed, the popup asks for it and
+      // signs with the key the menu picked while the page's call waits.
+      if (passphrase) {
+        const prompt: PasskeyPrompt = { id: newToken(), kind: "get", rpId: p.rpId, verify: false, passphrase: true, passkeys: [{ ref: passkey.ref, vault: passkey.vault, username: passkey.username, created: passkey.created }] }
+        const run = (choice: PasskeyChoice) =>
+          choice.action === "use" ? this.assert(p, passkey, challenge, rpId, userVerification, choice.passphrase) : Promise.resolve(fail("NotAllowedError"))
+        void this.ask(p, prompt, timeout, run).then((choice) => {
+          // Anything but a passphrase ends it: the menu's pick signed nothing.
+          if (choice.action === "fallback") this.finish(p, FALLBACK)
+          else if (choice.action === "cancel") this.finish(p, fail("NotAllowedError"))
+        }, (err) => this.finish(p, err === GONE ? fail("NotAllowedError") : errorReply(err)))
+        return { ok: true }
+      }
       if (await this.deliver(p, await this.assert(p, passkey, challenge, rpId, userVerification))) return { ok: true }
       return { ok: false, message: "Couldn't sign in with that passkey." }
     } catch (err) {
@@ -773,6 +785,12 @@ export class Passkeys {
 
 /** Whether a ceremony must ask for the vault's passphrase: the site requires verification and only the passphrase can give it. */
 const passphraseNeeded = (listed: PasskeysReply, uv: UserVerification) => uv === "required" && !listed.canVerify && listed.canVerifyPassphrase === true
+
+/** A nonempty allow list names the only passkeys the site takes. */
+function passkeysAllowed(listed: PasskeysReply, options: GetOptions): Passkey[] {
+  const canVerify = options.userVerification !== "required" || listed.canVerify || listed.canVerifyPassphrase
+  return listed.passkeys.filter((k) => (canVerify || k.verified) && (!options.allow.length || options.allow.includes(k.credentialId)))
+}
 
 function cleanChoice(choice: unknown): PasskeyChoice | null {
   if (typeof choice !== "object" || choice === null) return null

@@ -583,7 +583,7 @@ export type PasskeyPrompt = {
   verify: boolean
   passphrase?: boolean
 } & (
-  | { kind: "get"; passkeys: Array<{ ref: string; vault: string; username?: string; created?: string }> }
+  | { kind: "get"; passkeys: Array<{ ref: string; vault: string; username?: string; created?: string; verified?: boolean }> }
   /** `registered`: the site already has one of its excluded passkeys in Deadbolt. */
   | { kind: "create"; username: string; registered: boolean }
 )

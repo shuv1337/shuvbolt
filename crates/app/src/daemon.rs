@@ -147,6 +147,7 @@ pub enum Job {
     SettingsSet {
         key: &'static str,
         unlock_timeout_secs: Option<u64>,
+        passkey_verify_grace_secs: Option<u64>,
         lock_on_sleep: Option<bool>,
         clipboard_clear_secs: Option<u64>,
         unlock_method: Option<deadbolt_proto::daemon::UnlockMethod>,

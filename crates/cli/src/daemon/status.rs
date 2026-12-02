@@ -232,6 +232,7 @@ impl Daemon {
                 .filter(|_| unlocked)
                 .map(|d| d.saturating_duration_since(Instant::now()).as_secs()),
             unlock_timeout_secs,
+            passkey_verify_grace_secs: config.passkey_verify_grace().unwrap_or_default().as_secs(),
             lock_on_sleep: config.lock_on_sleep(),
             breach_checks_enabled: config.breach_checks(),
             clipboard_clear_secs: config.clipboard_clear_secs(),

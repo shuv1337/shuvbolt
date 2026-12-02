@@ -519,7 +519,7 @@ impl Daemon {
         self.biometric_was_enrolled.store(false, Ordering::SeqCst);
         self.mark_touch_id_enrolled();
         self.remember_slot(None);
-        self.start(loaded, None, &_transition).await
+        self.start(loaded, None, false, &_transition).await
     }
 
     /// First run through a join: creates the store with the device key that
@@ -549,7 +549,7 @@ impl Daemon {
         self.biometric_was_enrolled.store(false, Ordering::SeqCst);
         self.mark_touch_id_enrolled();
         self.remember_slot(None);
-        self.start(loaded, None, &_transition).await?;
+        self.start(loaded, None, false, &_transition).await?;
         Ok(vault)
     }
 
@@ -601,7 +601,9 @@ impl Daemon {
             }
             return self.with(|s| {
                 self.set_timeout(timeout_secs)?;
-                upgrade::pending(s)
+                let migrated = upgrade::pending(s)?;
+                s.record_passkey_unlock();
+                Ok(migrated)
             });
         }
         if !set_up(&self.paths.data) {
@@ -699,7 +701,7 @@ impl Daemon {
         let (loaded, slot_meta, migrated) = opened?;
         self.cancel_biometric_prompt();
         self.remember_slot(slot_meta);
-        self.start(loaded, timeout_secs, &_transition).await?;
+        self.start(loaded, timeout_secs, true, &_transition).await?;
         Ok(migrated)
     }
 
@@ -1062,6 +1064,9 @@ impl Daemon {
                 let valid = s.store.check_biometric(&key)?;
                 if valid {
                     self.set_timeout(timeout_secs)?;
+                    if mode == biometric::SlotMode::Biometry {
+                        s.record_passkey_unlock();
+                    }
                 } else {
                     self.tighten_timeout(timeout_secs)?;
                 }
@@ -1112,7 +1117,13 @@ impl Daemon {
 
         upgrade::require_collected(&loaded)?;
         self.remember_slot(meta);
-        self.start(loaded, timeout_secs, &_transition).await?;
+        self.start(
+            loaded,
+            timeout_secs,
+            mode == biometric::SlotMode::Biometry,
+            &_transition,
+        )
+        .await?;
         // Only a real Touch ID finger tap satisfies WebAuthn user verification;
         // `With this Mac` unlocks the vault without claiming UV.
         Ok(mode == biometric::SlotMode::Biometry)
@@ -1214,6 +1225,9 @@ impl Daemon {
             .map(|secs| self.requested_timeout(Some(secs)))
             .transpose()?;
         // Pre-validate config rules before touching hardware or disk slots.
+        if let Some(secs) = patch.passkey_verify_grace_secs {
+            crate::config::ensure_passkey_verify_grace(secs)?;
+        }
         let current = Config::load(&self.paths.config)?;
         let target_method = patch
             .unlock_method
@@ -1269,6 +1283,7 @@ impl Daemon {
         self: &Arc<Self>,
         loaded: Loaded,
         timeout_secs: Option<u64>,
+        verified_unlock: bool,
         transition: &tokio::sync::MutexGuard<'_, ()>,
     ) -> Result<()> {
         loaded.ensure_usable()?;
@@ -1288,7 +1303,10 @@ impl Daemon {
         });
         self.ready.send_replace(false);
         let node = Node::spawn(config, gate, sync::Handler(self.clone())).await?;
-        let session = Session::new(loaded, node, self.next_epoch());
+        let mut session = Session::new(loaded, node, self.next_epoch());
+        if verified_unlock {
+            session.record_passkey_unlock();
+        }
         self.refresh(&session);
         self.ready.send_replace(session.peer_set().is_empty());
         let id: DeviceId = session.id;

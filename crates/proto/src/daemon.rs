@@ -82,7 +82,8 @@ pub use site::{
 pub use status::{
     DEFAULT_CLIPBOARD_CLEAR_SECS, DEFAULT_SESSION_PASSPHRASE_AFTER_SECS,
     DEFAULT_TOUCH_ID_PASSPHRASE_AFTER_SECS, DEFAULT_UNLOCK_TIMEOUT_SECS, DeviceInfo,
-    MAX_SESSION_PASSPHRASE_AFTER_SECS, PeerSync, Status, UnlockMethod, UpdateInfo, VaultInfo,
+    MAX_PASSKEY_VERIFY_GRACE_SECS, MAX_SESSION_PASSPHRASE_AFTER_SECS, PeerSync, Status,
+    UnlockMethod, UpdateInfo, VaultInfo,
 };
 pub use wire::{Answer, Change, ErrorCode, Event, Message, MigratedVault, Reply, Secret};
 

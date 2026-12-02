@@ -192,10 +192,12 @@ fn requests() {
                 passkey: s(REF),
                 challenge: s("Y2hhbGxlbmdl"),
                 user_verification: Verify::Required,
+                fresh_verification: true,
                 passphrase: None,
             }),
             json!({"type": "passkey-get", "origin": "https://github.com", "rpId": "github.com",
-                   "ref": REF, "challenge": "Y2hhbGxlbmdl", "userVerification": "required"}),
+                   "ref": REF, "challenge": "Y2hhbGxlbmdl", "userVerification": "required",
+                   "freshVerification": true}),
         ),
         (
             Request::PasskeyCancel(PasskeyCancel { request: 7.into() }),
@@ -288,6 +290,7 @@ fn requests_leave_out_what_is_empty() {
 #[test]
 fn replies() {
     let passkey = Passkey {
+        verified: true,
         passkey: s(REF),
         vault: s("Personal"),
         credential_id: s("Y3JlZA"),
@@ -305,7 +308,7 @@ fn replies() {
                 touch_id_ready: false,
                 extension_version: None,
             },
-            json!({"type": "hello", "protocol": 3, "version": "1.2.3", "status": "not-set-up",
+            json!({"type": "hello", "protocol": PROTOCOL, "version": "1.2.3", "status": "not-set-up",
                    "detail": "Set up Deadbolt", "capabilities": CAPABILITIES}),
         ),
         (
@@ -318,7 +321,7 @@ fn replies() {
                 touch_id_ready: true,
                 extension_version: Some(s("0.0.0.253")),
             },
-            json!({"type": "hello", "protocol": 3, "version": "1.2.3", "status": "locked",
+            json!({"type": "hello", "protocol": PROTOCOL, "version": "1.2.3", "status": "locked",
                    "capabilities": ["unlock-prompt"], "touchIdReady": true,
                    "extensionVersion": "0.0.0.253"}),
         ),
@@ -470,11 +473,12 @@ fn replies() {
                 rp_id: s("github.com"),
                 can_verify: false,
                 can_verify_passphrase: true,
+                verified: true,
                 passkeys: vec![passkey],
             }),
             json!({"type": "passkeys", "rpId": "github.com", "canVerify": false,
-                   "canVerifyPassphrase": true, "passkeys": [
-                {"ref": REF, "vault": "Personal", "credentialId": "Y3JlZA", "username": "alex"}
+                   "canVerifyPassphrase": true, "verified": true, "passkeys": [
+                {"ref": REF, "vault": "Personal", "credentialId": "Y3JlZA", "username": "alex", "verified": true}
             ]}),
         ),
         (

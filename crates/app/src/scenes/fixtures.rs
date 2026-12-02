@@ -203,6 +203,7 @@ pub(super) fn status(unlocked: bool) -> Status {
         unlocked,
         locks_in_secs: None,
         unlock_timeout_secs: Some(8 * 3600),
+        passkey_verify_grace_secs: 0,
         lock_on_sleep: true,
         breach_checks_enabled: false,
         clipboard_clear_secs: 30,

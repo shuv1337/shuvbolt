@@ -524,7 +524,10 @@ impl Daemon {
                 let unlocked_by_touch_id = self
                     .ensure_unlocked_for_ceremony(conv, true, &unlock_reason)
                     .await?;
-                self.with(|s| passkeys::find(s, &passkey, &rp).map(drop))?;
+                let epoch = self.with(|s| {
+                    passkeys::find(s, &passkey, &rp)?;
+                    Ok(s.epoch)
+                })?;
                 let verified = if verify == Verify::Discouraged {
                     false
                 } else if unlocked_by_touch_id {
@@ -534,7 +537,11 @@ impl Daemon {
                     self.verify_ceremony(conv, verify, &reason).await?
                 };
                 let (signed, hash) = self.with(|s| {
-                    let (_, item) = passkeys::find(s, &passkey, &rp)?;
+                    s.check_passkey_epoch(epoch)?;
+                    let (vault, item) = passkeys::find(s, &passkey, &rp)?;
+                    if verified && !unlocked_by_touch_id {
+                        s.record_passkey_verification(vault);
+                    }
                     let signed =
                         shared_passkeys::sign_hash(&item, &rp, &client_data_hash, verified)
                             .map_err(map_passkey_error)?;
@@ -631,12 +638,13 @@ impl Daemon {
                 let unlocked_by_touch_id = self
                     .ensure_unlocked_for_ceremony(conv, true, &unlock_reason)
                     .await?;
-                self.with(|s| {
+                let (epoch, target_vault) = self.with(|s| {
                     let items: Vec<_> = passkeys::passkeys(s, &new.rp_id)
                         .map(|(_, item)| item)
                         .collect();
                     shared_passkeys::check_excluded(&items, &new.rp_id, &new.exclude)
-                        .map_err(map_passkey_error)
+                        .map_err(map_passkey_error)?;
+                    Ok((s.epoch, s.resolve(None)?))
                 })?;
                 let verified = if verify == Verify::Discouraged {
                     false
@@ -648,6 +656,7 @@ impl Daemon {
                 };
                 let now = i64::try_from(session::now()).unwrap_or(i64::MAX);
                 let (made, passkey, hash) = self.with(|s| {
+                    s.check_passkey_epoch(epoch)?;
                     let items: Vec<_> = passkeys::passkeys(s, &new.rp_id)
                         .map(|(_, item)| item)
                         .collect();
@@ -657,6 +666,15 @@ impl Daemon {
                     let made = shared_passkeys::register_hash(&new, verified, &created)
                         .map_err(map_passkey_error)?;
                     let vault = s.resolve(None)?;
+                    if verified && vault != target_vault {
+                        return Err(fail(
+                            ErrorCode::Cancelled,
+                            "the default vault changed during verification",
+                        ));
+                    }
+                    if verified && !unlocked_by_touch_id {
+                        s.record_passkey_verification(vault);
+                    }
                     let entry = s.update(vault, |v, author| {
                         Ok(v.create_items(author, vec![made.create.clone()])?.0)
                     })?;
