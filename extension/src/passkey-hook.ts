@@ -16,7 +16,7 @@
 // port: requests are the page's own options, answers the credential the page
 // asked for.
 
-import { serializeCreate, serializeGet, snapshot } from "./passkey-options"
+import { clientExtensions, serializeCreate, serializeGet, snapshot, type Extensions } from "./passkey-options"
 
 type Reply = { id: number; ok: boolean; result?: any; error?: { name?: string; message?: string } }
 
@@ -47,15 +47,6 @@ window.addEventListener(
   },
   true,
 )
-
-/** The page's `credProps` ask, read safely: a getter that throws answers nothing, never fails a made passkey. */
-function asksCredProps(options: any): boolean {
-  try {
-    return !!options.publicKey.extensions?.credProps
-  } catch {
-    return false
-  }
-}
 
 function ask(op: "get" | "create", payload: unknown, signal?: AbortSignal): Promise<any> {
   const id = ++seq
@@ -101,7 +92,15 @@ const define = (target: object, props: Record<string, unknown>) => {
 
 const TRANSPORTS = ["internal"]
 
-function credential(kind: "create" | "get", r: any, credProps: boolean): PublicKeyCredential {
+/** A fresh copy of client extension outputs (plain objects and primitives), so a page changing one read changes no other. */
+function copy<T>(value: T): T {
+  if (typeof value !== "object" || value === null) return value
+  const out: Record<string, unknown> = {}
+  for (const [key, v] of Object.entries(value)) out[key] = copy(v)
+  return out as T
+}
+
+function credential(kind: "create" | "get", r: any, extensions: Record<string, unknown>): PublicKeyCredential {
   const PKC = (globalThis as any).PublicKeyCredential
   const rawId = fromB64url(r.credentialId)
   const clientDataJSON = fromB64url(r.clientDataJSON)
@@ -137,8 +136,6 @@ function credential(kind: "create" | "get", r: any, credProps: boolean): PublicK
     })
     json = { clientDataJSON: r.clientDataJSON, authenticatorData: r.authenticatorData, signature: r.signature, userHandle: r.userHandle ?? null }
   }
-  // Every Deadbolt passkey is discoverable.
-  const extensions = kind === "create" && credProps ? { credProps: { rk: true } } : {}
   const cred = Object.create(PKC?.prototype ?? Object.prototype)
   define(cred, {
     id: r.credentialId,
@@ -146,13 +143,13 @@ function credential(kind: "create" | "get", r: any, credProps: boolean): PublicK
     type: "public-key",
     response,
     authenticatorAttachment: "platform",
-    getClientExtensionResults: () => ({ ...extensions }),
+    getClientExtensionResults: () => copy(extensions),
     toJSON: () => ({
       id: r.credentialId,
       rawId: r.credentialId,
       type: "public-key",
       authenticatorAttachment: "platform",
-      clientExtensionResults: { ...extensions },
+      clientExtensionResults: copy(extensions),
       response: json,
     }),
   })
@@ -181,8 +178,11 @@ if (proto && !proto[marker]) {
     const native = () => original.call(self, options)
     if (!port || !window.isSecureContext) return native()
     let payload: unknown
+    let extensions: Extensions
     try {
-      payload = kind === "get" ? serializeGet(options) : serializeCreate(options)
+      // Read once: what the extension is told and what the credential reports are the same reading.
+      extensions = clientExtensions(kind, options.publicKey)
+      payload = kind === "get" ? serializeGet(options, extensions) : serializeCreate(options, extensions)
     } catch {
       return native()
     }
@@ -190,7 +190,7 @@ if (proto && !proto[marker]) {
     return (async () => {
       const r = await ask(kind, payload, options.signal)
       if (r?.fallback) return native()
-      return credential(kind, r, kind === "create" && asksCredProps(options))
+      return credential(kind, r, extensions.results)
     })()
   }
 
@@ -201,4 +201,50 @@ if (proto && !proto[marker]) {
   proto.create = function (this: CredentialsContainer, options?: any) {
     return hook("create", originalCreate, this, options)
   }
+}
+
+// ---- Capability probes --------------------------------------------------------------
+
+// A site asks these before it offers a passkey. Without Touch ID or Windows
+// Hello (a Linux desktop, say) the browser says no platform authenticator, and
+// sites hide their passkey sign-in or go straight to a phone's QR code. Once
+// the extension's channel is up, Deadbolt is that authenticator. It claims no
+// `extension:appid`: it answers `appid` only with `false`, never as a U2F key.
+const PKC = (globalThis as any).PublicKeyCredential
+const answers = () => !!port && window.isSecureContext
+
+type Probe = (original: (...args: unknown[]) => Promise<unknown>, self: unknown, args: unknown[]) => Promise<unknown>
+
+/** Replaces static method `name` of PublicKeyCredential, keeping the browser's descriptor. */
+function probe(name: string, answer: Probe) {
+  const descriptor = Object.getOwnPropertyDescriptor(PKC, name)
+  if (typeof descriptor?.value !== "function" || !(descriptor.configurable || descriptor.writable)) return
+  const original = descriptor.value
+  // A method, so it keeps the browser's name and has no `prototype`, as the original.
+  const method = { [name](this: unknown, ...args: unknown[]) { return answer(original, this, args) } }[name]
+  Object.defineProperty(PKC, name, { ...descriptor, value: method })
+}
+
+const available: Probe = (original, self, args) => (answers() ? Promise.resolve(true) : original.apply(self, args))
+
+// Unmarkable, a second copy would wrap the probes again: left as they are.
+if (typeof PKC === "function" && !PKC[marker] && Object.isExtensible(PKC)) {
+  PKC[marker] = true
+  probe("isUserVerifyingPlatformAuthenticatorAvailable", available)
+  probe("isConditionalMediationAvailable", available)
+  probe("getClientCapabilities", async (original, self, args) => {
+    if (!answers()) return original.apply(self, args)
+    // The browser's own failing mustn't fail this one while the others answer true.
+    let base: unknown = {}
+    try {
+      base = await original.apply(self, args)
+    } catch {}
+    return {
+      ...(typeof base === "object" && base !== null ? base : {}),
+      conditionalGet: true,
+      userVerifyingPlatformAuthenticator: true,
+      passkeyPlatformAuthenticator: true,
+      "extension:credProps": true,
+    }
+  })
 }

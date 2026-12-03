@@ -63,39 +63,101 @@ const algorithms = (list: unknown) => {
 const text = (v: unknown) => (typeof v === "string" ? v : undefined)
 const num = (v: unknown) => (typeof v === "number" ? v : undefined)
 
+export type Extensions = { unsupported: boolean; results: Record<string, unknown> }
+
+const unsupported = (): Extensions => ({ unsupported: true, results: {} })
+
 /**
- * Whether the page asked for client extension outputs Deadbolt doesn't make:
- * `prf`, `appid`, `largeBlob`, `uvm`, credProtect's enforcement, or anything
- * but `credProps` (which it answers). A credential without them is broken
- * for the page, so it goes to the browser's own authenticator instead.
- *
- * Only a non-null object with an own enumerable key counts, one whose value
- * isn't `undefined`, and a getter that throws reads as asked for: the page
- * wanted something this can't read. credProtect's own default is no ask at
- * all, and Chrome's `parseCreationOptionsFromJSON` puts it on the object
- * whether the page named it or not.
+ * `largeBlob: { support: "preferred" }` and nothing else defined: a site
+ * that takes a passkey without it. Each own key is read once; `read` and
+ * `write` are read through the prototype too, as the browser reads them.
  */
-function unsupportedExtensions(publicKey: any): boolean {
-  let extensions: unknown
-  try {
-    extensions = publicKey?.extensions
-  } catch {
-    return true
-  }
-  if (typeof extensions !== "object" || extensions === null) return false
-  try {
-    for (const [key, value] of Object.entries(extensions)) {
-      if (key === "credProps" || value === undefined) continue
-      if (key === "enforceCredentialProtectionPolicy" && value === false) continue
-      return true
-    }
-  } catch {
-    return true
-  }
+function largeBlobPreferred(value: unknown): boolean {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false
+  const entries = Object.entries(value)
+  const own = new Set(entries.map(([key]) => key))
+  if (["read", "write"].some((key) => !own.has(key) && (value as any)[key] !== undefined)) return false
+  const defined = entries.filter(([, v]) => v !== undefined)
+  return defined.length === 1 && defined[0][0] === "support" && defined[0][1] === "preferred"
+}
+
+/**
+ * One input on a `get`: the client extension output it makes, `undefined`
+ * for none, or `false` where Deadbolt can't honor it. `appid` is the legacy
+ * U2F fallback (WebAuthn L2 §10.1): a Deadbolt passkey is always found by
+ * the rpId, so it reports `false`, and a site with only a U2F key has no
+ * Deadbolt passkey, which already goes to the browser.
+ */
+function getInput(key: string, value: unknown): [string, unknown] | undefined | false {
+  if (key === "appid") return typeof value === "string" && ["appid", false]
+  if (key === "uvm") return typeof value === "boolean" && undefined
+  if (key === "credProps") return undefined
+  if (key === "enforceCredentialProtectionPolicy") return value === false && undefined
   return false
 }
 
-export function serializeGet(options: any) {
+/**
+ * One input on a `create`, as `getInput`. Every Deadbolt passkey is
+ * discoverable (`credProps.rk`). `appidExclude` (WebAuthn L2 §10.2)
+ * names U2F keys Deadbolt never holds, so `false`; `uvm` and `minPinLength`
+ * are hints an authenticator may ignore; credProtect is honored whenever
+ * it isn't enforced, a Deadbolt passkey never leaving the vault.
+ */
+function createInput(key: string, value: unknown): [string, unknown] | undefined | false {
+  if (key === "credProps") return value ? ["credProps", { rk: true }] : undefined
+  if (key === "appidExclude") return typeof value === "string" && ["appidExclude", false]
+  if (key === "uvm" || key === "minPinLength") return typeof value === "boolean" && undefined
+  if (key === "credentialProtectionPolicy") return typeof value === "string" && undefined
+  if (key === "enforceCredentialProtectionPolicy") return value === false && undefined
+  if (key === "largeBlob") return largeBlobPreferred(value) && ["largeBlob", { supported: false }]
+  return false
+}
+
+/**
+ * The page's client extension inputs, read once: whether it asked for an
+ * output Deadbolt doesn't make (`prf`, `largeBlob` required, credProtect's
+ * enforcement, a key it doesn't know, ...), and otherwise the outputs its
+ * credential reports. A credential without what was asked is broken for the
+ * page, so an unsupported call goes to the browser's own authenticator.
+ *
+ * Only an own enumerable key counts, one whose value isn't `undefined`, and
+ * a getter that throws reads as asked for: the page wanted something this
+ * can't read. `extensions` that isn't an object is the browser's TypeError.
+ * credProtect's own default is no ask at all, and Chrome's
+ * `parseCreationOptionsFromJSON` puts it on the object whether the page
+ * named it or not.
+ *
+ * Every member is read once, so a page's getter can't answer this side one
+ * way and the credential another: the hook reads them once per call and
+ * passes the result to `serializeGet`/`serializeCreate`.
+ */
+export function clientExtensions(kind: "get" | "create", publicKey: any): Extensions {
+  try {
+    const extensions: unknown = publicKey?.extensions
+    if (extensions === undefined || extensions === null) return { unsupported: false, results: {} }
+    if (typeof extensions !== "object") return unsupported()
+    const input = kind === "get" ? getInput : createInput
+    const results: Record<string, unknown> = {}
+    let enforceSeen = false
+    for (const [key, value] of Object.entries(extensions)) {
+      if (key === "enforceCredentialProtectionPolicy") enforceSeen = true
+      if (value === undefined) continue
+      const output = input(key, value)
+      if (output === false) return unsupported()
+      if (output) results[output[0]] = output[1]
+    }
+    // Enforcement the browser would read through the prototype is enforcement still.
+    if (kind === "create" && !enforceSeen) {
+      const enforce = (extensions as any).enforceCredentialProtectionPolicy
+      if (enforce !== undefined && enforce !== false) return unsupported()
+    }
+    return { unsupported: false, results }
+  } catch {
+    return unsupported()
+  }
+}
+
+export function serializeGet(options: any, extensions?: Extensions) {
   const pk = options.publicKey
   return {
     challenge: b64url(pk.challenge),
@@ -104,11 +166,11 @@ export function serializeGet(options: any) {
     userVerification: text(pk.userVerification),
     mediation: text(options.mediation),
     timeout: num(pk.timeout),
-    hasUnsupportedExtensions: unsupportedExtensions(pk),
+    hasUnsupportedExtensions: (extensions ?? clientExtensions("get", pk)).unsupported,
   }
 }
 
-export function serializeCreate(options: any) {
+export function serializeCreate(options: any, extensions?: Extensions) {
   const pk = options.publicKey
   const select = pk.authenticatorSelection ?? {}
   return {
@@ -120,6 +182,6 @@ export function serializeCreate(options: any) {
     userVerification: text(select.userVerification),
     attachment: text(select.authenticatorAttachment),
     timeout: num(pk.timeout),
-    hasUnsupportedExtensions: unsupportedExtensions(pk),
+    hasUnsupportedExtensions: (extensions ?? clientExtensions("create", pk)).unsupported,
   }
 }

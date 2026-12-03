@@ -1729,12 +1729,41 @@ page ── passkey-hook (MAIN world) ══ one acked MessagePort ══ conten
   "Sign in with a passkey" button makes a call without `mediation`, which
   goes to the browser's sheet whenever Deadbolt has no passkey for it (or
   through Use another device when it does).
+- **Client extensions:** Deadbolt answers the inputs a site takes a passkey
+  without (`passkey-options.ts`). A sign-in may name `appid` (the legacy U2F
+  fallback, a string), `uvm` (a boolean), `credProps`, or credProtect's own
+  `false`; it reports `appid: false`, since its passkey is found by the
+  rpId, and a site with only a U2F key has no Deadbolt passkey, so the call
+  still reaches the browser and the key. A registration may name
+  `credProps` (answered `{ rk: true }`: every Deadbolt passkey is
+  discoverable), `appidExclude` (a string, answered `false`), `uvm` and
+  `minPinLength` (booleans, hints it ignores), a credProtect policy that
+  isn't enforced, and `largeBlob: { support: "preferred" }` (answered
+  `{ supported: false }`). Each read of `getClientExtensionResults()` or
+  `toJSON()` is a fresh copy. An input left `undefined` asks for nothing.
+- **Capabilities:** once the extension's channel is up on a secure page,
+  `PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()` and
+  `isConditionalMediationAvailable()` answer `true`, and
+  `getClientCapabilities()` adds `conditionalGet`,
+  `userVerifyingPlatformAuthenticator`, `passkeyPlatformAuthenticator` and
+  `extension:credProps` to the browser's own. Without Touch ID or Windows
+  Hello (a Linux desktop) the browser says no, and sites then hide their
+  passkey sign-in or go straight to a phone's QR code. Deadbolt claims no
+  `extension:appid`, never answering as a U2F key. Before the channel is up,
+  or on an insecure page, the browser's own answers go unchanged. The probes
+  answer at once from the `document_start` channel, whatever the vault's
+  lock state or the frame's Permissions Policy; a `get` or `create` still
+  goes to the browser whenever Deadbolt is locked, not running, or not
+  allowed in that frame.
 - **Back to the browser:** Deadbolt hands the call to the browser's own
   WebAuthn, unchanged, when the site wants another algorithm or a
   `cross-platform` authenticator, asks `silent`, asks for client extension
-  outputs Deadbolt doesn't make (`prf`, `appid`, `largeBlob`, `uvm`,
-  credProtect's enforcement: any of `publicKey.extensions` but `credProps`,
-  which it answers, one left `undefined`, or credProtect's own `false`), has
+  outputs Deadbolt doesn't make (`prf`, `hmacCreateSecret`, `credBlob`,
+  `getCredBlob`, `payment`, credProtect's enforcement, a `largeBlob` other
+  than a registration's `{ support: "preferred" }`, a sign-in's
+  `appidExclude`, `minPinLength` or credProtect policy, a registration's
+  `appid`, any key it doesn't know, one of the wrong type, or one whose
+  getter throws), has
   no passkey Deadbolt holds (for an autofill request: no passkey and no
   login), needs `required` verification neither Touch ID nor the vault's
   passphrase can give, Deadbolt isn't ready (locked, not running, or a host
