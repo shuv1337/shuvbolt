@@ -1729,18 +1729,24 @@ page ── passkey-hook (MAIN world) ══ one acked MessagePort ══ conten
   "Sign in with a passkey" button makes a call without `mediation`, which
   goes to the browser's sheet whenever Deadbolt has no passkey for it (or
   through Use another device when it does).
-- **Client extensions:** Deadbolt answers the inputs a site takes a passkey
-  without (`passkey-options.ts`). A sign-in may name `appid` (the legacy U2F
-  fallback, a string), `uvm` (a boolean), `credProps`, or credProtect's own
-  `false`; it reports `appid: false`, since its passkey is found by the
-  rpId, and a site with only a U2F key has no Deadbolt passkey, so the call
-  still reaches the browser and the key. A registration may name
-  `credProps` (answered `{ rk: true }`: every Deadbolt passkey is
-  discoverable), `appidExclude` (a string, answered `false`), `uvm` and
-  `minPinLength` (booleans, hints it ignores), a credProtect policy that
-  isn't enforced, and `largeBlob: { support: "preferred" }` (answered
-  `{ supported: false }`). Each read of `getClientExtensionResults()` or
-  `toJSON()` is a fresh copy. An input left `undefined` asks for nothing.
+- **Client extensions:** Deadbolt goes to the browser only for inputs whose
+  output or enforcement it can't give (`passkey-options.ts`): `prf`,
+  `hmacCreateSecret` (other than `false`), `hmacGetSecret`, `credBlob`,
+  `getCredBlob`, `payment`, credProtect's enforcement, and any `largeBlob`
+  but a registration's `{ support: "preferred" }`. Every other input, a
+  hint such as `uvm`, `minPinLength` or a credProtect policy, or a vendor's
+  own such as Google's `googleLegacyAppidSupport` and `cableAuthentication`
+  on its sign-in, is one an authenticator may ignore and leave out of its
+  outputs (WebAuthn §9), so Deadbolt does. On a sign-in it reports
+  `appid: false` (the legacy U2F fallback, a string), since its passkey is
+  found by the rpId, and a site with only a U2F key has no Deadbolt
+  passkey, so the call still reaches the browser and the key. On a
+  registration it reports `credProps` as `{ rk: true }` (every Deadbolt
+  passkey is discoverable), `appidExclude` (a string) as `false`, and
+  `largeBlob: { support: "preferred" }` as `{ supported: false }`. Each read
+  of `getClientExtensionResults()` or `toJSON()` is a fresh copy. An input
+  left `undefined` asks for nothing; one the browser would read through the
+  prototype, or from a key that isn't enumerable, still asks.
 - **Capabilities:** once the extension's channel is up on a secure page,
   `PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()` and
   `isConditionalMediationAvailable()` answer `true`, and
@@ -1758,12 +1764,11 @@ page ── passkey-hook (MAIN world) ══ one acked MessagePort ══ conten
 - **Back to the browser:** Deadbolt hands the call to the browser's own
   WebAuthn, unchanged, when the site wants another algorithm or a
   `cross-platform` authenticator, asks `silent`, asks for client extension
-  outputs Deadbolt doesn't make (`prf`, `hmacCreateSecret`, `credBlob`,
+  outputs Deadbolt doesn't make (`prf`, hmac-secret, `credBlob`,
   `getCredBlob`, `payment`, credProtect's enforcement, a `largeBlob` other
-  than a registration's `{ support: "preferred" }`, a sign-in's
-  `appidExclude`, `minPinLength` or credProtect policy, a registration's
-  `appid`, any key it doesn't know, one of the wrong type, or one whose
-  getter throws), has
+  than a registration's `{ support: "preferred" }`, a sign-in's `appid` or
+  a registration's `appidExclude` that isn't a string, `extensions` that
+  isn't an object, or an input whose getter throws), has
   no passkey Deadbolt holds (for an autofill request: no passkey and no
   login), needs `required` verification neither Touch ID nor the vault's
   passphrase can give, Deadbolt isn't ready (locked, not running, or a host
