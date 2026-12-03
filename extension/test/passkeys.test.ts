@@ -4,7 +4,7 @@ import { Host } from "../src/bg/host"
 import { parseOptions, Passkeys, rpIdFor } from "../src/bg/passkeys"
 import { initPasskeyChannel } from "../src/content/passkeys"
 import "../src/passkey-hook"
-import { clientExtensionResults, serializeCreate, serializeGet } from "../src/passkey-options"
+import { clientExtensions, serializeCreate, serializeGet } from "../src/passkey-options"
 import type { HookReply, PasskeyChoice, PasskeyPrompt, ToBackground } from "../src/messages"
 import { parseHostMessage, PROTOCOL, type RequestBody as Request } from "../src/protocol"
 import { passkeyCard } from "../src/ui/passkey"
@@ -1098,6 +1098,8 @@ describe("the page channel", () => {
     expect(at(undefined)).toEqual([false, false])
     expect(at(null)).toEqual([false, false])
     expect(at({})).toEqual([false, false])
+    // Not a dictionary: the browser's TypeError.
+    for (const value of ["credProps", 5, true]) expect(at(value)).toEqual([true, true])
     // credProps is answered on both.
     expect(at({ credProps: true })).toEqual([false, false])
     // Outputs Deadbolt never makes, on either.
@@ -1131,13 +1133,20 @@ describe("the page channel", () => {
     }
     expect(at({ credentialProtectionPolicy: 3 })).toEqual([true, true])
     // Enforcement the browser would read through the prototype is still enforcement.
-    expect(at(Object.assign(Object.create({ enforceCredentialProtectionPolicy: true }), { credentialProtectionPolicy: "userVerificationRequired" }))).toEqual([true, true])
+    for (const enforce of [true, "yes", 1, {}])
+      expect(at(Object.assign(Object.create({ enforceCredentialProtectionPolicy: enforce }), { credentialProtectionPolicy: "userVerificationRequired" }))).toEqual([true, true])
+    expect(at(Object.assign(Object.create({ enforceCredentialProtectionPolicy: false }), { credentialProtectionPolicy: "userVerificationRequired" }))).toEqual([true, false])
+    // An own `false` is the browser's reading: an inherited `true` under it is never read.
+    expect(at(Object.assign(Object.create({ enforceCredentialProtectionPolicy: true }), { credentialProtectionPolicy: "userVerificationRequired", enforceCredentialProtectionPolicy: false }))).toEqual([true, false])
     // largeBlob only as a registration's "preferred", and nothing else of it.
     expect(at({ largeBlob: { support: "preferred" } })).toEqual([true, false])
     expect(at({ largeBlob: { support: "preferred", write: undefined } })).toEqual([true, false])
     for (const value of [{ support: "required" }, { support: "preferred", read: true }, { support: "preferred", write: new Uint8Array(1) }, {}, { read: true }, [], "preferred", null])
       expect(at({ largeBlob: value })).toEqual([true, true])
     expect(at({ largeBlob: { support: "required" }, credProps: true })).toEqual([true, true])
+    // The browser reads `read` and `write` through the prototype.
+    for (const inherited of [{ read: true }, { write: new Uint8Array(1) }])
+      expect(at({ largeBlob: Object.assign(Object.create(inherited), { support: "preferred" }) })).toEqual([true, true])
     // What can't be read here is the browser's, never a failure of this side.
     expect(at(Object.defineProperty({}, "prf", { enumerable: true, get() { throw new Error("no") } }))).toEqual([true, true])
     expect(at(Object.defineProperty({}, "appid", { enumerable: true, get() { throw new Error("no") } }))).toEqual([true, true])
@@ -1149,7 +1158,7 @@ describe("the page channel", () => {
   })
 
   test("the hook reports client extension outputs only for inputs Deadbolt answers", () => {
-    const results = (kind: "get" | "create", extensions: unknown) => clientExtensionResults(kind, { challenge: new Uint8Array(16), extensions })
+    const results = (kind: "get" | "create", extensions: unknown) => clientExtensions(kind, { challenge: new Uint8Array(16), extensions }).results
     expect(results("get", { appid: "https://www.gstatic.com/securitykey/origins.json", uvm: true, credProps: true, enforceCredentialProtectionPolicy: false })).toEqual({ appid: false })
     expect(results("get", undefined)).toEqual({})
     expect(results("create", { credProps: true, appidExclude: "https://example.com", largeBlob: { support: "preferred" }, credentialProtectionPolicy: "userVerificationOptional", enforceCredentialProtectionPolicy: false, uvm: true, minPinLength: true })).toEqual({
@@ -1163,7 +1172,15 @@ describe("the page channel", () => {
     expect(results("get", { appid: "https://example.com", prf: {} })).toEqual({})
     expect(results("create", { credProps: true, largeBlob: { support: "required" } })).toEqual({})
     expect(results("create", { credProps: true, credentialProtectionPolicy: "userVerificationRequired", enforceCredentialProtectionPolicy: true })).toEqual({})
-    expect(clientExtensionResults("get", Object.defineProperty({}, "extensions", { get() { throw new Error("boom") } }))).toEqual({})
+    expect(clientExtensions("get", Object.defineProperty({}, "extensions", { get() { throw new Error("boom") } })).results).toEqual({})
+    // Each unsupported answer is its own: one caller's change reaches no other.
+    const first = clientExtensions("get", { extensions: { prf: {} } })
+    first.results.prf = { enabled: true }
+    expect(clientExtensions("create", { extensions: { prf: {} } })).toEqual({ unsupported: true, results: {} })
+    // Given a reading, the serializers use it and read the page's extensions no more.
+    const publicKey = Object.defineProperty({ challenge: new Uint8Array(16), user: { id: new Uint8Array(2) } }, "extensions", { get() { throw new Error("read again") } })
+    expect(serializeGet({ publicKey }, { unsupported: false, results: {} }).hasUnsupportedExtensions).toBe(false)
+    expect(serializeCreate({ publicKey }, { unsupported: false, results: {} }).hasUnsupportedExtensions).toBe(false)
   })
 
   test("the hook keeps the first offered port, and the page never sees it", async () => {

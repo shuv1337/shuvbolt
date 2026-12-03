@@ -1750,7 +1750,11 @@ page ── passkey-hook (MAIN world) ══ one acked MessagePort ══ conten
   Hello (a Linux desktop) the browser says no, and sites then hide their
   passkey sign-in or go straight to a phone's QR code. Deadbolt claims no
   `extension:appid`, never answering as a U2F key. Before the channel is up,
-  or on an insecure page, the browser's own answers go unchanged.
+  or on an insecure page, the browser's own answers go unchanged. The probes
+  answer at once from the `document_start` channel, whatever the vault's
+  lock state or the frame's Permissions Policy; a `get` or `create` still
+  goes to the browser whenever Deadbolt is locked, not running, or not
+  allowed in that frame.
 - **Back to the browser:** Deadbolt hands the call to the browser's own
   WebAuthn, unchanged, when the site wants another algorithm or a
   `cross-platform` authenticator, asks `silent`, asks for client extension

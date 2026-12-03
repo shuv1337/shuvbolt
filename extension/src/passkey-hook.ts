@@ -16,7 +16,7 @@
 // port: requests are the page's own options, answers the credential the page
 // asked for.
 
-import { clientExtensionResults, serializeCreate, serializeGet, snapshot } from "./passkey-options"
+import { clientExtensions, serializeCreate, serializeGet, snapshot, type Extensions } from "./passkey-options"
 
 type Reply = { id: number; ok: boolean; result?: any; error?: { name?: string; message?: string } }
 
@@ -178,18 +178,19 @@ if (proto && !proto[marker]) {
     const native = () => original.call(self, options)
     if (!port || !window.isSecureContext) return native()
     let payload: unknown
+    let extensions: Extensions
     try {
-      payload = kind === "get" ? serializeGet(options) : serializeCreate(options)
+      // Read once: what the extension is told and what the credential reports are the same reading.
+      extensions = clientExtensions(kind, options.publicKey)
+      payload = kind === "get" ? serializeGet(options, extensions) : serializeCreate(options, extensions)
     } catch {
       return native()
     }
-    // Read with the payload, before the page's code can run again.
-    const extensions = clientExtensionResults(kind, options.publicKey)
     if (options.signal?.aborted) return Promise.reject(options.signal.reason ?? new DOMException("The operation was aborted.", "AbortError"))
     return (async () => {
       const r = await ask(kind, payload, options.signal)
       if (r?.fallback) return native()
-      return credential(kind, r, extensions)
+      return credential(kind, r, extensions.results)
     })()
   }
 
@@ -226,13 +227,18 @@ function probe(name: string, answer: Probe) {
 
 const available: Probe = (original, self, args) => (answers() ? Promise.resolve(true) : original.apply(self, args))
 
-if (typeof PKC === "function" && !PKC[marker]) {
+// Unmarkable, a second copy would wrap the probes again: left as they are.
+if (typeof PKC === "function" && !PKC[marker] && Object.isExtensible(PKC)) {
   PKC[marker] = true
   probe("isUserVerifyingPlatformAuthenticatorAvailable", available)
   probe("isConditionalMediationAvailable", available)
   probe("getClientCapabilities", async (original, self, args) => {
     if (!answers()) return original.apply(self, args)
-    const base = await original.apply(self, args)
+    // The browser's own failing mustn't fail this one while the others answer true.
+    let base: unknown = {}
+    try {
+      base = await original.apply(self, args)
+    } catch {}
     return {
       ...(typeof base === "object" && base !== null ? base : {}),
       conditionalGet: true,

@@ -396,3 +396,80 @@ test("a probe the browser doesn't have, or won't let be replaced, stays as it is
   expect(await (Bare as any).isConditionalMediationAvailable()).toBe(true)
   port.close()
 })
+
+test("the page's extensions are read once per call, so a getter can't tell the extension one thing and the credential another", async () => {
+  const { credentials, native, offer } = await hooked()
+  const port = offer()
+  answering(port)
+  const answer = port.onmessage!
+  const asked: any[] = []
+  port.onmessage = (e) => {
+    if (e.data.op !== "ack") asked.push(e.data)
+    answer.call(port, e)
+  }
+  const reads = { extensions: 0, enforce: 0 }
+  // Supported on the first read; after it, enforced credProtect and a prf ask, or a throw.
+  const extensions = Object.defineProperty({ credProps: true }, "enforceCredentialProtectionPolicy", {
+    enumerable: true,
+    get() {
+      if (++reads.enforce > 1) throw new Error("read twice")
+      return false
+    },
+  })
+  const publicKey = Object.defineProperty({ challenge: CHALLENGE, user, pubKeyCredParams: [{ type: "public-key", alg: -7 }] }, "extensions", {
+    get() {
+      return ++reads.extensions > 1 ? { prf: {}, enforceCredentialProtectionPolicy: true } : extensions
+    },
+  })
+  const made: any = await credentials.create({ publicKey })
+  port.close()
+  expect(native).toEqual([])
+  expect(reads).toEqual({ extensions: 1, enforce: 1 })
+  expect(asked[0].payload.hasUnsupportedExtensions).toBe(false)
+  expect(made.getClientExtensionResults()).toEqual({ credProps: { rk: true } })
+  expect(reads).toEqual({ extensions: 1, enforce: 1 })
+})
+
+test("a browser's getClientCapabilities that fails still gets Deadbolt's, while the channel is up", async () => {
+  class Failing {
+    static async getClientCapabilities() {
+      throw new DOMException("no", "NotSupportedError")
+    }
+  }
+  const { offer } = await hooked(Failing)
+  expect(await (Failing as any).getClientCapabilities().catch((e: Error) => e.name)).toBe("NotSupportedError")
+  const port = offer()
+  expect(await (Failing as any).getClientCapabilities()).toEqual({
+    conditionalGet: true,
+    userVerifyingPlatformAuthenticator: true,
+    passkeyPlatformAuthenticator: true,
+    "extension:credProps": true,
+  })
+  port.close()
+})
+
+test("a second copy of the hook over the same PublicKeyCredential wraps nothing again, and an unmarkable one is left alone", async () => {
+  const calls: string[] = []
+  class Shared {
+    static async isUserVerifyingPlatformAuthenticatorAvailable() {
+      calls.push("uvpa")
+      return false
+    }
+  }
+  await hooked(Shared)
+  const wrapped = (Shared as any).isUserVerifyingPlatformAuthenticatorAvailable
+  await hooked(Shared)
+  expect((Shared as any).isUserVerifyingPlatformAuthenticatorAvailable).toBe(wrapped)
+  // Neither copy has a port yet: one call reaches the browser's once.
+  expect(await (Shared as any).isUserVerifyingPlatformAuthenticatorAvailable()).toBe(false)
+  expect(calls).toEqual(["uvpa"])
+  const browsers = async () => false
+  class Sealed {
+    static isUserVerifyingPlatformAuthenticatorAvailable = browsers
+  }
+  Object.preventExtensions(Sealed)
+  const { offer } = await hooked(Sealed)
+  const port = offer()
+  expect(Sealed.isUserVerifyingPlatformAuthenticatorAvailable).toBe(browsers)
+  port.close()
+})
