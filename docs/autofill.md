@@ -1732,8 +1732,10 @@ page ── passkey-hook (MAIN world) ══ one acked MessagePort ══ conten
 - **Client extensions:** Deadbolt goes to the browser only for inputs whose
   output or enforcement it can't give (`passkey-options.ts`): `prf`,
   `hmacCreateSecret` (other than `false`), `hmacGetSecret`, `credBlob`,
-  `getCredBlob`, `payment`, credProtect's enforcement, and any `largeBlob`
-  but a registration's `{ support: "preferred" }`. Every other input, a
+  `getCredBlob`, `payment`, credProtect's enforcement,
+  `remoteDesktopClientOverride` (an origin only the browser can vouch for),
+  and any `largeBlob` but a registration's `{ support: "preferred" }`.
+  Every other input, a
   hint such as `uvm`, `minPinLength` or a credProtect policy, or a vendor's
   own such as Google's `googleLegacyAppidSupport` and `cableAuthentication`
   on its sign-in, is one an authenticator may ignore and leave out of its
@@ -1746,7 +1748,8 @@ page ── passkey-hook (MAIN world) ══ one acked MessagePort ══ conten
   `largeBlob: { support: "preferred" }` as `{ supported: false }`. Each read
   of `getClientExtensionResults()` or `toJSON()` is a fresh copy. An input
   left `undefined` asks for nothing; one the browser would read through the
-  prototype, or from a key that isn't enumerable, still asks.
+  prototype, or from a key that isn't enumerable, still asks and is
+  answered the same.
 - **Capabilities:** once the extension's channel is up on a secure page,
   `PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()` and
   `isConditionalMediationAvailable()` answer `true`, and
@@ -1765,7 +1768,8 @@ page ── passkey-hook (MAIN world) ══ one acked MessagePort ══ conten
   WebAuthn, unchanged, when the site wants another algorithm or a
   `cross-platform` authenticator, asks `silent`, asks for client extension
   outputs Deadbolt doesn't make (`prf`, hmac-secret, `credBlob`,
-  `getCredBlob`, `payment`, credProtect's enforcement, a `largeBlob` other
+  `getCredBlob`, `payment`, credProtect's enforcement,
+  `remoteDesktopClientOverride`, a `largeBlob` other
   than a registration's `{ support: "preferred" }`, a sign-in's `appid` or
   a registration's `appidExclude` that isn't a string, `extensions` that
   isn't an object, or an input whose getter throws), has

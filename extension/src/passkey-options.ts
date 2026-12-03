@@ -90,8 +90,9 @@ const unlessFalse: Asks = (value) => value !== false
 /**
  * Inputs whose output or enforcement Deadbolt can't give: secrets and blobs
  * its passkeys don't hold (`prf`, hmac-secret, `credBlob`, `largeBlob`),
- * Secure Payment Confirmation, and credProtect's enforcement (its policy
- * alone is honored, a Deadbolt passkey never leaving the vault).
+ * Secure Payment Confirmation, credProtect's enforcement (its policy alone
+ * is honored, a Deadbolt passkey never leaving the vault), and a remote
+ * desktop client's origin override, which only the browser can vouch for.
  */
 const shared: Array<[string, Asks]> = [
   ["prf", always],
@@ -101,10 +102,17 @@ const shared: Array<[string, Asks]> = [
   ["getCredBlob", always],
   ["payment", always],
   ["enforceCredentialProtectionPolicy", unlessFalse],
+  ["remoteDesktopClientOverride", always],
 ]
 const DENIED: Record<"get" | "create", Map<string, Asks>> = {
   get: new Map([...shared, ["largeBlob", always]]),
   create: new Map([...shared, ["largeBlob", (value) => !largeBlobPreferred(value)]]),
+}
+
+/** Every input `input` acts on, denied or answered: what's read through the prototype too. */
+const READ: Record<"get" | "create", string[]> = {
+  get: [...DENIED.get.keys(), "appid"],
+  create: [...DENIED.create.keys(), "appidExclude", "credProps"],
 }
 
 /**
@@ -152,21 +160,24 @@ export function clientExtensions(kind: "get" | "create", publicKey: any): Extens
     if (extensions === undefined || extensions === null) return { unsupported: false, results: {} }
     if (typeof extensions !== "object") return unsupported()
     const results: Record<string, unknown> = {}
+    /** Takes one input's output, false where Deadbolt can't honor it. */
+    const take = (key: string, value: unknown) => {
+      if (value === undefined) return true
+      const output = input(kind, key, value)
+      if (output) results[output[0]] = output[1]
+      return output !== false
+    }
     const seen = new Set<string>()
     for (const [key, value] of Object.entries(extensions)) {
       seen.add(key)
-      if (value === undefined) continue
-      const output = input(kind, key, value)
-      if (output === false) return unsupported()
-      if (output) results[output[0]] = output[1]
+      if (!take(key, value)) return unsupported()
     }
-    // An ask the browser would read through the prototype, or from a key that
-    // isn't enumerable, is an ask still. A sign-in's credProtect means nothing
-    // to the browser, so there only an own enforcement goes to it.
-    for (const [key, denied] of DENIED[kind]) {
+    // An input the browser would read through the prototype, or from a key
+    // that isn't enumerable, is the page's still. A sign-in's credProtect
+    // means nothing to the browser, so there only an own enforcement goes to it.
+    for (const key of READ[kind]) {
       if (seen.has(key) || (kind === "get" && key === "enforceCredentialProtectionPolicy")) continue
-      const value = (extensions as any)[key]
-      if (value !== undefined && denied(value)) return unsupported()
+      if (!take(key, (extensions as any)[key])) return unsupported()
     }
     return { unsupported: false, results }
   } catch {

@@ -1113,6 +1113,8 @@ describe("the page channel", () => {
       { getCredBlob: true },
       { getCredBlob: false },
       { payment: { isPayment: true } },
+      // An origin only the browser can vouch for: Deadbolt would refuse the rpId.
+      { remoteDesktopClientOverride: { origin: "https://example.com", sameOriginWithAncestors: true } },
     ])
       expect(at(ask)).toEqual([true, true])
     // An own key left undefined asks for nothing, and hmac-secret's `false` doesn't either.
@@ -1130,7 +1132,6 @@ describe("the page channel", () => {
       { devicePubKey: {} },
       { supplementalPubKeys: { scopes: ["device"] } },
       { txAuthSimple: "Pay?" },
-      { remoteDesktopClientOverride: { origin: "https://example.com", sameOriginWithAncestors: true } },
       { futureExtension: 1 },
       // Keys every object inherits are names like any other.
       { toString: 1, constructor: null, hasOwnProperty: "x" },
@@ -1166,6 +1167,7 @@ describe("the page channel", () => {
     expect(at(Object.defineProperty({}, "payment", { value: { isPayment: true } }))).toEqual([true, true])
     expect(at(Object.create({ hmacCreateSecret: false }))).toEqual([false, false])
     expect(at(Object.create({ largeBlob: { support: "preferred" } }))).toEqual([true, false])
+    expect(at(Object.create({ appid: 1, appidExclude: 1 }))).toEqual([true, true])
     // largeBlob only as a registration's "preferred", and nothing else of it.
     expect(at({ largeBlob: { support: "preferred" } })).toEqual([true, false])
     expect(at({ largeBlob: { support: "preferred", write: undefined } })).toEqual([true, false])
@@ -1207,6 +1209,15 @@ describe("the page channel", () => {
     // Each only on its own call.
     expect(results("get", { appidExclude: "https://example.com", largeBlob: undefined })).toEqual({})
     expect(results("create", { appid: "https://example.com" })).toEqual({})
+    // An input read through the prototype, or from a key that isn't enumerable, is answered as an own one.
+    const preferred = { largeBlob: { support: "preferred" } }
+    expect(clientExtensions("create", { extensions: Object.create(preferred) })).toEqual({ unsupported: false, results: { largeBlob: { supported: false } } })
+    expect(clientExtensions("create", { extensions: Object.defineProperty({}, "largeBlob", { value: preferred.largeBlob }) })).toEqual({
+      unsupported: false,
+      results: { largeBlob: { supported: false } },
+    })
+    expect(results("create", Object.create({ credProps: true, appidExclude: "https://example.com" }))).toEqual({ credProps: { rk: true }, appidExclude: false })
+    expect(results("get", Object.create({ appid: "https://example.com" }))).toEqual({ appid: false })
     expect(results("create", { credProps: true, appidExclude: "https://example.com", largeBlob: { support: "preferred" }, credentialProtectionPolicy: "userVerificationOptional", enforceCredentialProtectionPolicy: false, uvm: true, minPinLength: true })).toEqual({
       credProps: { rk: true },
       appidExclude: false,
@@ -1232,16 +1243,29 @@ describe("the page channel", () => {
   test("the hook reads each of the page's extension members once, own or inherited", () => {
     for (const kind of ["get", "create"] as const) {
       const reads: PropertyKey[] = []
-      const target = Object.assign(Object.create({ largeBlob: undefined }), { appid: "https://example.com", googleLegacyAppidSupport: true, credProps: true })
+      // Own keys the prototype pass also knows, and must skip: the own `prf: undefined` shadows the inherited ask.
+      const own = {
+        appid: "https://example.com",
+        googleLegacyAppidSupport: true,
+        credProps: true,
+        hmacCreateSecret: false,
+        enforceCredentialProtectionPolicy: false,
+        prf: undefined,
+        ...(kind === "create" ? { largeBlob: { support: "preferred" } } : {}),
+      }
+      const target = Object.assign(Object.create({ prf: {}, largeBlob: undefined }), own)
       const extensions = new Proxy(target, {
         get(t, key, receiver) {
           reads.push(key)
           return Reflect.get(t, key, receiver)
         },
       })
-      expect(clientExtensions(kind, { extensions }).unsupported).toBe(false)
+      expect(clientExtensions(kind, { extensions })).toEqual({
+        unsupported: false,
+        results: kind === "get" ? { appid: false } : { credProps: { rk: true }, largeBlob: { supported: false } },
+      })
       expect(reads.length).toBe(new Set(reads).size)
-      expect(reads).toEqual(expect.arrayContaining(["appid", "googleLegacyAppidSupport", "credProps", "prf", "payment", "largeBlob"]))
+      expect(reads).toEqual(expect.arrayContaining([...Object.keys(own), "payment", "largeBlob", "remoteDesktopClientOverride"]))
     }
   })
 
