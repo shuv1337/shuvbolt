@@ -24,8 +24,8 @@ const copiesListening: Array<() => MessagePort> = []
 afterEach(() => {
   for (const offer of copiesListening.splice(0)) offer().close()
 })
-/** A fresh copy of the hook, as a page gets it, over a fake CredentialsContainer. */
-async function hooked() {
+/** A fresh copy of the hook, as a page gets it, over a fake CredentialsContainer and PublicKeyCredential (or `pkc`). */
+async function hooked(pkc?: unknown) {
   const native: Seen[] = []
   class CredentialsContainer {
     async get(o: any) {
@@ -37,19 +37,62 @@ async function hooked() {
       return "native"
     }
   }
-  const g = globalThis as { CredentialsContainer?: unknown }
+  // The browser's own capability answers, as Chromium gives them without a platform authenticator (Linux).
+  const probes: string[] = []
+  class PublicKeyCredential {
+    static async isUserVerifyingPlatformAuthenticatorAvailable() {
+      probes.push("uvpa")
+      return false
+    }
+    static async isConditionalMediationAvailable() {
+      probes.push("conditional")
+      return false
+    }
+    static async getClientCapabilities() {
+      probes.push("capabilities")
+      return { conditionalCreate: false, hybridTransport: true, userVerifyingPlatformAuthenticator: false }
+    }
+  }
+  const g = globalThis as { CredentialsContainer?: unknown; PublicKeyCredential?: unknown }
+  const browserPKC = g.PublicKeyCredential
   g.CredentialsContainer = CredentialsContainer
+  g.PublicKeyCredential = pkc ?? PublicKeyCredential
   // A query makes a new module instance; the hook installs on load.
   const path = `../src/passkey-hook.ts?copy=${++copies}`
   await import(path)
   delete g.CredentialsContainer
+  if (browserPKC === undefined) delete g.PublicKeyCredential
+  else g.PublicKeyCredential = browserPKC
   const offer = () => {
     const channel = new MessageChannel()
     window.dispatchEvent(new MessageEvent("message", { data: { deadbolt: "passkey-port" }, source: window, ports: [channel.port2] }))
     return channel.port1
   }
   copiesListening.push(offer)
-  return { credentials: new CredentialsContainer(), native, offer }
+  return { credentials: new CredentialsContainer(), native, offer, PublicKeyCredential: PublicKeyCredential as any, probes }
+}
+
+/** Answers every call on `port` with a credential Deadbolt made. */
+function answering(port: MessagePort) {
+  port.onmessage = (e) => {
+    if (e.data.op === "ack") return
+    const bytes = (n: number) => b64(new Uint8Array(n))
+    const result =
+      e.data.op === "create"
+        ? { credentialId: b64(id(1)), clientDataJSON: bytes(8), authenticatorData: bytes(37), publicKey: bytes(91), attestationObject: bytes(16) }
+        : { credentialId: b64(id(1)), clientDataJSON: bytes(8), authenticatorData: bytes(37), signature: bytes(70), userHandle: b64(id(9)) }
+    port.postMessage({ id: e.data.id, ok: true, result })
+  }
+}
+
+/** Runs `body` with the page on plain http. */
+async function insecure<T>(body: () => Promise<T>): Promise<T> {
+  Object.defineProperty(window, "isSecureContext", { value: false, configurable: true })
+  try {
+    return await body()
+  } finally {
+    Object.defineProperty(window, "isSecureContext", { value: true, configurable: true })
+  }
 }
 
 /** A list that can be read once, as a page's generator. */
@@ -237,4 +280,119 @@ test("a page can assign over a Deadbolt credential's methods, not its fields, as
     }).toThrow(TypeError)
     expect(target[key]).toBe(before)
   }
+})
+
+test("a sign-in naming a legacy U2F appid gets a Deadbolt passkey reporting appid false, a fresh copy each read", async () => {
+  const { credentials, native, offer } = await hooked()
+  const port = offer()
+  answering(port)
+  const answer = port.onmessage!
+  const asked: any[] = []
+  port.onmessage = (e) => {
+    if (e.data.op !== "ack") asked.push(e.data)
+    answer.call(port, e)
+  }
+  const used: any = await credentials.get({ publicKey: { challenge: CHALLENGE, extensions: { appid: "https://www.gstatic.com/securitykey/origins.json", uvm: true } } })
+  port.close()
+  expect(native).toEqual([])
+  expect(asked[0].payload.hasUnsupportedExtensions).toBe(false)
+  expect(used.getClientExtensionResults()).toEqual({ appid: false })
+  expect(used.toJSON().clientExtensionResults).toEqual({ appid: false })
+  const read = used.getClientExtensionResults()
+  read.appid = true
+  read.prf = { enabled: true }
+  used.toJSON().clientExtensionResults.appid = "the page's"
+  expect(used.getClientExtensionResults()).toEqual({ appid: false })
+  expect(used.toJSON().clientExtensionResults).toEqual({ appid: false })
+})
+
+test("a registration's answerable extensions report their outputs, nested ones copied on every read", async () => {
+  const { credentials, native, offer } = await hooked()
+  const port = offer()
+  answering(port)
+  const extensions = {
+    credProps: true,
+    appidExclude: "https://example.com",
+    largeBlob: { support: "preferred" },
+    credentialProtectionPolicy: "userVerificationOptional",
+    enforceCredentialProtectionPolicy: false,
+    uvm: true,
+    minPinLength: true,
+  }
+  const made: any = await credentials.create({ publicKey: { challenge: CHALLENGE, user, pubKeyCredParams: [{ type: "public-key", alg: -7 }], extensions } })
+  port.close()
+  expect(native).toEqual([])
+  const expected = { credProps: { rk: true }, appidExclude: false, largeBlob: { supported: false } }
+  expect(made.getClientExtensionResults()).toEqual(expected)
+  expect(made.toJSON().clientExtensionResults).toEqual(expected)
+  const first = made.getClientExtensionResults()
+  first.credProps.rk = false
+  first.largeBlob.supported = true
+  made.toJSON().clientExtensionResults.credProps.rk = "the page's"
+  expect(made.getClientExtensionResults()).toEqual(expected)
+  expect(made.toJSON().clientExtensionResults).toEqual(expected)
+  expect(made.getClientExtensionResults().credProps).not.toBe(made.getClientExtensionResults().credProps)
+})
+
+test("a call asking for an extension output Deadbolt doesn't make goes to the browser", async () => {
+  const { credentials, native, offer } = await hooked()
+  const port = offer()
+  port.onmessage = (e) => {
+    if (e.data.op !== "ack") port.postMessage({ id: e.data.id, ok: true, result: { fallback: e.data.payload.hasUnsupportedExtensions } })
+  }
+  expect(await credentials.create({ publicKey: { challenge: CHALLENGE, user, pubKeyCredParams: [], extensions: { largeBlob: { support: "required" } } } })).toBe("native")
+  expect(await credentials.get({ publicKey: { challenge: CHALLENGE, extensions: { prf: { eval: { first: new Uint8Array(32) } } } } })).toBe("native")
+  expect(await credentials.create({ publicKey: { challenge: CHALLENGE, user, pubKeyCredParams: [], extensions: { credentialProtectionPolicy: "userVerificationRequired", enforceCredentialProtectionPolicy: true } } })).toBe("native")
+  port.close()
+  expect(native.map((n) => n.kind)).toEqual(["create", "get", "create"])
+})
+
+test("capability probes are the browser's until the channel is up on a secure page, then Deadbolt's", async () => {
+  const { PublicKeyCredential: PKC, probes, offer } = await hooked()
+  const browserCapabilities = { conditionalCreate: false, hybridTransport: true, userVerifyingPlatformAuthenticator: false }
+  const ask = async () => [await PKC.isUserVerifyingPlatformAuthenticatorAvailable(), await PKC.isConditionalMediationAvailable(), await PKC.getClientCapabilities()]
+  // Before the extension's port: the browser answers.
+  expect(await ask()).toEqual([false, false, browserCapabilities])
+  expect(probes.splice(0)).toEqual(["uvpa", "conditional", "capabilities"])
+  const port = offer()
+  // On plain http the browser still answers.
+  expect(await insecure(ask)).toEqual([false, false, browserCapabilities])
+  expect(probes.splice(0)).toEqual(["uvpa", "conditional", "capabilities"])
+  // The channel up on a secure page: Deadbolt is the platform authenticator, over the browser's own capabilities.
+  const [uvpa, conditional, capabilities] = await ask()
+  expect([uvpa, conditional]).toEqual([true, true])
+  expect(capabilities).toEqual({
+    conditionalCreate: false,
+    hybridTransport: true,
+    userVerifyingPlatformAuthenticator: true,
+    conditionalGet: true,
+    passkeyPlatformAuthenticator: true,
+    "extension:credProps": true,
+  })
+  expect(capabilities).not.toHaveProperty("extension:appid")
+  expect(probes.splice(0)).toEqual(["capabilities"])
+  port.close()
+  // Still static methods, as the browser defined them: writable, configurable, named.
+  for (const name of ["isUserVerifyingPlatformAuthenticatorAvailable", "isConditionalMediationAvailable", "getClientCapabilities"]) {
+    const descriptor = Object.getOwnPropertyDescriptor(PKC, name)!
+    expect([descriptor.writable, descriptor.configurable, descriptor.enumerable]).toEqual([true, true, false])
+    expect(descriptor.value.name).toBe(name)
+    expect(descriptor.value).not.toHaveProperty("prototype")
+  }
+})
+
+test("a probe the browser doesn't have, or won't let be replaced, stays as it is", async () => {
+  const fixed = async () => false
+  class Bare {
+    static async isConditionalMediationAvailable() {
+      return false
+    }
+  }
+  Object.defineProperty(Bare, "isUserVerifyingPlatformAuthenticatorAvailable", { value: fixed, writable: false, configurable: false })
+  const { offer } = await hooked(Bare)
+  const port = offer()
+  expect(Object.getOwnPropertyNames(Bare)).not.toContain("getClientCapabilities")
+  expect((Bare as any).isUserVerifyingPlatformAuthenticatorAvailable).toBe(fixed)
+  expect(await (Bare as any).isConditionalMediationAvailable()).toBe(true)
+  port.close()
 })

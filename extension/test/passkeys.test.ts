@@ -4,7 +4,7 @@ import { Host } from "../src/bg/host"
 import { parseOptions, Passkeys, rpIdFor } from "../src/bg/passkeys"
 import { initPasskeyChannel } from "../src/content/passkeys"
 import "../src/passkey-hook"
-import { serializeCreate, serializeGet } from "../src/passkey-options"
+import { clientExtensionResults, serializeCreate, serializeGet } from "../src/passkey-options"
 import type { HookReply, PasskeyChoice, PasskeyPrompt, ToBackground } from "../src/messages"
 import { parseHostMessage, PROTOCOL, type RequestBody as Request } from "../src/protocol"
 import { passkeyCard } from "../src/ui/passkey"
@@ -1098,24 +1098,72 @@ describe("the page channel", () => {
     expect(at(undefined)).toEqual([false, false])
     expect(at(null)).toEqual([false, false])
     expect(at({})).toEqual([false, false])
-    // credProps is the one Deadbolt answers.
+    // credProps is answered on both.
     expect(at({ credProps: true })).toEqual([false, false])
-    expect(at({ prf: {} })).toEqual([true, true])
-    expect(at({ appid: "https://example.com" })).toEqual([true, true])
-    expect(at({ largeBlob: { support: "required" }, credProps: true })).toEqual([true, true])
-    expect(at({ uvm: [] })).toEqual([true, true])
+    // Outputs Deadbolt never makes, on either.
+    for (const ask of [{ prf: {} }, { prf: { eval: { first: new Uint8Array(32) } } }, { hmacCreateSecret: true }, { credBlob: new Uint8Array(4) }, { getCredBlob: true }, { payment: { isPayment: true } }, { futureExtension: 1 }])
+      expect(at(ask)).toEqual([true, true])
     // An own key left undefined asks for nothing.
     expect(at({ prf: undefined })).toEqual([false, false])
+    // The legacy U2F AppID: a sign-in's fallback, a registration's exclusion; each only on its own call, and only a string.
+    expect(at({ appid: "https://www.gstatic.com/securitykey/origins.json" })).toEqual([false, true])
+    expect(at({ appidExclude: "https://example.com" })).toEqual([true, false])
+    for (const value of [1, true, null, {}, ["https://example.com"]]) {
+      expect(at({ appid: value })[0]).toBe(true)
+      expect(at({ appidExclude: value })[1]).toBe(true)
+    }
+    // uvm is a boolean hint on both; minPinLength one on a registration only.
+    expect(at({ uvm: true })).toEqual([false, false])
+    expect(at({ uvm: false })).toEqual([false, false])
+    for (const value of [[], 1, "true", null]) expect(at({ uvm: value })).toEqual([true, true])
+    expect(at({ minPinLength: true })).toEqual([true, false])
+    expect(at({ minPinLength: 4 })).toEqual([true, true])
     // Chrome's parseCreationOptionsFromJSON puts credProtect's default on the
     // object whether the page named it or not: no enforcement is no ask.
     expect(at({ credProps: true, enforceCredentialProtectionPolicy: false })).toEqual([false, false])
     expect(at({ credProps: true, enforceCredentialProtectionPolicy: true })).toEqual([true, true])
-    expect(at({ credentialProtectionPolicy: "userVerificationRequired", enforceCredentialProtectionPolicy: true })).toEqual([true, true])
+    expect(at({ enforceCredentialProtectionPolicy: "yes" })).toEqual([true, true])
+    // A policy is a registration's, honored unless enforced.
+    for (const policy of ["userVerificationOptional", "userVerificationOptionalWithCredentialIDList", "userVerificationRequired"]) {
+      expect(at({ credentialProtectionPolicy: policy })).toEqual([true, false])
+      expect(at({ credentialProtectionPolicy: policy, enforceCredentialProtectionPolicy: false })).toEqual([true, false])
+      expect(at({ credentialProtectionPolicy: policy, enforceCredentialProtectionPolicy: true })).toEqual([true, true])
+    }
+    expect(at({ credentialProtectionPolicy: 3 })).toEqual([true, true])
+    // Enforcement the browser would read through the prototype is still enforcement.
+    expect(at(Object.assign(Object.create({ enforceCredentialProtectionPolicy: true }), { credentialProtectionPolicy: "userVerificationRequired" }))).toEqual([true, true])
+    // largeBlob only as a registration's "preferred", and nothing else of it.
+    expect(at({ largeBlob: { support: "preferred" } })).toEqual([true, false])
+    expect(at({ largeBlob: { support: "preferred", write: undefined } })).toEqual([true, false])
+    for (const value of [{ support: "required" }, { support: "preferred", read: true }, { support: "preferred", write: new Uint8Array(1) }, {}, { read: true }, [], "preferred", null])
+      expect(at({ largeBlob: value })).toEqual([true, true])
+    expect(at({ largeBlob: { support: "required" }, credProps: true })).toEqual([true, true])
     // What can't be read here is the browser's, never a failure of this side.
     expect(at(Object.defineProperty({}, "prf", { enumerable: true, get() { throw new Error("no") } }))).toEqual([true, true])
+    expect(at(Object.defineProperty({}, "appid", { enumerable: true, get() { throw new Error("no") } }))).toEqual([true, true])
+    expect(at({ largeBlob: Object.defineProperty({}, "support", { enumerable: true, get() { throw new Error("no") } }) })).toEqual([true, true])
+    expect(at(Object.defineProperty({}, "enforceCredentialProtectionPolicy", { get() { throw new Error("no") } }))).toEqual([false, true])
     const throwing = Object.defineProperty({}, "extensions", { get() { throw new Error("boom") } })
     expect(serializeGet({ publicKey: throwing }).hasUnsupportedExtensions).toBe(true)
     expect(serializeCreate({ publicKey: Object.defineProperty({}, "extensions", { get() { throw new Error("boom") } }) }).hasUnsupportedExtensions).toBe(true)
+  })
+
+  test("the hook reports client extension outputs only for inputs Deadbolt answers", () => {
+    const results = (kind: "get" | "create", extensions: unknown) => clientExtensionResults(kind, { challenge: new Uint8Array(16), extensions })
+    expect(results("get", { appid: "https://www.gstatic.com/securitykey/origins.json", uvm: true, credProps: true, enforceCredentialProtectionPolicy: false })).toEqual({ appid: false })
+    expect(results("get", undefined)).toEqual({})
+    expect(results("create", { credProps: true, appidExclude: "https://example.com", largeBlob: { support: "preferred" }, credentialProtectionPolicy: "userVerificationOptional", enforceCredentialProtectionPolicy: false, uvm: true, minPinLength: true })).toEqual({
+      credProps: { rk: true },
+      appidExclude: false,
+      largeBlob: { supported: false },
+    })
+    // A credProps ask that's falsy asks for nothing.
+    expect(results("create", { credProps: false })).toEqual({})
+    // A call Deadbolt doesn't answer reports nothing, whatever else it named.
+    expect(results("get", { appid: "https://example.com", prf: {} })).toEqual({})
+    expect(results("create", { credProps: true, largeBlob: { support: "required" } })).toEqual({})
+    expect(results("create", { credProps: true, credentialProtectionPolicy: "userVerificationRequired", enforceCredentialProtectionPolicy: true })).toEqual({})
+    expect(clientExtensionResults("get", Object.defineProperty({}, "extensions", { get() { throw new Error("boom") } }))).toEqual({})
   })
 
   test("the hook keeps the first offered port, and the page never sees it", async () => {

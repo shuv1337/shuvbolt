@@ -276,8 +276,8 @@ export class Passkeys {
     const options = parseOptions(kind, raw)
     if (!options) return FALLBACK
     // A call asking for client extension outputs Deadbolt doesn't make (`prf`,
-    // `appid`, `largeBlob`, ...) would get empty results it can't use: the
-    // browser's own authenticator answers those.
+    // a required `largeBlob`, enforced credProtect, ...) would get empty
+    // results it can't use: the browser's own authenticator answers those.
     if (options.hasUnsupportedExtensions) return FALLBACK
     const conditional = options.kind === "get" && options.mediation === "conditional"
     p.automaticOptional = conditional
