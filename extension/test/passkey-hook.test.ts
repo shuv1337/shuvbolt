@@ -306,6 +306,44 @@ test("a sign-in naming a legacy U2F appid gets a Deadbolt passkey reporting appi
   expect(used.toJSON().clientExtensionResults).toEqual({ appid: false })
 })
 
+test("Google's sign-in, with its own extensions beside appid, is Deadbolt's, never the browser's QR sheet", async () => {
+  const { credentials, native, offer } = await hooked()
+  const port = offer()
+  answering(port)
+  const answer = port.onmessage!
+  const asked: any[] = []
+  port.onmessage = (e) => {
+    if (e.data.op !== "ack") asked.push(e.data)
+    answer.call(port, e)
+  }
+  // As accounts.google.com/v3/signin/challenge/pk/presend asks.
+  const extensions = { appid: "https://www.gstatic.com/securitykey/origins.json", googleLegacyAppidSupport: true, cableAuthentication: [{ version: 1 }] }
+  const used: any = await credentials.get({ publicKey: { challenge: CHALLENGE, rpId: "google.com", extensions } })
+  port.close()
+  expect(native).toEqual([])
+  expect(asked[0].payload.hasUnsupportedExtensions).toBe(false)
+  expect(used.getClientExtensionResults()).toEqual({ appid: false })
+})
+
+test("a registration's optional and vendor extensions are left out of its outputs, not sent to the browser", async () => {
+  const { credentials, native, offer } = await hooked()
+  const port = offer()
+  answering(port)
+  const extensions = {
+    credProps: true,
+    googleLegacyAppidSupport: true,
+    cableRegistration: {},
+    uvm: true,
+    minPinLength: true,
+    credentialProtectionPolicy: "userVerificationOptional",
+    enforceCredentialProtectionPolicy: false,
+  }
+  const made: any = await credentials.create({ publicKey: { challenge: CHALLENGE, user, pubKeyCredParams: [{ type: "public-key", alg: -7 }], extensions } })
+  port.close()
+  expect(native).toEqual([])
+  expect(made.getClientExtensionResults()).toEqual({ credProps: { rk: true } })
+})
+
 test("a registration's answerable extensions report their outputs, nested ones copied on every read", async () => {
   const { credentials, native, offer } = await hooked()
   const port = offer()
@@ -343,8 +381,12 @@ test("a call asking for an extension output Deadbolt doesn't make goes to the br
   expect(await credentials.create({ publicKey: { challenge: CHALLENGE, user, pubKeyCredParams: [], extensions: { largeBlob: { support: "required" } } } })).toBe("native")
   expect(await credentials.get({ publicKey: { challenge: CHALLENGE, extensions: { prf: { eval: { first: new Uint8Array(32) } } } } })).toBe("native")
   expect(await credentials.create({ publicKey: { challenge: CHALLENGE, user, pubKeyCredParams: [], extensions: { credentialProtectionPolicy: "userVerificationRequired", enforceCredentialProtectionPolicy: true } } })).toBe("native")
+  // Beside a vendor's extension Deadbolt ignores, still the browser's.
+  expect(await credentials.create({ publicKey: { challenge: CHALLENGE, user, pubKeyCredParams: [], extensions: { googleLegacyAppidSupport: true, hmacCreateSecret: true } } })).toBe("native")
+  expect(await credentials.get({ publicKey: { challenge: CHALLENGE, extensions: { cableAuthentication: [{ version: 1 }], payment: { isPayment: true } } } })).toBe("native")
+  expect(await credentials.get({ publicKey: { challenge: CHALLENGE, extensions: { getCredBlob: true } } })).toBe("native")
   port.close()
-  expect(native.map((n) => n.kind)).toEqual(["create", "get", "create"])
+  expect(native.map((n) => n.kind)).toEqual(["create", "get", "create", "create", "get", "get"])
 })
 
 test("capability probes are the browser's until the channel is up on a secure page, then Deadbolt's", async () => {

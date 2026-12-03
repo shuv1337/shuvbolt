@@ -81,47 +81,70 @@ function largeBlobPreferred(value: unknown): boolean {
   return defined.length === 1 && defined[0][0] === "support" && defined[0][1] === "preferred"
 }
 
+/** Whether a defined input's value asks for what Deadbolt can't give. */
+type Asks = (value: unknown) => boolean
+
+const always: Asks = () => true
+const unlessFalse: Asks = (value) => value !== false
+
 /**
- * One input on a `get`: the client extension output it makes, `undefined`
- * for none, or `false` where Deadbolt can't honor it. `appid` is the legacy
- * U2F fallback (WebAuthn L2 §10.1): a Deadbolt passkey is always found by
- * the rpId, so it reports `false`, and a site with only a U2F key has no
- * Deadbolt passkey, which already goes to the browser.
+ * Inputs whose output or enforcement Deadbolt can't give: secrets and blobs
+ * its passkeys don't hold (`prf`, hmac-secret, `credBlob`, `largeBlob`),
+ * Secure Payment Confirmation, credProtect's enforcement (its policy alone
+ * is honored, a Deadbolt passkey never leaving the vault), and a remote
+ * desktop client's origin override, which only the browser can vouch for.
  */
-function getInput(key: string, value: unknown): [string, unknown] | undefined | false {
-  if (key === "appid") return typeof value === "string" && ["appid", false]
-  if (key === "uvm") return typeof value === "boolean" && undefined
-  if (key === "credProps") return undefined
-  if (key === "enforceCredentialProtectionPolicy") return value === false && undefined
-  return false
+const shared: Array<[string, Asks]> = [
+  ["prf", always],
+  ["hmacCreateSecret", unlessFalse],
+  ["hmacGetSecret", always],
+  ["credBlob", always],
+  ["getCredBlob", always],
+  ["payment", always],
+  ["enforceCredentialProtectionPolicy", unlessFalse],
+  ["remoteDesktopClientOverride", always],
+]
+const DENIED: Record<"get" | "create", Map<string, Asks>> = {
+  get: new Map([...shared, ["largeBlob", always]]),
+  create: new Map([...shared, ["largeBlob", (value) => !largeBlobPreferred(value)]]),
+}
+
+/** Every input `input` acts on, denied or answered: what's read through the prototype too. */
+const READ: Record<"get" | "create", string[]> = {
+  get: [...DENIED.get.keys(), "appid"],
+  create: [...DENIED.create.keys(), "appidExclude", "credProps"],
 }
 
 /**
- * One input on a `create`, as `getInput`. Every Deadbolt passkey is
- * discoverable (`credProps.rk`). `appidExclude` (WebAuthn L2 §10.2)
- * names U2F keys Deadbolt never holds, so `false`; `uvm` and `minPinLength`
- * are hints an authenticator may ignore; credProtect is honored whenever
- * it isn't enforced, a Deadbolt passkey never leaving the vault.
+ * One defined input: the client extension output it makes, `undefined` for
+ * none, or `false` where Deadbolt can't honor it. `appid` is the legacy U2F
+ * fallback (WebAuthn L2 §10.1): a Deadbolt passkey is always found by the
+ * rpId, so it reports `false`, and a site with only a U2F key has no
+ * Deadbolt passkey, which already goes to the browser. `appidExclude`
+ * (§10.2) names U2F keys Deadbolt never holds, so `false` too. Every
+ * Deadbolt passkey is discoverable (`credProps.rk`).
  */
-function createInput(key: string, value: unknown): [string, unknown] | undefined | false {
-  if (key === "credProps") return value ? ["credProps", { rk: true }] : undefined
+function input(kind: "get" | "create", key: string, value: unknown): [string, unknown] | undefined | false {
+  if (DENIED[kind].get(key)?.(value)) return false
+  if (kind === "get") return key === "appid" ? typeof value === "string" && ["appid", false] : undefined
   if (key === "appidExclude") return typeof value === "string" && ["appidExclude", false]
-  if (key === "uvm" || key === "minPinLength") return typeof value === "boolean" && undefined
-  if (key === "credentialProtectionPolicy") return typeof value === "string" && undefined
-  if (key === "enforceCredentialProtectionPolicy") return value === false && undefined
-  if (key === "largeBlob") return largeBlobPreferred(value) && ["largeBlob", { supported: false }]
-  return false
+  if (key === "credProps") return value ? ["credProps", { rk: true }] : undefined
+  if (key === "largeBlob") return ["largeBlob", { supported: false }]
+  return undefined
 }
 
 /**
  * The page's client extension inputs, read once: whether it asked for an
- * output Deadbolt doesn't make (`prf`, `largeBlob` required, credProtect's
- * enforcement, a key it doesn't know, ...), and otherwise the outputs its
- * credential reports. A credential without what was asked is broken for the
- * page, so an unsupported call goes to the browser's own authenticator.
+ * output or enforcement Deadbolt can't give (`DENIED`), and otherwise the
+ * outputs its credential reports. A credential without what was asked is
+ * broken for the page, so such a call goes to the browser's own
+ * authenticator. Any other input, a vendor's (Google's
+ * `googleLegacyAppidSupport` or `cableAuthentication`, say) or a hint
+ * (`uvm`, `minPinLength`, credProtect's policy), is one an authenticator
+ * may ignore and leave out of its outputs (WebAuthn §9), as Deadbolt does.
  *
- * Only an own enumerable key counts, one whose value isn't `undefined`, and
- * a getter that throws reads as asked for: the page wanted something this
+ * An own enumerable key whose value is `undefined` asks for nothing, and a
+ * getter that throws reads as asked for: the page wanted something this
  * can't read. `extensions` that isn't an object is the browser's TypeError.
  * credProtect's own default is no ask at all, and Chrome's
  * `parseCreationOptionsFromJSON` puts it on the object whether the page
@@ -136,20 +159,25 @@ export function clientExtensions(kind: "get" | "create", publicKey: any): Extens
     const extensions: unknown = publicKey?.extensions
     if (extensions === undefined || extensions === null) return { unsupported: false, results: {} }
     if (typeof extensions !== "object") return unsupported()
-    const input = kind === "get" ? getInput : createInput
     const results: Record<string, unknown> = {}
-    let enforceSeen = false
-    for (const [key, value] of Object.entries(extensions)) {
-      if (key === "enforceCredentialProtectionPolicy") enforceSeen = true
-      if (value === undefined) continue
-      const output = input(key, value)
-      if (output === false) return unsupported()
+    /** Takes one input's output, false where Deadbolt can't honor it. */
+    const take = (key: string, value: unknown) => {
+      if (value === undefined) return true
+      const output = input(kind, key, value)
       if (output) results[output[0]] = output[1]
+      return output !== false
     }
-    // Enforcement the browser would read through the prototype is enforcement still.
-    if (kind === "create" && !enforceSeen) {
-      const enforce = (extensions as any).enforceCredentialProtectionPolicy
-      if (enforce !== undefined && enforce !== false) return unsupported()
+    const seen = new Set<string>()
+    for (const [key, value] of Object.entries(extensions)) {
+      seen.add(key)
+      if (!take(key, value)) return unsupported()
+    }
+    // An input the browser would read through the prototype, or from a key
+    // that isn't enumerable, is the page's still. A sign-in's credProtect
+    // means nothing to the browser, so there only an own enforcement goes to it.
+    for (const key of READ[kind]) {
+      if (seen.has(key) || (kind === "get" && key === "enforceCredentialProtectionPolicy")) continue
+      if (!take(key, (extensions as any)[key])) return unsupported()
     }
     return { unsupported: false, results }
   } catch {

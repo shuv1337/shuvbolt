@@ -1103,41 +1103,71 @@ describe("the page channel", () => {
     // credProps is answered on both.
     expect(at({ credProps: true })).toEqual([false, false])
     // Outputs Deadbolt never makes, on either.
-    for (const ask of [{ prf: {} }, { prf: { eval: { first: new Uint8Array(32) } } }, { hmacCreateSecret: true }, { credBlob: new Uint8Array(4) }, { getCredBlob: true }, { payment: { isPayment: true } }, { futureExtension: 1 }])
+    for (const ask of [
+      { prf: {} },
+      { prf: { eval: { first: new Uint8Array(32) } } },
+      { hmacCreateSecret: true },
+      { hmacCreateSecret: "yes" },
+      { hmacGetSecret: { salt1: new Uint8Array(32) } },
+      { credBlob: new Uint8Array(4) },
+      { getCredBlob: true },
+      { getCredBlob: false },
+      { payment: { isPayment: true } },
+      // An origin only the browser can vouch for: Deadbolt would refuse the rpId.
+      { remoteDesktopClientOverride: { origin: "https://example.com", sameOriginWithAncestors: true } },
+    ])
       expect(at(ask)).toEqual([true, true])
-    // An own key left undefined asks for nothing.
+    // An own key left undefined asks for nothing, and hmac-secret's `false` doesn't either.
     expect(at({ prf: undefined })).toEqual([false, false])
-    // The legacy U2F AppID: a sign-in's fallback, a registration's exclusion; each only on its own call, and only a string.
-    expect(at({ appid: "https://www.gstatic.com/securitykey/origins.json" })).toEqual([false, true])
-    expect(at({ appidExclude: "https://example.com" })).toEqual([true, false])
+    expect(at({ hmacCreateSecret: false })).toEqual([false, false])
+    // Optional and vendor extensions an authenticator may ignore (WebAuthn §9), of any value.
+    for (const ignored of [
+      { googleLegacyAppidSupport: true },
+      { cableAuthentication: [{ version: 1 }] },
+      { cableRegistration: {} },
+      { uvm: true },
+      { uvm: "true" },
+      { minPinLength: 4 },
+      { credentialProtectionPolicy: 3 },
+      { devicePubKey: {} },
+      { supplementalPubKeys: { scopes: ["device"] } },
+      { txAuthSimple: "Pay?" },
+      { futureExtension: 1 },
+      // Keys every object inherits are names like any other.
+      { toString: 1, constructor: null, hasOwnProperty: "x" },
+    ])
+      expect(at(ignored)).toEqual([false, false])
+    // The legacy U2F AppID: a sign-in's fallback, a registration's exclusion,
+    // each only a string on its own call and ignored on the other.
+    expect(at({ appid: "https://www.gstatic.com/securitykey/origins.json" })).toEqual([false, false])
+    expect(at({ appidExclude: "https://example.com" })).toEqual([false, false])
     for (const value of [1, true, null, {}, ["https://example.com"]]) {
-      expect(at({ appid: value })[0]).toBe(true)
-      expect(at({ appidExclude: value })[1]).toBe(true)
+      expect(at({ appid: value })).toEqual([true, false])
+      expect(at({ appidExclude: value })).toEqual([false, true])
     }
-    // uvm is a boolean hint on both; minPinLength one on a registration only.
-    expect(at({ uvm: true })).toEqual([false, false])
-    expect(at({ uvm: false })).toEqual([false, false])
-    for (const value of [[], 1, "true", null]) expect(at({ uvm: value })).toEqual([true, true])
-    expect(at({ minPinLength: true })).toEqual([true, false])
-    expect(at({ minPinLength: 4 })).toEqual([true, true])
     // Chrome's parseCreationOptionsFromJSON puts credProtect's default on the
     // object whether the page named it or not: no enforcement is no ask.
     expect(at({ credProps: true, enforceCredentialProtectionPolicy: false })).toEqual([false, false])
     expect(at({ credProps: true, enforceCredentialProtectionPolicy: true })).toEqual([true, true])
     expect(at({ enforceCredentialProtectionPolicy: "yes" })).toEqual([true, true])
-    // A policy is a registration's, honored unless enforced.
+    // A policy is honored unless enforced.
     for (const policy of ["userVerificationOptional", "userVerificationOptionalWithCredentialIDList", "userVerificationRequired"]) {
-      expect(at({ credentialProtectionPolicy: policy })).toEqual([true, false])
-      expect(at({ credentialProtectionPolicy: policy, enforceCredentialProtectionPolicy: false })).toEqual([true, false])
+      expect(at({ credentialProtectionPolicy: policy })).toEqual([false, false])
+      expect(at({ credentialProtectionPolicy: policy, enforceCredentialProtectionPolicy: false })).toEqual([false, false])
       expect(at({ credentialProtectionPolicy: policy, enforceCredentialProtectionPolicy: true })).toEqual([true, true])
     }
-    expect(at({ credentialProtectionPolicy: 3 })).toEqual([true, true])
-    // Enforcement the browser would read through the prototype is still enforcement.
+    // Enforcement the browser would read through the prototype is still a registration's.
     for (const enforce of [true, "yes", 1, {}])
-      expect(at(Object.assign(Object.create({ enforceCredentialProtectionPolicy: enforce }), { credentialProtectionPolicy: "userVerificationRequired" }))).toEqual([true, true])
-    expect(at(Object.assign(Object.create({ enforceCredentialProtectionPolicy: false }), { credentialProtectionPolicy: "userVerificationRequired" }))).toEqual([true, false])
+      expect(at(Object.assign(Object.create({ enforceCredentialProtectionPolicy: enforce }), { credentialProtectionPolicy: "userVerificationRequired" }))).toEqual([false, true])
+    expect(at(Object.assign(Object.create({ enforceCredentialProtectionPolicy: false }), { credentialProtectionPolicy: "userVerificationRequired" }))).toEqual([false, false])
     // An own `false` is the browser's reading: an inherited `true` under it is never read.
-    expect(at(Object.assign(Object.create({ enforceCredentialProtectionPolicy: true }), { credentialProtectionPolicy: "userVerificationRequired", enforceCredentialProtectionPolicy: false }))).toEqual([true, false])
+    expect(at(Object.assign(Object.create({ enforceCredentialProtectionPolicy: true }), { credentialProtectionPolicy: "userVerificationRequired", enforceCredentialProtectionPolicy: false }))).toEqual([false, false])
+    // So is any other ask the browser reads through the prototype, or from a key that isn't enumerable.
+    expect(at(Object.assign(Object.create({ prf: {} }), { googleLegacyAppidSupport: true }))).toEqual([true, true])
+    expect(at(Object.defineProperty({}, "payment", { value: { isPayment: true } }))).toEqual([true, true])
+    expect(at(Object.create({ hmacCreateSecret: false }))).toEqual([false, false])
+    expect(at(Object.create({ largeBlob: { support: "preferred" } }))).toEqual([true, false])
+    expect(at(Object.create({ appid: 1, appidExclude: 1 }))).toEqual([true, true])
     // largeBlob only as a registration's "preferred", and nothing else of it.
     expect(at({ largeBlob: { support: "preferred" } })).toEqual([true, false])
     expect(at({ largeBlob: { support: "preferred", write: undefined } })).toEqual([true, false])
@@ -1150,6 +1180,8 @@ describe("the page channel", () => {
     // What can't be read here is the browser's, never a failure of this side.
     expect(at(Object.defineProperty({}, "prf", { enumerable: true, get() { throw new Error("no") } }))).toEqual([true, true])
     expect(at(Object.defineProperty({}, "appid", { enumerable: true, get() { throw new Error("no") } }))).toEqual([true, true])
+    expect(at(Object.defineProperty({}, "googleLegacyAppidSupport", { enumerable: true, get() { throw new Error("no") } }))).toEqual([true, true])
+    expect(at(Object.defineProperty({}, "prf", { get() { throw new Error("no") } }))).toEqual([true, true])
     expect(at({ largeBlob: Object.defineProperty({}, "support", { enumerable: true, get() { throw new Error("no") } }) })).toEqual([true, true])
     expect(at(Object.defineProperty({}, "enforceCredentialProtectionPolicy", { get() { throw new Error("no") } }))).toEqual([false, true])
     const throwing = Object.defineProperty({}, "extensions", { get() { throw new Error("boom") } })
@@ -1161,6 +1193,31 @@ describe("the page channel", () => {
     const results = (kind: "get" | "create", extensions: unknown) => clientExtensions(kind, { challenge: new Uint8Array(16), extensions }).results
     expect(results("get", { appid: "https://www.gstatic.com/securitykey/origins.json", uvm: true, credProps: true, enforceCredentialProtectionPolicy: false })).toEqual({ appid: false })
     expect(results("get", undefined)).toEqual({})
+    // Google's sign-in (accounts.google.com/v3/signin/challenge/pk/presend): its own extensions ignored, appid answered.
+    const google = { appid: "https://www.gstatic.com/securitykey/origins.json", googleLegacyAppidSupport: true, cableAuthentication: [{ version: 1 }] }
+    expect(clientExtensions("get", { extensions: google })).toEqual({ unsupported: false, results: { appid: false } })
+    const optional = {
+      credProps: true,
+      googleLegacyAppidSupport: true,
+      cableRegistration: {},
+      uvm: true,
+      minPinLength: true,
+      credentialProtectionPolicy: "userVerificationOptional",
+      enforceCredentialProtectionPolicy: false,
+    }
+    expect(clientExtensions("create", { extensions: optional })).toEqual({ unsupported: false, results: { credProps: { rk: true } } })
+    // Each only on its own call.
+    expect(results("get", { appidExclude: "https://example.com", largeBlob: undefined })).toEqual({})
+    expect(results("create", { appid: "https://example.com" })).toEqual({})
+    // An input read through the prototype, or from a key that isn't enumerable, is answered as an own one.
+    const preferred = { largeBlob: { support: "preferred" } }
+    expect(clientExtensions("create", { extensions: Object.create(preferred) })).toEqual({ unsupported: false, results: { largeBlob: { supported: false } } })
+    expect(clientExtensions("create", { extensions: Object.defineProperty({}, "largeBlob", { value: preferred.largeBlob }) })).toEqual({
+      unsupported: false,
+      results: { largeBlob: { supported: false } },
+    })
+    expect(results("create", Object.create({ credProps: true, appidExclude: "https://example.com" }))).toEqual({ credProps: { rk: true }, appidExclude: false })
+    expect(results("get", Object.create({ appid: "https://example.com" }))).toEqual({ appid: false })
     expect(results("create", { credProps: true, appidExclude: "https://example.com", largeBlob: { support: "preferred" }, credentialProtectionPolicy: "userVerificationOptional", enforceCredentialProtectionPolicy: false, uvm: true, minPinLength: true })).toEqual({
       credProps: { rk: true },
       appidExclude: false,
@@ -1181,6 +1238,35 @@ describe("the page channel", () => {
     const publicKey = Object.defineProperty({ challenge: new Uint8Array(16), user: { id: new Uint8Array(2) } }, "extensions", { get() { throw new Error("read again") } })
     expect(serializeGet({ publicKey }, { unsupported: false, results: {} }).hasUnsupportedExtensions).toBe(false)
     expect(serializeCreate({ publicKey }, { unsupported: false, results: {} }).hasUnsupportedExtensions).toBe(false)
+  })
+
+  test("the hook reads each of the page's extension members once, own or inherited", () => {
+    for (const kind of ["get", "create"] as const) {
+      const reads: PropertyKey[] = []
+      // Own keys the prototype pass also knows, and must skip: the own `prf: undefined` shadows the inherited ask.
+      const own = {
+        appid: "https://example.com",
+        googleLegacyAppidSupport: true,
+        credProps: true,
+        hmacCreateSecret: false,
+        enforceCredentialProtectionPolicy: false,
+        prf: undefined,
+        ...(kind === "create" ? { largeBlob: { support: "preferred" } } : {}),
+      }
+      const target = Object.assign(Object.create({ prf: {}, largeBlob: undefined }), own)
+      const extensions = new Proxy(target, {
+        get(t, key, receiver) {
+          reads.push(key)
+          return Reflect.get(t, key, receiver)
+        },
+      })
+      expect(clientExtensions(kind, { extensions })).toEqual({
+        unsupported: false,
+        results: kind === "get" ? { appid: false } : { credProps: { rk: true }, largeBlob: { supported: false } },
+      })
+      expect(reads.length).toBe(new Set(reads).size)
+      expect(reads).toEqual(expect.arrayContaining([...Object.keys(own), "payment", "largeBlob", "remoteDesktopClientOverride"]))
+    }
   })
 
   test("the hook keeps the first offered port, and the page never sees it", async () => {
