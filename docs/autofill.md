@@ -2376,7 +2376,7 @@ answered at once, even while a request ahead of it waits on the daemon.
 `changed` messages can arrive between replies.
 The host exits when the port closes.
 
-- **Limits:** requests are capped at 64 KiB. A bigger one is skipped whole and
+- **Limits:** requests are capped at 256 KiB. A bigger one is skipped whole and
   answered with `bad_request` and `"id": null`, and the connection stays open.
   Replies stay under the browser's 1 MB limit. A list too large to fit becomes
   a `failed` error.
@@ -2666,7 +2666,7 @@ configured grace window. `passphrase` (up to 1024 bytes) is
 the vault's, sent only when the popup asked for it because `passkey-list`
 said `canVerifyPassphrase`; wrong is `wrong_passphrase` and stores nothing,
 counting against the same guess backoff as unlock. Binary values are
-base64url without padding: the challenge up to 1024 bytes, `user.id` up to
+base64url without padding: the challenge up to 64 KiB, `user.id` up to
 64, each `exclude` id up to 1023, and at most 64 of them. `user.name` is kept
 to 256 characters.
 
@@ -2682,9 +2682,9 @@ to 256 characters.
 ```
 
 Signs with the passkey `ref`, which must be for that relying party
-(`domain_mismatch`, or `not_found`). `passphrase` is as for
-`passkey-create`; a wrong one signs nothing and answers `wrong_passphrase`,
-which the popup shows without ending the page's call.
+(`domain_mismatch`, or `not_found`). The challenge limit and `passphrase`
+are as for `passkey-create`. A wrong passphrase signs nothing and answers
+`wrong_passphrase`, which the popup shows without ending the page's call.
 The extension enforces fresh verification for automatic provider-chain
 assertions by sending `freshVerification: true`. The daemon requires a
 fresh check when it receives that flag. Only the recognized browser host

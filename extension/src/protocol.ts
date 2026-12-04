@@ -116,6 +116,8 @@ const isCode = memberOf<ErrorCode>({
 })
 const REF = /^[0-9a-f]{64}:[0-9a-f]{32}$/
 const B64URL = /^[A-Za-z0-9_-]*$/
+/** Base64url of clientDataJSON, which embeds the already encoded 64 KiB challenge. */
+const MAX_CLIENT_DATA_JSON = 128 * 1024
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v)
 const str = (v: unknown, max = 4096): string | undefined => (typeof v === "string" && v.length <= max ? v : undefined)
@@ -135,7 +137,7 @@ function b64Fields<K extends string>(raw: Record<string, unknown>, keys: readonl
   const out = {} as Record<K, string>
   for (const k of keys) {
     const v = raw[k]
-    if (!isB64url(v)) return null
+    if (!isB64url(v, k === "clientDataJSON" ? MAX_CLIENT_DATA_JSON : undefined)) return null
     out[k] = v
   }
   return out

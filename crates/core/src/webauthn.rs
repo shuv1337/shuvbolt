@@ -39,8 +39,10 @@ const BE: u8 = 0x08;
 const BS: u8 = 0x10;
 const AT: u8 = 0x40;
 
-/// The longest challenge taken, in base64url characters.
-const MAX_CHALLENGE: usize = 1024;
+/// The longest WebAuthn challenge accepted, in raw bytes.
+pub const MAX_CHALLENGE: usize = 64 * 1024;
+/// The same limit in unpadded base64url characters.
+pub const MAX_CHALLENGE_B64: usize = (MAX_CHALLENGE * 4).div_ceil(3);
 /// The longest user handle WebAuthn allows, in bytes.
 pub const MAX_USER_HANDLE: usize = 64;
 
@@ -56,12 +58,16 @@ pub fn unb64(text: &str) -> Result<Vec<u8>> {
         .map_err(|_| Error::Invalid("not base64url"))
 }
 
-/// A WebAuthn challenge as the page gave it: base64url, 16 bytes or more.
+/// A WebAuthn challenge as the page gave it: 16 bytes to 64 KiB in unpadded base64url.
 pub fn challenge(text: &str) -> Result<&str> {
-    if text.len() > MAX_CHALLENGE || unb64(text)?.len() < 16 || text.contains('=') {
-        return Err(Error::Invalid(
-            "a challenge is 16 or more bytes of base64url",
-        ));
+    const INVALID: Error =
+        Error::Invalid("a challenge is 16 bytes to 64 KiB in unpadded base64url");
+    if text.len() > MAX_CHALLENGE_B64 || text.contains('=') {
+        return Err(INVALID);
+    }
+    let bytes = unb64(text)?;
+    if !(16..=MAX_CHALLENGE).contains(&bytes.len()) {
+        return Err(INVALID);
     }
     Ok(text)
 }
@@ -389,18 +395,31 @@ mod tests {
                 .unwrap()
                 .starts_with(r#"{"type":"webauthn.create""#)
         );
-        for bad in [
-            "",
-            "AAAA",
-            "not base64!",
-            &format!("{challenge}=="),
-            &"A".repeat(2000),
-        ] {
+        for bad in ["", "AAAA", "not base64!", &format!("{challenge}==")] {
             assert!(
                 client_data(Ceremony::Get, bad, "https://github.com").is_err(),
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn challenge_limits_count_raw_bytes() {
+        assert!(challenge(&b64(&[0; 15])).is_err());
+        assert!(challenge(&b64(&[0; 16])).is_ok());
+        assert!(challenge(&b64(&vec![0; 14_620])).is_ok());
+
+        let max = b64(&vec![0; MAX_CHALLENGE]);
+        assert_eq!(MAX_CHALLENGE_B64, 87_382);
+        assert_eq!(max.len(), MAX_CHALLENGE_B64);
+        assert_eq!(challenge(&max).unwrap(), max);
+        let data = client_data(Ceremony::Get, &max, "https://example.com").unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&data).unwrap();
+        assert_eq!(data["challenge"], max);
+
+        let oversized = b64(&vec![0; MAX_CHALLENGE + 1]);
+        assert_eq!(oversized.len(), MAX_CHALLENGE_B64 + 1);
+        assert!(challenge(&oversized).is_err());
     }
 
     #[test]

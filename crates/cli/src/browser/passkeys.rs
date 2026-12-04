@@ -32,8 +32,8 @@ pub const LISTS: (u32, Duration) = (20, Duration::from_millis(250));
 
 const MAX_ORIGIN: usize = 2048;
 const MAX_RP_ID: usize = 253;
-/// Base64url of 1024 bytes.
-const MAX_CHALLENGE: usize = 1366;
+/// Base64url of 64 KiB.
+const MAX_CHALLENGE: usize = deadbolt_core::webauthn::MAX_CHALLENGE_B64;
 /// Base64url of 64 bytes.
 const MAX_USER_ID: usize = (deadbolt_core::webauthn::MAX_USER_HANDLE * 4).div_ceil(3);
 use deadbolt_core::passkeys::MAX_USER_NAME;
@@ -294,7 +294,7 @@ mod tests {
         for (field, value) in [
             ("origin", Value::from("")),
             ("rpId", Value::from("a".repeat(300))),
-            ("challenge", Value::from("A".repeat(2000))),
+            ("challenge", Value::from("A".repeat(MAX_CHALLENGE + 1))),
             ("exclude", Value::from(vec!["AAAA"; 65])),
         ] {
             let mut bad = ok.clone();
@@ -321,7 +321,7 @@ mod tests {
         assert!(with(Value::from("")).is_err());
         assert!(with(Value::from("a".repeat(MAX_PASSPHRASE))).is_ok());
         assert!(with(Value::from("a".repeat(MAX_PASSPHRASE + 1))).is_err());
-        let mut bad = ok;
+        let mut bad = ok.clone();
         bad["userVerification"] = "always".into();
         assert!(serde_json::from_value::<PasskeyCreate>(bad).is_err());
 
@@ -337,7 +337,7 @@ mod tests {
             "challenge": "AAAAAAAAAAAAAAAAAAAAAA", "userVerification": "required",
             "passphrase": "hunter22",
         });
-        let get: PasskeyGet = serde_json::from_value(valid).unwrap();
+        let get: PasskeyGet = serde_json::from_value(valid.clone()).unwrap();
         assert!(matches!(
             get_command(get),
             Ok(Command::PasskeyGet {
@@ -345,6 +345,17 @@ mod tests {
                 ..
             })
         ));
+
+        for len in [20_000, MAX_CHALLENGE] {
+            let mut registration = ok.clone();
+            registration["challenge"] = "A".repeat(len).into();
+            assert!(create(registration).is_ok(), "create with {len} characters");
+
+            let mut sign_in = valid.clone();
+            sign_in["challenge"] = "A".repeat(len).into();
+            let get = serde_json::from_value(sign_in).unwrap();
+            assert!(get_command(get).is_ok(), "get with {len} characters");
+        }
     }
 
     #[tokio::test]

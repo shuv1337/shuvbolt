@@ -22,7 +22,7 @@ import type { VaultBackend } from "./backend"
 import { learnExport } from "./learn-log"
 import { siteOf } from "./site"
 
-/** A line the host takes, well under its 64 KiB request limit. */
+/** A line the host takes, well under its request limit. */
 const MAX_LINE = 56 * 1024
 /** The timeline goes to the log in batches: at most this often, or once this many wait. */
 const FLUSH_MS = 1000
