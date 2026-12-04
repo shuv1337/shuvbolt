@@ -15,7 +15,7 @@ import { toHex } from "./hex"
 export const LEARN_TTL_MS = 10 * 60_000
 /** A recording with no trusted input from the user for this long ends. */
 export const IDLE_MS = 2 * 60_000
-/** Caps that keep one step well under the host's 64 KiB request limit. */
+/** Caps that keep one step well under the host's request limit. */
 export const MAX_INPUTS = 80
 export const MAX_FRAMES = 20
 export const MAX_TEXT = 80

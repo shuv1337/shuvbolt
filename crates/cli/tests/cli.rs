@@ -2504,8 +2504,10 @@ fn browser_host_frames_and_refusals() {
 
     // A message over the limit is skipped whole; the connection carries on.
     let mut big = br#"{"id":"big","type":"list","origin":""#.to_vec();
-    big.resize(70_000, b'a');
-    big.extend_from_slice(br#""}"#);
+    let suffix = br#""}"#;
+    let len = deadbolt_proto::browser::MAX_REQUEST + 1;
+    big.resize(len - suffix.len(), b'a');
+    big.extend_from_slice(suffix);
     host.send_raw(&big);
     let reply = host.reply();
     assert_error(&reply, "bad_request");

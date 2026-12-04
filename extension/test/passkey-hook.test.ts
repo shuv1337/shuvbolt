@@ -168,7 +168,7 @@ test("the hook decodes client data containing a 64 KiB challenge", async () => {
       id: e.data.id,
       ok: true,
       result: {
-        credentialId: "AQID", clientDataJSON: btoa(clientData).replace(/=+$/, ""),
+        credentialId: "AQID", clientDataJSON: btoa(clientData).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""),
         authenticatorData: "YWQ", signature: "c2ln",
       },
     })
