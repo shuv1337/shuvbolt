@@ -28,7 +28,8 @@ const MAX_PER_TAB = 8
 /** Each document lists passkeys a few at once, then one a second; calls for the same rpId share one. */
 const LIST_BURST = 4
 const LIST_EVERY_MS = 1000
-const MAX_CHALLENGE = 1366
+/** Base64url of 64 KiB, matching crates/core/src/webauthn.rs. */
+const MAX_CHALLENGE = 87_382
 const MAX_USER_ID = 86
 const MAX_USER_NAME = 1024
 const MAX_CREDENTIAL_ID = 1364

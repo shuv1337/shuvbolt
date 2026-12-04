@@ -78,6 +78,14 @@ describe("parseOptions", () => {
     expect(parseOptions("get", { challenge: CHALLENGE })).toMatchObject({ allow: [] })
   })
 
+  test("a challenge one byte over 64 KiB falls back before contacting the host", async () => {
+    const options = serializeGet({ publicKey: { challenge: new Uint8Array(64 * 1024 + 1) } })
+    expect(options.challenge).toHaveLength(87_383)
+    expect(parseOptions("get", options)).toBeNull()
+    expect(await call("get", pageSender(), 1, options)).toEqual({ fallback: true })
+    expect(h.requests).toEqual([])
+  })
+
   test("so is the algorithm list: none read means the browser's, never any algorithm", () => {
     const at = (algorithms: unknown) => parseOptions("create", { challenge: CHALLENGE, user: { id: "YWxleA", name: "alex" }, exclude: [], algorithms })
     for (const list of [[null], [-7, null], ["-7"], undefined, null, {}, Array(65).fill(-7)]) expect(at(list)).toBeNull()
@@ -88,7 +96,7 @@ describe("parseOptions", () => {
 
 const b64 = (text: string) => btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")
 /** Client data as the daemon builds it (crates/cli/src/webauthn.rs). */
-const clientData = (type: string, origin: string, crossOrigin = false) => b64(JSON.stringify({ type, challenge: CHALLENGE, origin, crossOrigin }))
+const clientData = (type: string, origin: string, crossOrigin = false, challenge = CHALLENGE) => b64(JSON.stringify({ type, challenge, origin, crossOrigin }))
 const GET_DATA = clientData("webauthn.get", "https://www.example.com")
 
 /** Something to wait on until released. */
@@ -528,6 +536,8 @@ class NativePort {
     if (m.type === "hello" && !this.holdHello) this.hello()
     if (m.type === "passkey-list")
       queueMicrotask(() => this.push({ id: m.id, type: "passkeys", rpId: m.rpId ?? "www.example.com", canVerify: false, passkeys: [{ ref: REF, vault: "Personal", credentialId: "Y3JlZA", username: "alex" }] }))
+    if (m.type === "passkey-get")
+      queueMicrotask(() => this.push({ id: m.id, type: "passkey-assertion", credentialId: "Y3JlZA", clientDataJSON: clientData("webauthn.get", m.origin, false, m.challenge), authenticatorData: "YWQ", signature: "c2ln", userHandle: "YWxleA" }))
   }
   /** Answers the hello. */
   hello() {
@@ -541,6 +551,25 @@ class NativePort {
     for (const l of this.gone) l()
   }
 }
+
+test.each([
+  [14_620, 19_494], // The size of Google's challenge.
+  [64 * 1024, 87_382],
+])("sign-in preserves a %i-byte challenge through the native host", async (bytes, encodedLength) => {
+  const port = new NativePort(false)
+  const host = new Host(() => port as unknown as chrome.runtime.Port)
+  passkeys = new Passkeys(host, { openPopup: async () => {} })
+  const options = serializeGet({ publicKey: { challenge: new Uint8Array(bytes).fill(0xff) } })
+  expect(options.challenge).toHaveLength(encodedLength)
+  expect(parseOptions("get", options)).toMatchObject({ challenge: options.challenge })
+
+  const reply = call("get", pageSender(), 1, options)
+  await passkeys.choose(1, (await prompted()).id, { action: "use", ref: REF })
+  expect(await reply).toMatchObject({
+    credential: { credentialId: "Y3JlZA", clientDataJSON: clientData("webauthn.get", "https://www.example.com", false, options.challenge) },
+  })
+  expect(port.sent.at(-1)).toMatchObject({ type: "passkey-get", challenge: options.challenge })
+})
 
 describe("a ceremony waiting on a reconnect", () => {
   for (const [kind, end] of [

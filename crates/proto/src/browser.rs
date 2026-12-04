@@ -44,7 +44,7 @@ pub use crate::BROWSER_PROTOCOL_VERSION as PROTOCOL;
 pub const NATIVE_HOST: &str = "anomaly.deadbolt.browser";
 
 /// The largest request the host reads; anything bigger is skipped and refused.
-pub const MAX_REQUEST: usize = 64 * 1024;
+pub const MAX_REQUEST: usize = 256 * 1024;
 
 /// The browser's limit on a message from the host.
 pub const MAX_REPLY: usize = 1024 * 1024;

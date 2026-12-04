@@ -655,10 +655,12 @@ async fn a_cancel_is_not_stuck_behind_listing() {
     let (mut browser, input) = tokio::io::duplex(64 * 1024);
     let serving = tokio::spawn(async move { host.serve(input, &frames).await });
 
+    // A maximum-size challenge crosses the old frame cap and the duplex buffer.
     let get = serde_json::json!({
         "id": "p1", "type": "passkey-get", "origin": "https://example.com",
         "ref": format!("{}:{}", "ab".repeat(32), "cd".repeat(16)),
-        "challenge": "AAAAAAAAAAAAAAAAAAAAAA", "userVerification": "preferred",
+        "challenge": "A".repeat(deadbolt_core::webauthn::MAX_CHALLENGE_B64),
+        "userVerification": "preferred",
     });
     browser.write_all(&framed(get)).await.unwrap();
     for n in 0..5 {

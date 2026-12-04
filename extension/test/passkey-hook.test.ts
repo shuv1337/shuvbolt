@@ -155,6 +155,32 @@ test("the extension and the browser get the same once-read list, whole", async (
   expect([allow.reads.count, exclude.reads.count, params.reads.count]).toEqual([1, 1, 1])
 })
 
+test("the hook decodes client data containing a 64 KiB challenge", async () => {
+  const { credentials, offer } = await hooked()
+  const port = offer()
+  const challenge = new Uint8Array(64 * 1024)
+  const clientData = JSON.stringify({
+    type: "webauthn.get", challenge: "A".repeat(87_382), origin: "https://example.com", crossOrigin: false,
+  })
+  port.onmessage = (e) => {
+    if (e.data.op === "ack") return
+    port.postMessage({
+      id: e.data.id,
+      ok: true,
+      result: {
+        credentialId: "AQID", clientDataJSON: btoa(clientData).replace(/=+$/, ""),
+        authenticatorData: "YWQ", signature: "c2ln",
+      },
+    })
+  }
+  try {
+    const credential = await credentials.get({ publicKey: { challenge } }) as unknown as PublicKeyCredential
+    expect(new TextDecoder().decode(credential.response.clientDataJSON)).toBe(clientData)
+  } finally {
+    port.close()
+  }
+})
+
 test("the page's abort listener goes when the call settles, and still ends it while it runs", async () => {
   const { credentials, offer } = await hooked()
   const port = offer()
