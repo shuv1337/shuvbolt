@@ -4073,6 +4073,8 @@ mod passkey_import;
 #[cfg(feature = "v1-migrate")]
 #[path = "cli/migrate_v1.rs"]
 mod migrate_v1;
+#[path = "cli/mobile.rs"]
+mod mobile;
 #[path = "cli/recovery.rs"]
 mod recovery;
 #[path = "cli/shared_sites.rs"]

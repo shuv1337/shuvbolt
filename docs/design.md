@@ -273,7 +273,7 @@ enter its dependency graph.
 
 ## CLI & daemon control protocol
 
-- **Protocol version:** `DAEMON_PROTOCOL_VERSION = 40`
+- **Protocol version:** `DAEMON_PROTOCOL_VERSION = 41`
   (`crates/proto/src/lib.rs`). `status` and `stop` stay version-independent so
   `deadbolt_client::ensure_running` cleanly stops an older daemon and starts its
   own binary, while refusing a newer daemon. Legacy `deadbolt agent` /

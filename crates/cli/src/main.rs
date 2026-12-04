@@ -21,6 +21,7 @@ mod items;
 mod mcp;
 // DELETABLE(v1-migrate): remove once existing v1 users have migrated to v2.
 mod migrate;
+mod mobile;
 mod prompt;
 mod receive;
 mod recovery;
@@ -164,6 +165,9 @@ enum Commands {
     /// The vault's recovery kit.
     #[command(subcommand)]
     Recovery(remote::RecoveryCommand),
+    /// Put the vault on the iOS app.
+    #[command(subcommand)]
+    Mobile(mobile::MobileCommand),
     /// Sync now with every device (or only the devices in --vault).
     Sync,
     /// List what callers asked Shuvbolt for, and what the app showed or
@@ -639,6 +643,7 @@ fn takes_vault(command: &Commands) -> bool {
         | Commands::Status { .. }
         | Commands::Remote(_)
         | Commands::Recovery(_)
+        | Commands::Mobile(_)
         | Commands::Sync
         | Commands::Approve { .. }
         | Commands::Devices(_)
@@ -987,6 +992,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Remote(command) => remote::remote(&paths, vault, command, from_stdin).await?,
         Commands::Recover(args) => remote::recover(&paths, args, from_stdin).await?,
         Commands::Recovery(command) => remote::recovery(&paths, vault, command, from_stdin).await?,
+        Commands::Mobile(command) => mobile::mobile(&paths, vault, command, from_stdin).await?,
         Commands::Lock => {
             client::ensure_running(&paths).await?;
             client::simple(&paths, Command::Lock).await?;
