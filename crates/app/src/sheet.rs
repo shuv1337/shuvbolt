@@ -79,6 +79,7 @@ pub fn columns(s: &App, k: &Kit) -> El {
             binding(k, "Security", Bind::Security),
             binding(k, "Import passwords", Bind::Import),
             binding(k, "Settings", Bind::Settings),
+            binding(k, "Close the window", Bind::Close),
             binding(k, "Lock", Bind::Lock),
             line(k, "Quick panel", Keybind::new(&quick_panel).build(k)),
             line(

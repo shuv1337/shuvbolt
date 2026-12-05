@@ -7,6 +7,8 @@
 
 pub mod ask;
 pub mod item;
+#[cfg(all(target_os = "macos", debug_assertions))]
+pub mod probe;
 pub mod view;
 pub mod window;
 
@@ -18,9 +20,11 @@ use crate::daemon::{Daemon, Job};
 use crate::model::{App, Screen};
 
 /// The window: the card plus room for its shadow.
-pub const SIZE: (f32, f32) = (680.0, 440.0);
-/// Where the card sits in the window.
-pub const MARGIN: f32 = 20.0;
+pub const SIZE: (f32, f32) = (688.0, 448.0);
+/// Where the card sits in the window. Its shadow reaches 23 pt below it (the
+/// ambient layer's 4 pt offset and 19 pt of blur, `view::elevate_card`), so
+/// it fades out inside the window and is never cut off at the edge.
+pub const MARGIN: f32 = 24.0;
 /// How long the copy's line shows before the panel goes.
 pub const CONFIRM: f64 = 1.1;
 /// The close fade, and when the window hides after it starts.
@@ -330,6 +334,10 @@ impl App {
         if self.panel_shortcut(ev, tx) {
             return true;
         }
+        // ⌘W closes the panel whatever is open in it.
+        if let Some(handled) = self.close_key(ev, tx) {
+            return handled;
+        }
         // ⌘K's actions take Esc before it closes the panel.
         if self.nav.palette.is_some() && !self.panel_inert() {
             self.palette_key(ev, tx);
@@ -362,6 +370,9 @@ impl App {
     pub fn panel_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if self.panel_shortcut(ev, tx) {
             return true;
+        }
+        if let Some(handled) = self.close_key(ev, tx) {
+            return handled;
         }
         if self.ask_key(ev, tx) {
             return true;

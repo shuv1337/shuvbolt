@@ -32,7 +32,7 @@ root=$(git rev-parse --show-toplevel)
 cd "$root"
 
 RETRY_FIX=74b0257
-RUNE_REV=f1b079ccad541008073e73d0987b876f4c99c322
+RUNE_REV=bf6616fc3af46630df484c61aa16000740ae1e15
 FORK=origin/shuv/dev
 
 fail=0

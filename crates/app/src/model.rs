@@ -75,12 +75,10 @@ pub struct App {
     pub touch_id_unlocking: bool,
     /// Touch ID was already auto-prompted for this lock/focus session.
     pub touch_id_prompted: bool,
-    /// A Settings toggle to enable or disable Touch ID is in flight.
-    pub touch_id_busy: bool,
+    /// A change to the Apple Watch quick-unlock policy is in flight.
+    pub(crate) touch_id_busy: bool,
     /// The Watch choice to restore if Touch ID is turned back on in this app.
     pub(crate) resume_touch_id_watch: bool,
-    /// Why enabling or disabling Touch ID failed, shown in Settings.
-    pub touch_id_error: Option<String>,
     pub search: TextEdit,
     /// Filter inside `⌘K`'s tag picker (`palette::tags`).
     pub tag_filter: TextEdit,
@@ -163,7 +161,6 @@ impl App {
             touch_id_prompted: false,
             touch_id_busy: false,
             resume_touch_id_watch: false,
-            touch_id_error: None,
             search: TextEdit::new(""),
             tag_filter: TextEdit::new(""),
             items: Vec::new(),
@@ -251,7 +248,8 @@ impl App {
                 }
             }
             Done::Status(Some(status)) => self.on_status(status, tx),
-            Done::Connected(Err(failure)) => self.show(Screen::Failed(failure.message)),
+            // As a daemon that stopped: nothing read from it stays up.
+            Done::Connected(Err(failure)) => self.fail(failure.message, tx),
             Done::Status(None) => self.fail("The daemon stopped.".into(), tx),
             Done::Unlocked(result) => self.on_unlocked(result, tx),
             // DELETABLE(v1-migrate)
@@ -259,7 +257,6 @@ impl App {
                 self.on_upgraded(status.map(|s| *s), migrated, tx);
             }
             Done::UnlockedBiometric(result) => self.on_unlocked_biometric(result, tx),
-            Done::TouchIdSet { enabled, result } => self.on_touch_id_set(enabled, result, tx),
             Done::Locked(result) => match result {
                 Ok(()) => {
                     self.on_locked(tx);
@@ -319,6 +316,10 @@ impl App {
                 result,
             } => self.on_breach_checks_set(seq, enabled, result, tx),
             Done::SettingsSet { key, result } => self.on_settings_set(key, result, tx),
+            Done::TouchIdSet { key, result } => {
+                self.touch_id_busy = false;
+                self.on_settings_set(key, result, tx);
+            }
             Done::Reported => {}
             Done::Changed(change) => self.on_change(change, tx),
             Done::WatchLost => self.on_daemon_gone(tx),
@@ -482,21 +483,6 @@ impl App {
     }
 
     pub(crate) fn on_status(&mut self, mut status: Status, tx: &mut Tx) {
-        let previous = self.status.as_ref().map(|prev| prev.touch_id_enabled);
-        if self.touch_id_busy
-            && let Some(prev) = previous
-        {
-            status.touch_id_enabled = prev;
-        }
-        // A status that disagrees with what the last one said means the
-        // daemon moved the switch itself: the failure nobody is waiting on
-        // any more is answered.
-        if !self.touch_id_busy
-            && self.touch_id_error.is_some()
-            && previous.is_some_and(|prev| prev != status.touch_id_enabled)
-        {
-            self.touch_id_error = None;
-        }
         let previous_breach = self.status.as_ref().map(|prev| prev.breach_checks_enabled);
         if self.health.setting_busy
             && let Some(prev) = previous_breach
@@ -523,6 +509,11 @@ impl App {
         };
         let was = self.screen.clone();
         self.status = Some(status);
+        // A row the new status took away (quick unlock turned off from the
+        // CLI) takes its open menu with it.
+        if self.open_menu().is_none() {
+            self.nav.menu = None;
+        }
         if was == Screen::Onboarding && self.onboarding.busy() {
             // Recovery words never outlive a lock, nor does the moment that
             // shows the kit after creating a vault.
@@ -602,7 +593,6 @@ impl App {
         // Nothing on this screen is waiting for a daemon thread that died.
         self.unlocking = false;
         self.touch_id_unlocking = false;
-        self.touch_id_busy = false;
         self.forget_vault(tx);
         self.forget_onboarding();
         self.show(Screen::Failed(message));
@@ -638,7 +628,6 @@ impl App {
         self.touch_id_unlocking = false;
         // A lock drops the replies these switches waited on: a busy switch
         // left set would never take another change.
-        self.touch_id_busy = false;
         self.health.setting_busy = false;
         self.settings_error = None;
         // A lock while the main window is frontmost (⌘L, Lock button, or idle
@@ -664,8 +653,6 @@ impl App {
         self.clear_clipboard(tx);
         self.forget_items();
         // Any setting reply on its way is for a vault that's gone.
-        self.touch_id_busy = false;
-        self.touch_id_error = None;
         self.health.setting_busy = false;
         self.settings_error = None;
     }

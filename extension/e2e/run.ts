@@ -816,6 +816,7 @@ const server = Bun.serve({
         fixedCodes: ["492039"],
         sameSiteOrigin: (u) => (u.hostname.endsWith(".acme.test") ? `http://accounts.acme.test:${u.port}` : null),
         crossSiteOrigin: (u) => `http://pay.evilpay.test:${u.port}`,
+        pciOrigin: (u) => `http://assets.braintreegateway.test:${u.port}`,
       })
       return (await gauntletSite(req)) ?? new Response("not found", { status: 404 })
     }
@@ -1294,8 +1295,8 @@ interface LaunchOptions {
   scale?: number
   /** The browser prefers reduced motion. */
   reducedMotion?: boolean
-  /** Give the first fake account an exact origin for universal sign-in. */
-  universal?: boolean
+  /** Give the first fake account an exact origin for universal sign-in; "both": the second too, so the corner offer has accounts to list. */
+  universal?: boolean | "both"
   /** The first Acme login's only saved URL instead (a bare domain, as an import saves). */
   saved?: string
   /**
@@ -1313,6 +1314,8 @@ interface LaunchOptions {
   keyLogin?: boolean
   /** "deny": the fake host turns down Touch ID for a card's number. */
   touchId?: string
+  /** The fake host adds "Mailing", an identity with its whole address in its first line. */
+  oneLine?: boolean
   /** http origins the browser treats as secure contexts, which WebAuthn needs. */
   secure?: string[]
 }
@@ -1343,7 +1346,7 @@ async function launch(options: LaunchOptions = {}): Promise<Run> {
     // *.acme.test is one site on this machine: two origins of it for the sign-in session runs; *.apple.test for Apple's sign-in frame.
     // CDP DPR emulation alone does not change ResizeObserver device pixels
     // or an extension OOPIF's DPR. Scale the renderer too, as a real display does.
-    args: [`--force-device-scale-factor=${options.scale ?? 2}`, `--disable-extensions-except=${dist}`, `--load-extension=${dist}`, "--host-resolver-rules=MAP *.acme.test 127.0.0.1, MAP *.apple.test 127.0.0.1, MAP *.schwab.test 127.0.0.1, MAP *.google.test 127.0.0.1, MAP *.stripe.test 127.0.0.1, MAP *.evilpay.test 127.0.0.1, MAP intranet.example 127.0.0.1", ...(options.secure ? [`--unsafely-treat-insecure-origin-as-secure=${options.secure.join(",")}`] : [])],
+    args: [`--force-device-scale-factor=${options.scale ?? 2}`, `--disable-extensions-except=${dist}`, `--load-extension=${dist}`, "--host-resolver-rules=MAP *.acme.test 127.0.0.1, MAP *.apple.test 127.0.0.1, MAP *.schwab.test 127.0.0.1, MAP *.google.test 127.0.0.1, MAP *.stripe.test 127.0.0.1, MAP *.braintreegateway.test 127.0.0.1, MAP *.evilpay.test 127.0.0.1, MAP intranet.example 127.0.0.1", ...(options.secure ? [`--unsafely-treat-insecure-origin-as-secure=${options.secure.join(",")}`] : [])],
     ignoreDefaultArgs: [...(options.bfcache ? ["--disable-back-forward-cache"] : []), ...(options.scrollbars ? ["--hide-scrollbars"] : [])],
     ...(options.record ? { recordVideo: { dir: options.record, size: { width: 900, height: 640 } } } : {}),
     env: {
@@ -1354,10 +1357,12 @@ async function launch(options: LaunchOptions = {}): Promise<Run> {
       DEADBOLT_FAKE_FILL_DELAY: String(options.fillDelay ?? 0),
       DEADBOLT_FAKE_LIST_DELAY: String(options.listDelay ?? 0),
       DEADBOLT_FAKE_ORIGIN: options.saved ?? (options.universal ? site : ""),
+      DEADBOLT_FAKE_ORIGIN_BOTH: options.universal === "both" ? "1" : "",
       DEADBOLT_FAKE_SIGNIN: options.signIn ? "1" : "",
       DEADBOLT_FAKE_GOOGLE: options.google ? "1" : "",
       DEADBOLT_FAKE_KEYLOGIN: options.keyLogin ? "1" : "",
       DEADBOLT_FAKE_TOUCHID: options.touchId ?? "",
+      DEADBOLT_FAKE_ONE_LINE: options.oneLine ? "1" : "",
       ...options.realHost,
     },
   })
@@ -1490,9 +1495,12 @@ async function shotAround(page: Page, name: string, frame: Frame, include?: stri
 }
 
 /** The popup page, pointed at a tab: tabs.query would otherwise find the popup's own tab. */
+/** The toolbar popup's width (static/popup.css). */
+const POPUP_WIDTH = 376
+
 async function popup(run: Run, tabPrefix: string, name?: string): Promise<Page> {
   const page = await run.context.newPage()
-  await page.setViewportSize({ width: 360, height: 420 })
+  await page.setViewportSize({ width: POPUP_WIDTH, height: 420 })
   await page.goto(`chrome-extension://${ID}/popup.html`)
   await page.evaluate(async (prefix) => {
     // Without the tabs permission tab.url is hidden; webNavigation has it, as the background uses.
@@ -1512,7 +1520,7 @@ async function popup(run: Run, tabPrefix: string, name?: string): Promise<Page> 
   await Bun.sleep(400)
   if (name) {
     const height = await page.evaluate(() => Math.ceil(document.body.getBoundingClientRect().height))
-    await shot(page, name, { x: 0, y: 0, width: 360, height })
+    await shot(page, name, { x: 0, y: 0, width: POPUP_WIDTH, height })
   }
   return page
 }
@@ -1615,6 +1623,11 @@ async function fillAndTotp(scheme: Scheme) {
     const p = await popup(run, site, `popup-ready-${scheme}`)
     check((await p.locator(POPUP_TITLE).allTextContents()).join(",") === "Acme,Acme admin", "popup lists the site's logins")
     check(!(await p.locator("button", { hasText: /copy password/i }).count()), "popup offers no password copy")
+    check((await p.locator(".top .pill").count()) === 0 && (await p.locator(".top button").count()) === 1, "unlocked, the header is the mark, the name and Settings")
+    check(!((await p.locator("#app").textContent()) ?? "").includes("never copies"), "and nothing lectures about the clipboard")
+    // The vault's card is there to copy from, under the logins, with no Fill: this page has no card fields.
+    check((await p.locator(".site .section-head .label").allTextContents()).join(",") === "Logins,Cards", "the vault's cards list under the logins")
+    check((await p.locator(".card-row .copy-pill").allTextContents()).join(",") === "Number,Expiry,CVV" && (await p.locator(".card-row .btn").count()) === 0, "each with its copies, and no Fill where the page has no card fields")
   } catch (err) {
     check(false, `fill scenario threw: ${(err as Error).message.split("\n")[0]}`)
     await diagnose(run, page, "fill")
@@ -4265,6 +4278,130 @@ async function corner() {
 }
 
 /**
+ * The corner sign-in offer is the account list's own shell in the top right
+ * corner: the band (Deadbolt, the site, and "Not now" on the chevron's centre
+ * line) over the tray with the top login's row. The band says what "Not now"
+ * does while the pointer is on it. The pointer leaving for the page, which
+ * the frame itself never hears of, puts the caption back and folds the
+ * listed accounts away. "Not now" waits out the dwell as a pick does, then
+ * keeps the site quiet; a pick folds into a pill with no ring.
+ */
+async function signInOffer() {
+  const run = await launch({ universal: "both", offerToSignIn: true })
+  const page = await run.context.newPage()
+  const offer = () => until("the corner sign-in offer", async () => {
+    const f = extensionFrame(page, "menu.html")
+    return f && (await f.locator(".universal button.row").count()) ? f : null
+  })
+  const caption = (f: Frame) => f.evaluate(() => document.querySelector<HTMLElement>("#site")?.dataset.text ?? "")
+  const centreX = async (f: Frame, selector: string) => {
+    const b = await f.locator(selector).boundingBox()
+    return b ? b.x + b.width / 2 : NaN
+  }
+  /** Onto the top row from beside it, as a hand would: the others list. */
+  const list = async (f: Frame) => {
+    const row = (await f.locator("button.row").first().boundingBox())!
+    await page.mouse.move(row.x + 40, row.y + row.height / 2, { steps: 4 })
+    await page.mouse.move(row.x + 90, row.y + row.height / 2 + 1, { steps: 6 })
+    return until("the pointer moving onto the row lists the accounts", async () => (await f.locator("button.row").count()) > 1, 4000)
+  }
+  try {
+    // The host connects on first use, and a page asks about its sign-in once: let the host
+    // connect first, so that one check isn't answered "retry" (see content.ts askAboutSignIn).
+    await page.goto(`${site}/login`)
+    await until("the host connects", async () => (await hostLog(run)).some((r) => r.type === "hello"), 10_000)
+    await Bun.sleep(500)
+    await forgetSignIns(run)
+    await page.goto(`${site}/login`)
+    const menu = await offer()
+    if (!menu) return void (await diagnose(run, page, "sign-in offer"))
+    await settled(menu)
+    const view = page.viewportSize() ?? { width: 900, height: 640 }
+    const inCorner = (b: { x: number; y: number; width: number }) => Math.abs(b.x + b.width - (view.width - 12)) <= 1.5 && Math.abs(b.y - 12) <= 1.5
+    const rest = await frameBox(menu)
+    check(inCorner(rest) && rest.width === 300 && rest.height === 81, `at rest it's the list's shell round one row, in the top right corner (${JSON.stringify(rest)})`)
+    check((await (await menu.frameElement()).evaluate((el) => getComputedStyle(el as Element).borderRadius)) === "12px", "with the list's corners")
+    check((await menu.locator(".band .brand").innerText()).trim() === "Deadbolt" && (await caption(menu)) === "localhost", "its band says Deadbolt and names the site")
+    const x = menu.locator(".band .signin-dismiss")
+    check((await x.count()) === 1 && (await x.locator("svg").count()) === 1 && (await x.innerText()).trim() === "", "\"Not now\" is a drawn × in the band")
+    const [cross, chevron] = [await centreX(menu, ".signin-dismiss"), await centreX(menu, ".row .more")]
+    check(Math.abs(cross - chevron) < 0.5 && Math.abs(rest.x + rest.width - cross - 23) < 0.5, `on the chevron's centre line, 23 px in (${cross} and ${chevron})`)
+    await shotAround(page, "signin-offer-rest", menu)
+
+    // The band captions the ×, without the frame moving.
+    const at = (await x.boundingBox())!
+    await page.mouse.move(at.x - 60, at.y + 70)
+    await page.mouse.move(at.x - 40, at.y + 45, { steps: 3 })
+    check(!!(await until("the row lights", () => menu.locator("#highlight").isVisible(), 2000)), "the pointer crossing the row lights it")
+    await page.mouse.move(at.x + at.width / 2, at.y + at.height / 2, { steps: 5 })
+    check(!!(await until("the caption rolls", async () => (await caption(menu)) === "Not now · 30 min", 3000)) && (await menu.locator(".signin-dismiss.over").count()) === 1, "with the pointer on it the band says Not now · 30 min")
+    await Bun.sleep(700)
+    check(JSON.stringify(await frameBox(menu)) === JSON.stringify(rest), "and the frame doesn't move")
+    check(await menu.locator("#highlight").isHidden(), "the row the pointer crossed on its way goes quiet again")
+    await shotAround(page, "signin-offer-not-now", menu)
+    // Straight out into the page: the frame hears nothing of it.
+    await page.mouse.move(80, 520, { steps: 2 })
+    check(!!(await until("the caption names the site again", async () => (await caption(menu)) === "localhost", 3000)) && (await menu.locator(".signin-dismiss.over").count()) === 0, "the pointer leaving for the page puts the site's name back")
+
+    // Listed: one fixed height, the band and its × where they were.
+    check(!!(await list(menu)), "the pointer moving onto the row lists the accounts")
+    const listed = await until("the frame has grown", async () => {
+      const b = await frameBox(menu)
+      return b.height === 173 ? b : null
+    }, 3000)
+    check(!!listed && inCorner(listed) && listed.width === 300 && (await menu.locator(".more").count()) === 0 && Math.abs((await centreX(menu, ".signin-dismiss")) - cross) < 0.5, `listed it's three rows tall, from the same corner (${JSON.stringify(listed)})`)
+    await shotAround(page, "signin-offer-listed", menu)
+    // "Not now" right as the list grew is refused, as a pick is.
+    await page.mouse.move(at.x + at.width / 2, at.y + at.height / 2, { steps: 3 })
+    await page.mouse.down()
+    await page.mouse.up()
+    await Bun.sleep(900)
+    check(!!extensionFrame(page, "menu.html") && (await caption(menu)) === "Not now · 30 min", "\"Not now\" right as the list grew is refused: the offer stays")
+    await page.mouse.move(80, 520, { steps: 2 })
+    check(!!(await until("leaving folds the accounts away", async () => (await frameBox(menu)).height === 81 && (await menu.locator("button.row").count()) === 1, 4000)), "the pointer leaving for the page folds the accounts away")
+    check((await caption(menu)) === "localhost" && (await menu.locator(".band .signin-dismiss").count()) === 1, "with the band as it was")
+
+    // After the dwell, "Not now" puts it away and keeps the site quiet.
+    await settled(menu)
+    await page.mouse.move(at.x + at.width / 2, at.y + at.height / 2, { steps: 5 })
+    await Bun.sleep(150)
+    await page.mouse.down()
+    await page.mouse.up()
+    check(!!(await until("Not now puts the offer away", () => !extensionFrame(page, "menu.html"), 5000)), "after the dwell, \"Not now\" puts the offer away, even right after the caption rolled")
+    await page.reload()
+    await Bun.sleep(2500)
+    check(!extensionFrame(page, "menu.html"), "and the site stays quiet")
+
+    // A pick folds into a pill: its tile and name, then its check. No ring.
+    await forgetSignIns(run)
+    await page.goto(`${site}/login`)
+    const again = await offer()
+    if (!again) return void (await diagnose(run, page, "sign-in offer again"))
+    await settled(again)
+    const fills = await fillCount(run)
+    const row = (await again.locator("button.row").first().boundingBox())!
+    await page.mouse.click(row.x + 120, row.y + row.height / 2)
+    const seen: Array<{ pill: string; rings: number }> = []
+    const end = Date.now() + 5000
+    while (Date.now() < end && extensionFrame(page, "menu.html")) {
+      const s = await again.evaluate(() => ({ pill: document.querySelector(".pill")?.className ?? "", rings: document.querySelectorAll(".ring, .ring-track, .ring-comet").length })).catch(() => null)
+      if (s) seen.push(s)
+      await Bun.sleep(30)
+    }
+    const firstPlain = seen.findIndex((s) => s.pill === "pill")
+    const firstOk = seen.findIndex((s) => /^pill\b.*\bok\b/.test(s.pill))
+    // Even a fast answer waits out the fold: the pill lands first, then opens its check.
+    check(firstPlain !== -1 && firstOk > firstPlain, `the pick folds into a pill before its check opens (${[...new Set(seen.map((s) => s.pill || "none yet"))].join(" → ")})`)
+    check(seen.length > 0 && seen.every((s) => s.rings === 0), "with no ring at any point")
+    check(!!(await until("the pick fills", async () => (await fillCount(run)) > fills, 5000)), "and the pick goes ahead")
+  } catch (err) {
+    check(false, `sign-in offer threw: ${(err as Error).message.split("\n")[0]}`)
+    await diagnose(run, page, "sign-in offer")
+  } finally {
+    await close(run)
+  }
+}
+/**
  * The pill is an element of the page: a page that restyles it (with
  * !important) to cover the form while a fill is on its way gets nothing
  * written; the pill counts as Deadbolt's own only where Deadbolt put it.
@@ -5290,6 +5427,33 @@ async function formsFrames() {
       }
     }
 
+    // From the toolbar popup, on the same checkout: the card first, into the provider's frame alone.
+    await page.goto(`${site}/forms/stripe`)
+    const checkout = await until("the Stripe frame loads again", () => page.frames().find((f) => f.url().includes("js.stripe.test")) ?? null)
+    if (checkout) {
+      await formsFound(run, page, "/forms/card-frame")
+      const p = await popup(run, site, "popup-checkout-light")
+      check((await p.locator(".site .section-head .label").allTextContents()).join(",") === "Cards,Logins", "on a checkout with no login form, the popup lists cards first")
+      check(((await p.locator("#cards-aside").textContent()) ?? "") === "Into Stripe", "and names the provider the card would go to")
+      check((await p.locator(POPUP_TITLE).allTextContents()).join(",") === "Acme,Acme admin", "the logins under them are only logins")
+      check((await p.locator(".btn.primary").count()) === 1 && (await p.locator(".card-row .btn.primary").count()) === 1, "the card's Fill is the one primary button")
+      // A copy needs no field: the expiry, as the card shows it.
+      const fillsBefore = (await formFills(run)).length
+      await p.locator(".card-row .copy-pill", { hasText: "Expiry" }).click()
+      // (The fake host can't copy, so it hands the one field back for the popup to; a headless clipboard isn't read here.)
+      const copyAsk = await until("the host is asked for the expiry", async () => (await formFills(run)).slice(fillsBefore).at(-1) ?? null)
+      check(JSON.stringify(copyAsk?.fields) === JSON.stringify(["expiry"]) && copyAsk?.origin === site, `a copy asks the host for that one field, for the page's origin (${copyAsk?.fields.join(",")})`)
+      await p.locator(".card-row .btn.primary").click()
+      // (The code is written last, a beat after the number: reading at the number's arrival raced it.)
+      check(!!(await until("the card fills from the popup", async () => (await checkout.inputValue("#cardnumber")) === "4242424242424242" && (await checkout.inputValue("#cvc")) !== "")), "Fill from the popup puts the card into the provider's frame")
+      const got = await values(checkout, ["cardnumber", "exp-date", "cvc"])
+      check(JSON.stringify(got) === JSON.stringify(["4242424242424242", "08 / 28", "123"]), `all of its fields (${got.join(" | ")})`)
+      check((await page.inputValue("#holder")) === "", "and not the page's own name-on-card box: one fill, one party")
+      const asked = (await formFills(run)).at(-1)
+      check(JSON.stringify(asked?.fields.sort()) === JSON.stringify(["cvv", "expiry", "number"]) && asked?.origin === site, `fill-form asks only for the provider frame's fields, for the page's origin (${asked?.fields.join(",")})`)
+      await p.close().catch(() => {})
+    }
+
     await page.goto(`${site}/forms/unknown`)
     const evil = await until("the unknown frame loads", () => page.frames().find((f) => f.url().includes("evilpay.test")) ?? null)
     if (evil) {
@@ -5497,22 +5661,28 @@ const recordShortcut = (run: Run, prefix = site) =>
     }
   }, prefix)
 
-/** Popup stills of Record in `scheme`: the button, recording, and done. Only with --stills. */
+/** Popup stills of Record in `scheme`: its row in Settings, recording, and done. Only with --stills. */
 async function recordStills(scheme: Scheme) {
   const run = await launch({ scheme, reducedMotion: true })
   const page = await run.context.newPage()
-  // The whole popup, at its own width.
-  const still = async (name: string) => {
+  // The whole popup, at its own width; `settings`: with Settings open.
+  const still = async (name: string, settings = false) => {
     const p = await popup(run, site)
+    if (settings) {
+      await p.locator('.top button[aria-label="Settings"]').click()
+      await p.waitForSelector(".settings button.record")
+      await p.setViewportSize({ width: POPUP_WIDTH, height: 600 })
+    }
     const { width, height } = await p.evaluate(() => document.body.getBoundingClientRect())
-    await p.setViewportSize({ width: Math.ceil(width), height: 420 })
-    await shot(p, name, { x: 0, y: 0, width: Math.ceil(width), height: Math.min(420, Math.ceil(height)) })
+    const tall = settings ? 600 : 420
+    await p.setViewportSize({ width: Math.ceil(width), height: tall })
+    await shot(p, name, { x: 0, y: 0, width: Math.ceil(width), height: Math.min(tall, Math.ceil(height)) })
     await p.close()
   }
   try {
     await page.goto(`${site}/login?next=home`)
     await formFound(page)
-    await still(`record-${scheme}-1-button`)
+    await still(`record-${scheme}-1-settings`, true)
     await recordShortcut(run)
     await until("recording", async () => (await badge(run)) === "REC")
     await page.click("#email")
@@ -5528,7 +5698,7 @@ async function recordStills(scheme: Scheme) {
 }
 
 /**
- * Record, from the popup's header: on a plain-http page too, where "Learn
+ * Record, from the popup's Settings: on a plain-http page too, where "Learn
  * this site" never showed. The toolbar says REC and the popup "Recording ·
  * 0:0x"; what the user does is logged as steps and a timeline (clicks,
  * named keys, navigations), never what's typed or pasted, while Deadbolt's
@@ -5544,7 +5714,10 @@ async function learnAndNever() {
     // A plain-http page gets no logins, so Learn this site was hidden there.
     await page.goto(`http://intranet.example:${server.port}/login?next=home`)
     const plain = await popup(run, "http://intranet.example")
-    check((await plain.locator(".top button.record:not([disabled])").count()) === 1, "Record shows in the header on a plain-http page, where Learn this site was hidden")
+    check((await plain.locator("button.record").count()) === 0, "the header has no unexplained Record dot")
+    await plain.locator('.top button[aria-label="Settings"]').click()
+    check((await plain.locator(".settings button.record:not([disabled])").count()) === 1, "Record is a named row in Settings on a plain-http page, where Learn this site was hidden")
+    check(((await plain.locator(".settings .action-row .title").textContent()) ?? "") === "Record this tab", "and says what it records")
     await plain.close()
     const shortcut = (await run.worker.evaluate(() => chrome.commands.getAll())).find((c) => c.name === "record")?.shortcut ?? ""
     check(/^(Alt\+Shift\+[A-Z]|⌥⇧[A-Z])$/.test(shortcut), `the record command has its shortcut (${shortcut || "none"})`)
@@ -5553,7 +5726,9 @@ async function learnAndNever() {
     await page.goto(`${site}/login?next=home`)
     await formFound(page)
     const p = await popup(run, site)
-    await p.locator(".top button.record").click()
+    check((await p.locator(".record-bar:not([hidden])").count()) === 0, "no recording, no bar under the header")
+    await p.locator('.top button[aria-label="Settings"]').click()
+    await p.locator(".settings button.record").click()
     check(!!(await until("the toolbar says REC", async () => (await badge(run)) === "REC")), "Record starts recording the tab, and the toolbar button says REC")
     await p.close().catch(() => {})
     const live = await popup(run, site)
@@ -5804,6 +5979,7 @@ const once: Record<string, () => Promise<void>> = {
   narrowing,
   googleAccount,
   corner,
+  signInOffer,
   signInSessions,
   pickSignsIn,
   googleSignIn,
@@ -5839,7 +6015,7 @@ const once: Record<string, () => Promise<void>> = {
   formsTouchId,
   learnAndNever,
 }
-const gauntletRun = gauntletScenarios<Run>({ site, port: server.port!, launch, close, check, settled, hostLog, isCode, diagnose, video })
+const gauntletRun = gauntletScenarios<Run>({ site, port: server.port!, launch, close, check, settled, hostLog, isCode, diagnose, popup, video })
 Object.assign(once, gauntletRun.scenarios)
 const groups: Record<string, string[]> = { gauntlet: Object.keys(gauntletRun.scenarios), forms: ["formsSurface", "formsShapes", "formsFrames", "formsTouchId"], security: ["securityPage", "keyboardEntry", "coveredMenu", "menuScale", "menuPosition", "topLayer", "viewportResize", "occlusionSweep", "midFill", "coveredPill", "backForward"] }
 const picked = only?.split(",").flatMap((name) => groups[name] ?? [name])
@@ -5851,7 +6027,7 @@ const picked = only?.split(",").flatMap((name) => groups[name] ?? [name])
 // prints the units and their shards.
 const cost: Record<string, number> = {
   detection: 111, occlusionSweep: 55, signInSessions: 53, pickSignsIn: 65, googleSignIn: 30, quietPages: 50, signUpStep: 19, frameLogins: 34, frameMoves: 2, conditionalHeld: 10, savedInPage: 46, securityPage: 164, coveredMenu: 56, generator: 43, signInOutcomes: 39,
-  signInShapes: 34, savePrompt: 20, topLayer: 18, keyboardEntry: 14, corner: 13, passkeys: 11, rateLimited: 12, signInWith: 8, fillAndTotp: 7,
+  signInShapes: 34, savePrompt: 20, topLayer: 18, keyboardEntry: 14, corner: 13, passkeys: 11, rateLimited: 12, signInWith: 8, fillAndTotp: 7, signInOffer: 25,
   coldSave: 8, backForward: 7, narrowing: 6, googleAccount: 8, midFill: 6, coveredPill: 5, viewportResize: 15, locked: 2, notInstalled: 1,
   formsSurface: 50, formsShapes: 50, formsFrames: 28, formsTouchId: 9, learnAndNever: 35, a11y: 18, a11yStates: 4,
   menuReveal: 2, menuScale: 115, menuPosition: 169, menuPositionDpr: 247,

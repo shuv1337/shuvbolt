@@ -264,7 +264,7 @@ def release_boundary(c):
         "daemon updater must return immediately without the fixture feature",
     )
     c.pattern(
-        "crates/app/src/settings.rs",
+        "crates/app/src/settings/view.rs",
         r"\bif\s+s\.daemon\.is_live\(\)\s*\{\s*return\s+None;",
         "Settings must hide notices from a live daemon",
     )

@@ -83,7 +83,7 @@ works without a vault or daemon.
 
 - [Vault design](docs/design.md) and [simulation](docs/simulation.md)
 - [Desktop app](docs/app.md), [Autofill](docs/autofill.md), and [secrets](docs/secrets.md)
-- [Send](docs/proposals/send.md) and [upstream release design](docs/releasing.md)
+- [Send](docs/send.md) and [upstream release design](docs/releasing.md)
 
 The reference docs describe upstream design and may show upstream commands.
 Do not use upstream distribution channels to install or update Shuvbolt.

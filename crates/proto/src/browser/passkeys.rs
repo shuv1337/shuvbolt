@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
-use super::format_ref;
 use crate::daemon::{Secret, SitePasskey, Verify};
 
 /// The passkeys saved for the page's relying party.
@@ -122,7 +121,7 @@ impl From<SitePasskey> for Passkey {
     fn from(p: SitePasskey) -> Self {
         Self {
             verified: p.verified,
-            passkey: format_ref(&p.passkey),
+            passkey: p.passkey.to_string(),
             vault: p.vault,
             credential_id: p.credential_id,
             username: p.username,

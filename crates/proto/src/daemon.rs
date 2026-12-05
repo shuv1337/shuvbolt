@@ -71,13 +71,13 @@ pub use items::{
 };
 pub use reference::{Reference, SCHEME};
 pub use remote::{ParkedReason, RemoteInfo, RemoteInput, RemoteReport, VaultState};
-pub use reports::{Code, ImportReport, ImportSource, SignInCounts, Tally};
+pub use reports::{Code, ImportReport, ImportSource, ImportVaultReport, SignInCounts, Tally};
 pub use resolve::{Purpose, ResolvedSecret};
 pub use send::{SendInfo, SendState, SenderInfo};
 pub use site::{
-    AutofillService, AutofillServiceKind, Fill, LoginRef, OneTimeCodeIdentity, PagePassword,
-    PasskeyIdentity, PasswordIdentity, SignIn, SiteField, SiteLogin, SitePasskey, SiteStatus,
-    SiteValues, Verify,
+    AutofillService, AutofillServiceKind, Fill, InvalidLoginRef, LoginRef, OneTimeCodeIdentity,
+    PagePassword, PasskeyIdentity, PasswordIdentity, SignIn, SiteField, SiteLogin, SitePasskey,
+    SiteStatus, SiteValues, Verify,
 };
 pub use status::{
     DEFAULT_CLIPBOARD_CLEAR_SECS, DEFAULT_SESSION_PASSPHRASE_AFTER_SECS,
@@ -85,7 +85,9 @@ pub use status::{
     MAX_PASSKEY_VERIFY_GRACE_SECS, MAX_SESSION_PASSPHRASE_AFTER_SECS, PeerSync, Status,
     UnlockMethod, UpdateInfo, VaultInfo,
 };
-pub use wire::{Answer, Change, ErrorCode, Event, Message, MigratedVault, Reply, Secret};
+pub use wire::{
+    Answer, Change, CreatedVault, ErrorCode, Event, Message, MigratedVault, Reply, Secret,
+};
 
 // `tests.rs` reads these through `super::*`.
 #[cfg(test)]

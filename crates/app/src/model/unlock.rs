@@ -62,30 +62,6 @@ impl App {
         }
     }
 
-    pub(super) fn on_touch_id_set(&mut self, enabled: bool, result: BiometricResult, tx: &mut Tx) {
-        self.touch_id_busy = false;
-        match result {
-            Ok(status) => {
-                self.touch_id_error = None;
-                self.on_status(status, tx);
-            }
-            Err((failure, status)) => {
-                if let Some(st) = status {
-                    self.on_status(*st, tx);
-                } else if let Some(st) = &mut self.status {
-                    st.touch_id_enabled = !enabled;
-                }
-                if failure.locked() {
-                    if self.screen != Screen::Locked {
-                        self.on_locked(tx);
-                    }
-                } else {
-                    self.touch_id_error = Some(crate::onboarding::sentence(&failure.message));
-                }
-            }
-        }
-    }
-
     pub fn touch_id_available(&self) -> bool {
         self.status.as_ref().is_some_and(|s| s.touch_id_available)
     }
@@ -93,7 +69,19 @@ impl App {
     pub fn can_enable_touch_id(&self) -> bool {
         self.status
             .as_ref()
-            .is_some_and(|s| s.touch_id_available || s.apple_watch_available)
+            .is_some_and(|s| s.touch_id_biometrics_available || s.apple_watch_available)
+    }
+
+    pub(crate) fn touch_id_biometrics_available(&self) -> bool {
+        self.status
+            .as_ref()
+            .is_some_and(|s| s.touch_id_biometrics_available)
+    }
+
+    pub(crate) fn apple_watch_available(&self) -> bool {
+        self.status
+            .as_ref()
+            .is_some_and(|s| s.apple_watch_available)
     }
 
     pub fn touch_id_watch(&self) -> bool {
@@ -102,11 +90,10 @@ impl App {
 
     pub(crate) fn touch_id_watch_for_enable(&self) -> bool {
         self.touch_id_watch()
-            || (self.unlock_method() == UnlockMethod::Passphrase && self.resume_touch_id_watch)
-            || self
-                .status
-                .as_ref()
-                .is_some_and(|s| !s.touch_id_available && s.apple_watch_available)
+            || (self.apple_watch_available()
+                && (!self.touch_id_biometrics_available()
+                    || (self.unlock_method() == UnlockMethod::Passphrase
+                        && self.resume_touch_id_watch)))
     }
 
     pub fn enclave_available(&self) -> bool {
@@ -209,30 +196,6 @@ impl App {
         }
         if self.should_auto_prompt_touch_id() {
             self.unlock_touch_id();
-        }
-    }
-
-    /// Toggles "Unlock with Touch ID" in the Settings popover.
-    pub fn toggle_touch_id(&mut self) {
-        let enabled = self.unlock_method() != UnlockMethod::TouchId;
-        self.set_touch_id(enabled);
-    }
-
-    pub(crate) fn set_touch_id(&mut self, enabled: bool) {
-        if self.touch_id_busy || (enabled && !self.can_enable_touch_id()) {
-            return;
-        }
-        let watch = enabled && self.touch_id_watch_for_enable();
-        if !enabled {
-            self.resume_touch_id_watch = self.touch_id_watch();
-        }
-        self.touch_id_error = None;
-        if let Some(status) = &mut self.status {
-            status.touch_id_enabled = enabled;
-        }
-        if self.daemon.is_live() {
-            self.touch_id_busy = true;
-            self.daemon.send(Job::TouchIdSet { enabled, watch });
         }
     }
 

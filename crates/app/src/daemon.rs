@@ -42,6 +42,7 @@ pub enum Job {
     Unlock(Zeroizing<String>),
     UnlockBiometric,
     TouchIdSet {
+        key: &'static str,
         enabled: bool,
         watch: bool,
     },
@@ -211,10 +212,6 @@ pub enum Done {
     /// The outcome of a Touch ID unlock attempt, plus the fresh status when it
     /// failed so the lock screen sees if the biometric slot was reset.
     UnlockedBiometric(Result<Status, (Failure, Option<Box<Status>>)>),
-    TouchIdSet {
-        enabled: bool,
-        result: Result<Status, (Failure, Option<Box<Status>>)>,
-    },
     Locked(Result<(), Failure>),
     Items {
         generation: u64,
@@ -289,6 +286,10 @@ pub enum Done {
     },
     /// The status after a settings change, or why it failed.
     SettingsSet {
+        key: &'static str,
+        result: Result<Status, Failure>,
+    },
+    TouchIdSet {
         key: &'static str,
         result: Result<Status, Failure>,
     },

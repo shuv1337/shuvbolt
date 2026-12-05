@@ -1,5 +1,5 @@
 #!/bin/bash
-# Run on macOS. Local builds: hivemind run --kind cargo --fetch .lab-output -- bash crates/app/scripts/bundle.sh
+# Run on macOS: bash crates/app/scripts/bundle.sh
 # CI can invoke this script directly. --universal requires both Rust Darwin targets.
 set -euo pipefail
 [[ $(uname -s) == Darwin ]] || { echo 'Bundling requires macOS.' >&2; exit 1; }
@@ -21,22 +21,35 @@ case "$version" in
   *) build=$(printf '%s\n' "${version%%-*}" | awk -F. '{ print ($1 * 10000) + ($2 * 100) + $3 }') ;;
 esac
 target=$(cargo +stable metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+bundle_autofill=false
+if [[ ${DEADBOLT_BUNDLE_AUTOFILL:-} == 1 ]]; then
+  bundle_autofill=true
+elif [[ ${DEADBOLT_BUNDLE_AUTOFILL:-} == 0 ]]; then
+  bundle_autofill=false
+elif [[ -n ${DEADBOLT_AUTOFILL_PROVISION_PROFILE:-} || -z ${DEADBOLT_ENCLAVE_PREBUILT:-} ]]; then
+  bundle_autofill=true
+fi
+
 # Two programs from one build: the app, `shuvbolt-ui`, as Contents/MacOS/Shuvbolt
 # (signed as dev.shuv.shuvbolt), and the headless CLI and daemon, `shuvbolt`, as
 # Contents/Helpers/shuvbolt (signed as dev.shuv.shuvbolt.cli, deadbolt-client's
 # DAEMON_ID and the release's DEADBOLT_CLI_ID). The daemon tells the app from
-# the CLI by signature (and, ad hoc, by path). Both pin the same deadbolt-enclave. The same
-# build makes deadbolt-ffi's library, which build-autofill.sh links into
-# DeadboltAutoFill.appex.
+# the CLI by signature (and, ad hoc, by path). Both pin the same deadbolt-enclave. When
+# DeadboltAutoFill.appex is bundled, the same build also makes deadbolt-ffi's
+# library, which build-autofill.sh links into it.
+cargo_targets=(-p deadbolt-cli -p deadbolt-app --bin shuvbolt --bin shuvbolt-ui)
+if $bundle_autofill; then
+  cargo_targets+=(-p deadbolt-ffi --lib)
+fi
 if $universal; then
   for arch in aarch64 x86_64; do
-    cargo +stable build --release --locked -p deadbolt-cli -p deadbolt-app -p deadbolt-ffi --lib --bin shuvbolt --bin shuvbolt-ui --target "$arch-apple-darwin" -j 2
+    cargo +stable build --release --locked "${cargo_targets[@]}" --target "$arch-apple-darwin" -j 2
   done
   for bin in shuvbolt shuvbolt-ui deadbolt-enclave; do
     lipo -create "$target/aarch64-apple-darwin/release/$bin" "$target/x86_64-apple-darwin/release/$bin" -output "$scratch/$bin"
   done
 else
-  cargo +stable build --release --locked -p deadbolt-cli -p deadbolt-app -p deadbolt-ffi --lib --bin shuvbolt --bin shuvbolt-ui -j 2
+  cargo +stable build --release --locked "${cargo_targets[@]}" -j 2
   cp "$target/release/shuvbolt" "$target/release/shuvbolt-ui" "$target/release/deadbolt-enclave" "$scratch/"
 fi
 app="$scratch/Shuvbolt.app"
@@ -71,21 +84,12 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$scratch/Shuvbolt.iconset" -o "$app/Contents/Resources/Shuvbolt.icns"
 
-if $universal; then
-  bash crates/app/scripts/build-autofill.sh --universal --ffi-target-dir "$target" "$scratch/DeadboltAutoFill.appex" "$version" "$build" >/dev/null
-else
-  bash crates/app/scripts/build-autofill.sh --ffi-target-dir "$target" "$scratch/DeadboltAutoFill.appex" "$version" "$build" >/dev/null
-fi
-
-bundle_autofill=false
-if [[ ${DEADBOLT_BUNDLE_AUTOFILL:-} == 1 ]]; then
-  bundle_autofill=true
-elif [[ ${DEADBOLT_BUNDLE_AUTOFILL:-} == 0 ]]; then
-  bundle_autofill=false
-elif [[ -n ${DEADBOLT_AUTOFILL_PROVISION_PROFILE:-} || -z ${DEADBOLT_ENCLAVE_PREBUILT:-} ]]; then
-  bundle_autofill=true
-fi
 if $bundle_autofill; then
+  autofill_flags=(--ffi-target-dir "$target")
+  if $universal; then
+    autofill_flags=(--universal "${autofill_flags[@]}")
+  fi
+  bash crates/app/scripts/build-autofill.sh "${autofill_flags[@]}" "$scratch/DeadboltAutoFill.appex" "$version" "$build" >/dev/null
   mkdir -p "$app/Contents/PlugIns"
   cp -R "$scratch/DeadboltAutoFill.appex" "$app/Contents/PlugIns/DeadboltAutoFill.appex"
 fi

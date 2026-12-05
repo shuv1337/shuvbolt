@@ -10,7 +10,7 @@
 import type { FormRole, FormValues } from "../messages"
 import type { FormControl } from "./detect"
 import { plain } from "./forms"
-import { luhn } from "../payments"
+import { cardBrand, luhn } from "../payments"
 
 const digits = (s: string) => s.replace(/\D/g, "")
 const pad = (n: number | string) => String(n).padStart(2, "0")
@@ -91,6 +91,36 @@ export function matchOption(el: HTMLSelectElement, wanted: string[]): string | u
   const exact = opts.find((o) => wanted.includes(plain(o.value).trim()) || wanted.includes(plain(o.text).trim()))
   if (exact) return exact.value
   return opts.find((o) => wanted.some((w) => w.length > 2 && plain(o.text).trim().startsWith(w)))?.value
+}
+
+/** Every region name in the tables, plain: "west virginia" holds "virginia" and isn't it. */
+const REGION_NAMES = [...new Set(Object.values(REGIONS).flatMap((table) => Object.values(table).map((name) => plain(name).trim())))]
+
+/**
+ * A region in a select whose values are the site's own numbers and whose
+ * text carries the code beside the name ("NY - New York", "New York (NY)"):
+ * the option that reads as exactly the two together, else the only option
+ * that holds the name as whole words ("State of New York") and no longer
+ * region's name around it ("West Virginia" for Virginia), or, for a region
+ * known only by its code, the only one that starts or ends with it. Two
+ * options that could be it give none; an option with no value is a prompt.
+ */
+function regionOption(el: HTMLSelectElement, forms: string[]): string | undefined {
+  const opts = Array.from(el.options)
+    .filter((o) => !o.disabled && o.value)
+    .map((o) => ({ value: o.value, text: ` ${plain(o.text).trim()} ` }))
+  const only = (is: (text: string) => boolean) => {
+    const found = opts.filter((o) => is(o.text))
+    return found.length === 1 ? found[0].value : undefined
+  }
+  const whole = (w: string) => {
+    const longer = REGION_NAMES.filter((name) => name !== w && ` ${name} `.includes(` ${w} `))
+    return only((text) => text.includes(` ${w} `) && !longer.some((name) => text.includes(` ${name} `)))
+  }
+  const [code, name] = forms
+  if (name) return only((text) => text === ` ${code} ${name} ` || text === ` ${name} ${code} `) ?? whole(name)
+  if (!code) return undefined
+  return code.length <= 3 ? only((text) => text.startsWith(` ${code} `) || text.endsWith(` ${code} `)) : whole(code)
 }
 
 // ---- Values per role -------------------------------------------------------------
@@ -182,6 +212,20 @@ export function cardNumberText(el: FormControl, number: string): string {
 }
 
 /**
+ * How a card type select names each brand, the brand's own name first: its
+ * other spellings, and the two-letter codes airlines and booking engines use.
+ */
+const BRAND_NAMES = [
+  ["visa", "vi"],
+  ["mastercard", "master card", "mc"],
+  ["american express", "amex", "ax"],
+  ["discover", "discover card", "discover network", "ds", "disc"],
+  ["diners club", "diners", "dc", "dn"],
+  ["jcb", "jc"],
+  ["unionpay", "union pay", "china unionpay", "china union pay", "up", "cup"],
+]
+
+/**
  * What each role writes, given the values and the element. Undefined: the
  * values don't have it, or (for a select) no option matches.
  */
@@ -219,7 +263,7 @@ export function valueFor(role: FormRole, el: FormControl, v: FormValues): string
     case "address-level1": {
       if (!v.region) return undefined
       const forms = regionForms(v.region, v.country ?? "")
-      if (select) return matchOption(select, forms)
+      if (select) return matchOption(select, forms) ?? regionOption(select, forms)
       // A two- or three-letter box takes the code.
       const len = maxLen(el)
       return len > 0 && len <= 3 && forms[0].length <= len ? forms[0].toUpperCase() : v.region
@@ -276,10 +320,12 @@ export function valueFor(role: FormRole, el: FormControl, v: FormValues): string
     case "cc-csc":
       return v.cvv ? digits(v.cvv) : undefined
     case "cc-type": {
-      if (!v.brand) return undefined
-      const b = plain(v.brand).trim()
-      const aliases = b === "american express" ? [b, "amex"] : b === "mastercard" ? [b, "master card", "mc"] : [b]
-      return select ? matchOption(select, aliases) ?? Array.from(select.options).find((o) => plain(o.text).includes(` ${aliases[0].split(" ")[0]}`))?.value : v.brand
+      // A card saved with no brand has one in its number's first digits.
+      const brand = v.brand || (v.number ? cardBrand(v.number) : undefined)
+      if (!brand) return undefined
+      const b = plain(brand).trim()
+      const aliases = BRAND_NAMES.find((names) => names.includes(b)) ?? [b]
+      return select ? matchOption(select, aliases) ?? Array.from(select.options).find((o) => plain(o.text).includes(` ${aliases[0].split(" ")[0]}`))?.value : brand
     }
     case "cc-exp":
     case "cc-exp-month":

@@ -193,15 +193,21 @@ async fn run(paths: &Paths, launch: &Launch, job: Job) -> Done {
             let command = Command::UnlockBiometric { timeout_secs: None };
             Done::UnlockedBiometric(status_after(paths, Some(launch), command, true).await)
         }
-        Job::TouchIdSet { enabled, watch } => {
+        Job::TouchIdSet {
+            key,
+            enabled,
+            watch,
+        } => {
             let command = if enabled && watch {
                 Command::TouchIdWatchEnable
             } else {
                 Command::TouchIdSet { enabled }
             };
             Done::TouchIdSet {
-                enabled,
-                result: status_after(paths, None, command, true).await,
+                key,
+                result: status_after(paths, None, command, false)
+                    .await
+                    .map_err(|(failure, _)| failure),
             }
         }
         Job::Lock => Done::Locked(
@@ -543,9 +549,10 @@ async fn import(
         export: export.text.into(),
         files: export.files,
         apply: *applied,
+        by_vault: false,
     };
     let report = call(paths, command, |r| match r {
-        Reply::Import { report } => Some(report),
+        Reply::Import { report, .. } => Some(report),
         _ => None,
     })
     .await

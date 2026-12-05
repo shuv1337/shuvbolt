@@ -5,8 +5,8 @@ security fixes). Keep `dev` an exact mirror of `upstream/dev`; never develop on
 it. The fork base was `anomalyco/deadbolt` at `9e76cf2`; preserve `74b0257` in
 fork ancestry even if upstream later takes an equivalent fix.
 
-Latest synced upstream `dev`: `962883e6daeff71dd73b426213b03b651e95051b`
-(#329–#358).
+Latest synced upstream `dev`: `732525ceb2907e48ff2df6492842ab06c68934fd`
+(#360–#373).
 
 Start with the pre-flight, which fetches, checks the `dev` mirror can
 fast-forward (`--push-mirror` pushes it), forecasts conflicts with

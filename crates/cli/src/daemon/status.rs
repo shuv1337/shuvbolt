@@ -240,6 +240,7 @@ impl Daemon {
                 .unwrap_or_default(),
             peers: peers.len(),
             touch_id_available,
+            touch_id_biometrics_available: bio.enclave && bio.biometrics,
             apple_watch_available: bio.enclave && bio.watch,
             touch_id_watch,
             enclave_available,

@@ -193,6 +193,24 @@ describe("fillable", () => {
       menu.remove()
     }
   })
+
+  test("a disabled field isn't, except to approve one a fill waits for the page to enable; a read-only one never is", () => {
+    document.body.innerHTML = `<input id="d" disabled><input id="r" readonly>`
+    const [d, r] = ["d", "r"].map((id) => document.getElementById(id) as HTMLInputElement)
+    const before = { one: document.elementFromPoint, all: document.elementsFromPoint }
+    const under = (el: Element) => Object.assign(document, { elementFromPoint: () => el, elementsFromPoint: () => [el] })
+    try {
+      under(d)
+      expect(fillable(d)).toBe(false)
+      expect(fillable(d, null, true, true)).toBe(true)
+      d.disabled = false
+      expect(fillable(d)).toBe(true)
+      under(r)
+      expect(fillable(r, null, true, true)).toBe(false)
+    } finally {
+      Object.assign(document, { elementFromPoint: before.one, elementsFromPoint: before.all })
+    }
+  })
 })
 
 describe("fillFields", () => {
@@ -476,6 +494,31 @@ describe("form values", () => {
     expect(valueFor("address-level1", el(`<input maxlength="2">`), { ...alex, region: "New York" })).toBe("NY")
   })
 
+  test("a region in a select with the site's own numbers for values and the code beside the name", () => {
+    const states = (...texts: string[]) => el(`<select><option value="0">Select</option>${texts.map((t, i) => `<option value="${i + 1}">${t}</option>`).join("")}</select>`)
+    expect(valueFor("address-level1", states("NJ - New Jersey", "NY - New York", "VA - Virginia", "WV - West Virginia"), alex)).toBe("2")
+    expect(valueFor("address-level1", states("NJ - New Jersey", "NY - New York", "VA - Virginia", "WV - West Virginia"), { ...alex, region: "Virginia" })).toBe("3")
+    expect(valueFor("address-level1", states("AR - Arkansas", "KS - Kansas"), { ...alex, region: "Kansas" })).toBe("2")
+    expect(valueFor("address-level1", states("New Jersey (NJ)", "New York (NY)"), alex)).toBe("2")
+    expect(valueFor("address-level1", states("State of New Jersey", "State of New York"), alex)).toBe("2")
+    // "West Virginia" holds "Virginia" and isn't it, alone or beside the real one.
+    expect(valueFor("address-level1", states("WV - West Virginia"), { ...alex, region: "VA" })).toBeUndefined()
+    expect(valueFor("address-level1", states("WV - West Virginia"), { ...alex, region: "Virginia" })).toBeUndefined()
+    expect(valueFor("address-level1", states("State of Virginia", "WV - West Virginia"), { ...alex, region: "VA" })).toBe("1")
+    expect(valueFor("address-level1", states("West Virginia (WV)", "Commonwealth of Virginia"), { ...alex, region: "West Virginia" })).toBe("1")
+    // An option with no value is a prompt, whatever it says.
+    const prompted = (...texts: string[]) => el(`<select><option value="">Select (e.g. New York)</option>${texts.map((t, i) => `<option value="${i + 1}">${t}</option>`).join("")}</select>`)
+    expect(valueFor("address-level1", prompted("NJ - New Jersey"), alex)).toBeUndefined()
+    expect(valueFor("address-level1", prompted("State of New Jersey", "State of New York"), alex)).toBe("2")
+    // Two options that could be it, another region's code, or only the placeholder: none.
+    expect(valueFor("address-level1", states("Upstate New York", "Downstate New York"), alex)).toBeUndefined()
+    expect(valueFor("address-level1", states("AR - Arkansas"), { ...alex, region: "KS" })).toBeUndefined()
+    expect(valueFor("address-level1", states("NYC - New York City borough"), { ...alex, region: "NV" })).toBeUndefined()
+    expect(valueFor("address-level1", states(), alex)).toBeUndefined()
+    // A region known only by its code, in a country with no table here.
+    expect(valueFor("address-level1", states("BE - Berlin", "BY - Bayern"), { ...alex, country: "DE", region: "BY" })).toBe("2")
+  })
+
   test("birthday whole and in parts", () => {
     expect(valueFor("bday", el(`<input type="date">`), alex)).toBe("1990-07-04")
     expect(valueFor("bday", el(`<input placeholder="MM/DD/YYYY">`), alex)).toBe("07/04/1990")
@@ -513,6 +556,23 @@ describe("form values", () => {
     expect(valueFor("cc-number", el(`<input placeholder="1234 1234 1234 1234">`), card)).toBe("4242 4242 4242 4242")
     document.body.innerHTML = `<input maxlength="4"><input maxlength="4"><input maxlength="4"><input maxlength="4">`
     expect(splitNumber(card.number, Array.from(document.querySelectorAll("input")))).toEqual(["4242", "4242", "4242", "4242"])
+  })
+
+  test("a card type select takes the brand by its name, another spelling or a booking engine's code, from the number when none was saved", () => {
+    const named = `<select><option value="">Select</option><option value="AX">American Express</option><option value="DS">Discover</option><option value="MC">Mastercard</option><option value="VI">Visa</option></select>`
+    expect(valueFor("cc-type", el(named), card)).toBe("VI")
+    expect(valueFor("cc-type", el(named), { brand: "American Express" })).toBe("AX")
+    expect(valueFor("cc-type", el(named), { brand: "MasterCard" })).toBe("MC")
+    // Codes alone, and a card saved with no brand: its number's first digits say.
+    const codes = `<select><option>AX</option><option>DC</option><option>MC</option><option>VI</option></select>`
+    expect(valueFor("cc-type", el(codes), { number: "5555 5555 5555 4444" })).toBe("MC")
+    expect(valueFor("cc-type", el(codes), { number: "3056 9309 0259 04" })).toBe("DC")
+    expect(valueFor("cc-type", el(codes), { number: "3782 822463 10005" })).toBe("AX")
+    expect(valueFor("cc-type", el(`<select><option value="amex">Amex</option><option value="visa">Visa Credit</option></select>`), { brand: "Visa" })).toBe("visa")
+    expect(valueFor("cc-type", el(`<input>`), { number: "4242424242424242" })).toBe("Visa")
+    // No brand and no number, or a brand the select doesn't list: nothing.
+    expect(valueFor("cc-type", el(codes), {})).toBeUndefined()
+    expect(valueFor("cc-type", el(codes), { brand: "JCB" })).toBeUndefined()
   })
 
   test("a whole section fills, selects included", async () => {

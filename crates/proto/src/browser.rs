@@ -23,9 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
-use crate::daemon::{
-    self, Fill, FormKind, LoginRef, Secret, SignIn, SiteField, SiteStatus, SiteValues,
-};
+use crate::daemon::{self, Fill, FormKind, Secret, SignIn, SiteField, SiteStatus, SiteValues};
 
 mod passkeys;
 #[cfg(test)]
@@ -50,8 +48,9 @@ pub const MAX_REQUEST: usize = 256 * 1024;
 pub const MAX_REPLY: usize = 1024 * 1024;
 
 /// What this host does, in `hello`. The extension offers a feature only when
-/// the host names it.
-pub const CAPABILITIES: [&str; 13] = [
+/// the host names it, and checks each name against this list: the bindings
+/// carry it as `CAPABILITIES` and its `Capability` union.
+pub const CAPABILITIES: [&str; 14] = [
     "list",
     "fill",
     "check",
@@ -65,6 +64,7 @@ pub const CAPABILITIES: [&str; 13] = [
     "unlock-prompt",
     "open-app",
     "site-recipe",
+    "card-copy",
 ];
 
 /// A message from the extension, after its `id`.
@@ -151,6 +151,11 @@ pub enum Request {
         #[ts(type = "Partial<Record<FormField, string>>")]
         fields: BTreeMap<String, Secret>,
     },
+    /// Copies one field of a card for the user to paste, where a page's
+    /// fields can't be filled. The host puts it on the system clipboard
+    /// itself, marked as a secret and cleared after a while: the value never
+    /// reaches the browser. Answered `copied-card`.
+    CopyCard(CopyCard),
     PasskeyList(PasskeyList),
     PasskeyCreate(PasskeyCreate),
     PasskeyGet(PasskeyGet),
@@ -279,6 +284,7 @@ pub enum Body {
         #[ts(optional)]
         detail: Option<String>,
         /// What this host does ([`CAPABILITIES`]).
+        #[ts(type = "Array<Capability>")]
         capabilities: Vec<String>,
         /// Locked, and Touch ID can unlock it now (`unlock-prompt` asks for it).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -353,6 +359,15 @@ pub enum Body {
         #[serde(rename = "ref")]
         item: String,
         created: bool,
+    },
+    /// The answer to `copy-card`: the field is on the clipboard.
+    #[serde(rename_all = "camelCase")]
+    CopiedCard {
+        /// Whether Touch ID verified the user for this copy.
+        verified: bool,
+        /// How long until the host clears it, unless something else was
+        /// copied meanwhile.
+        clear_secs: u64,
     },
     Passkeys(Passkeys),
     PasskeyCreated(PasskeyCreated),
@@ -479,7 +494,7 @@ pub struct Account {
 impl From<daemon::SiteLogin> for Account {
     fn from(l: daemon::SiteLogin) -> Self {
         Self {
-            login: format_ref(&l.login),
+            login: l.login.to_string(),
             vault: l.vault,
             title: l.title,
             username: l.username,
@@ -508,7 +523,7 @@ pub struct FormIdentity {
 impl From<daemon::FormIdentity> for FormIdentity {
     fn from(i: daemon::FormIdentity) -> Self {
         Self {
-            item: format_ref(&i.item),
+            item: i.item.to_string(),
             vault: i.vault,
             title: i.title,
             summary: i.summary,
@@ -546,20 +561,46 @@ pub struct FormCard {
 impl From<daemon::FormCard> for FormCard {
     fn from(c: daemon::FormCard) -> Self {
         Self {
-            item: format_ref(&c.item),
+            item: c.item.to_string(),
             vault: c.vault,
             title: c.title,
             brand: c.brand,
             last4: c.last4,
             expiry: c.expiry,
             cardholder: c.cardholder,
-            billing: c.billing.as_ref().map(format_ref),
+            billing: c.billing.as_ref().map(ToString::to_string),
             fields: c.fields,
         }
     }
 }
 
-/// A login's ref as the extension holds it: `<vault id>:<item id>`.
-pub fn format_ref(login: &LoginRef) -> String {
-    format!("{}:{}", login.vault, login.item)
+/// One field of the card `ref` names, to copy (`copy-card`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct CopyCard {
+    pub origin: String,
+    #[serde(rename = "ref")]
+    pub item: String,
+    pub field: CardCopyField,
+}
+
+/// What of a card can be copied. Its number and security code verify the
+/// user first, as filling them does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+pub enum CardCopyField {
+    Number,
+    /// Copied as `MM/YY`, as a card shows it.
+    Expiry,
+    Cvv,
+}
+
+impl CardCopyField {
+    /// The card's form field it copies ([`crate::daemon::CARD_FORM_FIELDS`]).
+    pub fn form_field(self) -> &'static str {
+        match self {
+            Self::Number => "number",
+            Self::Expiry => "expiry",
+            Self::Cvv => "cvv",
+        }
+    }
 }

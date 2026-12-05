@@ -9,9 +9,9 @@ use deadbolt_core::forms::{CARD_FORM_FIELDS, IDENTITY_FORM_FIELDS};
 use ts_rs::{Config, TS};
 
 use crate::browser::{
-    self, Account, Body, Change, Entry, EntrySignIn, ErrorCode, FieldRules, FormCard, FormIdentity,
-    HostStatus, Passkey, PasskeyAssertion, PasskeyCancel, PasskeyCreate, PasskeyCreated,
-    PasskeyGet, PasskeyList, PasskeyUser, Passkeys, Request,
+    self, Account, Body, CardCopyField, Change, CopyCard, Entry, EntrySignIn, ErrorCode,
+    FieldRules, FormCard, FormIdentity, HostStatus, Passkey, PasskeyAssertion, PasskeyCancel,
+    PasskeyCreate, PasskeyCreated, PasskeyGet, PasskeyList, PasskeyUser, Passkeys, Request,
 };
 use crate::daemon::{Fill, FormKind, Secret, SignIn, SiteStatus, SiteValues, Verify};
 
@@ -38,6 +38,10 @@ pub fn bindings() -> String {
 export const NATIVE_HOST = {native_host:?}
 export const PROTOCOL = {protocol}
 
+/** What a host can say it does, in `hello`. A feature is offered only when the host names it. */
+export const CAPABILITIES = {capabilities} as const
+export type Capability = (typeof CAPABILITIES)[number]
+
 /** An identity's fields a form may ask for, named after the HTML autocomplete tokens (`city` is `address-level2`, `region` `address-level1`). */
 export const IDENTITY_FIELDS = {identity} as const
 /** A card's fields a form may ask for. `number` and `cvv` raise Touch ID in the daemon when it's on; `expiry` is `YYYY-MM`. */
@@ -48,6 +52,7 @@ export type FormField = IdentityField | CardField
 ",
         native_host = browser::NATIVE_HOST,
         protocol = browser::PROTOCOL,
+        capabilities = list(&browser::CAPABILITIES),
         identity = list(&IDENTITY_FORM_FIELDS),
         card = list(&CARD_FORM_FIELDS),
     );
@@ -69,6 +74,8 @@ export type FormField = IdentityField | CardField
     types.add::<FieldRules>();
     types.add::<EntrySignIn>();
     types.add::<Entry>();
+    types.add::<CardCopyField>();
+    types.add::<CopyCard>();
     types.add::<PasskeyList>();
     types.add::<PasskeyUser>();
     types.add::<PasskeyCreate>();

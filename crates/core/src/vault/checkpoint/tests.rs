@@ -374,7 +374,7 @@ fn checkpoint_authenticates_metadata_even_when_state_and_sealed_bytes_match() {
     assert!(tampered.meta.validate(&tampered.state).is_ok());
     assert_ne!(tampered.meta, made.pack.meta);
     assert!(!v.pack_matches(&made.frame, &tampered, &made.sealed));
-    assert_eq!(v.adopt_local_base(tampered), None);
+    assert!(!v.install_base(tampered));
 
     let mut inflated = made.pack.clone();
     inflated
@@ -517,7 +517,7 @@ fn a_pre_317_checkpoint_links_the_stream_but_is_never_a_base_or_disputed() {
     // Its own pack is refused every way a base comes in.
     assert!(!v.verify_base(&legacy, &legacy_pack, &legacy_sealed));
     assert!(!v.pack_matches(&legacy, &legacy_pack, &legacy_sealed));
-    assert_eq!(v.adopt_local_base(legacy_pack.clone()), None);
+    assert!(!v.adopt_base(legacy, legacy_pack.clone(), &legacy_sealed));
     let frames: Vec<_> = v.frames().cloned().collect();
     let mut installed = None;
     let reopened = Vault::open_prepared(a.keys(), frames, |open| {
@@ -530,7 +530,8 @@ fn a_pre_317_checkpoint_links_the_stream_but_is_never_a_base_or_disputed() {
 
     // A current checkpoint on top still works as a base.
     let made = checkpoint(&mut v, &a);
-    assert_eq!(v.adopt_local_base(made.pack), Some(made.frame));
+    assert!(v.adopt_base(made.frame, made.pack, &made.sealed));
+    assert_eq!(v.base_checkpoint(), Some(made.frame));
     assert_eq!(v.items().len(), 4);
     assert_eq!(v.deleted().len(), 1);
 }

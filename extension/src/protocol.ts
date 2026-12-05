@@ -3,8 +3,8 @@
 // crates/proto into ./gen/proto.ts (`bun run gen:proto`); this file adds the
 // TypeScript-only helpers and checks what the host sends.
 
-import type { Account, Body, CardField, Change, CheckStatus, ErrorCode, FormCard, FormField, FormIdentity, HostStatus, IdentityField, Passkey, SignIn } from "./gen/proto"
-import { CARD_FIELDS, IDENTITY_FIELDS } from "./gen/proto"
+import type { Account, Body, Capability, CardField, Change, CheckStatus, ErrorCode, FormCard, FormField, FormIdentity, HostStatus, IdentityField, Passkey, SignIn } from "./gen/proto"
+import { CAPABILITIES, CARD_FIELDS, IDENTITY_FIELDS } from "./gen/proto"
 
 export * from "./gen/proto"
 
@@ -24,6 +24,7 @@ export type SaveReply = ReplyOf<"save">
 export type FormsReply = ReplyOf<"forms">
 export type FillFormReply = ReplyOf<"fill-form">
 export type SaveFormReply = ReplyOf<"save-form">
+export type CopiedCardReply = ReplyOf<"copied-card">
 export type PasskeysReply = ReplyOf<"passkeys">
 export type PasskeyCreatedReply = ReplyOf<"passkey-created">
 export type PasskeyAssertionReply = ReplyOf<"passkey-assertion">
@@ -50,6 +51,7 @@ export interface ReplyFor {
   forms: FormsReply
   "fill-form": FillFormReply
   "save-form": SaveFormReply
+  "copy-card": CopiedCardReply
   "passkey-list": PasskeysReply
   "passkey-create": PasskeyCreatedReply
   "passkey-get": PasskeyAssertionReply
@@ -76,6 +78,7 @@ export const REPLY_TYPE: { [K in keyof ReplyFor]: ReplyFor[K]["type"] } = {
   forms: "forms",
   "fill-form": "fill-form",
   "save-form": "save-form",
+  "copy-card": "copied-card",
   "passkey-list": "passkeys",
   "passkey-create": "passkey-created",
   "passkey-get": "passkey-assertion",
@@ -122,6 +125,8 @@ const MAX_CLIENT_DATA_JSON = 128 * 1024
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v)
 const str = (v: unknown, max = 4096): string | undefined => (typeof v === "string" && v.length <= max ? v : undefined)
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((s): s is string => typeof s === "string") : [])
+
+const isCapability = (v: string): v is Capability => (CAPABILITIES as readonly string[]).includes(v)
 
 export const isRef = (v: unknown): v is string => typeof v === "string" && REF.test(v)
 /** Base64url without padding, non-empty. */
@@ -237,7 +242,8 @@ export function parseReply(raw: Record<string, unknown>): Reply | null {
         version: str(raw.version, 200) ?? "",
         status: raw.status,
         detail: str(raw.detail, 1000),
-        capabilities: strings(raw.capabilities),
+        // A newer host may name what this extension doesn't know: it has no use for it.
+        capabilities: strings(raw.capabilities).filter(isCapability),
         ...(raw.touchIdReady === true ? { touchIdReady: true } : {}),
         // The unpacked extension `deadbolt update` keeps current, when one is registered.
         ...(str(raw.extensionVersion, 64) ? { extensionVersion: raw.extensionVersion as string } : {}),
@@ -285,6 +291,9 @@ export function parseReply(raw: Record<string, unknown>): Reply | null {
     }
     case "save-form":
       return isRef(raw.ref) ? { type: "save-form", ref: raw.ref, created: raw.created === true } : null
+    case "copied-card":
+      // Never a value: the host put it on the clipboard itself.
+      return typeof raw.clearSecs === "number" && Number.isFinite(raw.clearSecs) && raw.clearSecs >= 0 ? { type: "copied-card", verified: raw.verified === true, clearSecs: Math.floor(raw.clearSecs) } : null
     case "passkeys": {
       if (!Array.isArray(raw.passkeys) || typeof raw.rpId !== "string") return null
       const passkeys = raw.passkeys.map(passkey).filter((p): p is Passkey => p !== null)

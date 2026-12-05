@@ -338,7 +338,7 @@ impl Daemon {
                     .await?;
             turn.settle(right);
             if *conv.closed.borrow() {
-                return Err(anyhow!("the request was cancelled"));
+                return Err(fail(ErrorCode::Cancelled, "the request was cancelled"));
             }
             if !right {
                 return Err(crate::disk::Error::WrongPassphrase.into());
@@ -373,15 +373,16 @@ impl Daemon {
         let unsealed = tokio::select! {
             unsealed = unseal => unsealed,
             () = conv.closed() => {
-                return Err(anyhow!("the request was cancelled"));
+                return Err(fail(ErrorCode::Cancelled, "the request was cancelled"));
             }
         };
         drop(prompt);
         let key = match unsealed? {
             Ok(key) => key,
-            // A cancel and a prompt nobody answered end the same way here.
+            // A cancel and a prompt nobody answered end the same way here,
+            // and by their code: no caller reads the message to tell.
             Err(biometric::UnlockError::Cancelled | biometric::UnlockError::TimedOut) => {
-                return Err(anyhow!("Touch ID was cancelled"));
+                return Err(fail(ErrorCode::Cancelled, "Touch ID was cancelled"));
             }
             Err(error) => return Err(anyhow!("Touch ID failed: {error}")),
         };

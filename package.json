@@ -12,7 +12,7 @@
     "check:sync": "bash scripts/sync-preflight.sh check",
     "check:extension": "cd extension && bun install --frozen-lockfile && bun run check && bun run build",
     "check:wasm": "cargo +stable clippy -p deadbolt-pack -p deadbolt-engine -p deadbolt-proto -p deadbolt-core -p deadbolt-send -p deadbolt-send-web --target wasm32-unknown-unknown --locked -- -D warnings && cargo +stable clippy -p deadbolt-remote --no-default-features --target wasm32-unknown-unknown --locked -- -D warnings",
-    "check": "bun run check:fork && bun run check:extension && python3 scripts/check-fork-boundary.py --dist extension/dist && bash scripts/file-size.sh && cargo +stable fmt --all -- --check && cargo +stable clippy --workspace --all-targets --locked -j 2 -- -D warnings && bun run check:wasm && cargo +stable test --workspace --locked -j 2 -- --test-threads=4 && cargo +stable deny check && cargo machete"
+    "check": "bun run check:fork && bun run check:extension && python3 scripts/check-fork-boundary.py --dist extension/dist && bash scripts/file-size.sh && bash scripts/check-ca-roots.sh && cargo +stable fmt --all -- --check && cargo +stable clippy --workspace --all-targets --locked -j 2 -- -D warnings && cargo +stable clippy -p deadbolt-core -p deadbolt-net --features sim --all-targets --locked -j 2 -- -D warnings && cargo +stable check -p deadbolt-net --features private-relay-fixture --locked -j 2 && bun run check:wasm && cargo +stable test --workspace --locked -j 2 -- --test-threads=4 && cargo +stable deny check && cargo machete"
   },
   "engines": {
     "bun": ">=1.4.0"

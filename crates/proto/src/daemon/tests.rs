@@ -80,6 +80,8 @@ fn import_reports_read_as_lines() {
             .into(),
             linked: 3,
         },
+        updated: BTreeMap::new(),
+        vaults: Vec::new(),
     };
     assert_eq!(
         report.lines(true),
@@ -107,6 +109,8 @@ fn import_reports_read_as_lines() {
         warnings: vec![],
         dropped: vec![],
         sign_in: SignInCounts::default(),
+        updated: BTreeMap::new(),
+        vaults: Vec::new(),
     };
     assert_eq!(
         kinds.lines(true),
@@ -130,6 +134,8 @@ fn import_reports_read_as_lines() {
         warnings: vec![],
         dropped: vec![],
         sign_in: SignInCounts::default(),
+        updated: BTreeMap::new(),
+        vaults: Vec::new(),
     };
     assert_eq!(
         empty.lines(false),
@@ -138,8 +144,60 @@ fn import_reports_read_as_lines() {
             "skipped 1 duplicate",
         ]
     );
-    let json = serde_json::to_string(&Reply::Import { report: empty }).unwrap();
+    let json = serde_json::to_string(&Reply::Import {
+        report: empty,
+        created: Vec::new(),
+    })
+    .unwrap();
     assert!(json.contains(r#""source":"apple-passwords""#), "{json}");
+    assert!(!json.contains("created"), "{json}");
+}
+
+/// A re-import's updates and a `by_vault` import's vaults read as lines too.
+#[test]
+fn import_reports_say_what_was_updated_and_where() {
+    let vault = |name: &str, created, new, updated, duplicates| ImportVaultReport {
+        name: name.into(),
+        created,
+        new,
+        updated,
+        duplicates,
+    };
+    let report = ImportReport {
+        source: ImportSource::OnePassword,
+        new: [("login".into(), 8)].into(),
+        duplicates: 40,
+        skipped: vec![],
+        warnings: vec![],
+        dropped: vec![],
+        sign_in: SignInCounts::default(),
+        updated: [("login".into(), 2), ("card".into(), 1)].into(),
+        vaults: vec![
+            vault("personal", false, 0, 3, 40),
+            vault("anomaly", true, 8, 0, 0),
+            vault("empty", false, 0, 0, 0),
+        ],
+    };
+    assert_eq!(report.updated_total(), 3);
+    assert_eq!(
+        report.lines(true),
+        [
+            "imported 8 from 1Password (logins 8, cards 0)",
+            "updated 3 in place (logins 2, cards 1)",
+            "  personal: 3 updated, 40 unchanged",
+            "  anomaly (new vault): 8 new",
+            "  empty: nothing to import",
+            "skipped 40 duplicates",
+        ]
+    );
+    assert_eq!(
+        report.lines(false)[1..4],
+        [
+            "dry run: would update 3 in place (logins 2, cards 1)",
+            "  personal: 3 updated, 40 unchanged",
+            "  anomaly (would create vault): 8 new",
+        ]
+    );
 }
 
 #[test]
@@ -336,6 +394,7 @@ fn every_command_has_a_policy() {
         export: Secret::new("csv"),
         files: Vec::new(),
         apply: false,
+        by_vault: false,
     };
     let inspect = Command::SshInspect {
         private_key: Secret::new("key"),
@@ -597,5 +656,40 @@ fn names_match_the_wire() {
         let command: Command = serde_json::from_str(json).unwrap();
         let tag = serde_json::from_str::<serde_json::Value>(json).unwrap()["cmd"].clone();
         assert_eq!(tag, command.name(), "{json}");
+    }
+}
+
+/// A login's ref is `<vault>:<item>` in lowercase hex, and nothing else parses.
+#[test]
+fn a_login_ref_is_its_vault_and_item_in_lowercase_hex() {
+    let vault = "ab".repeat(32);
+    let item = "cd".repeat(16);
+    let text = format!("{vault}:{item}");
+    let login: LoginRef = text.parse().unwrap();
+    assert_eq!(
+        login,
+        LoginRef {
+            vault: vault.clone(),
+            item: item.clone()
+        }
+    );
+    assert_eq!(login.to_string(), text);
+    for bad in [
+        String::new(),
+        ":".into(),
+        vault.clone(),
+        format!("{vault}:"),
+        format!(":{item}"),
+        format!("{vault}:{}", &item[2..]),
+        format!("{vault}:{vault}"),
+        format!("{item}:{vault}"),
+        format!("{}:{item}", vault.to_uppercase()),
+        format!("{vault}:{}", item.to_uppercase()),
+        format!("{vault}:{item}:{item}"),
+        format!(" {vault}:{item}"),
+        format!("{vault}:{item}\n"),
+        format!("{}g:{item}", &vault[1..]),
+    ] {
+        assert_eq!(bad.parse::<LoginRef>(), Err(InvalidLoginRef), "{bad:?}");
     }
 }

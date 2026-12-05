@@ -1,8 +1,8 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test"
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test"
 import { FILL_MENU, fillCommand, fillMenuClicked, listenFillDoors } from "../src/bg/doors"
 import { scanPage, type Field } from "../src/content/detect"
 import type { FormField } from "../src/content/forms"
-import { closeMenu, initMenu, menuHost, type PageState } from "../src/content/inline"
+import { closeMenu, initMenu, menuHost, refreshMenu, type PageState } from "../src/content/inline"
 import { manualFields, withManual } from "../src/content/manual"
 import type { ToContent } from "../src/messages"
 import { installChrome, settle, type FakeChrome } from "./chrome"
@@ -390,5 +390,197 @@ describe("a dismissed menu's host", () => {
     closeMenu(true)
     window.dispatchEvent(new Event("pagehide"))
     expect(first.isConnected).toBe(false)
+  })
+})
+
+describe("scanning before a menu opens", () => {
+  const LOGIN = `<form><input type="email" name="email" autocomplete="username" data-box="20 400 240 32"><input type="password" name="pw" data-box="20 440 240 32"></form>`
+  /** Counts the page scans the menu asks for. */
+  function countScans(): { n: number; stop(): void } {
+    const scan = state.rescan
+    const count = { n: 0, stop: () => void (state.rescan = scan) }
+    state.rescan = () => {
+      count.n++
+      scan()
+    }
+    return count
+  }
+
+  test("an autofocused field the page scan just found isn't scanned again", async () => {
+    document.body.innerHTML = LOGIN
+    state.rescan()
+    // The user's click into the page: the menu may open.
+    input("pw").dispatchEvent(trusted(new PointerEvent("pointerdown", { bubbles: true, composed: true })))
+    const scans = countScans()
+    try {
+      // What content.ts's scan does once it has run refresh(): the focused field gets the menu.
+      refreshMenu(input("email"))
+      await settle()
+      expect(scans.n).toBe(0)
+      expect(queries()).toEqual([expect.objectContaining({ focused: "email" })])
+    } finally {
+      scans.stop()
+    }
+  })
+
+  test("nor any field when no menu can open (no gesture): only a field asked for for real is scanned first", async () => {
+    document.body.innerHTML = LOGIN
+    state.rescan()
+    const scans = countScans()
+    try {
+      // Focus from the page's own script, with no click or key of the user's.
+      input("email").focus()
+      refreshMenu(input("email"))
+      await settle()
+      expect(scans.n).toBe(0)
+      expect(queries()).toEqual([])
+      // A click into the password box: scanned once, as it is now, then asked.
+      input("pw").dispatchEvent(trusted(new PointerEvent("pointerdown", { bubbles: true, composed: true })))
+      input("pw").focus()
+      await settle()
+      expect(scans.n).toBe(1)
+      expect(queries()).toEqual([expect.objectContaining({ focused: "password" })])
+    } finally {
+      scans.stop()
+    }
+  })
+})
+
+describe("a corner surface at rest", () => {
+  // Frames stepped by hand, 50 ms apart on a clock of the test's own: no
+  // wall-clock waits, and exactly as many frames as asked for.
+  /** What this describe replaces, as the file's own setup left it (see beforeAll), put back after each test. */
+  let real: { raf: typeof requestAnimationFrame; cancel: typeof cancelAnimationFrame; now: () => number; hit: typeof document.elementFromPoint }
+  let queued = new Map<number, FrameRequestCallback>()
+  let next = 0
+  let clock = 0
+  /** Who each frame callback that ran was: Deadbolt's, or the page's own. */
+  let ran: string[] = []
+  let page: FrameRequestCallback | null = null
+  const step = (n = 1) => {
+    for (let i = 0; i < n; i++) {
+      clock += 50
+      const due = [...queued.values()]
+      queued = new Map()
+      for (const cb of due) {
+        ran.push(cb === page ? "page" : "deadbolt")
+        cb(clock)
+      }
+    }
+  }
+
+  beforeEach(() => {
+    real = { raf: globalThis.requestAnimationFrame, cancel: globalThis.cancelAnimationFrame, now: performance.now, hit: document.elementFromPoint }
+    queued = new Map()
+    ran = []
+    page = null
+    clock = 10_000
+    globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => (queued.set(++next, cb), next)) as typeof requestAnimationFrame
+    globalThis.cancelAnimationFrame = ((id: number) => void queued.delete(id)) as typeof cancelAnimationFrame
+    performance.now = () => clock
+  })
+
+  afterEach(() => {
+    closeMenu()
+    globalThis.requestAnimationFrame = real.raf
+    globalThis.cancelAnimationFrame = real.cancel
+    performance.now = real.now
+    document.elementFromPoint = real.hit
+  })
+
+  /** Opens the offer (`type`) and gives it its first size: it lands there at once. */
+  async function landed(type: "db:surface" | "db:signin-offer", token: string): Promise<HTMLElement> {
+    expect(await toContent({ type, token } as ToContent)).toBe(true)
+    expect(await toContent({ type: "db:resize-menu", token, height: 44, width: 200 })).toBe(true)
+    return menuHost()!
+  }
+
+  test("writes nothing and hit-tests itself every 250 ms, still asking for every frame; a page restyle is put back by the next one", async () => {
+    const host = await landed("db:surface", "save-1")
+    const top = host.style.top
+    const writes = new MutationObserver(() => {})
+    writes.observe(host, { attributes: true, attributeFilter: ["style"] })
+    let hits = 0
+    document.elementFromPoint = (x, y) => (hits++, real.hit.call(document, x, y))
+    // 600 ms at rest: a frame each 50 ms, a hit test of its 5 points at 250 and 500.
+    step(12)
+    expect(writes.takeRecords()).toEqual([])
+    expect(hits).toBe(2 * 5)
+    expect(ran).toEqual(Array(12).fill("deadbolt"))
+    // The page moves it, or takes its style away: put back by the next frame.
+    host.style.top = "300px"
+    step()
+    expect(host.style.top).toBe(top)
+    host.removeAttribute("style")
+    step()
+    expect(host.style.top).toBe(top)
+    writes.disconnect()
+  })
+
+  test("the sign-in offer comes in as the list's shell, at its own size and the list's corners; the save offer as its compact pill", async () => {
+    expect(await toContent({ type: "db:signin-offer", token: "signin-2" })).toBe(true)
+    // Before its frame says anything: one row in the shell, 12 px in from the top right.
+    const shell = menuHost()!.style
+    expect([px(shell.width), px(shell.height), px(shell.top), innerWidth - px(shell.left) - px(shell.width)]).toEqual([300, 81, 12, 12])
+    expect(menuFrame().style.borderRadius).toBe("12px")
+    closeMenu()
+    expect(await toContent({ type: "db:surface", token: "save-2" })).toBe(true)
+    const pill = menuHost()!.style
+    expect([px(pill.width), px(pill.height)]).toEqual([220, 36])
+    expect(menuFrame().style.borderRadius).toBe("18px")
+  })
+
+  test("the sign-in offer: a frame the page asks for while it rests runs after Deadbolt's", async () => {
+    await landed("db:signin-offer", "signin-1")
+    step(6)
+    ran = []
+    // A late restyle: the page asks for a frame of its own.
+    page = () => {}
+    requestAnimationFrame(page)
+    step()
+    expect(ran).toEqual(["deadbolt", "page"])
+  })
+
+  test("a quick skim across the corner offer still sends a trailing db:away at the end of the 120 ms window, and closeMenu clears it", async () => {
+    await landed("db:signin-offer", "signin-away")
+    const frame = menuFrame()
+    let port: MessagePort | null = null
+    const win = { postMessage: (_m: unknown, _o: string, ports?: MessagePort[]) => void (port = ports?.[0] ?? null) }
+    Object.defineProperty(frame, "contentWindow", { value: win, configurable: true })
+    window.dispatchEvent(new MessageEvent("message", { data: { type: "db:menu-ready" }, origin: new URL(frame.src).origin, source: win as unknown as Window }))
+    const away: number[] = []
+    port!.onmessage = (e) => {
+      if (e.data?.type === "db:away") away.push(clock)
+    }
+    const move = (at: number) => {
+      clock = at
+      const e = new PointerEvent("pointermove", { bubbles: true })
+      Object.defineProperty(e, "isTrusted", { value: true })
+      Object.defineProperty(e, "timeStamp", { value: at })
+      window.dispatchEvent(e)
+    }
+    // First page move sends db:away immediately; a skim back out 50 ms later queues a trailing db:away for the end of the 120 ms window.
+    move(10_000)
+    await Bun.sleep(5)
+    expect(away).toEqual([10_000])
+    move(10_050)
+    await Bun.sleep(20)
+    expect(away).toEqual([10_000])
+    clock = 10_120
+    await Bun.sleep(80)
+    expect(away).toEqual([10_000, 10_120])
+    // Entering the OOPIF (db:here) cancels a queued trailing db:away from the approach and lets the next exit send at once.
+    move(10_160)
+    port!.postMessage({ type: "db:here" })
+    await Bun.sleep(100)
+    expect(away).toEqual([10_000, 10_120])
+    move(10_200)
+    await Bun.sleep(5)
+    expect(away).toEqual([10_000, 10_120, 10_200])
+    // Closing while a trailing db:away is queued cancels it too, and resets awaySaidAt.
+    move(10_240)
+    closeMenu()
+    await Bun.sleep(100)
+    expect(away).toEqual([10_000, 10_120, 10_200])
   })
 })
