@@ -286,8 +286,8 @@ impl App {
                 self.close_settings();
                 self.search.focused = true;
             }
-            Key::Left if plain => self.adjust(rows.get(at).copied(), -1),
-            Key::Right if plain => self.adjust(rows.get(at).copied(), 1),
+            Key::Left if plain => self.adjust(rows.get(at).copied(), -1, tx),
+            Key::Right if plain => self.adjust(rows.get(at).copied(), 1, tx),
             Key::Enter if plain => self.act(rows.get(at).copied(), tx),
             _ if letter(" ") => self.act(rows.get(at).copied(), tx),
             _ if crate::keys::is_question(ev) => self.nav.sheet = true,
@@ -327,7 +327,7 @@ impl App {
     }
 
     /// ← and → on a row that steps through values.
-    fn adjust(&mut self, row: Option<Row>, by: isize) {
+    fn adjust(&mut self, row: Option<Row>, by: isize, tx: &mut Tx) {
         match row {
             Some(Row::QuickUnlock) => self.step_unlock_method(by),
             Some(Row::PassphraseAfter) => self.step_passphrase_after(by),
@@ -337,7 +337,10 @@ impl App {
                 self.set_passkey_grace(next);
             }
             Some(Row::Clear) => self.step_clear_after(by),
-            Some(Row::Theme) => self.step_theme(by as i32),
+            Some(Row::Theme) => {
+                tx.instant();
+                self.step_theme(by as i32);
+            }
             _ => {}
         }
     }
