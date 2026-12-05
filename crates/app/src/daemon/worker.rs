@@ -551,12 +551,16 @@ async fn import(
         apply: *applied,
         by_vault: false,
     };
-    let report = call(paths, command, |r| match r {
-        Reply::Import { report, .. } => Some(report),
+    let result = call(paths, command, |r| match r {
+        Reply::Import { report, error, .. } => Some(match error {
+            Some(error) => Err(Failure::new(format!("import stopped early: {error}"))),
+            None => Ok(report),
+        }),
         _ => None,
     })
     .await
     .map_err(ImportFailure::Daemon)?;
+    let report = result.map_err(ImportFailure::Daemon)?;
     Ok(if *applied {
         Imported::Done(report)
     } else {

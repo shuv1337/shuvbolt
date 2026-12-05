@@ -323,10 +323,15 @@ pub enum Reply {
         tags: Vec<TagCount>,
     },
     Import {
+        /// The plan when the import stopped early, otherwise the result.
         report: ImportReport,
-        /// The vaults it created, each with its recovery kit.
+        /// Recovery kits to save, even if the import stopped early.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         created: Vec<CreatedVault>,
+        /// The import stopped early. Returned with any kits instead of
+        /// sending an error reply that would discard them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     Code {
         code: Code,

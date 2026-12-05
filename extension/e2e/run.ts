@@ -4279,7 +4279,7 @@ async function corner() {
 
 /**
  * The corner sign-in offer is the account list's own shell in the top right
- * corner: the band (Deadbolt, the site, and "Not now" on the chevron's centre
+ * corner: the band (Shuvbolt, the site, and "Not now" on the chevron's centre
  * line) over the tray with the top login's row. The band says what "Not now"
  * does while the pointer is on it. The pointer leaving for the page, which
  * the frame itself never hears of, puts the caption back and folds the
@@ -4321,7 +4321,7 @@ async function signInOffer() {
     const rest = await frameBox(menu)
     check(inCorner(rest) && rest.width === 300 && rest.height === 81, `at rest it's the list's shell round one row, in the top right corner (${JSON.stringify(rest)})`)
     check((await (await menu.frameElement()).evaluate((el) => getComputedStyle(el as Element).borderRadius)) === "12px", "with the list's corners")
-    check((await menu.locator(".band .brand").innerText()).trim() === "Deadbolt" && (await caption(menu)) === "localhost", "its band says Deadbolt and names the site")
+    check((await menu.locator(".band .brand").innerText()).trim() === "Shuvbolt" && (await caption(menu)) === "localhost", "its band says Shuvbolt and names the site")
     const x = menu.locator(".band .signin-dismiss")
     check((await x.count()) === 1 && (await x.locator("svg").count()) === 1 && (await x.innerText()).trim() === "", "\"Not now\" is a drawn × in the band")
     const [cross, chevron] = [await centreX(menu, ".signin-dismiss"), await centreX(menu, ".row .more")]

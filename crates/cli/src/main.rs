@@ -33,7 +33,7 @@ use deadbolt_core::site;
 mod update;
 use deadbolt_core::webauthn;
 
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -721,15 +721,27 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 apply: !dry_run,
                 by_vault,
             };
-            let (report, created) = request(&paths, command, from_stdin).await?.import()?;
-            for line in report.lines(!dry_run) {
-                println!("{line}");
+            let (report, created, error) = request(&paths, command, from_stdin).await?.import()?;
+            if error.is_none() {
+                for line in report.lines(!dry_run) {
+                    println!("{line}");
+                }
             }
             for created in created {
-                println!("\ncreated vault {}", created.vault.name);
+                if error.is_some() {
+                    println!("\nrecovery kit for vault {}", created.vault.name);
+                } else {
+                    println!("\ncreated vault {}", created.vault.name);
+                }
                 print!(
                     "{}",
                     recovery::kit_text(&created.vault.id, created.recovery_kit.expose()).as_str()
+                );
+            }
+            if let Some(error) = error {
+                std::io::stdout().flush()?;
+                bail!(
+                    "import stopped early; save the recovery kits above before retrying: {error}"
                 );
             }
         }

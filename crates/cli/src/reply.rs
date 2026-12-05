@@ -86,8 +86,8 @@ replies! {
     items: Items { items, .. } => Vec<ItemInfo> [items];
     /// The tags in use, with their counts.
     tags: Tags { tags, .. } => Vec<TagCount> [tags];
-    /// What an import did (or would do), and the vaults it created.
-    import: Import { report, created, .. } => (ImportReport, Vec<CreatedVault>) [report, created];
+    /// The import report, the recovery kits, and any partial failure.
+    import: Import { report, created, error, .. } => (ImportReport, Vec<CreatedVault>, Option<String>) [report, created, error];
     /// An item's current one-time code.
     code: Code { code, .. } => Code [code];
     /// A generated password.

@@ -147,10 +147,12 @@ fn import_reports_read_as_lines() {
     let json = serde_json::to_string(&Reply::Import {
         report: empty,
         created: Vec::new(),
+        error: None,
     })
     .unwrap();
     assert!(json.contains(r#""source":"apple-passwords""#), "{json}");
     assert!(!json.contains("created"), "{json}");
+    assert!(!json.contains("error"), "{json}");
 }
 
 /// A re-import's updates and a `by_vault` import's vaults read as lines too.

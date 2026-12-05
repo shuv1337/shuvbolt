@@ -116,7 +116,7 @@ pub fn columns(s: &App, k: &Kit) -> El {
 fn section<const N: usize>(k: &Kit, title: &str, rows: [El; N]) -> El {
     col()
         .w_full()
-        .gap(4.0)
+        .gap(2.0)
         .child(
             text(title.to_owned())
                 .font(k.ty.small_medium)

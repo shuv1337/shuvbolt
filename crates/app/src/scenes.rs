@@ -570,7 +570,7 @@ fn activity(now: u64) -> Vec<deadbolt_proto::daemon::ActivityEntry> {
         entry(
             3,
             130,
-            "Ghostty › zsh › deadbolt",
+            "Ghostty › zsh › shuvbolt",
             "item-get",
             "fly.io",
             "password",

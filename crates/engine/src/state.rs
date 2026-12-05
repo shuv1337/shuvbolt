@@ -633,6 +633,17 @@ impl Engine {
     /// Creates a vault under a new recovery root, returning its id and the
     /// root's 24-word recovery kit. The kit is shown once and never stored.
     pub fn create_vault_with_kit(&mut self, name: &str) -> Result<(VaultId, Zeroizing<String>)> {
+        self.create_vault_with_kit_on_uncertain(name, |_, _| {})
+    }
+
+    /// Like [`Self::create_vault_with_kit`], but hands the kit to
+    /// `record_uncertain` if the commit may have landed despite an error.
+    pub fn create_vault_with_kit_on_uncertain(
+        &mut self,
+        name: &str,
+        record_uncertain: impl FnOnce(VaultInfo, Zeroizing<String>),
+    ) -> Result<(VaultId, Zeroizing<String>)> {
+        self.ensure_usable()?;
         if !valid_name(name) {
             bail!(
                 "invalid vault name {name:?}: use 1-64 lowercase letters, digits, - or _, starting with a letter"
@@ -647,16 +658,27 @@ impl Engine {
         let words = recovery::encode(&root);
         drop(root);
         let id = vault.id();
-        self.add_vault(vault)?;
+        let mut info = self.held_vault_info(&vault);
+        info.default = self.meta.default_vault.is_none() && self.unavailable.is_empty();
+        if let Err(error) = self.add_vault(vault) {
+            if self.append_uncertain {
+                record_uncertain(info, words);
+            }
+            return Err(error);
+        }
         Ok((id, words))
     }
 
     pub fn vault_info(&self, id: &VaultId) -> VaultInfo {
-        let vault = &self.vaults[id];
+        self.held_vault_info(&self.vaults[id])
+    }
+
+    fn held_vault_info(&self, vault: &Vault) -> VaultInfo {
+        let id = vault.id();
         VaultInfo {
             id: id.to_string(),
             name: vault.name().into(),
-            default: self.meta.default_vault == Some(*id),
+            default: self.meta.default_vault == Some(id),
             members: vault.members().count(),
             member: vault.is_member(&self.id),
             error: None,

@@ -376,6 +376,7 @@ fn choice(s: &App, k: &Kit, layer: &mut Vec<El>, r: Row, label: &str) -> El {
     let from = layer.len();
     let field = Select::new(r.key(), &options)
         .appearance(SelectAppearance::Field)
+        .disabled(s.choice_busy(r))
         .width(SELECT_W)
         .menu_width(SELECT_W)
         .current(current.as_deref())

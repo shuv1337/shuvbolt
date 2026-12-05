@@ -266,7 +266,7 @@ choosing With this Mac sets `lock_on_sleep = true`, which can't be turned off wh
     falls back to the passphrase prompt, printing the reason (or the reset message) on a terminal.
 - **App (`crates/app`):**
   - **Settings:** **Quick unlock** offers the modes the Mac supports, including
-    **Apple Watch** on a Watch-only Mac and **Touch ID & Apple Watch** when both
+    **Apple Watch** on a Watch-only Mac and **Touch ID & Watch** when both
     can approve under the configured policy. **Ask for passphrase** sets the
     `passphrase_after` cadence.
   - **Lock screen:** a **Use Touch ID** or **Unlock with this Mac** button beside **Unlock** when

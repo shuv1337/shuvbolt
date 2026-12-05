@@ -74,27 +74,25 @@ pub(super) fn plan(existing: &Item, incoming: Imported) -> Plan {
     if prev.origin != Origin::Import {
         return Plan::Keep;
     }
+    // An older export must not roll back content or a sign-in link.
+    if next.updated < prev.updated {
+        return Plan::Keep;
+    }
     let linked = existing
         .fields
         .get(SIGN_IN_ACCOUNT)
         .map(|f| f.value.to_string());
     let edits = edits(existing, &incoming);
-    if !edits.is_empty() {
-        if edited_here(existing, &prev) {
-            // Both changed only if 1Password's copy is newer than the one
-            // imported last, and differs from it.
-            let theirs = next.updated > prev.updated
-                && !matches_digest(&incoming, linked.as_deref(), &prev.digest);
-            return if theirs {
-                Plan::Warn(EDITED_BOTH)
-            } else {
-                Plan::Keep
-            };
-        }
-        // An export older than the one imported last never rolls it back.
-        if next.updated < prev.updated {
-            return Plan::Keep;
-        }
+    if !edits.is_empty() && edited_here(existing, &prev) {
+        // Both changed only if 1Password's copy is newer than the one
+        // imported last, and differs from it.
+        let theirs = next.updated > prev.updated
+            && !matches_digest(&incoming, linked.as_deref(), &prev.digest);
+        return if theirs {
+            Plan::Warn(EDITED_BOTH)
+        } else {
+            Plan::Keep
+        };
     }
     Plan::Update(Pending {
         id: existing.id,

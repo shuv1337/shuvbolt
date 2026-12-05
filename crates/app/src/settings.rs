@@ -763,7 +763,7 @@ impl Approval {
         match self {
             Self::Fingerprint => "Touch ID",
             Self::Watch => "Apple Watch",
-            Self::Either => "Touch ID & Apple Watch",
+            Self::Either => "Touch ID & Watch",
         }
     }
 
@@ -834,10 +834,7 @@ mod tests {
         assert!(rows(&rt.state).contains(&Row::PassphraseAfter));
 
         rt.update(|s, _| s.status.as_mut().unwrap().touch_id_biometrics_available = true);
-        assert_eq!(
-            Pick::Method(method).words(&rt.state),
-            "Touch ID & Apple Watch"
-        );
+        assert_eq!(Pick::Method(method).words(&rt.state), "Touch ID & Watch");
         assert!(rows(&rt.state).contains(&Row::AppleWatch));
     }
 

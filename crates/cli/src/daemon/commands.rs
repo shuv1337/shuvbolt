@@ -430,24 +430,43 @@ impl Daemon {
                 by_vault,
             } => {
                 // Mapping needs no session: it runs before taking the lock.
-                let parsed = crate::import::parse_with(export.expose(), &files)?;
+                let (items, mut report) = crate::import::parse_with(export.expose(), &files)?;
                 drop((export, files));
-                let (report, created) = self.with(|s| {
-                    let (report, created) =
-                        super::import::import(s, vault.as_deref(), parsed, apply, by_vault)?;
-                    let created = created
-                        .into_iter()
-                        .map(|(id, words)| crate::protocol::CreatedVault {
-                            vault: s.vault_info(&id),
-                            recovery_kit: crate::protocol::Secret::new(words.as_str()),
-                        })
-                        .collect();
-                    Ok((report, created))
-                })?;
+                // Keep the kits outside `with`, which may itself return an
+                // error if an uncertain append quarantined the session.
+                let mut created = Vec::new();
+                let result = self.with(|s| {
+                    super::import::import(
+                        s,
+                        vault.as_deref(),
+                        (items, &mut report),
+                        apply,
+                        by_vault,
+                        &mut created,
+                    )
+                });
+                let error = match result {
+                    Ok(()) => None,
+                    Err(err) if !created.is_empty() => {
+                        // Older clients already display warnings and kits.
+                        let warning = format!("import stopped early; counts are planned: {err:#}");
+                        report.warnings.push(crate::protocol::Tally {
+                            count: 1,
+                            one: warning.clone(),
+                            many: warning,
+                        });
+                        Some(format!("{err:#}"))
+                    }
+                    Err(err) => return Err(err),
+                };
                 if apply {
                     self.sync_now.notify_one();
                 }
-                Ok(Reply::Import { report, created })
+                Ok(Reply::Import {
+                    report,
+                    created,
+                    error,
+                })
             }
             Command::SendCreate {
                 secret,

@@ -36,13 +36,18 @@ pub struct Imported {
     pub tags: BTreeSet<String>,
     /// Where it came from, for an export that says (1Password's).
     pub source: Option<Source>,
-    /// The name of the export's vault it was in, for an export that has
+    /// The export's vault it was in, for an export that has
     /// vaults (a 1Password `.1pux`).
-    pub source_vault: Option<String>,
+    pub source_vault: Option<SourceVault>,
     pub sign_in_link: Option<(String, String)>,
     /// UTC date (`YYYY-MM-DD`) the password was last changed in the export, if
     /// known.
     pub password_changed: Option<String>,
+}
+
+pub struct SourceVault {
+    pub name: String,
+    pub id: Option<String>,
 }
 
 impl Imported {

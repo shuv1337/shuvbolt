@@ -862,7 +862,10 @@ pub fn export(export: &Value, files: &[ExportFile]) -> Result<(Vec<Imported>, Su
                 let Some(mut mapped) = item(entry, files, &mut summary) else {
                     continue;
                 };
-                mapped.source_vault.clone_from(&vault_name);
+                mapped.source_vault = vault_name.as_ref().map(|name| super::SourceVault {
+                    name: name.clone(),
+                    id: vault_id.clone().filter(|id| !id.is_empty()),
+                });
                 if let (Some(vault_id), Some(item_id)) = (&vault_id, text(entry, "uuid")) {
                     let version = MirrorVersion {
                         updated: number(entry, "updatedAt").unwrap_or(0),
