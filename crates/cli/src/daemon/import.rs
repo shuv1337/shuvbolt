@@ -176,7 +176,7 @@ fn destinations(s: &Loaded, items: Vec<Imported>, source: ImportSource) -> Resul
                 let (first, at) = entry.get();
                 let same_source = match (&first.id, &theirs.id) {
                     (Some(a), Some(b)) => a == b,
-                    (None, None) => first.name == theirs.name,
+                    (None, None) => first.position == theirs.position,
                     _ => false,
                 };
                 if !same_source {

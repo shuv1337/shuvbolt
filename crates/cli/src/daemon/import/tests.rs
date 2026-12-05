@@ -754,6 +754,46 @@ fn by_vault_rejects_colliding_source_vaults_before_writing() {
     }
 }
 
+#[test]
+fn by_vault_rejects_same_named_vaults_without_uuids_in_two_accounts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = loaded(dir.path());
+    let export = json!({"accounts": [
+        {
+            "attrs": {"uuid": "user1"},
+            "vaults": [{
+                "attrs": {"name": "Personal"},
+                "items": [login("a", "First login", "a", V1, &[], &[])]
+            }]
+        },
+        {
+            "attrs": {"uuid": "user2"},
+            "vaults": [{
+                "attrs": {"name": "Personal", "uuid": ""},
+                "items": [login("b", "Second login", "b", V1, &[], &[])]
+            }]
+        }
+    ]})
+    .to_string();
+    for apply in [false, true] {
+        let (items, mut report) = crate::import::parse(&export).unwrap();
+        let mut created = Vec::new();
+        let error = super::import(
+            &mut s,
+            None,
+            (items, &mut report),
+            apply,
+            true,
+            &mut created,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("map to \"personal\""), "{error}");
+        assert!(created.is_empty());
+        assert_eq!(s.vaults.len(), 1);
+        assert_eq!(count(&s), 0);
+    }
+}
+
 #[tokio::test]
 async fn by_vault_returns_recovery_kits_after_a_later_append_fails() {
     use crate::daemon::{Daemon, Session, session::tests::fault_store, sync, tests::test_paths};

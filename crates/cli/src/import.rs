@@ -48,6 +48,8 @@ pub struct Imported {
 pub struct SourceVault {
     pub name: String,
     pub id: Option<String>,
+    /// Account and vault indices in this export, used when the UUID is absent.
+    pub position: (usize, usize),
 }
 
 impl Imported {
