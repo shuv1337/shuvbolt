@@ -230,16 +230,32 @@ mod tests {
     #[test]
     fn store_and_daemon_paths_keep_their_compatibility_names() {
         let override_dir = "/vault";
-        let suffix = &blake3::hash(b"/vault").to_hex()[..8];
-        let isolated = format!("deadbolt-{suffix}");
-        for (home_override, data, daemon_dir) in [
-            (None, "/xdg/data/deadbolt", "deadbolt"),
-            (Some(override_dir), override_dir, isolated.as_str()),
+        let isolated =
+            |data: &str| format!("deadbolt-{}", &blake3::hash(data.as_bytes()).to_hex()[..8]);
+        for (xdg_data, home_override, data, daemon_dir) in [
+            (
+                "/home/.local/share",
+                None,
+                "/home/.local/share/deadbolt",
+                "deadbolt".to_owned(),
+            ),
+            (
+                "/xdg/data",
+                None,
+                "/xdg/data/deadbolt",
+                isolated("/xdg/data/deadbolt"),
+            ),
+            (
+                "/xdg/data",
+                Some(override_dir),
+                override_dir,
+                isolated(override_dir),
+            ),
         ] {
             let paths = Paths::from_vars(|name| {
                 let value = match name {
                     "HOME" => "/home",
-                    "XDG_DATA_HOME" => "/xdg/data",
+                    "XDG_DATA_HOME" => xdg_data,
                     "XDG_CONFIG_HOME" => "/xdg/config",
                     "XDG_RUNTIME_DIR" => "/xdg/runtime",
                     "XDG_STATE_HOME" => "/xdg/state",
@@ -250,7 +266,7 @@ mod tests {
             });
             assert_eq!(paths.data, Path::new(data));
             assert_eq!(paths.config, Path::new("/xdg/config/deadbolt/config.toml"));
-            let runtime = Path::new("/xdg/runtime").join(daemon_dir);
+            let runtime = Path::new("/xdg/runtime").join(&daemon_dir);
             assert_eq!(paths.socket, runtime.join("daemon.sock"));
             assert_eq!(paths.lock, runtime.join("daemon.lock"));
             assert_eq!(

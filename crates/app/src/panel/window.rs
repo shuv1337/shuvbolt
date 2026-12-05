@@ -298,12 +298,13 @@ mod tests {
         }
     }
 
-    /// The fallback inside Deadbolt is the default shortcut's own chord on
+    /// The fallback inside Shuvbolt is the default shortcut's own chord on
     /// each platform: ⇧⌘Space on macOS, Ctrl+Shift+Space elsewhere.
     #[test]
     fn the_fallback_is_the_default_shortcut_on_each_platform() {
         let cmd = Mods {
             cmd: true,
+            logo: true,
             shift: true,
             ..Mods::default()
         };
@@ -323,7 +324,7 @@ mod tests {
             for extra in [
                 Mods { alt: true, ..own },
                 Mods {
-                    cmd: true,
+                    logo: true,
                     ctrl: true,
                     ..own
                 },

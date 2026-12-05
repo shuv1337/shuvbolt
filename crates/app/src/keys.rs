@@ -453,7 +453,10 @@ impl App {
             self.toggle_shortcuts();
             true
         } else {
-            self.nav.sheet && !Bind::Lock.matches(ev) && !Bind::PanelFallback.matches(ev)
+            self.nav.sheet
+                && !Bind::Close.matches(ev)
+                && !Bind::Lock.matches(ev)
+                && !Bind::PanelFallback.matches(ev)
         }
     }
 

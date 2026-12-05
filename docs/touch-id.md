@@ -66,21 +66,21 @@ the console is screen-locked or the boot session UUID has changed (a restart).
 
 ### Threat model
 
-1. **Touch ID's gate is a finger, not Deadbolt's code identity.** With no `secd` in the path, no
+1. **The hardware checks live approval.** With no `secd` in the path, no
    code-signature check runs before `coreauthd` shows the Touch ID sheet. Any process running as the
    same user that can read `<data>/device/biometric.slot` (`0600`) can raise a genuine macOS Touch
-   ID prompt with it. It still can't unwrap the device root unless the user touches the sensor, and
-   same-user code running while Deadbolt is unlocked can already use the `0600` control socket.
+   ID prompt with it. Unwrapping the device root requires the user to touch the sensor or approve
+   on an opted-in Watch. Same-user code can already use the `0600` socket while Shuvbolt is unlocked.
 2. **An old copy of the slot works on the same Mac until the fingers change.** The Secure Enclave
    keeps no per-key revocation state. Deleting `device/biometric.slot` (passphrase change, quick
-   unlock turned off, `passphrase_after` running out) stops Deadbolt offering quick unlock, and a
+   unlock turned off, `passphrase_after` running out) stops Shuvbolt offering quick unlock, and a
    passphrase change re-wraps the device root under a new Argon2id salt, but the device root itself
    stays the same. Someone with local access to this Mac who kept an earlier copy of the slot and
    the store could unlock it with a live Touch ID tap from the user, until the enrolled fingerprint
    set changes.
 3. **With this Mac trusts the Mac's own login.** Its key has no biometric requirement and unseals
    without a prompt. Anyone who can unlock this Mac's console session (its login password, a
-   borrowed unlocked session) can reopen Deadbolt until `passphrase_after` runs out or the Mac
+   borrowed unlocked session) can reopen Shuvbolt until `passphrase_after` runs out or the Mac
    restarts. For that reason it forces `lock_on_sleep = true`, and the per-use Touch ID checks (a
    card's number in the browser, SSH key export, passkey deletion and verification) only run when
    `unlock_method = "touch-id"`.
@@ -193,7 +193,7 @@ choosing With this Mac sets `lock_on_sleep = true`, which can't be turned off wh
   compromised Developer ID certificate cannot produce a helper that already-shipped `deadbolt`
   binaries accept.
 - `crates/app/scripts/bundle.sh` reuses the `deadbolt-enclave` binary staged by `build.rs` (copying
-  it into `Deadbolt.app/Contents/Helpers/deadbolt-enclave`, or `lipo -create`ing the two signed
+  it into `Shuvbolt.app/Contents/Helpers/deadbolt-enclave`, or `lipo -create`ing the two signed
   architecture slices for `--universal`) and **never re-signs `deadbolt-enclave`**, because
   re-signing after `deadbolt` was compiled would change its `__LINKEDIT` code-signature bytes and
   invalidate `DEADBOLT_ENCLAVE_SHA256`.
@@ -202,8 +202,8 @@ choosing With this Mac sets `lock_on_sleep = true`, which can't be turned off wh
   desktop app verifies the `deadbolt-enclave` beside its daemon before sending a passphrase (daemon
   identity itself is checked through `deadbolt-os`).
 - At runtime (`cfg(not(test))`), the daemon only looks for `deadbolt-enclave` next to its own
-  executable (`Deadbolt.app/Contents/Helpers/deadbolt-enclave`, or beside a tarball or Homebrew
-  `deadbolt`) and verifies that its SHA-256 (or, for a valid `{arm64, x86_64}` universal binary, the
+  executable (`Shuvbolt.app/Contents/Helpers/deadbolt-enclave`, or beside a standalone
+  `shuvbolt`) and verifies that its SHA-256 (or, for a valid `{arm64, x86_64}` universal binary, the
   current architecture's slice SHA-256) matches `DEADBOLT_ENCLAVE_SHA256` before spawning it.
   Verification or status probe failures are cached as unavailable for 2 s and logged with `warn!` at
   most once until a subsequent probe succeeds.
@@ -212,14 +212,14 @@ choosing With this Mac sets `lock_on_sleep = true`, which can't be turned off wh
 
 | Event | What happens to `device/biometric.slot` |
 | --- | --- |
-| **Quick unlock turned on while unlocked** (Settings' `Command::SettingsSet`, or `deadbolt touchid on` via `Command::TouchIdSet`) | Enrolls a fresh Secure Enclave key for the chosen mode and writes the slot (no prompt is needed to create a key and encrypt to its public key), then writes `unlock_method` to `config.toml`. Refused while locked. |
+| **Quick unlock turned on while unlocked** (Settings or `shuvbolt touchid on [--watch]`) | Enrolls a fresh Secure Enclave key for the chosen mode and writes the slot (no prompt is needed to create a key and encrypt to its public key), then writes `unlock_method` to `config.toml`. Refused while locked. |
 | **Passphrase unlock with quick unlock on** | Rotates the Secure Enclave key and `biometric_key`, refreshing `created_at` and `state_hash`. |
-| **Normal lock** (`deadbolt lock`, ⌘L, idle timeout, sleep, screen lock, daemon restart) | **Kept.** `Session` and `Unlocked` are dropped and zeroized in RAM; the next unlock can use quick unlock. |
+| **Normal lock** (`shuvbolt lock`, idle timeout, sleep, screen lock, daemon restart) | **Kept.** `Session` and `Unlocked` are dropped and zeroized in RAM; the next unlock can use quick unlock. |
 | **`passphrase_after` elapsed** (`now < created_at` or `now - created_at > passphrase_after`) | **Not offered** (`quick_unlock_ready = false`, `quick_unlock_reset = true`); an attempt fails as expired and wipes the slot. Checked against wall-clock time, so a clock moved back before `created_at` also expires it. The next passphrase unlock enrolls again. |
 | **Mac restarted** (With this Mac; boot session UUID mismatch) | **Not offered** (`quick_unlock_reset = true`) and wiped if tried, so the UI says *"Quick unlock expired or this Mac restarted; enter your passphrase."* |
-| **Fingerprint added or removed** (Touch ID; `stateHash` mismatch) | `deadbolt-enclave` compares the current `LAContext.domainState.biometry.stateHash` (fallback `evaluatedPolicyDomainState`) with the recorded one and exits `12` (`invalidated`). The daemon **wipes** the slot and sets `touch_id_reset` and `quick_unlock_reset`, so the UI says *"Touch ID was reset; enter your passphrase."* Upgrading from macOS 14 to 15 switches the fallback to `domainState.biometry.stateHash`, which resets the slot once. |
+| **Fingerprint added or removed** | For Touch ID alone, a `stateHash` mismatch invalidates the slot and the daemon **wipes** it. With Watch approval enabled, the hardware still accepts the Watch path; the next passphrase unlock can re-enroll with the new fingerprint set. |
 | **Passphrase changed** (`Unlocked::change_passphrase_with_params` with `old != new`) | **Deleted** when the passphrase slot in `device/local-<m>.sealed` is rewritten. |
-| **Quick unlock turned off** (Settings choosing **Passphrase**, or `deadbolt touchid off`) | **Deleted** at once and `unlock_method = "passphrase"` written. Settings needs the vault unlocked; `deadbolt touchid off` works while locked and turns off With this Mac too. |
+| **Quick unlock turned off** (Settings choosing **Off**, or `shuvbolt touchid off`) | **Deleted** at once and `unlock_method = "passphrase"` written. Settings needs the vault unlocked; `shuvbolt touchid off` works while locked and turns off With this Mac too. |
 | **This device removed from all its vaults** | **Deleted** when the daemon's vault list is non-empty and this device is no longer a member of any vault in `session.vaults`. |
 | **Prompt cancelled, lid closed, lockout, failed match, screen locked or unknown error** | **Kept** (`exit 10` / `exit 11` / `exit 14`). Never wipes enrollment. |
 
@@ -283,4 +283,4 @@ choosing With this Mac sets `lock_on_sleep = true`, which can't be turned off wh
     the sheet and is still unfocused when a cancel or failure lands, it dismisses itself.
 - **Browser:** the extension's locked menu sends `unlock-prompt` to the native host
   (`crates/cli/src/browser/host/unlock.rs`), which runs quick unlock when it's ready and otherwise
-  brings Deadbolt's window forward for the passphrase. The passphrase is never typed in the browser.
+  brings Shuvbolt's window forward for the passphrase. The passphrase is never typed in the browser.

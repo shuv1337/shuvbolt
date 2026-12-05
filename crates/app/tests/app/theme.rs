@@ -74,6 +74,8 @@ fn settings_changes_the_root_and_repaints_the_memoized_list() {
     let light_fill = element(&rt, "window").fill;
     let light_ink = row_ink(&rt);
     tap(&mut rt, Key::Left);
+    assert_eq!(rt.state.theme, Theme::OpenCode, "first key shows the row");
+    tap(&mut rt, Key::Left);
     assert_eq!(rt.state.theme, Theme::S2Dark);
     assert_eq!(element(&rt, "window").fill, light_fill);
     assert_eq!(row_ink(&rt), light_ink);

@@ -148,7 +148,7 @@ fn every_state_renders_in_both_appearances() {
             &[
                 "4 new logins",
                 "4 changed since the last import",
-                "228 already in Deadbolt",
+                "228 already in Shuvbolt",
                 "Import 4, update 4",
             ],
         ),

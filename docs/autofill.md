@@ -58,9 +58,9 @@ unpacked in `chrome://extensions`.
 - **One guarded surface (`extension/src/content/inline.ts`).** Focusing a login,
   card, or identity field after a user gesture opens an extension iframe inside
   a closed shadow root in the top layer (using a randomized custom-element tag
-  and `:popover-open` guards). When Deadbolt is locked, the menu offers
-  **Unlock Deadbolt** (`unlock-prompt`): quick unlock (Touch ID or With this
-  Mac) unlocks directly via the daemon when ready, and otherwise `deadbolt app` brings Deadbolt's own window
+  and `:popover-open` guards). When Shuvbolt is locked, the menu offers
+  **Unlock Shuvbolt** (`unlock-prompt`): quick unlock opens the vault
+  directly via the daemon when ready, and otherwise `shuvbolt app` brings its window
   forward so vault passphrases are never typed into web pages.
 - **Visibility & anti-clickjacking checks.** A menu pick requires `>= 500 ms` of
   unobscured, unmoved `IntersectionObserver` v2 (`trackVisibility`) dwell before
@@ -74,7 +74,7 @@ unpacked in `chrome://extensions`.
   top page's site and none is sandboxed (`sameSiteTop`). The menu always renders
   in the top document.
 - **Taught forms (`save-recipe`).** Invoking `⌘⇧L` (`Ctrl+Shift+L`) or the
-  context menu's "Fill with Deadbolt" and picking a login saves a value-free
+  context menu's "Fill with Shuvbolt" and picking a login saves a value-free
   `autofill-recipe` (`<= 512` bytes) on that login for its exact origin and path
   shape (`extension/src/content/recipe.ts`).
 - **Sign-in sessions & universal sign-in.** Picking an account starts a tab- and
@@ -98,10 +98,10 @@ Picking a linked or provider account runs a bounded provider chain
 (`extension/src/bg/provider-chain.ts`, max 2 minutes / 8 actions, initial tab +
 at most one popup): `webNavigation` verifies committed URLs on known provider
 sign-in paths (`isSignInPage`) whose return parameters resolve back to the
-site (`returnsTo`). **Deadbolt never clicks OAuth consent / "Allow" screens** —
+site (`returnsTo`). **Shuvbolt never clicks OAuth consent / "Allow" screens** —
 new access, SMS/phone prompts, CAPTCHAs, and unknown screens hand off untouched
 (and unlinked provider picks pause at the account chooser for the user's click).
-After confirmed sign-in back on the site, Deadbolt links the site via `save`
+After confirmed sign-in back on the site, Shuvbolt links the site via `save`
 with `signIn`.
 
 ## Saving, password generation, and site icons
@@ -161,9 +161,9 @@ leave the daemon (`crates/core/src/webauthn.rs`, `crates/engine/src/passkeys.rs`
   reports `{ supported: false }`. Optional inputs the authenticator may ignore
   do not suppress a usable Shuvbolt passkey. Each `getClientExtensionResults()`
   and `toJSON()` returns fresh results.
-- **Conditional mediation:** where Deadbolt has logins or passkeys for a site,
+- **Conditional mediation:** where Shuvbolt has logins or passkeys for a site,
   it holds `mediation: "conditional"` requests so passkeys appear alongside
-  logins in Deadbolt's inline menu without browser dropdown overlap.
+  logins in Shuvbolt's inline menu without browser dropdown overlap.
 
 ## Forms
 
@@ -215,7 +215,7 @@ When detector rules miss a form, **Record this tab** in the popup's Settings (or
 (`extension/src/content/learn.ts`, summarized by `extension/corpus/learned.ts`).
 Typed text, emails, digit runs, keypad coordinates, and dynamic URL segments are
 scrubbed via salted hashes before leaving the frame; password boxes record no
-length or character timing. While recording, Deadbolt suppresses autofill UI on
+length or character timing. While recording, Shuvbolt suppresses autofill UI on
 that tab.
 
 ## macOS AutoFill
@@ -249,4 +249,4 @@ Prior art: parts of DOM detection, Shadow DOM traversal, frame targeting, and
 the WebAuthn `MessagePort` hook were adapted from Ryan Vogel's
 [Foyer](https://github.com/R44VC0RP/foyer) (noted in file headers and
 `extension/README.md`), with all secret storage, matching, and passkey signing
-moved into the Deadbolt daemon.
+moved into the Shuvbolt daemon.

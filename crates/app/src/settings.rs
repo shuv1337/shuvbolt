@@ -16,7 +16,7 @@ use deadbolt_proto::daemon::{
 use rune::{Key, KeyEvent, Tx};
 use rune_kit::{Button, ButtonVariant, ControlSize};
 
-use crate::{appearance::Theme, daemon::Job, model::App};
+use crate::{daemon::Job, model::App};
 
 pub use view::page;
 
@@ -109,7 +109,6 @@ impl Row {
                 | Row::AutoLock
                 | Row::PasskeyGrace
                 | Row::Clear
-                | Row::Theme
         )
     }
 }
@@ -149,7 +148,6 @@ pub(crate) enum Pick {
     Timeout(Option<u64>),
     Grace(u64),
     Clear(u64),
-    Theme(Theme),
 }
 
 impl Pick {
@@ -162,7 +160,6 @@ impl Pick {
             Pick::Grace(0) => "Off".to_owned(),
             Pick::Grace(secs) => words(secs),
             Pick::Clear(secs) => words(secs),
-            Pick::Theme(theme) => theme.name().to_owned(),
         }
     }
 }
@@ -179,7 +176,6 @@ pub(crate) fn picks(s: &App, row: Row) -> Vec<Pick> {
         Row::AutoLock => UNLOCK_STEPS.into_iter().map(Pick::Timeout).collect(),
         Row::PasskeyGrace => PASSKEY_GRACE_STEPS.into_iter().map(Pick::Grace).collect(),
         Row::Clear => CLEAR_STEPS.into_iter().map(Pick::Clear).collect(),
-        Row::Theme => Theme::ALL.into_iter().map(Pick::Theme).collect(),
         _ => Vec::new(),
     }
 }
@@ -193,7 +189,6 @@ pub(crate) fn picked(s: &App, row: Row) -> Option<Pick> {
         Row::AutoLock => Some(Pick::Timeout(s.unlock_timeout_secs())),
         Row::PasskeyGrace => Some(Pick::Grace(s.passkey_verify_grace_secs())),
         Row::Clear => Some(Pick::Clear(s.clipboard_clear_secs())),
-        Row::Theme => Some(Pick::Theme(s.theme)),
         _ => None,
     }
 }
@@ -371,6 +366,10 @@ impl App {
             }
             Some(Row::Activity) => self.toggle_activity(tx),
             Some(Row::Keyboard) => self.toggle_shortcuts(),
+            Some(Row::Theme) => {
+                tx.instant();
+                self.step_theme(1);
+            }
             Some(_) | None => {}
         }
     }
@@ -408,7 +407,6 @@ impl App {
             Pick::Timeout(next) => self.set_unlock_timeout(next),
             Pick::Grace(next) => self.set_passkey_grace(next),
             Pick::Clear(next) => self.set_clear_after(next),
-            Pick::Theme(next) => self.set_theme(next),
         }
     }
 

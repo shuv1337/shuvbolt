@@ -272,7 +272,7 @@ describe("from the popup", () => {
     expect(delivered("db:forms-fill")).toEqual([])
     // A page Deadbolt doesn't fill at all.
     fake.frames["1:0"] = { url: "http://intranet.example/pay", documentId: "top-doc", parentFrameId: -1 }
-    expect(await forms.popupFill(1, "card", VISA_REF)).toEqual({ ok: false, message: "Deadbolt can't fill this page." })
+    expect(await forms.popupFill(1, "card", VISA_REF)).toEqual({ ok: false, message: "Shuvbolt can't fill this page." })
   })
 
   test("a card with none of what the page's fields take isn't asked for", async () => {
@@ -439,7 +439,7 @@ describe("from the popup", () => {
       // The listed card has no security code.
       expect(await forms.popupCopyCard(1, VISA_REF, "cvv")).toEqual({ ok: false, message: "That card has no security code." })
       expect(await forms.popupCopyCard(1, HOME_REF, "number")).toEqual({ ok: false, message: "That card isn't here anymore." })
-      expect(await forms.popupCopyCard(1, VISA_REF, "cardholder" as never)).toEqual({ ok: false, message: "Deadbolt can't copy that here." })
+      expect(await forms.popupCopyCard(1, VISA_REF, "cardholder" as never)).toEqual({ ok: false, message: "Shuvbolt can't copy that here." })
       expect(host.requests.some((r) => r.type === "fill-form" || (r.type as string) === "copy-card")).toBe(false)
     })
 

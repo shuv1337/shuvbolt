@@ -1256,7 +1256,7 @@ fn replaces_a_daemon_of_an_older_protocol() {
     assert!(!old.status.success());
     let error = String::from_utf8_lossy(&old.stderr);
     assert!(
-        error.contains("a Deadbolt daemon of another build is running"),
+        error.contains("a Shuvbolt daemon of another build is running"),
         "{error}"
     );
     let old_pid = a.daemon_pid().unwrap();
@@ -1281,7 +1281,7 @@ fn leaves_a_daemon_of_a_newer_protocol_running() {
     assert!(!newer.status.success());
     let error = String::from_utf8_lossy(&newer.stderr);
     assert!(
-        error.contains("a newer Deadbolt daemon is running"),
+        error.contains("a newer Shuvbolt daemon is running"),
         "{error}"
     );
     let pid = a.daemon_pid().unwrap();

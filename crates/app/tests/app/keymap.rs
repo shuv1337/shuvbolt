@@ -804,7 +804,10 @@ fn a_shorter_settings_page_keeps_its_highlight() {
     assert!(rt.state.settings_open(), "the scene opens Settings");
     let rows = deadbolt_app::settings::rows(&rt.state);
     let last = rows.len() - 1;
-    rt.update(move |s, _| s.nav.row = last);
+    rt.update(move |s, tx| {
+        s.nav.row = last;
+        tx.scroll_into_view("set-keyboard-row");
+    });
     settle(&mut rt, 0.1);
     let lit = |rt: &Runtime<App>, key: &str| {
         rt.elements()
@@ -813,13 +816,16 @@ fn a_shorter_settings_page_keeps_its_highlight() {
             .map(|e| e.fill.a)
             .unwrap_or(0.0)
     };
-    assert!(lit(&rt, "set-activity-row") > 0.0, "the last row is lit");
+    assert!(lit(&rt, "set-keyboard-row") > 0.0, "the last row is lit");
 
     // Quick unlock leaves the list (both Quick unlock and Ask for passphrase):
     // the keys' row is past the end and stays clamped on the last row.
     rt.update(|s, _| {
         if let Some(status) = &mut s.status {
+            status.unlock_method = deadbolt_proto::daemon::UnlockMethod::Passphrase;
+            status.touch_id_enabled = false;
             status.touch_id_available = false;
+            status.touch_id_biometrics_available = false;
             status.enclave_available = false;
         }
     });
@@ -828,7 +834,7 @@ fn a_shorter_settings_page_keeps_its_highlight() {
     assert!(shorter.len() < rows.len());
     assert!(rt.state.nav.row >= shorter.len(), "the keys' row went");
     assert!(
-        lit(&rt, "set-activity-row") > 0.0,
+        lit(&rt, "set-keyboard-row") > 0.0,
         "the highlight stays on a row that shows"
     );
 }

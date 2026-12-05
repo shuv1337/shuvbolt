@@ -1,7 +1,7 @@
 # Browser autofill — native messaging protocol
 
 Wire reference for the native messaging channel between the Chromium MV3
-extension (`extension/`) and `deadbolt browser-host` (`crates/cli/src/browser/`).
+extension (`extension/`) and `shuvbolt browser-host` (`crates/cli/src/browser/`).
 See [`docs/autofill.md`](autofill.md) for architecture, autofill behavior, and
 threat model.
 
@@ -12,8 +12,8 @@ threat model.
 - **Browser protocol version:** `BROWSER_PROTOCOL_VERSION = 4`
   (`crates/proto/src/lib.rs`), returned as `"protocol": 4` in `hello`.
 - **Daemon control protocol version:** `DAEMON_PROTOCOL_VERSION = 40`
-  (`crates/proto/src/lib.rs`), spoken between `deadbolt browser-host` and
-  `deadbolt daemon` over `daemon.sock`.
+  (`crates/proto/src/lib.rs`), spoken between `shuvbolt browser-host` and the
+  daemon over `daemon.sock`.
 
 ## Framing, ordering, and limits
 
@@ -61,7 +61,7 @@ daemon.
 
 ```json
 { "id": "1", "type": "hello" }
-{ "id": "1", "type": "hello", "protocol": 3, "version": "0.0.0-dev-1",
+{ "id": "1", "type": "hello", "protocol": 4, "version": "0.0.0-dev-1",
   "status": "ready", "touchIdReady": false,
   "capabilities": ["list", "fill", "check", "save", "generate", "passkeys",
     "learn", "learn-files", "forms", "save-form", "unlock-prompt",
@@ -73,8 +73,8 @@ daemon.
 - `touchIdReady`: `true` (omitted when `false`) when locked and Touch ID can
   unlock immediately via `unlock-prompt`.
 - `extensionVersion`: optional manifest version from a directory registered with
-  `deadbolt browser install --extension-dir`, allowing unpacked installs to
-  reload after `deadbolt update` once idle.
+  `shuvbolt browser install --extension-dir`. Compatible clients can detect a
+  rebuilt unpacked extension without an automatic updater.
 
 ### `list` — logins for an origin
 
@@ -243,12 +243,12 @@ locked and without a running daemon.
 ### `unlock-prompt` and `open-app`
 
 - `unlock-prompt` -> `{ "type": "unlock-prompt", "app": false | true }`: sent
-  when the user picks "Unlock Deadbolt" in the locked inline menu. Starts the
+  when the user picks "Unlock Shuvbolt" in the locked inline menu. Starts the
   daemon if needed; uses Touch ID when ready (`app: false`, `cancelled` if the
-  user cancels the macOS sheet), and otherwise opens `deadbolt app` so the user
-  types their passphrase in Deadbolt's own window (`app: true`).
-- `open-app` -> `{ "type": "open-app" }`: brings Deadbolt's window forward via
-  `deadbolt app`.
+  user cancels the macOS sheet), and otherwise opens `shuvbolt app` so the user
+  types their passphrase in Shuvbolt's own window (`app: true`).
+- `open-app` -> `{ "type": "open-app" }`: brings Shuvbolt's window forward via
+  `shuvbolt app`.
 
 ### `save-recipe`
 

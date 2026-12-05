@@ -4,9 +4,10 @@
 
 use deadbolt_proto::daemon::UnlockMethod;
 use rune::{Color, El, TextStyle, Transition, col, el, row, spacer, text};
-use rune_kit::{Keybind, Kit, Select, SelectAppearance, Switch};
+use rune_kit::{Keybind, Kit, SegmentedControl, Select, SelectAppearance, Switch};
 
 use super::{Row, picked, picks};
+use crate::appearance::Theme;
 use crate::keys::{Bind, cap};
 use crate::model::App;
 use crate::view::theme::{PAGE_W, TITLE, card, card_rule};
@@ -183,11 +184,28 @@ pub fn page(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         ));
     }
 
-    let control = choice(s, k, layer, Row::Theme, "Dark theme");
+    let control = SegmentedControl::new(
+        &Theme::ALL.map(|theme| theme.name()),
+        Theme::ALL.iter().position(|theme| *theme == s.theme),
+    )
+    .label("Dark theme")
+    .fit()
+    .on_pick(|s: &mut App, index, tx| {
+        tx.instant();
+        s.press_setting(Row::Theme);
+        tx.blur();
+        s.set_theme(Theme::ALL[index]);
+    })
+    .build(k)
+    .key("theme-picker");
     let theme = p.row(
         Row::Theme,
-        "Dark theme",
-        "Used when your system is in dark mode.",
+        "Theme",
+        if k.dark {
+            "Used when your system is dark"
+        } else {
+            "Light appearance follows your system"
+        },
         Vec::new(),
         control,
     );
@@ -439,7 +457,7 @@ fn update(s: &App, k: &Kit) -> Option<El> {
         return None;
     }
     let update = s.status.as_ref()?.update.as_ref()?;
-    let label = format!("Shuvbolt {} is available", update.version);
+    let label = format!("Shuvbolt {} is out", update.version);
     Some(info(
         k,
         "update",
@@ -491,10 +509,11 @@ fn foot(s: &App, k: &Kit) -> El {
                 Row::Activity if s.activity.open => Some("Hide"),
                 Row::Activity => Some("Show"),
                 Row::Keyboard => Some("Show"),
+                Row::Theme => Some("Change"),
                 _ => None,
             };
             keys.extend(does.map(|does| hint(k, "h-change", &[cap("Enter")], does)));
-            if r.is_choice() && !s.choice_busy(r) {
+            if (r.is_choice() || r == Row::Theme) && !s.choice_busy(r) {
                 keys.push(hint(k, "h-adjust", &["←", "→"], "Adjust"));
             }
             if r == Row::Shortcut {
