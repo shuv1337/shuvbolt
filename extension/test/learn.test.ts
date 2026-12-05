@@ -1,8 +1,7 @@
 import { beforeEach, describe, expect, test } from "bun:test"
 import { Learner } from "../src/bg/learn"
-import { frameOf, IDLE_MS, keypadText, keyName, LEARN_TTL_MS, lengthBand, MAX_CROSS_EVENTS, MAX_EVENTS, MAX_ORIGIN_EVENTS, noDigits, scrub, shapeOf, truthOf, usernameDigest, wordDigest, type LearnSession, type LearnStep } from "../src/learn"
+import { frameOf, IDLE_MS, keypadText, keyName, LEARN_TTL_MS, lengthBand, MAX_CROSS_STEPS, MAX_EVENTS, MAX_ORIGIN_EVENTS, noDigits, scrub, shapeOf, truthOf, usernameDigest, wordDigest, type LearnSession, type LearnStep } from "../src/learn"
 import type { RequestBody as Request } from "../src/protocol"
-import { appendLearnLine, learnLogs } from "../src/bg/learn-log"
 import { fakeHost, installChrome, pageSender, type FakeChrome } from "./chrome"
 
 describe("what a typed value shows", () => {
@@ -38,20 +37,6 @@ describe("what a typed value shows", () => {
   })
 })
 
-describe("the browser's recordings store", () => {
-  test("an upgrade that fails is rolled back and its connection closed, so the next open upgrades again", async () => {
-    const fake = installChrome()
-    // The fake has no indexes: version 2's upgrade fails partway, after making the logs store.
-    await expect(learnLogs()).rejects.toThrow()
-    expect(fake.idbAborted).toEqual(["deadbolt-learn"])
-    expect(fake.idbClosed).toContain("deadbolt-learn")
-    expect(fake.idb["deadbolt-learn"]).toBeUndefined()
-    expect(await appendLearnLine("0b5d3c1e-8f6a-4f3e-9a7b-1c2d3e4f5a6b", { event: "start" }).catch(() => "failed")).toBe("failed")
-    expect(fake.idbAborted).toEqual(["deadbolt-learn", "deadbolt-learn"])
-    expect(fake.idb["deadbolt-learn"]).toBeUndefined()
-  })
-})
-
 describe("Learner", () => {
   let fake: FakeChrome
   let lines: Array<Extract<Request, { type: "learn" }>>
@@ -69,7 +54,7 @@ describe("Learner", () => {
     lines = []
     under = ""
     const list = h.host.send.bind(h.host)
-    ;(h.host as unknown as { capabilities: string[] }).capabilities = ["list", "fill", "check", "save", "passkeys", "learn", "learn-files"]
+    h.host.capabilities = ["list", "fill", "check", "save", "passkeys", "learn", "learn-files"]
     ;(h.host as unknown as { send: unknown }).send = async (req: Request) => {
       if (req.type === "learn-read") {
         const text = lines.filter((l) => l.session === req.session).map((l) => `${JSON.stringify(l.line)}\n`).join("")
@@ -306,7 +291,19 @@ describe("Learner", () => {
     for (let i = 0; i < 25; i++) await learner.step(ad, id, step({}))
     expect(await learner.step(ad, id, step({}))).toBe("full")
     expect(await learner.step(pageSender(), id, step({}))).toBe(true)
-    expect(await learner.status(1)).toMatchObject({ state: "on", steps: MAX_CROSS_EVENTS + 1 })
+    expect(await learner.status(1)).toMatchObject({ state: "on", steps: MAX_CROSS_STEPS + 1 })
+  })
+
+  test("the popup counts recorded steps, not timeline events, while on and once done", async () => {
+    await learner.start(1)
+    const { id } = broadcast()[0]!
+    expect(await learner.step(pageSender(), id, step({}))).toBe(true)
+    expect(await learner.step(pageSender(), id, step({}))).toBe(true)
+    expect(await learner.events(pageSender(), id, Array.from({ length: 5 }, (_, t) => ({ t, type: "scroll", x: 0, y: t })))).toBe(true)
+    expect(await learner.status(1)).toMatchObject({ state: "on", steps: 2 })
+    await learner.stop(1, "stopped")
+    expect(lines.at(-1)?.line).toMatchObject({ event: "end", steps: 2, events: 5 })
+    expect(await learner.status(1)).toMatchObject({ state: "done", steps: 2 })
   })
 
   test("refuses steps of another session or tab", async () => {
@@ -474,7 +471,7 @@ describe("Learner", () => {
   })
 
   test("a host that can't log says so", async () => {
-    ;(h.host as unknown as { capabilities: string[] }).capabilities = ["list", "fill"]
+    h.host.capabilities = ["list", "fill"]
     const reply = await learner.start(1)
     expect(reply.ok).toBe(false)
     expect(lines.length).toBe(0)

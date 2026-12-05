@@ -1,13 +1,13 @@
 use super::learn::{LEARN_READ, MAX_LEARN_LOGS};
 use super::*;
 use crate::protocol::{
-    Change, ErrorCode, FormCard, FormIdentity, Message, SignIn, SiteStatus, SiteValues,
+    Change, ErrorCode, FormCard, FormIdentity, Message, Secret, SignIn, SiteStatus, SiteValues,
 };
 use deadbolt_proto::browser::{Account, Change as HostChange};
 use std::sync::atomic::Ordering;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-fn json(envelope: &Envelope) -> Value {
+pub(super) fn json(envelope: &Envelope) -> Value {
     let frame = encode(envelope).unwrap();
     let len = u32::from_ne_bytes(frame[..4].try_into().unwrap()) as usize;
     assert_eq!(len, frame.len() - 4);
@@ -180,7 +180,7 @@ fn buckets_allow_a_burst_then_one_per_interval() {
 /// A fake daemon at `paths`: each connection gets the next of `script`'s
 /// lines and is closed, round and round if `cycle`, else holding the
 /// last connection open.
-fn fake_daemon(paths: &Paths, script: Vec<Vec<Message>>, cycle: bool) {
+pub(super) fn fake_daemon(paths: &Paths, script: Vec<Vec<Message>>, cycle: bool) {
     let listener = tokio::net::UnixListener::bind(&paths.socket).unwrap();
     tokio::spawn(async move {
         let count = script.len();
@@ -212,7 +212,7 @@ fn fake_daemon(paths: &Paths, script: Vec<Vec<Message>>, cycle: bool) {
     });
 }
 
-fn test_paths(dir: &std::path::Path) -> Paths {
+pub(super) fn test_paths(dir: &std::path::Path) -> Paths {
     // The fake daemons below run in this process; the check the client
     // installs in production is for a real one.
     deadbolt_client::set_daemon_check(Box::new(|socket| {
@@ -382,7 +382,7 @@ fn refs_are_a_vault_id_and_an_item_id() {
     let vault = "ab".repeat(32);
     let item = "cd".repeat(16);
     let login = parse_ref(&format!("{vault}:{item}")).ok().unwrap();
-    assert_eq!(format_ref(&login), format!("{vault}:{item}"));
+    assert_eq!(login.to_string(), format!("{vault}:{item}"));
     for bad in [
         "",
         ":",
@@ -937,15 +937,16 @@ fn open_no_app(_: &Paths) -> std::io::Result<()> {
     Ok(())
 }
 
-/// A set-up, locked daemon's status, whose Touch ID is ready or not.
-fn locked(touch_id_ready: bool) -> Message {
+/// The status of a set-up, locked daemon serving `paths`' store, whose
+/// Touch ID is ready or not.
+fn locked(paths: &Paths, touch_id_ready: bool) -> Message {
     Message::Ok {
         reply: Reply::Status(Box::new(crate::protocol::Status {
             pid: 1,
             version: client::version(),
             protocol: crate::protocol::PROTOCOL_VERSION,
             program: None,
-            home: String::new(),
+            home: paths.data.display().to_string(),
             initialized: true,
             unlocked: false,
             locks_in_secs: None,
@@ -960,6 +961,7 @@ fn locked(touch_id_ready: bool) -> Message {
             peers_online: 0,
             peers: 0,
             touch_id_available: touch_id_ready,
+            touch_id_biometrics_available: touch_id_ready,
             apple_watch_available: false,
             touch_id_watch: false,
             enclave_available: touch_id_ready,
@@ -990,7 +992,7 @@ fn locked(touch_id_ready: bool) -> Message {
 async fn hello_says_touch_id_is_ready() {
     let dir = tempfile::tempdir().unwrap();
     let paths = test_paths(dir.path());
-    fake_daemon(&paths, vec![vec![locked(true)]], false);
+    fake_daemon(&paths, vec![vec![locked(&paths, true)]], false);
     let (body, reached) = hello(&paths).await;
     assert!(reached);
     let hello = json(&Envelope { id: None, body });
@@ -1013,7 +1015,7 @@ async fn hello_names_the_registered_extensions_version() {
     let paths = test_paths(dir.path());
     fake_daemon(
         &paths,
-        vec![vec![locked(false)], vec![locked(false)]],
+        vec![vec![locked(&paths, false)], vec![locked(&paths, false)]],
         false,
     );
     let (body, _) = hello(&paths).await;
@@ -1073,19 +1075,25 @@ async fn open_app_brings_the_window_forward() {
 #[tokio::test]
 async fn unlock_prompt_asks_touch_id_else_opens_the_app() {
     let _turn = OPENING.lock().await;
-    let biometric = |outcome: Message| vec![vec![locked(true)], vec![outcome]];
-    let refused = |code: ErrorCode| Message::Error {
-        code,
-        message: "no".into(),
-    };
-    let cases = [
+    fn biometric(paths: &Paths, outcome: Message) -> Vec<Vec<Message>> {
+        vec![vec![locked(paths, true)], vec![outcome]]
+    }
+    fn refused(code: ErrorCode) -> Message {
+        Message::Error {
+            code,
+            message: "no".into(),
+        }
+    }
+    // Each daemon's script, for the store its test directory holds.
+    type Script = fn(&Paths) -> Vec<Vec<Message>>;
+    let cases: [(Script, Value, usize); 5] = [
         (
-            biometric(Message::Ok { reply: Reply::Done }),
+            |paths| biometric(paths, Message::Ok { reply: Reply::Done }),
             serde_json::json!({"id": 1, "type": "unlock-prompt", "app": false}),
             0,
         ),
         (
-            biometric(refused(ErrorCode::Cancelled)),
+            |paths| biometric(paths, refused(ErrorCode::Cancelled)),
             serde_json::json!({"id": 1, "type": "error", "code": "cancelled",
                                "message": "Touch ID was cancelled"}),
             0,
@@ -1093,21 +1101,26 @@ async fn unlock_prompt_asks_touch_id_else_opens_the_app() {
         // Left unanswered for a minute: the daemon calls that a cancel, and
         // nothing comes forward for a user who walked away.
         (
-            biometric(Message::Error {
-                code: ErrorCode::Cancelled,
-                message: crate::daemon::biometric::prompt_timed_out().to_string(),
-            }),
+            |paths| {
+                biometric(
+                    paths,
+                    Message::Error {
+                        code: ErrorCode::Cancelled,
+                        message: crate::daemon::biometric::UnlockError::TimedOut.to_string(),
+                    },
+                )
+            },
             serde_json::json!({"id": 1, "type": "error", "code": "cancelled",
                                "message": "Touch ID was cancelled"}),
             0,
         ),
         (
-            biometric(refused(ErrorCode::Failed)),
+            |paths| biometric(paths, refused(ErrorCode::Failed)),
             serde_json::json!({"id": 1, "type": "unlock-prompt", "app": true}),
             1,
         ),
         (
-            vec![vec![locked(false)]],
+            |paths| vec![vec![locked(paths, false)]],
             serde_json::json!({"id": 1, "type": "unlock-prompt", "app": true}),
             1,
         ),
@@ -1115,7 +1128,7 @@ async fn unlock_prompt_asks_touch_id_else_opens_the_app() {
     for (script, want, opened) in cases {
         let dir = tempfile::tempdir().unwrap();
         let paths = test_paths(dir.path());
-        fake_daemon(&paths, script, false);
+        fake_daemon(&paths, script(&paths), false);
         let mut host = Host::new(paths);
         host.serial.open_app = Some(open_no_app);
         let (frames, _outbox) = mpsc::channel(16);

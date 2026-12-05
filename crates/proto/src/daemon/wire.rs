@@ -250,6 +250,13 @@ pub struct MigratedVault {
     pub recovery_kit: Secret,
 }
 
+/// A vault an import created (`by_vault`), and its recovery kit, shown once.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreatedVault {
+    pub vault: VaultInfo,
+    pub recovery_kit: Secret,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "reply", rename_all = "kebab-case")]
 pub enum Reply {
@@ -316,7 +323,15 @@ pub enum Reply {
         tags: Vec<TagCount>,
     },
     Import {
+        /// The plan when the import stopped early, otherwise the result.
         report: ImportReport,
+        /// Recovery kits to save, even if the import stopped early.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        created: Vec<CreatedVault>,
+        /// The import stopped early. Returned with any kits instead of
+        /// sending an error reply that would discard them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     Code {
         code: Code,

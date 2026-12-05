@@ -1,6 +1,7 @@
 //! 1Password's 1PUX export: the `export.data` JSON inside the `.1pux` zip
 //! (`{accounts: [{vaults: [{attrs, items: [...]}]}]}`). Items from every
-//! account and vault go into the one target vault. Its documents and the
+//! account and vault go into the one target vault, or with `--by-vault`
+//! into the vault named like theirs ([`Imported::source_vault`]). Its documents and the
 //! files attached to other items come from the zip's `files/`, read by the
 //! client beside the text (`deadbolt_client::export`).
 //!
@@ -847,19 +848,25 @@ pub fn export(export: &Value, files: &[ExportFile]) -> Result<(Vec<Imported>, Su
     };
     let mut summary = Summary::new(ImportSource::OnePassword);
     let mut out = Vec::new();
-    for account in accounts {
+    for (account_index, account) in accounts.iter().enumerate() {
         // The user's id in the account, not the account's (`op account
         // list` gives both).
         let user_id = account
             .get("attrs")
             .and_then(|a| text(a, "uuid"))
             .unwrap_or_default();
-        for vault in array(account, "vaults") {
+        for (vault_index, vault) in array(account, "vaults").iter().enumerate() {
             let vault_id = vault.get("attrs").and_then(|a| text(a, "uuid"));
+            let vault_name = vault.get("attrs").and_then(|a| text(a, "name"));
             for entry in array(vault, "items") {
                 let Some(mut mapped) = item(entry, files, &mut summary) else {
                     continue;
                 };
+                mapped.source_vault = vault_name.as_ref().map(|name| super::SourceVault {
+                    name: name.clone(),
+                    id: vault_id.clone().filter(|id| !id.is_empty()),
+                    position: (account_index, vault_index),
+                });
                 if let (Some(vault_id), Some(item_id)) = (&vault_id, text(entry, "uuid")) {
                     let version = MirrorVersion {
                         updated: number(entry, "updatedAt").unwrap_or(0),

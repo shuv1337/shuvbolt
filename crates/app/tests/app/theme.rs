@@ -74,6 +74,8 @@ fn settings_changes_the_root_and_repaints_the_memoized_list() {
     let light_fill = element(&rt, "window").fill;
     let light_ink = row_ink(&rt);
     tap(&mut rt, Key::Left);
+    assert_eq!(rt.state.theme, Theme::OpenCode, "first key shows the row");
+    tap(&mut rt, Key::Left);
     assert_eq!(rt.state.theme, Theme::S2Dark);
     assert_eq!(element(&rt, "window").fill, light_fill);
     assert_eq!(row_ink(&rt), light_ink);
@@ -362,8 +364,10 @@ fn footers_and_sidebar_presence_fit_without_mid_keycap_clipping() {
 
 #[test]
 fn sheet_columns_fit_above_the_fold_at_default_window_size() {
-    let mut rt = scene("sheet", (820.0, 540.0), true);
+    const WINDOW_H: f32 = 540.0;
+    let mut rt = scene("sheet", (820.0, WINDOW_H), true);
     rt.frame(1.0 / 60.0);
+    let sheet = element(&rt, "sheet").rect;
     let scroll = element(&rt, "sheet-scroll").rect;
     let grid = element(&rt, "shortcuts").rect;
     assert!(
@@ -371,6 +375,14 @@ fn sheet_columns_fit_above_the_fold_at_default_window_size() {
         "sheet overflows vertically at 820x540: content {} > viewport {}",
         grid[3],
         scroll[3]
+    );
+    // The card shrinks to its content, so measure spare room against its
+    // height limit (24 pt inset on each side), not the current scroll height.
+    let available = WINDOW_H - 48.0 - (sheet[3] - scroll[3]);
+    assert!(
+        available - grid[3] >= 20.0,
+        "sheet content {} needs 20 pt of margin in the available {available} pt",
+        grid[3]
     );
     assert!(
         rt.elements()

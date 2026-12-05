@@ -50,6 +50,7 @@ pub(super) fn locked_touch_id(s: &mut App) {
     locked(s);
     if let Some(st) = &mut s.status {
         st.touch_id_available = true;
+        st.touch_id_biometrics_available = true;
         st.touch_id_enabled = true;
         st.touch_id_ready = true;
     }
@@ -59,6 +60,7 @@ pub(super) fn locked_touch_id_reset(s: &mut App) {
     locked(s);
     if let Some(st) = &mut s.status {
         st.touch_id_available = true;
+        st.touch_id_biometrics_available = true;
         st.touch_id_enabled = true;
         st.touch_id_reset = true;
     }
@@ -75,6 +77,7 @@ pub(super) fn settings_touch_id(s: &mut App) {
     vault_with_offered_installer(s);
     if let Some(st) = &mut s.status {
         st.touch_id_available = true;
+        st.touch_id_biometrics_available = true;
         st.touch_id_enabled = true;
         st.locks_in_secs = Some(28_799);
     }
@@ -229,6 +232,7 @@ pub(super) fn status(unlocked: bool) -> Status {
         telemetry_dropped: 0,
         peers: 1,
         touch_id_available: false,
+        touch_id_biometrics_available: false,
         apple_watch_available: false,
         touch_id_watch: false,
         enclave_available: false,
@@ -268,6 +272,8 @@ pub(super) fn import_report() -> ImportReport {
             tally(4, "attachment", "attachments"),
         ],
         sign_in: Default::default(),
+        updated: Default::default(),
+        vaults: Vec::new(),
     }
 }
 

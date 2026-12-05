@@ -1,7 +1,7 @@
 //! The vault's keyboard: route shortcuts through the active pane and editor.
 
 pub(crate) mod bind;
-pub(crate) use bind::{Bind, cap};
+pub(crate) use bind::{Bind, added_modifier, cap};
 
 use deadbolt_proto::daemon::FieldInfo;
 use rune::{Key, KeyEvent, Tx};
@@ -25,6 +25,12 @@ pub struct Nav {
     pub sheet: bool,
     /// The Settings row the keys are on.
     pub row: usize,
+    /// Settings draws that row: the keys opened the page or moved since the
+    /// last press. A press hides it again, so a pointer never leaves a row
+    /// lit behind it.
+    pub keyed: bool,
+    /// The Settings choice whose menu is open.
+    pub menu: Option<crate::settings::Row>,
 }
 
 /// Whether the item page shows this field. A passkey shows its site,
@@ -384,7 +390,10 @@ impl App {
         self.cancel_delete();
         self.import.hover = false;
         self.set_pane(VaultPane::Settings);
-        self.nav = Nav::default();
+        self.nav = Nav {
+            keyed: true,
+            ..Nav::default()
+        };
         self.search.focused = false;
         // The page draws the daemon's settings, and another window or the
         // CLI may have changed them since this one last heard.
@@ -398,6 +407,9 @@ impl App {
         if self.hotkey.recorder.is_recording() {
             self.record_key(ev, tx);
             return Some(true);
+        }
+        if let Some(handled) = self.close_key(ev, tx) {
+            return Some(handled);
         }
         if self.panel_shortcut(ev, tx) {
             return Some(true);
@@ -441,7 +453,10 @@ impl App {
             self.toggle_shortcuts();
             true
         } else {
-            self.nav.sheet && !Bind::Lock.matches(ev) && !Bind::PanelFallback.matches(ev)
+            self.nav.sheet
+                && !Bind::Close.matches(ev)
+                && !Bind::Lock.matches(ev)
+                && !Bind::PanelFallback.matches(ev)
         }
     }
 
@@ -450,6 +465,56 @@ impl App {
             self.close_palette();
             self.nav.sheet = !self.nav.sheet;
         }
+    }
+
+    /// The close shortcut, before any page, sheet or list can swallow it.
+    /// On macOS Rune handles the main window through the Window menu.
+    /// The quick panel dismisses as if clicked outside, including any Ask.
+    pub(crate) fn close_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
+        if !Bind::Close.matches(ev) || self.hotkey.recorder.is_recording() {
+            return None;
+        }
+        if self.panel.is_some() {
+            self.dismiss(tx);
+            return Some(true);
+        }
+        if !self.may_close() {
+            return Some(true);
+        }
+        if cfg!(target_os = "macos") {
+            // Rune dispatches the native Window menu's Close.
+            return Some(false);
+        }
+        tx.close_window();
+        Some(true)
+    }
+
+    /// Whether the main window may close now, by ⌘W, its close button or the
+    /// Window menu alike. Closing quits, and a quit throws away what only
+    /// this window holds: a new vault's recovery words, shown once, and a
+    /// changed form. Either keeps the window and says why.
+    pub(crate) fn may_close(&mut self) -> bool {
+        use crate::onboarding::Step;
+        use crate::view::{Notice, Severity};
+
+        if self.screen == Screen::Onboarding
+            && matches!(
+                self.onboarding.step,
+                Step::Recovery(_) | Step::Done { kit: Some(_), .. }
+            )
+        {
+            // The moment still showing: go to the words it was holding.
+            if matches!(self.onboarding.step, Step::Done { .. }) {
+                self.begin_recovery();
+            }
+            self.onboarding.notice = Some(Notice::new(
+                Severity::Caution,
+                "Save your recovery kit first",
+                "Shuvbolt won’t show these 24 words again once this window closes.",
+            ));
+            return false;
+        }
+        !(self.editing() && !self.leave_edit())
     }
 
     /// Keys in the search field (the vault's and the panel's), before its

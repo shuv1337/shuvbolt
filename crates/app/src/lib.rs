@@ -75,6 +75,11 @@ pub fn run(argv: Vec<String>) {
     rune::set_app_id(APP_ID);
     let args = rune::tooling::Args::parse_from(argv.clone());
     let (live, headless) = (is_live(&args), args.headless());
+    // A scene run that asks what macOS draws around the panel's real window.
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    if !live && !headless && panel::probe::requested().is_some() {
+        return panel::probe::run(argv);
+    }
     let extra = rune::extra_args();
     let reduced_motion = extra.iter().any(|a| a == "--reduced-motion");
     let panel_first = extra.iter().any(|a| a == panel::window::FLAG);
@@ -159,6 +164,14 @@ pub fn run(argv: Vec<String>) {
                     return true;
                 }
                 false
+            })
+            // The close button and the Window menu's Close ask what ⌘W asks.
+            .on_close_request(|s, _| {
+                if s.may_close() {
+                    rune::CloseResponse::Close
+                } else {
+                    rune::CloseResponse::Defer
+                }
             })
             .on_close(|s, tx| s.quit(tx));
         // Registers on the panel's App and sets its menu: Rune attaches every

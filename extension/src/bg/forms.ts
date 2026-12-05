@@ -10,10 +10,10 @@
 // too, and into a payment provider's cross-origin frame (src/payments.ts) on
 // an https page. Every other frame gets nothing.
 
-import { cleanRoles, FORM_ROLES, fieldsFor, fillsWords, VERIFIED_FIELDS, type Box, type FormRole, type FormsAck, type FormsApproved, type MenuLoadReply, type MenuRefresh, type PickReply, type QueryReply, type UnlockReply } from "../messages"
-import type { FormCard, FormIdentity, FormKind, FormsReply } from "../protocol"
+import { cleanRoles, FORM_ROLES, fieldsFor, fillsWords, shortExpiry, VERIFIED_FIELDS, type Box, type CopyReply, type FormRole, type FormsAck, type FormsApproved, type FormsChanged, type MenuLoadReply, type MenuRefresh, type PickReply, type PopupForms, type QueryReply, type UnlockReply } from "../messages"
+import type { CardCopyField, FormCard, FormIdentity, FormKind, FormsReply } from "../protocol"
 import { paymentProvider, securePage } from "../payments"
-import { boxesInTop, cleanBox, isBoxes, menuFrameOf, newToken, sendToFrame, topTarget, type FrameTarget } from "./frames"
+import { boxesInTop, cleanBox, isBoxes, LOGIN_FRAME, LOGIN_FRAME_PLACE, menuFrameOf, newToken, sendToFrame, topTarget, type FrameTarget } from "./frames"
 import { fillError, resizeMessage } from "./autofill"
 import { HostError, type VaultBackend } from "./backend"
 import { fillableOrigin, sameSite, senderOrigin, siteOf } from "./site"
@@ -26,6 +26,12 @@ const LIST_TTL_MS = 30_000
 /** A card's number waits on Touch ID, which the user may take a while over. */
 const VERIFY_TIMEOUT_MS = 90_000
 const NOT_SHOWN = "That form isn't fully visible. Nothing was filled."
+/** What a card's copy can take, and the card's field each needs. */
+const COPY_FIELDS: CardCopyField[] = ["number", "expiry", "cvv"]
+
+/** A fill's destination: a frame, its form, and for a menu's own field, its section. */
+type Destination = { target: Placed; form: number; section?: string }
+type Approval = { target: Placed; form: number; approved: FormsApproved }
 
 interface FormsToken {
   /** The top page, where the menu is. */
@@ -42,6 +48,8 @@ interface FormsToken {
   createdAt: number
   menuDocumentId?: string
   picked?: boolean
+  /** A pick's values went to the field's own frame, which let go of the menu then (see applyFormsFill). */
+  filled?: boolean
 }
 
 export interface FormsReport extends Placed {
@@ -114,8 +122,9 @@ export class Forms {
       if (status.state !== "ready") {
         for (const [token, t] of this.tokens) {
           if (status.state === "locked" && this.unlocker.pending?.token === token) continue
-          void sendToFrame(t.owner, { type: "db:close-menu", token })
           this.tokens.delete(token)
+          void sendToFrame(t.owner, { type: "db:close-menu", token })
+          void this.menuGone(t)
         }
         this.filled.clear()
       }
@@ -202,6 +211,8 @@ export class Forms {
     if (!clean.length) frames.delete(target.frameId)
     else frames.set(target.frameId, { ...target, kinds: [...clean], form: form as number })
     this.pages.set(target.tabId, frames)
+    // An open popup lists what the page has now.
+    void chrome.runtime.sendMessage({ type: "db:forms-changed", tabId: target.tabId } satisfies FormsChanged).catch(() => {})
     // The top page hears whether a provider's card frame is below it: its own
     // submit may then carry a card typed there (see bg/save.ts formCapture).
     if (target.frameId !== 0) {
@@ -234,7 +245,7 @@ export class Forms {
     if (source.frameId !== 0) {
       const own = cleanBox(box)
       const top = own ? await chrome.webNavigation.getFrame({ tabId: source.tabId, frameId: 0 }).catch(() => null) : null
-      const shown = own ? await boxesInTop(source, [own]) : null
+      const shown = own ? await boxesInTop(source, [own], LOGIN_FRAME_PLACE) : null
       if (!top?.documentId || !shown) return { rows: 0 }
       owner = { tabId: source.tabId, frameId: 0, documentId: top.documentId, origin: new URL(top.url).origin }
       at = shown[0]
@@ -271,7 +282,7 @@ export class Forms {
    * a frame of its site, only the top page and frames of its site, never a
    * provider's frame. One pick never hands a card to two parties.
    */
-  private targets(t: FormsToken): Array<{ target: Placed; form: number; section?: string }> {
+  private targets(t: FormsToken): Destination[] {
     const source = t.source as Placed
     const own = { target: source, form: t.form, section: t.section }
     if (t.kind !== "card") return [own]
@@ -337,9 +348,9 @@ export class Forms {
       if (framed || top) await sendToFrame(t.owner, { type: "db:hold", token, hold: on })
     }
     await hold(true)
-    let approved: Array<{ target: Placed; form: number; approved: FormsApproved }>
+    let approved: Approval[]
     try {
-      approved = await this.approveAll(t, targets)
+      approved = await this.approveAll(t.kind, targets)
     } finally {
       await hold(false)
     }
@@ -369,6 +380,7 @@ export class Forms {
     for (const a of shown) {
       const mine = fieldsFor(a.approved.roles)
       const own = Object.fromEntries(Object.entries(values).filter(([k]) => (mine as string[]).includes(k)))
+      if (a.target.frameId === t.source.frameId) t.filled = true
       const ack = await sendToFrame<FormsAck>(a.target, { type: "db:forms-fill", values: own, form: a.form, approval: a.approved.approval })
       filled += cleanRoles<FormRole>(ack?.filled, FORM_ROLES).length
     }
@@ -384,16 +396,143 @@ export class Forms {
   }
 
   /** Which fields each target may fill now; a frame below only if every one shows through every frame above. */
-  private async approveAll(t: FormsToken, targets: Array<{ target: Placed; form: number; section?: string }>) {
-    const approved: Array<{ target: Placed; form: number; approved: FormsApproved }> = []
+  private async approveAll(kind: FormKind, targets: Destination[]): Promise<Approval[]> {
+    const approved: Approval[] = []
     for (const x of targets) {
       const framed = x.target.frameId !== 0
-      const a = cleanApproved(await sendToFrame(x.target, { type: "db:forms-approve", form: x.form, kind: t.kind, ...(x.section !== undefined ? { section: x.section } : {}), measure: framed }))
+      const a = cleanApproved(await sendToFrame(x.target, { type: "db:forms-approve", form: x.form, kind, ...(x.section !== undefined ? { section: x.section } : {}), measure: framed }))
       if (!a) continue
-      if (framed && !(a.boxes && (await boxesInTop(x.target, a.boxes)))) continue
+      if (framed && !(a.boxes && (await boxesInTop(x.target, a.boxes, LOGIN_FRAME)))) continue
       approved.push({ target: x.target, form: x.form, approved: a })
     }
     return approved
+  }
+
+  /**
+   * The cards and identities the toolbar popup lists for the tab, and what of
+   * them its page shows fields for. Listed for the top page's origin, as its
+   * logins are. Cards list on any page that can be filled, fields or not:
+   * their copy is for the pages whose fields Deadbolt can't write. Nothing
+   * when the vault has none, or can't fill forms.
+   */
+  async popupState(tabId: number, origin: string, loginForm: boolean): Promise<PopupForms | undefined> {
+    if (!this.host.capabilities.includes("forms")) return undefined
+    const reply = await this.list(origin).catch(() => null)
+    if (!reply || (!reply.cards.length && !reply.identities.length)) return undefined
+    const reports = this.reported(tabId)
+    const cards = reports.filter((r) => r.kinds.includes("card"))
+    // A provider's frame is where a fill goes first (see fillFromPopup): say so.
+    const into = cards.find((r) => r.provider)?.provider
+    return {
+      cards: reply.cards,
+      identities: reply.identities,
+      canVerify: reply.canVerify,
+      ...(cards.length ? { cardFill: into ? { into } : {} } : {}),
+      ...(reports.some((r) => !r.provider && r.kinds.includes("identity")) ? { identityFill: true } : {}),
+      ...(loginForm ? { loginForm: true } : {}),
+    }
+  }
+
+  /**
+   * Fill from the popup: a card or an identity into the fields the tab's
+   * frames reported. The popup is no evidence that the user sees a frame, so
+   * the rules are a menu pick's: only fields each frame approves, a frame
+   * below the top page only if all of them show through every frame above,
+   * checked once to choose and again with the values in hand, and one party
+   * for one fill.
+   */
+  async popupFill(tabId: number, kind: FormKind, ref: string): Promise<PickReply> {
+    return this.duringPick(() => this.fillFromPopup(tabId, kind, ref))
+  }
+
+  private async fillFromPopup(tabId: number, kind: FormKind, ref: string): Promise<PickReply> {
+    const { target: top, url } = await topTarget(tabId)
+    if (!top || !url) return { ok: false, message: "Shuvbolt can't fill this page." }
+    const reply = await this.list(top.origin).catch((err: unknown) => err)
+    if (reply instanceof Error) return { ok: false, message: formsError(reply) }
+    if (!usable(reply as FormsReply, kind, []).some((i) => i.ref === ref)) return { ok: false, message: "That isn't here anymore." }
+    const what = kind === "card" ? "card" : "address"
+    const reports = this.reported(tabId).filter((r) => r.kinds.includes(kind))
+    if (!reports.length) return { ok: false, message: `No ${what} fields to fill on this page.` }
+    const approved = await this.approveParty(kind, reports, securePage(url))
+    if (!approved.length) return { ok: false, message: NOT_SHOWN }
+    const fields = fieldsFor(approved.flatMap((a) => a.approved.roles))
+    if (!fields.length) return { ok: false, message: "The page changed. Try again." }
+    // As a menu lists it: an item with none of what the fields take fills nothing, so nothing is asked for.
+    if (!usable(reply as FormsReply, kind, fields).some((i) => i.ref === ref)) return { ok: false, message: `That ${what} has none of those fields.` }
+    const verify = fields.some((f) => VERIFIED_FIELDS.includes(f))
+    let values: Record<string, string>
+    try {
+      // The background asks, so Touch ID's sheet closing the popup loses nothing.
+      ;({ values } = await this.host.send({ type: "fill-form", origin: top.origin, ref, fields }, verify ? { timeout: VERIFY_TIMEOUT_MS } : {}))
+    } catch (err) {
+      return { ok: false, message: formsError(err, verify) }
+    }
+    let filled = 0
+    for (const a of approved) {
+      if (a.target.frameId !== 0 && !(await stillShown(a.target, a.approved))) continue
+      const mine = fieldsFor(a.approved.roles)
+      const own = Object.fromEntries(Object.entries(values).filter(([k]) => (mine as string[]).includes(k)))
+      const ack = await sendToFrame<FormsAck>(a.target, { type: "db:forms-fill", values: own, form: a.form, approval: a.approved.approval })
+      filled += cleanRoles<FormRole>(ack?.filled, FORM_ROLES).length
+    }
+    if (!filled) return { ok: false, message: approved.every((a) => a.target.frameId !== 0) ? NOT_SHOWN : "The page changed. Try again." }
+    this.filled.set(tabId, { ...this.filled.get(tabId), [kind]: ref, at: Date.now() })
+    return { ok: true }
+  }
+
+  /**
+   * The one party a popup fill goes to, as the fields it may fill there. An
+   * identity: the top page and frames of its site. A card: the first payment
+   * provider whose frames show card fields (a Braintree page has one frame a
+   * field), on a page that may hand it one; with none showing, the page and
+   * its own frames. Never two providers, never a provider and the page.
+   */
+  private async approveParty(kind: FormKind, reports: FormsReport[], secure: boolean): Promise<Approval[]> {
+    const of = (provider: string | undefined) => reports.filter((r) => r.provider === provider).map((r) => ({ target: r as Placed, form: r.form }))
+    if (kind === "card" && secure) {
+      for (const provider of new Set(reports.flatMap((r) => (r.provider ? [r.provider] : [])))) {
+        const approved = await this.approveAll(kind, of(provider))
+        if (approved.length) return approved
+      }
+    }
+    return this.approveAll(kind, of(undefined))
+  }
+
+  /**
+   * Copy from the popup: one field of a card, for a page whose fields can't
+   * be filled. The host puts it on the clipboard itself, as a secret it clears
+   * (`copy-card`): the value never comes here, and the copy lands even when
+   * Touch ID's sheet has closed the popup. A host without `card-copy` hands
+   * the value back as a fill of the one field, for the popup to copy.
+   */
+  async popupCopyCard(tabId: number, ref: string, field: CardCopyField): Promise<CopyReply> {
+    return this.duringPick(() => this.copyFromPopup(tabId, ref, field))
+  }
+
+  private async copyFromPopup(tabId: number, ref: string, field: CardCopyField): Promise<CopyReply> {
+    const said = { number: "card number", expiry: "expiry", cvv: "security code" }[field]
+    const { target: top } = await topTarget(tabId)
+    if (!top || !COPY_FIELDS.includes(field)) return { ok: false, message: "Shuvbolt can't copy that here." }
+    const reply = await this.list(top.origin).catch((err: unknown) => err)
+    if (reply instanceof Error) return { ok: false, message: copyError(reply, false) }
+    const card = (reply as FormsReply).cards.find((c) => c.ref === ref)
+    if (!card) return { ok: false, message: "That card isn't here anymore." }
+    if (!card.fields.includes(field)) return { ok: false, message: `That card has no ${said}.` }
+    const verify = (VERIFIED_FIELDS as string[]).includes(field)
+    const options = verify ? { timeout: VERIFY_TIMEOUT_MS } : {}
+    try {
+      if (this.host.capabilities.includes("card-copy")) {
+        const { clearSecs } = await this.host.send({ type: "copy-card", origin: top.origin, ref, field }, options)
+        return { ok: true, clearSecs }
+      }
+      const { values } = await this.host.send({ type: "fill-form", origin: top.origin, ref, fields: [field] }, options)
+      const value = values[field]
+      if (!value) return { ok: false, message: `That card has no ${said}.` }
+      return { ok: true, text: field === "expiry" ? shortExpiry(value) : value }
+    } catch (err) {
+      return { ok: false, message: copyError(err, verify) }
+    }
   }
 
   async menuResize(token: string, height: number, sender: chrome.runtime.MessageSender, width?: unknown, mode?: unknown) {
@@ -409,7 +548,68 @@ export class Forms {
 
   async menuClose(token: string, sender: chrome.runtime.MessageSender) {
     const t = this.tokens.get(token)
-    if (t && sender.tab?.id === t.owner.tabId && sender.documentId === t.owner.documentId) this.tokens.delete(token)
+    if (!t || sender.tab?.id !== t.owner.tabId || sender.documentId !== t.owner.documentId) return
+    this.tokens.delete(token)
+    await this.menuGone(t)
+  }
+
+  /**
+   * A menu went, its token put away: the frame its field is in hears (see
+   * db:menu-gone), or it would watch the field for a menu that isn't there.
+   * Not once the pick's values went to it, when it let go of the menu (a
+   * pick that filled nothing there, Touch ID turned down, say, it still
+   * hears of), nor while another menu is open for a field there: that one
+   * is the frame's menu now.
+   */
+  private async menuGone(t: FormsToken) {
+    if (t.source.frameId !== 0 && !t.filled && !this.openFor(t.source).length) await sendToFrame(t.source, { type: "db:menu-gone" })
+  }
+
+  /**
+   * A frame's card field the menu opened for in the top page: the user typed
+   * in it, clicked elsewhere in the frame, or pressed esc there, none of
+   * which the top page sees. Its open menu goes; a pick's pill stays.
+   */
+  async menuAway(sender: chrome.runtime.MessageSender) {
+    for (const [token, t] of this.framed(sender)) {
+      this.tokens.delete(token)
+      await sendToFrame(t.owner, { type: "db:close-menu", token })
+    }
+  }
+
+  /**
+   * A frame's field the menu is open for in the top page moved inside its
+   * frame: it now shows at `box` in the frame's viewport. The box goes up
+   * through every frame with the checks it had when the menu opened (see
+   * query), and the menu follows it there; when it doesn't show, the menu
+   * goes. True if a menu followed.
+   */
+  async menuMove(sender: chrome.runtime.MessageSender, box: unknown): Promise<boolean> {
+    const own = cleanBox(box)
+    let moved = false
+    for (const [token, t] of this.framed(sender)) {
+      const shown = own ? await boxesInTop(t.source, [own], LOGIN_FRAME_PLACE) : null
+      if (shown && this.tokens.get(token) === t && (await sendToFrame<boolean>(t.owner, { type: "db:move-at", token, box: shown[0] })) === true) {
+        moved = true
+        continue
+      }
+      // Picked (it's a pill now) or closed while the box went up: not this move's to close.
+      if (t.picked || this.tokens.get(token) !== t) continue
+      this.tokens.delete(token)
+      await sendToFrame(t.owner, { type: "db:close-menu", token })
+    }
+    return moved
+  }
+
+  /** The open menus for a field in the frame `sender` is, a frame below the top page. */
+  private framed(sender: chrome.runtime.MessageSender): Array<[string, FormsToken]> {
+    if (sender.id !== chrome.runtime.id || !sender.frameId || !sender.documentId || sender.tab?.id === undefined) return []
+    return this.openFor({ tabId: sender.tab.id, frameId: sender.frameId, documentId: sender.documentId })
+  }
+
+  /** The menus open (not picked: a pill) for a field in `frame`. */
+  private openFor(frame: Pick<FrameTarget, "tabId" | "frameId" | "documentId">): Array<[string, FormsToken]> {
+    return [...this.tokens].filter(([, t]) => !t.picked && t.source.tabId === frame.tabId && t.source.frameId === frame.frameId && t.source.documentId === frame.documentId)
   }
 
   navigated(d: { tabId: number; frameId: number }) {
@@ -427,7 +627,7 @@ export class Forms {
 
 async function stillShown(target: FrameTarget, approved: FormsApproved): Promise<boolean> {
   const boxes = (await sendToFrame<{ boxes: Box[] }>(target, { type: "db:forms-approved", approval: approved.approval }))?.boxes
-  return isBoxes(boxes) && !!(await boxesInTop(target, boxes))
+  return isBoxes(boxes) && !!(await boxesInTop(target, boxes, LOGIN_FRAME))
 }
 
 /**
@@ -437,6 +637,14 @@ async function stillShown(target: FrameTarget, approved: FormsApproved): Promise
 export function usable(reply: FormsReply, kind: FormKind, needs: string[]): Array<FormIdentity | FormCard> {
   const items: Array<FormIdentity | FormCard> = kind === "card" ? reply.cards : reply.identities
   return needs.length ? items.filter((i) => (i.fields as string[]).some((f) => needs.includes(f))) : items
+}
+
+/** Why a card's copy didn't happen, said as a copy's. */
+function copyError(err: unknown, verify: boolean): string {
+  if (err instanceof HostError && (err.code === "cancelled" || (verify && err.code === "failed"))) return "Touch ID didn't confirm it's you. Nothing was copied."
+  if (err instanceof HostError && err.code === "not_found") return "That isn't in Shuvbolt anymore."
+  if (err instanceof HostError && err.code === "failed" && err.message) return err.message
+  return fillError(err)
 }
 
 /**

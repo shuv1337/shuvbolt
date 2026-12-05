@@ -1,6 +1,7 @@
 # Shuvbolt for Chromium
 
-Shuvbolt's browser extension for Chrome, Brave, Arc and Edge (Manifest V3). It
+Shuvbolt's browser extension for Chrome, Brave, Arc, Edge, Chromium and Helium
+(Manifest V3). It
 fills and saves logins, and makes and signs in with passkeys, through
 `shuvbolt browser-host`, the native messaging host, which passes each request
 to the Shuvbolt daemon. The daemon decides which logins a page gets and signs
@@ -50,7 +51,7 @@ Build and reload `dist/` yourself after updating the checkout.
 | `src/content/forms.ts`   | Identity and payment field roles and sections; `transform.ts` shapes values  |
 | `src/content/`           | Detection, Shadow DOM, filling, the menu frame, field rules, passkey channel |
 | `src/menu.ts`            | The in-page surface: account list, generated password, fill pill, save offer |
-| `src/popup.ts`           | Toolbar popup: logins, offers, passkeys, Record                              |
+| `src/popup.ts`           | Toolbar popup: logins, cards, addresses, Fill, concealed copy, offers, passkeys, Record |
 | `src/ui/motion.ts`       | Springs (CSS `linear()` and retargeting), rolled labels                      |
 | `src/gen/proto.ts`       | Host message types, generated from crates/proto (`bun run gen:proto`)        |
 | `src/protocol.ts`        | Reply helpers and checks on what the host sends                              |
@@ -80,9 +81,7 @@ runs the slices side by side (about 2 minutes instead of about 12).
 
 ## Not here
 
-- **Opening the app.** Shuvbolt has no URL scheme and the host no message for
-  it, so "Open Shuvbolt" in the popup says where to find the app.
-- "Sign in with…" memory, Firefox and Safari.
+- Firefox and Safari.
 
 ## Credit
 

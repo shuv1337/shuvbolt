@@ -42,8 +42,13 @@ pub fn is_shortcut(ev: &KeyEvent) -> bool {
 
 /// Borderless, transparent and non-activating: it takes keys while the app
 /// you were in stays frontmost, and gets them back when it hides.
+///
+/// Without macOS's own window shadow: the window is a transparent margin
+/// around the card, and macOS draws a window's shadow and rim around its
+/// whole frame, a rectangle well outside the card. The card casts its own
+/// (`view::elevate_card`).
 pub fn options() -> ConfiguredWindowOptions {
-    WindowOptions::launcher_panel()
+    WindowOptions::launcher_panel().macos(|m| m.shadow(false))
 }
 
 /// Both windows, so each can reach the other (`App::windows`; in the main
@@ -269,4 +274,81 @@ pub fn entry(s: &App, k: &Kit) -> Option<El> {
         button = button.shortcut(crate::shortcut::name(shortcut));
     }
     Some(button.build(k).key("h-panel"))
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Key, KeyEvent, Mods, Shortcut};
+
+    use super::is_shortcut;
+
+    fn is_default_shortcut(ev: &KeyEvent, macos: bool) -> bool {
+        let platform = if macos {
+            rune::KeyPlatform::Mac
+        } else {
+            rune::KeyPlatform::Linux
+        };
+        crate::keys::Bind::PanelFallback.matches_on(ev, platform)
+    }
+
+    fn space(mods: Mods) -> KeyEvent {
+        KeyEvent {
+            key: Key::Text(" ".into()),
+            mods,
+        }
+    }
+
+    /// The fallback inside Shuvbolt is the default shortcut's own chord on
+    /// each platform: ⇧⌘Space on macOS, Ctrl+Shift+Space elsewhere.
+    #[test]
+    fn the_fallback_is_the_default_shortcut_on_each_platform() {
+        let cmd = Mods {
+            cmd: true,
+            logo: true,
+            shift: true,
+            ..Mods::default()
+        };
+        let ctrl = Mods {
+            ctrl: true,
+            shift: true,
+            ..Mods::default()
+        };
+        assert!(is_default_shortcut(&space(cmd), true));
+        assert!(!is_default_shortcut(&space(ctrl), true));
+        assert!(is_default_shortcut(&space(ctrl), false));
+        assert!(!is_default_shortcut(&space(cmd), false));
+
+        // Its modifiers and no others, and Space only.
+        for macos in [true, false] {
+            let own = if macos { cmd } else { ctrl };
+            for extra in [
+                Mods { alt: true, ..own },
+                Mods {
+                    logo: true,
+                    ctrl: true,
+                    ..own
+                },
+                Mods {
+                    shift: false,
+                    ..own
+                },
+            ] {
+                assert!(!is_default_shortcut(&space(extra), macos), "{extra:?}");
+            }
+            let other = KeyEvent {
+                key: Key::Text("a".into()),
+                mods: own,
+            };
+            assert!(!is_default_shortcut(&other, macos));
+        }
+
+        // And on this platform it is the chord `shortcut::DEFAULT` names.
+        let default: Shortcut = crate::shortcut::default();
+        let here = if cfg!(target_os = "macos") { cmd } else { ctrl };
+        assert!(is_shortcut(&space(here)), "{default:?}");
+        assert_eq!(
+            crate::shortcut::DEFAULT.contains("ctrl"),
+            !cfg!(target_os = "macos")
+        );
+    }
 }

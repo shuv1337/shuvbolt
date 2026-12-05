@@ -1,6 +1,15 @@
 //! The same chords drive key handling, keycaps and tooltips.
 
-use rune::{Chord, ChordKey, ChordMod, KeyEvent, KeyPlatform};
+use rune::{Chord, ChordKey, ChordMod, KeyEvent, KeyPlatform, Mods};
+
+/// A modifier was newly pressed while recording a shortcut.
+pub(crate) fn added_modifier(mods: Mods, held: Mods) -> bool {
+    (mods.ctrl && !held.ctrl)
+        || (mods.alt && !held.alt)
+        || (mods.shift && !held.shift)
+        || (mods.cmd && !held.cmd)
+        || (mods.logo && !held.logo)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Bind {
@@ -16,6 +25,7 @@ pub(crate) enum Bind {
     Security,
     Import,
     Settings,
+    Close,
     Lock,
     Open,
     Save,
@@ -47,6 +57,7 @@ impl Bind {
             Self::Security => Char('h'),
             Self::Import => Char('i'),
             Self::Settings => Char(','),
+            Self::Close => Char('w'),
             Self::Lock => Char('l'),
             Self::Open => Char('o'),
             Self::Save => Char('s'),
@@ -146,6 +157,7 @@ mod tests {
             Security,
             Import,
             Settings,
+            Close,
             Lock,
             Open,
             Save,

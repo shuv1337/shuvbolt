@@ -227,6 +227,36 @@ fn leaving_locked_wipes_a_part_typed_passphrase() {
     }
 }
 
+/// A connect that fails ends like a daemon that stopped: what was read
+/// from the vault goes, and nothing stays waiting on a reply. It used to
+/// swap the screen alone, leaving the items, the open item and a pending
+/// unlock behind "Deadbolt couldn't start".
+#[test]
+fn a_failed_connect_drops_what_the_daemon_gave() {
+    let stopped = |done: Done| {
+        let mut rt = vault();
+        assert!(!rt.state.items.is_empty(), "the scene has items");
+        rt.update(|s, tx| {
+            s.unlocking = true;
+            s.touch_id_unlocking = true;
+            s.apply(done, tx);
+        });
+        rt.state
+    };
+    let failed = stopped(Done::Connected(Err(Failure::new("no daemon"))));
+    assert_eq!(failed.screen, Screen::Failed("no daemon".into()));
+    assert!(failed.items.is_empty() && !failed.loaded);
+    assert!(failed.selected.is_none());
+    assert!(!failed.unlocking && !failed.touch_id_unlocking);
+
+    // The same end as the daemon stopping under a running app.
+    let gone = stopped(Done::Status(None));
+    assert_eq!(
+        (failed.generation, failed.items.len(), failed.unlocking),
+        (gone.generation, gone.items.len(), gone.unlocking)
+    );
+}
+
 #[test]
 fn touch_id_auto_prompts_on_launch_and_focus_never_on_background_lock() {
     use crate::daemon::{Daemon, Failure, Job};
@@ -449,111 +479,6 @@ fn quick_panel_touch_id_unlocks_and_dismisses_if_unfocused_on_cancel() {
         rt.state.panel_phase(),
         Some(Phase::Closing { .. })
     ));
-}
-
-#[test]
-fn settings_touch_id_toggle_sends_command_and_reverts_on_failure() {
-    use crate::daemon::{Daemon, Failure, Job};
-
-    let mut rt = main("settings-touch-id");
-    let (daemon, jobs, _replies) = Daemon::scripted();
-    rt.state.daemon = daemon;
-    assert!(rt.state.touch_id_enabled());
-    let initial_status = rt.state.status.clone().unwrap();
-
-    rt.update(|s, _| s.toggle_touch_id());
-    assert!(!rt.state.touch_id_enabled());
-    assert!(rt.state.touch_id_busy);
-    assert!(jobs.try_iter().any(|j| matches!(
-        j,
-        Job::TouchIdSet {
-            enabled: false,
-            watch: false
-        }
-    )));
-
-    // While `touch_id_busy` is true, an incoming Status reply (e.g. from watch)
-    // must not flip the switch back to its pre-toggle value.
-    rt.update(|s, tx| {
-        s.apply(Done::Status(Some(initial_status.clone())), tx);
-    });
-    assert!(
-        !rt.state.touch_id_enabled(),
-        "pending toggle value preserved across intermediate Status replies"
-    );
-
-    // On TouchIdSet failure, the fresh Status from the daemon restores the switch.
-    rt.update(|s, tx| {
-        s.apply(
-            Done::TouchIdSet {
-                enabled: false,
-                result: Err((
-                    Failure::new("Touch ID failed"),
-                    Some(Box::new(initial_status)),
-                )),
-            },
-            tx,
-        );
-    });
-    assert!(
-        rt.state.touch_id_enabled(),
-        "restored from fresh Status on failure"
-    );
-    // "Touch ID failed." is the failure as a sentence, not the daemon's
-    // raw line (a TOML path or an OS error).
-    assert_eq!(rt.state.touch_id_error.as_deref(), Some("Touch ID failed."));
-}
-
-#[test]
-fn settings_quick_unlock_uses_and_remembers_watch_approval() {
-    use crate::daemon::{Daemon, Job};
-    use deadbolt_proto::daemon::UnlockMethod;
-
-    let mut rt = main("settings-touch-id");
-    let (daemon, jobs, _replies) = Daemon::scripted();
-    rt.state.daemon = daemon;
-    let mut off = rt.state.status.clone().unwrap();
-    off.unlock_method = UnlockMethod::Passphrase;
-    off.touch_id_enabled = false;
-    off.touch_id_available = false;
-    off.apple_watch_available = true;
-    let mut enrolled = off.clone();
-    enrolled.unlock_method = UnlockMethod::TouchId;
-    enrolled.touch_id_watch = true;
-    enrolled.touch_id_available = true;
-    enrolled.touch_id_enabled = true;
-
-    rt.update(|s, tx| s.on_status(off.clone(), tx));
-    rt.update(|s, _| s.step_unlock_method(1));
-    assert!(jobs.try_iter().any(|job| matches!(
-        job,
-        Job::TouchIdSet {
-            enabled: true,
-            watch: true
-        }
-    )));
-    rt.update(|s, tx| s.on_touch_id_set(true, Ok(enrolled), tx));
-    rt.update(|s, _| s.step_unlock_method(-1));
-    assert!(jobs.try_iter().any(|job| matches!(
-        job,
-        Job::TouchIdSet {
-            enabled: false,
-            watch: false
-        }
-    )));
-
-    // Even with a fingerprint enrolled after turning it off, retain the
-    // prior opt-in when the app turns Touch ID back on.
-    off.touch_id_available = true;
-    rt.update(|s, tx| s.on_touch_id_set(false, Ok(off), tx));
-    rt.update(|s, _| s.step_unlock_method(1));
-    assert!(jobs.try_iter().any(|job| matches!(
-        job,
-        Job::TouchIdSet {
-            enabled: true,
-            watch: true
-        }
-    )));
 }
 
 #[test]

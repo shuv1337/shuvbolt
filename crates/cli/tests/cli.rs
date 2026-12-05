@@ -58,8 +58,45 @@ impl Device {
             .env_remove("DEADBOLT_RELEASE_URL")
             .env_remove("DEADBOLT_FIXTURE_MANAGER")
             .env_remove("RUST_LOG")
+            // The daemon stops once this test binary is gone, however it
+            // ended, rather than living on under launchd.
+            .env("DEADBOLT_TEST_PARENT_PID", std::process::id().to_string())
             .stdin(Stdio::null());
         cmd
+    }
+
+    /// Sends SIGTERM to whatever holds this device's daemon lock
+    /// (`run/deadbolt<suffix>/daemon.lock`): the cleanup for a daemon
+    /// `debug daemon stop` couldn't reach.
+    fn terminate_daemon(&self) {
+        let Ok(dirs) = std::fs::read_dir(self.path("run")) else {
+            return;
+        };
+        for lock in dirs.flatten().map(|dir| dir.path().join("daemon.lock")) {
+            if !lock.exists() {
+                continue;
+            }
+            let Ok(out) = Command::new("lsof").arg("-t").arg(&lock).output() else {
+                continue;
+            };
+            let pids = String::from_utf8_lossy(&out.stdout)
+                .split_whitespace()
+                .filter_map(|pid| pid.parse::<i32>().ok())
+                .filter(|pid| u32::try_from(*pid).ok() != Some(std::process::id()))
+                .filter_map(rustix::process::Pid::from_raw)
+                .collect::<Vec<_>>();
+            for pid in pids {
+                eprintln!(
+                    "test cleanup: terminating daemon pid {}",
+                    pid.as_raw_nonzero()
+                );
+                if let Err(error) =
+                    rustix::process::kill_process(pid, rustix::process::Signal::TERM)
+                {
+                    eprintln!("test cleanup could not terminate it: {error}");
+                }
+            }
+        }
     }
 
     fn output(&self, cmd: &mut Command) -> Output {
@@ -171,8 +208,19 @@ impl Device {
 
 impl Drop for Device {
     fn drop(&mut self) {
-        if let Err(error) = self.cmd(&["debug", "daemon", "stop"]).output() {
-            eprintln!("test cleanup could not stop daemon: {error}");
+        match self.cmd(&["debug", "daemon", "stop"]).output() {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                eprintln!(
+                    "test cleanup could not stop daemon: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                self.terminate_daemon();
+            }
+            Err(error) => {
+                eprintln!("test cleanup could not stop daemon: {error}");
+                self.terminate_daemon();
+            }
         }
         if std::thread::panicking() {
             eprintln!(
@@ -182,6 +230,44 @@ impl Drop for Device {
             );
         }
     }
+}
+
+/// A daemon whose test is gone (killed before its cleanup ran) stops
+/// itself rather than living on under launchd.
+#[test]
+fn a_daemon_whose_test_is_gone_stops_itself() {
+    let a = Device::new();
+    let mut gone = Command::new("true").spawn().unwrap();
+    gone.wait().unwrap();
+    let mut daemon = a
+        .cmd(&["daemon"])
+        .env("DEADBOLT_TEST_PARENT_PID", gone.id().to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = daemon.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            drop(daemon.kill());
+            drop(daemon.wait());
+            panic!("the daemon outlived its test");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    // Run directly, the daemon logs to stderr rather than its log file.
+    let mut log = String::new();
+    daemon
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut log)
+        .unwrap();
+    assert!(status.success(), "{status:?}\n{log}");
+    assert!(log.contains("test process gone; stopping"), "{log}");
 }
 
 fn eventually(what: &str, mut check: impl FnMut() -> bool) {
@@ -1161,11 +1247,18 @@ fn shares_a_daemon_of_another_build() {
 #[test]
 fn replaces_a_daemon_of_an_older_protocol() {
     let a = Device::new();
+    // A daemon this copy can't use is named as soon as it answers, the one
+    // it just started too, and left running.
     let old = a.output(
         a.cmd(&["debug", "whoami"])
             .env("DEADBOLT_TEST_PROTOCOL", "1"),
     );
-    assert!(old.status.success());
+    assert!(!old.status.success());
+    let error = String::from_utf8_lossy(&old.stderr);
+    assert!(
+        error.contains("a Shuvbolt daemon of another build is running"),
+        "{error}"
+    );
     let old_pid = a.daemon_pid().unwrap();
 
     a.run(&["debug", "whoami"]);
@@ -1179,11 +1272,18 @@ fn replaces_a_daemon_of_an_older_protocol() {
 #[test]
 fn leaves_a_daemon_of_a_newer_protocol_running() {
     let a = Device::new();
+    // Named by the copy that started it too, as soon as it answers: it used
+    // to be taken for a daemon this copy speaks to.
     let newer = a.output(a.cmd(&["debug", "whoami"]).env(
         "DEADBOLT_TEST_PROTOCOL",
         (deadbolt_proto::daemon::PROTOCOL_VERSION + 1).to_string(),
     ));
-    assert!(newer.status.success());
+    assert!(!newer.status.success());
+    let error = String::from_utf8_lossy(&newer.stderr);
+    assert!(
+        error.contains("a newer Shuvbolt daemon is running"),
+        "{error}"
+    );
     let pid = a.daemon_pid().unwrap();
 
     let error = a.fail(&["debug", "whoami"]);
@@ -1994,7 +2094,8 @@ fn browser_host_lists_and_fills_only_for_the_page_site() {
             "save-form",
             "unlock-prompt",
             "open-app",
-            "site-recipe"
+            "site-recipe",
+            "card-copy"
         ])
     );
 

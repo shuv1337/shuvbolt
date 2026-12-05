@@ -12,12 +12,13 @@ use zeroize::Zeroizing;
 
 use crate::client;
 use crate::protocol::{
-    CARD_FORM_FIELDS, ErrorCode, FormKind, IDENTITY_FORM_FIELDS, LoginRef, SiteField,
+    CARD_FORM_FIELDS, ErrorCode, FormKind, IDENTITY_FORM_FIELDS, InvalidLoginRef, LoginRef,
+    PagePassword, Secret, SiteField,
 };
 use crate::site::Site;
 
 pub(in super::super) use deadbolt_proto::browser::{
-    Body, Envelope, ErrorCode as Code, FieldRules, MAX_REPLY, MAX_REQUEST, Request, format_ref,
+    Body, Envelope, ErrorCode as Code, FieldRules, MAX_REPLY, MAX_REQUEST, Request,
 };
 
 /// The longest item name the vault takes.
@@ -116,6 +117,33 @@ pub(super) fn form_fields(mut fields: Vec<String>) -> Result<Vec<String>, Refusa
     Ok(fields)
 }
 
+/// A page's password for `check` and `save`: the one typed, or a generated
+/// one's id, never both, with a username of at most [`MAX_USERNAME`].
+pub(super) fn check_login(
+    username: &str,
+    password: Option<Secret>,
+    generated: Option<String>,
+) -> Result<PagePassword, Refusal> {
+    if username.chars().count() > MAX_USERNAME {
+        return Err(Refusal::bad(format!(
+            "a username is at most {MAX_USERNAME} characters"
+        )));
+    }
+    match (password, generated) {
+        (Some(password), None) => {
+            let len = password.expose().chars().count();
+            if len == 0 || len > MAX_PASSWORD {
+                return Err(Refusal::bad(format!(
+                    "a password is 1 to {MAX_PASSWORD} characters"
+                )));
+            }
+            Ok(PagePassword::Typed(password))
+        }
+        (None, Some(id)) if !id.is_empty() && id.len() <= 64 => Ok(PagePassword::Generated(id)),
+        _ => Err(Refusal::bad("a password or a generated one's id, not both")),
+    }
+}
+
 pub(in super::super) struct Refusal {
     pub(super) code: Code,
     pub(super) message: String,
@@ -209,16 +237,8 @@ pub(super) fn site(origin: &str) -> Result<(), Refusal> {
 }
 
 pub(in super::super) fn parse_ref(text: &str) -> Result<LoginRef, Refusal> {
-    let hex = |s: &str, len: usize| {
-        s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    };
-    match text.split_once(':') {
-        Some((vault, item)) if hex(vault, 64) && hex(item, 32) => Ok(LoginRef {
-            vault: vault.into(),
-            item: item.into(),
-        }),
-        _ => Err(Refusal::bad("invalid ref")),
-    }
+    text.parse()
+        .map_err(|error: InvalidLoginRef| Refusal::bad(error.to_string()))
 }
 
 /// One frame: the length prefix and the JSON. A reply over the browser's

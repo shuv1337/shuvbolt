@@ -4,8 +4,8 @@ import { isRef, parseHostMessage } from "../src/protocol"
 const REF = `${"a".repeat(64)}:${"b".repeat(32)}`
 
 describe("parseHostMessage", () => {
-  test("hello", () => {
-    const m = parseHostMessage({ id: 1, type: "hello", protocol: 1, version: "0.4.0", status: "locked", detail: "Unlock Shuvbolt", capabilities: ["list", "fill", "check", "save"] })
+  test("hello, without the capabilities this extension doesn't know", () => {
+    const m = parseHostMessage({ id: 1, type: "hello", protocol: 1, version: "0.4.0", status: "locked", detail: "Unlock Shuvbolt", capabilities: ["list", "fill", "check", "save", "future-capability", 42] })
     expect(m).toEqual({
       kind: "reply",
       id: 1,
@@ -19,6 +19,12 @@ describe("parseHostMessage", () => {
     const list = parseHostMessage({ id: 1, type: "list", site: "bank.example", accounts: [{ ref, vault: "P", title: "Bank", hasPassword: true, hasTotp: false, urls: [], recipe }, { ref, vault: "P", title: "Big", hasPassword: true, hasTotp: false, urls: [], recipe: "x".repeat(513) }] })
     expect(list?.kind === "reply" && list.reply.type === "list" && list.reply.accounts.map((a) => a.recipe)).toEqual([recipe, undefined])
     expect(parseHostMessage({ id: 2, type: "save-recipe" })).toEqual({ kind: "reply", id: 2, reply: { type: "save-recipe" } })
+  })
+
+  test("copied-card says when the clipboard clears, and never carries a value", () => {
+    expect(parseHostMessage({ id: 3, type: "copied-card", verified: true, clearSecs: 30, value: "4242424242424242" })).toEqual({ kind: "reply", id: 3, reply: { type: "copied-card", verified: true, clearSecs: 30 } })
+    expect(parseHostMessage({ id: 3, type: "copied-card", clearSecs: 45.9 })).toEqual({ kind: "reply", id: 3, reply: { type: "copied-card", verified: false, clearSecs: 45 } })
+    for (const clearSecs of [undefined, "30", -1, Infinity]) expect(parseHostMessage({ id: 3, type: "copied-card", verified: true, clearSecs })).toBeNull()
   })
 
   test("hello says when Touch ID can unlock, and unlock-prompt says whether the app came forward", () => {
