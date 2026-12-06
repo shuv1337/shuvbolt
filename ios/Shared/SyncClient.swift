@@ -1,27 +1,40 @@
 import Foundation
 
 /// Authenticated E2EE `DBMX` pull client over Tailscale Serve with automatic
-/// multi-host failover, `ETag`/`If-None-Match` (`304`) caching, and
-/// anti-rollback enforcement.
+/// multi-host failover, `ETag`/`If-None-Match` (`304`) caching, per-request
+/// signing timestamps, and per-host anti-rollback enforcement.
 struct SyncClient: Sendable {
     typealias HTTPTransport = @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
 
     struct VaultBridge: Sendable {
         let loadRecords: @Sendable () -> [VaultRecord]
-        let importExport: @Sendable (Data, String, String?, String, Data?, UInt64) throws -> (record: VaultRecord, bundle: Data)
-        let markSynced: @Sendable (String, String?, String, UInt64) throws -> VaultRecord?
+        let importExport: @Sendable (Data, String, String, String?, String, String, Data?, UInt64) throws -> (record: VaultRecord, bundle: Data)
+        let markSynced: @Sendable (String, String?, String, String?, UInt64?, UInt64) throws -> VaultRecord?
 
         static var live: VaultBridge {
             VaultBridge(
                 loadRecords: { VaultLibrary.records() },
-                importExport: { data, label, packHash, host, secret, now in
+                importExport: { data, expectedVaultID, label, packHash, host, serverURL, secret, now in
                     try VaultLibrary.importSyncedExport(
-                        data, label: label, packHash: packHash, host: host,
-                        phoneSecret: secret, nowUnix: now
+                        data,
+                        expectedVaultID: expectedVaultID,
+                        label: label,
+                        packHash: packHash,
+                        host: host,
+                        serverURL: serverURL,
+                        phoneSecret: secret,
+                        nowUnix: now
                     )
                 },
-                markSynced: { id, packHash, host, now in
-                    try VaultLibrary.markSynced(vaultID: id, packHash: packHash, host: host, nowUnix: now)
+                markSynced: { id, packHash, host, serverURL, generation, now in
+                    try VaultLibrary.markSynced(
+                        vaultID: id,
+                        packHash: packHash,
+                        host: host,
+                        serverURL: serverURL,
+                        generation: generation,
+                        nowUnix: now
+                    )
                 }
             )
         }
@@ -55,25 +68,29 @@ struct SyncClient: Sendable {
         var error: String?
     }
 
-    static let timeoutInterval: TimeInterval = 10
+    static let requestTimeoutInterval: TimeInterval = 15
+    static let resourceTimeoutInterval: TimeInterval = 120
     static let renewWindowSeconds: UInt64 = 7 * 24 * 60 * 60
 
     private let transport: HTTPTransport
     private let bridge: VaultBridge
+    private let clock: @Sendable () -> UInt64
 
     init(
         transport: HTTPTransport? = nil,
-        bridge: VaultBridge = .live
+        bridge: VaultBridge = .live,
+        clock: @escaping @Sendable () -> UInt64 = { VaultLibrary.now }
     ) {
         self.transport = transport ?? Self.defaultTransport
         self.bridge = bridge
+        self.clock = clock
     }
 
     private static var defaultTransport: HTTPTransport {
         { request in
             let config = URLSessionConfiguration.ephemeral
-            config.timeoutIntervalForRequest = timeoutInterval
-            config.timeoutIntervalForResource = timeoutInterval
+            config.timeoutIntervalForRequest = requestTimeoutInterval
+            config.timeoutIntervalForResource = resourceTimeoutInterval
             config.waitsForConnectivity = false
             let session = URLSession(configuration: config)
             defer { session.finishTasksAndInvalidate() }
@@ -87,12 +104,12 @@ struct SyncClient: Sendable {
 
     /// Pulls authorized vaults across `servers` in priority order, failing over
     /// automatically when a server is unreachable or returns `503` (locked with
-    /// no pre-sealed cache).
+    /// no pre-sealed cache). Computes a fresh signing timestamp per request.
     func syncAll(
         servers: [SyncServer],
         authKey: SyncAuthKey,
         phoneSecret: Data?,
-        nowUnix: UInt64 = VaultLibrary.now
+        nowUnix: UInt64? = nil
     ) async -> Outcome {
         var updatedServers = servers
         var updatedVaultIDs: [String] = []
@@ -102,6 +119,8 @@ struct SyncClient: Sendable {
         var usedHost: String?
         var lastFailure: String?
         var anyHostSucceeded = false
+
+        let currentTime: () -> UInt64 = { nowUnix ?? clock() }
 
         guard !updatedServers.isEmpty else {
             return Outcome(
@@ -123,7 +142,7 @@ struct SyncClient: Sendable {
                     baseURL: server.url,
                     path: listPath,
                     authKey: authKey,
-                    nowUnix: nowUnix,
+                    timestamp: currentTime(),
                     ifNoneMatch: nil
                 )
                 listResponse = try await transport(request)
@@ -176,11 +195,12 @@ struct SyncClient: Sendable {
             for remote in remoteVaults {
                 if syncedVaults.contains(remote.id) { continue }
                 let existing = localRecords[remote.id]
+                let reqNow = currentTime()
                 let etagToSend: String? = {
                     guard let existing,
                           let hash = existing.packHash,
                           !hash.isEmpty,
-                          existing.expiresUnix > nowUnix &+ Self.renewWindowSeconds
+                          existing.expiresUnix > reqNow &+ Self.renewWindowSeconds
                     else { return nil }
                     return "\"\(hash)\""
                 }()
@@ -192,7 +212,7 @@ struct SyncClient: Sendable {
                         baseURL: server.url,
                         path: exportPath,
                         authKey: authKey,
-                        nowUnix: nowUnix,
+                        timestamp: reqNow,
                         ifNoneMatch: etagToSend
                     )
                     exportResponse = try await transport(request)
@@ -204,11 +224,22 @@ struct SyncClient: Sendable {
                 }
 
                 let (body, http) = exportResponse
+                let commitNow = currentTime()
+                let headerGen = http.value(forHTTPHeaderField: "X-Shuvbolt-Generation").flatMap(UInt64.init)
+                let headerExp = http.value(forHTTPHeaderField: "X-Shuvbolt-Expires-Unix").flatMap(UInt64.init)
+
                 switch http.statusCode {
                 case 304:
                     let headerHash = Self.parseETag(http.value(forHTTPHeaderField: "ETag")) ?? remote.packHash
                     do {
-                        _ = try bridge.markSynced(remote.id, headerHash.isEmpty ? nil : headerHash, server.name, nowUnix)
+                        _ = try bridge.markSynced(
+                            remote.id,
+                            headerHash.isEmpty ? nil : headerHash,
+                            server.name,
+                            server.url,
+                            headerGen ?? (remote.generation > 0 ? remote.generation : nil),
+                            commitNow
+                        )
                         syncedVaults.insert(remote.id)
                         pendingVaults.remove(remote.id)
                         serverSyncedAny = true
@@ -217,17 +248,47 @@ struct SyncClient: Sendable {
                     }
                 case 200:
                     let headerHash = Self.parseETag(http.value(forHTTPHeaderField: "ETag")) ?? remote.packHash
+                    // Skip redundant Keychain re-import if a locked host returned an
+                    // unchanged cached pack whose expiry does not extend ours and our
+                    // existing bundle still has > 7 days remaining.
+                    if let existing,
+                       !headerHash.isEmpty,
+                       existing.packHash == headerHash,
+                       existing.expiresUnix > commitNow &+ Self.renewWindowSeconds,
+                       let offeredExp = headerExp,
+                       offeredExp <= existing.expiresUnix {
+                        do {
+                            _ = try bridge.markSynced(
+                                remote.id,
+                                headerHash,
+                                server.name,
+                                server.url,
+                                headerGen ?? (remote.generation > 0 ? remote.generation : nil),
+                                commitNow
+                            )
+                            syncedVaults.insert(remote.id)
+                            pendingVaults.remove(remote.id)
+                            serverSyncedAny = true
+                            continue
+                        } catch {
+                            serverError = "\(remote.name): \(error.localizedDescription)"
+                            continue
+                        }
+                    }
+
                     let label = remote.name.isEmpty
                         ? (http.value(forHTTPHeaderField: "X-Shuvbolt-Vault-Name") ?? existing?.label ?? "Vault")
                         : remote.name
                     do {
                         let result = try bridge.importExport(
                             body,
+                            remote.id,
                             label,
                             headerHash.isEmpty ? nil : headerHash,
                             server.name,
+                            server.url,
                             phoneSecret,
-                            nowUnix
+                            commitNow
                         )
                         syncedVaults.insert(remote.id)
                         pendingVaults.remove(remote.id)
@@ -251,7 +312,7 @@ struct SyncClient: Sendable {
 
             if serverSyncedAny || (remoteVaults.isEmpty && serverError == nil) {
                 anyHostSucceeded = true
-                updatedServers[index].lastSuccessUnix = nowUnix
+                updatedServers[index].lastSuccessUnix = currentTime()
                 updatedServers[index].lastError = serverError
                 if usedHost == nil { usedHost = server.name }
             } else if let serverError {
@@ -288,17 +349,23 @@ struct SyncClient: Sendable {
         baseURL: String,
         path: String,
         authKey: SyncAuthKey,
-        nowUnix: UInt64,
+        timestamp: UInt64,
         ifNoneMatch: String?
     ) throws -> URLRequest {
         let base = baseURL.hasSuffix("/") ? String(baseURL.dropLast()) : baseURL
         guard let url = URL(string: base + path) else {
             throw SyncConfigError.invalidURL("Invalid request URL.")
         }
-        var request = URLRequest(url: url, timeoutInterval: Self.timeoutInterval)
+        let authority = try SyncAuthKey.authority(from: base)
+        var request = URLRequest(url: url, timeoutInterval: Self.requestTimeoutInterval)
         request.httpMethod = "GET"
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        let headers = try authKey.signRequest(method: "GET", path: path, timestamp: nowUnix)
+        let headers = try authKey.signRequest(
+            authority: authority,
+            method: "GET",
+            path: path,
+            timestamp: timestamp
+        )
         for (name, value) in headers {
             request.setValue(value, forHTTPHeaderField: name)
         }

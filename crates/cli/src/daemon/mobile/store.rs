@@ -8,13 +8,17 @@
 //! phone's X25519 key. All files are written atomically with mode `0600` in
 //! `0700` directories, so the loopback sync server can authenticate and serve
 //! cached vaults even while the daemon is locked.
+//!
+//! An in-memory `Arc<PhoneRegistry>` behind an `RwLock` serves HTTP auth
+//! lookups with zero disk I/O and zero contention with `.dbmx` cache writes.
 
+use std::collections::BTreeSet;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::{Context, Result, bail};
 use deadbolt_proto::daemon::MobilePhoneInfo;
@@ -48,6 +52,26 @@ pub struct CacheMeta {
     pub sealed_unix: u64,
 }
 
+/// Immutable in-memory snapshot of `phones.json` for non-blocking HTTP auth.
+#[derive(Debug, Default, Clone)]
+pub struct PhoneRegistry {
+    phones: Vec<PairedPhone>,
+}
+
+impl PhoneRegistry {
+    pub fn find_by_auth_key(&self, auth_key: &str) -> Option<PairedPhone> {
+        self.phones.iter().find(|p| p.auth_key == auth_key).cloned()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.phones.is_empty()
+    }
+
+    pub fn phones(&self) -> &[PairedPhone] {
+        &self.phones
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct RegistryFile {
     #[serde(default = "default_version")]
@@ -61,17 +85,22 @@ fn default_version() -> u32 {
 }
 
 /// Manages `phones.json` and `cache/` under `<data>/mobile-sync/`, serializing
-/// file updates in-process so `.dbmx` and `.meta.json` are never read torn.
+/// file updates in-process so `.dbmx` and `.meta.json` are never read torn and
+/// keeping an in-memory `Arc<PhoneRegistry>` for lock-free HTTP auth lookups.
 pub struct MobileSyncStore {
     root: PathBuf,
     io: Mutex<()>,
+    registry: RwLock<Arc<PhoneRegistry>>,
 }
 
 impl MobileSyncStore {
     pub fn new(data_dir: &Path) -> Self {
+        let root = data_dir.join(ROOT_DIR);
+        let initial = read_phones_from_path(&root.join(PHONES_FILE)).unwrap_or_default();
         Self {
-            root: data_dir.join(ROOT_DIR),
+            root,
             io: Mutex::new(()),
+            registry: RwLock::new(Arc::new(PhoneRegistry { phones: initial })),
         }
     }
 
@@ -93,22 +122,26 @@ impl MobileSyncStore {
         ))
     }
 
-    /// Reads all paired phones from `phones.json`. Missing file returns empty.
-    pub fn list_phones(&self) -> Result<Vec<PairedPhone>> {
-        let _guard = lock(&self.io);
-        self.read_phones_unlocked()
+    /// Returns a lock-free snapshot of the paired phone registry (zero disk I/O).
+    pub fn registry_snapshot(&self) -> Arc<PhoneRegistry> {
+        self.registry
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
-    /// Finds a paired phone by its exact canonical `dbauth1…` key.
-    pub fn find_by_auth_key(&self, auth_key: &str) -> Result<Option<PairedPhone>> {
-        let _guard = lock(&self.io);
-        Ok(self
-            .read_phones_unlocked()?
-            .into_iter()
-            .find(|p| p.auth_key == auth_key))
+    /// Reads all paired phones from the in-memory registry snapshot.
+    pub fn list_phones(&self) -> Vec<PairedPhone> {
+        self.registry_snapshot().phones().to_vec()
     }
 
-    /// Pairs (or adds `vault_id` to) a phone in `phones.json`.
+    /// Finds a paired phone by its exact canonical `dbauth1…` key in memory.
+    pub fn find_by_auth_key(&self, auth_key: &str) -> Option<PairedPhone> {
+        self.registry_snapshot().find_by_auth_key(auth_key)
+    }
+
+    /// Pairs (or adds `vault_id` to) a phone in `phones.json` and refreshes
+    /// the in-memory registry.
     pub fn upsert_phone(
         &self,
         fingerprint: String,
@@ -158,7 +191,8 @@ impl MobileSyncStore {
     }
 
     /// Revokes a paired phone (or removes one `vault_id` from it when `Some`),
-    /// deleting all matching cached `.dbmx` and `.meta.json` files.
+    /// deleting all matching cached `.dbmx` and `.meta.json` files and updating
+    /// the in-memory registry.
     pub fn revoke_phone(&self, selector: &str, vault_id: Option<&str>) -> Result<(String, String)> {
         let query = selector.trim();
         if query.is_empty() {
@@ -189,6 +223,60 @@ impl MobileSyncStore {
         }
         self.write_phones_unlocked(&phones)?;
         Ok((fingerprint, name))
+    }
+
+    /// Removes any vault ID not in `retained_vaults` from all phone records in
+    /// `phones.json` (dropping phones whose vault list becomes empty) and
+    /// deletes `cache/<vault_id>/` for every removed vault.
+    pub fn prune_vaults_not_in(&self, retained_vaults: &BTreeSet<String>) -> Result<usize> {
+        let _guard = lock(&self.io);
+        let mut phones = self.read_phones_unlocked()?;
+        let mut pruned_vaults: BTreeSet<String> = BTreeSet::new();
+        let mut changed = false;
+
+        for phone in &mut phones {
+            let before = phone.vault_ids.len();
+            phone.vault_ids.retain(|vid| {
+                if retained_vaults.contains(vid) {
+                    true
+                } else {
+                    pruned_vaults.insert(vid.clone());
+                    false
+                }
+            });
+            if phone.vault_ids.len() != before {
+                changed = true;
+            }
+        }
+        let phones_before = phones.len();
+        phones.retain(|p| !p.vault_ids.is_empty());
+        if phones.len() != phones_before {
+            changed = true;
+        }
+
+        // Remove cache directories for every pruned vault and any orphaned cache dir.
+        for vid in &pruned_vaults {
+            if validate_vault_id(vid).is_ok() {
+                fs::remove_dir_all(self.cache_root().join(vid)).ok();
+            }
+        }
+        if let Ok(entries) = fs::read_dir(self.cache_root()) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir()
+                    && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                    && !retained_vaults.contains(name)
+                {
+                    fs::remove_dir_all(&path).ok();
+                    pruned_vaults.insert(name.to_owned());
+                }
+            }
+        }
+
+        if changed {
+            self.write_phones_unlocked(&phones)?;
+        }
+        Ok(pruned_vaults.len())
     }
 
     /// Reads the cached `.meta.json` (only if the companion `.dbmx` also exists).
@@ -222,14 +310,62 @@ impl MobileSyncStore {
         Ok(Some((meta, dbmx)))
     }
 
-    /// Writes `.dbmx` first and `.meta.json` second, both atomically (`0600`).
-    pub fn write_cache(&self, meta: &CacheMeta, fingerprint: &str, dbmx: &[u8]) -> Result<()> {
-        let _guard = lock(&self.io);
+    /// Writes `.dbmx` and `.meta.json` atomically (`0600`), re-checking under
+    /// the `io` lock that `auth_key` is still authorized for `meta.vault_id`
+    /// before renaming into place so a concurrent revoke cannot be resurrected.
+    /// Returns `Ok(true)` if committed, or `Ok(false)` if skipped due to revoke.
+    pub fn write_cache(
+        &self,
+        meta: &CacheMeta,
+        fingerprint: &str,
+        auth_key: &str,
+        dbmx: &[u8],
+    ) -> Result<bool> {
         let (dbmx_path, meta_path) = self.cache_paths(&meta.vault_id, fingerprint)?;
-        write_atomic_0600(&dbmx_path, dbmx)?;
         let meta_json = serde_json::to_vec_pretty(meta).context("serializing cache metadata")?;
-        write_atomic_0600(&meta_path, &meta_json)?;
-        Ok(())
+
+        // Stage temp files before taking the `io` lock so large writes do not
+        // hold the mutex, then atomically verify pairing and commit under `io`.
+        let parent = dbmx_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let dbmx_tmp = stage_temp_0600(parent, dbmx)?;
+        let meta_tmp = match stage_temp_0600(parent, &meta_json) {
+            Ok(path) => path,
+            Err(error) => {
+                fs::remove_file(&dbmx_tmp).ok();
+                return Err(error);
+            }
+        };
+
+        let _guard = lock(&self.io);
+        let still_paired = self.read_phones_unlocked()?.iter().any(|p| {
+            p.auth_key == auth_key
+                && p.fingerprint == fingerprint
+                && p.vault_ids.iter().any(|v| v == &meta.vault_id)
+        });
+        if !still_paired {
+            fs::remove_file(&dbmx_tmp).ok();
+            fs::remove_file(&meta_tmp).ok();
+            fs::remove_dir(parent).ok();
+            return Ok(false);
+        }
+
+        let committed = (|| -> Result<()> {
+            fs::rename(&dbmx_tmp, &dbmx_path)
+                .with_context(|| format!("renaming to {}", dbmx_path.display()))?;
+            fs::rename(&meta_tmp, &meta_path)
+                .with_context(|| format!("renaming to {}", meta_path.display()))?;
+            deadbolt_os::fs::sync_dir(parent)
+                .with_context(|| format!("syncing {}", parent.display()))
+        })();
+        if committed.is_err() {
+            fs::remove_file(&dbmx_tmp).ok();
+            fs::remove_file(&meta_tmp).ok();
+        }
+        committed?;
+        Ok(true)
     }
 
     /// Converts a `PairedPhone` into the protocol's `MobilePhoneInfo`, attaching
@@ -270,15 +406,7 @@ impl MobileSyncStore {
     }
 
     fn read_phones_unlocked(&self) -> Result<Vec<PairedPhone>> {
-        let path = self.phones_path();
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-        };
-        let file: RegistryFile = serde_json::from_slice(&bytes)
-            .with_context(|| format!("parsing {}", path.display()))?;
-        Ok(file.phones)
+        read_phones_from_path(&self.phones_path())
     }
 
     fn write_phones_unlocked(&self, phones: &[PairedPhone]) -> Result<()> {
@@ -287,7 +415,11 @@ impl MobileSyncStore {
             phones: phones.to_vec(),
         };
         let body = serde_json::to_vec_pretty(&file).context("serializing phones.json")?;
-        write_atomic_0600(&self.phones_path(), &body)
+        write_atomic_0600(&self.phones_path(), &body)?;
+        *self.registry.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(PhoneRegistry {
+            phones: phones.to_vec(),
+        });
+        Ok(())
     }
 
     fn read_cache_meta_unlocked(
@@ -335,16 +467,25 @@ impl MobileSyncStore {
     }
 }
 
+fn read_phones_from_path(path: &Path) -> Result<Vec<PairedPhone>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let file: RegistryFile =
+        serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
+    Ok(file.phones)
+}
+
 fn find_matching_index(phones: &[PairedPhone], query: &str) -> Result<usize> {
     let lower = query.to_ascii_lowercase();
-    // Exact fingerprint or auth_key first.
     if let Some(idx) = phones
         .iter()
         .position(|p| p.fingerprint.eq_ignore_ascii_case(query) || p.auth_key == lower)
     {
         return Ok(idx);
     }
-    // Exact case-insensitive name.
     let name_matches: Vec<usize> = phones
         .iter()
         .enumerate()
@@ -357,7 +498,6 @@ fn find_matching_index(phones: &[PairedPhone], query: &str) -> Result<usize> {
     if name_matches.len() > 1 {
         bail!("multiple paired phones match '{query}'; specify the fingerprint");
     }
-    // Unique fingerprint prefix.
     let prefix_matches: Vec<usize> = phones
         .iter()
         .enumerate()
@@ -410,13 +550,9 @@ fn validate_fingerprint(fp: &str) -> Result<()> {
     Ok(())
 }
 
-/// Atomically writes `bytes` to `path` with mode `0600` (parent dirs `0700`),
-/// syncing file contents and the parent directory.
-fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+/// Writes `bytes` to a unique `0600` temp file under `parent` (created `0700`)
+/// and syncs its contents to disk.
+fn stage_temp_0600(parent: &Path, bytes: &[u8]) -> Result<PathBuf> {
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -435,15 +571,31 @@ fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
         file.write_all(bytes)
             .with_context(|| format!("writing {}", tmp.display()))?;
         file.sync_all()
-            .with_context(|| format!("syncing {}", tmp.display()))?;
-        drop(file);
-        fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))?;
-        deadbolt_os::fs::sync_dir(parent).with_context(|| format!("syncing {}", parent.display()))
+            .with_context(|| format!("syncing {}", tmp.display()))
     })();
     if written.is_err() {
         fs::remove_file(&tmp).ok();
     }
-    written
+    written?;
+    Ok(tmp)
+}
+
+/// Atomically writes `bytes` to `path` with mode `0600` (parent dirs `0700`),
+/// syncing file contents and the parent directory.
+fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp = stage_temp_0600(parent, bytes)?;
+    let committed = (|| -> Result<()> {
+        fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))?;
+        deadbolt_os::fs::sync_dir(parent).with_context(|| format!("syncing {}", parent.display()))
+    })();
+    if committed.is_err() {
+        fs::remove_file(&tmp).ok();
+    }
+    committed
 }
 
 #[cfg(test)]
@@ -471,6 +623,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(phone.vault_ids, vec![VAULT_A]);
+        assert!(store.find_by_auth_key("dbauth1example").is_some());
 
         // Adding a second vault appends to the existing phone entry.
         let phone = store
@@ -503,7 +656,11 @@ mod tests {
                 expires_unix: 1_702_000_000,
                 sealed_unix: 1_700_000_020,
             };
-            store.write_cache(&meta, "1234-abcd", b"DBMX...").unwrap();
+            assert!(
+                store
+                    .write_cache(&meta, "1234-abcd", "dbauth1example", b"DBMX...")
+                    .unwrap()
+            );
         }
         let dbmx_mode = fs::metadata(
             dir.path()
@@ -523,11 +680,109 @@ mod tests {
         store.revoke_phone("Kyle's iPhone", Some(VAULT_A)).unwrap();
         assert!(store.read_cache(VAULT_A, "1234-abcd").unwrap().is_none());
         assert!(store.read_cache(VAULT_B, "1234-abcd").unwrap().is_some());
-        assert_eq!(store.list_phones().unwrap()[0].vault_ids, vec![VAULT_B]);
+        assert_eq!(store.list_phones()[0].vault_ids, vec![VAULT_B]);
 
         // Full revoke removes phone and all remaining cache.
         store.revoke_phone("1234-abcd", None).unwrap();
-        assert!(store.list_phones().unwrap().is_empty());
+        assert!(store.list_phones().is_empty());
+        assert!(store.find_by_auth_key("dbauth1example").is_none());
         assert!(store.read_cache(VAULT_B, "1234-abcd").unwrap().is_none());
+    }
+
+    #[test]
+    fn write_cache_after_revoke_does_not_recreate_dbmx() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MobileSyncStore::new(dir.path());
+        store
+            .upsert_phone(
+                "1234-abcd".into(),
+                "iPhone".into(),
+                "dbphone1example".into(),
+                "dbauth1example".into(),
+                VAULT_A.into(),
+                1_700_000_000,
+            )
+            .unwrap();
+        store.revoke_phone("1234-abcd", None).unwrap();
+
+        let meta = CacheMeta {
+            vault_id: VAULT_A.into(),
+            vault_name: "personal".into(),
+            generation: 1,
+            pack_hash: "aa".repeat(32),
+            expires_unix: 1_702_000_000,
+            sealed_unix: 1_700_000_010,
+        };
+        let committed = store
+            .write_cache(&meta, "1234-abcd", "dbauth1example", b"DBMX...")
+            .unwrap();
+        assert!(!committed, "revoked phone cache write must be skipped");
+        assert!(store.read_cache(VAULT_A, "1234-abcd").unwrap().is_none());
+        assert!(
+            !dir.path()
+                .join(format!("mobile-sync/cache/{VAULT_A}/1234-abcd.dbmx"))
+                .exists()
+        );
+    }
+
+    #[test]
+    fn prune_vaults_removes_missing_vaults_and_cache_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = MobileSyncStore::new(dir.path());
+        store
+            .upsert_phone(
+                "1234-abcd".into(),
+                "iPhone".into(),
+                "dbphone1example".into(),
+                "dbauth1example".into(),
+                VAULT_A.into(),
+                1_700_000_000,
+            )
+            .unwrap();
+        store
+            .upsert_phone(
+                "1234-abcd".into(),
+                "iPhone".into(),
+                "dbphone1example".into(),
+                "dbauth1example".into(),
+                VAULT_B.into(),
+                1_700_000_000,
+            )
+            .unwrap();
+        for vid in [VAULT_A, VAULT_B] {
+            let meta = CacheMeta {
+                vault_id: vid.into(),
+                vault_name: "v".into(),
+                generation: 1,
+                pack_hash: "dd".repeat(32),
+                expires_unix: 1_702_000_000,
+                sealed_unix: 1_700_000_010,
+            };
+            store
+                .write_cache(&meta, "1234-abcd", "dbauth1example", b"DBMX")
+                .unwrap();
+        }
+
+        // Retain only VAULT_B -> VAULT_A pruned from phones.json and cache/.
+        let retained: BTreeSet<String> = [VAULT_B.to_owned()].into_iter().collect();
+        let pruned = store.prune_vaults_not_in(&retained).unwrap();
+        assert_eq!(pruned, 1);
+        assert_eq!(store.list_phones()[0].vault_ids, vec![VAULT_B]);
+        assert!(
+            !dir.path()
+                .join(format!("mobile-sync/cache/{VAULT_A}"))
+                .exists()
+        );
+        assert!(store.read_cache(VAULT_B, "1234-abcd").unwrap().is_some());
+
+        // Retain nothing -> phone entry removed too and VAULT_B cache removed.
+        let pruned_all = store.prune_vaults_not_in(&BTreeSet::new()).unwrap();
+        assert_eq!(pruned_all, 1);
+        assert!(store.list_phones().is_empty());
+        assert!(
+            !dir.path()
+                .join(format!("mobile-sync/cache/{VAULT_B}"))
+                .exists()
+        );
     }
 }

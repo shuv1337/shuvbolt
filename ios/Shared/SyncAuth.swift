@@ -5,6 +5,7 @@ import Security
 enum SyncAuthError: LocalizedError, Equatable, Sendable {
     case invalidKeyLength
     case invalidAuthKey(String)
+    case invalidAuthority(String)
     case randomFailure(OSStatus)
 
     var errorDescription: String? {
@@ -12,6 +13,8 @@ enum SyncAuthError: LocalizedError, Equatable, Sendable {
         case .invalidKeyLength:
             return "Invalid Ed25519 sync auth key length."
         case let .invalidAuthKey(reason):
+            return reason
+        case let .invalidAuthority(reason):
             return reason
         case let .randomFailure(status):
             return "Could not generate request nonce (status \(status))."
@@ -25,6 +28,8 @@ enum SyncAuthError: LocalizedError, Equatable, Sendable {
 /// Format shared with Rust (`crates/cli/src/daemon/mobile/auth.rs`):
 /// - `checksum = SHA256("shuvbolt/v1 mobile auth\0" || pub32)[0..4]`
 /// - `dbauth1` + lowercase unpadded RFC 4648 base32 of `pub32 || checksum` (65 chars)
+/// - Canonical signed request string (authority-bound via `X-Shuvbolt-Host`):
+///   `"shuvbolt/v1 mobile-sync\n" + AUTHORITY + "\n" + METHOD + "\n" + PATH + "\n" + TIMESTAMP + "\n" + NONCE + "\n"`
 struct SyncAuthKey: Equatable, Sendable {
     static let prefix = "dbauth1"
     static let checksumDomain = Data("shuvbolt/v1 mobile auth\0".utf8)
@@ -85,25 +90,64 @@ struct SyncAuthKey: Equatable, Sendable {
         return pub
     }
 
+    /// Extracts the normalized lowercase `host` or `host:port` authority from an
+    /// `https://` URL, omitting default port `:443`.
+    static func authority(from httpsURL: String) throws -> String {
+        guard let components = URLComponents(string: httpsURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+              components.scheme?.lowercased() == "https",
+              let rawHost = components.host,
+              !rawHost.isEmpty
+        else {
+            throw SyncAuthError.invalidAuthority("Could not extract HTTPS authority from sync URL.")
+        }
+        let host = rawHost.lowercased()
+        let formattedHost = host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host
+        if let port = components.port, port != 443 {
+            return "\(formattedHost):\(port)"
+        }
+        return formattedHost
+    }
+
     static func pairingToken(phoneKey: String, authKey: String) -> String {
         "\(phoneTokenPrefix)\(phoneKey):\(authKey)"
     }
 
-    static func canonicalMessage(method: String, path: String, timestamp: UInt64, nonce: String) -> Data {
-        Data("\(requestDomain)\n\(method)\n\(path)\n\(timestamp)\n\(nonce)\n".utf8)
+    static func canonicalMessage(
+        authority: String,
+        method: String,
+        path: String,
+        timestamp: UInt64,
+        nonce: String
+    ) -> Data {
+        Data("\(requestDomain)\n\(authority)\n\(method)\n\(path)\n\(timestamp)\n\(nonce)\n".utf8)
     }
 
     func signRequest(
+        authority: String,
         method: String,
         path: String,
         timestamp: UInt64 = UInt64(Date().timeIntervalSince1970),
         nonce: String? = nil
     ) throws -> [String: String] {
+        var normalizedAuthority = authority.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalizedAuthority.hasSuffix(":443") {
+            normalizedAuthority = String(normalizedAuthority.dropLast(4))
+        }
+        guard !normalizedAuthority.isEmpty else {
+            throw SyncAuthError.invalidAuthority("Authority cannot be empty.")
+        }
         let nonceHex = try nonce ?? Self.randomNonceHex()
-        let message = Self.canonicalMessage(method: method, path: path, timestamp: timestamp, nonce: nonceHex)
+        let message = Self.canonicalMessage(
+            authority: normalizedAuthority,
+            method: method,
+            path: path,
+            timestamp: timestamp,
+            nonce: nonceHex
+        )
         let privateKey = try Curve25519.Signing.PrivateKey(rawRepresentation: secretData)
         let signature = try privateKey.signature(for: message)
         return [
+            "X-Shuvbolt-Host": normalizedAuthority,
             "X-Shuvbolt-Auth-Key": authKeyText,
             "X-Shuvbolt-Timestamp": String(timestamp),
             "X-Shuvbolt-Nonce": nonceHex,

@@ -23,6 +23,10 @@ struct VaultRecord: Codable, Identifiable, Equatable, Sendable {
     var lastSyncedUnix: UInt64? = nil
     /// Display name of the host that served the last successful sync.
     var lastSyncedHost: String? = nil
+    /// Highest pack generation accepted per normalized sync server URL.
+    /// Each desktop maintains an independent local pack counter, so anti-rollback
+    /// is enforced monotonically per `(vault, serverURL)`.
+    var hostGenerations: [String: UInt64]? = nil
 
     var effectiveBundleAccount: String {
         bundleAccount ?? Keychain.legacyBundleAccount(id)
@@ -112,40 +116,50 @@ enum VaultLibrary {
         case reject(reason: String)
     }
 
-    /// Anti-rollback guard for synced `DBMX` exports:
-    /// - Rejects any export with `importedGeneration < previous.generation`.
-    /// - At the same generation, allows key renewals (`importedExpiresUnix >= previous.expiresUnix`)
-    ///   and clean pack-hash updates, while rejecting backwards expiry.
+    /// Per-host monotonic anti-rollback guard for synced `DBMX` exports.
+    ///
+    /// Each desktop maintains its own independent local pack generation counter,
+    /// so generation monotonicity is enforced per `(vault, serverURL)` rather
+    /// than globally across failover hosts.
     static func checkAntiRollback(
         previous: VaultRecord?,
+        serverURL: String,
         importedGeneration: UInt64,
         importedExpiresUnix: UInt64,
-        importedPackHash: String?
+        host: String? = nil
     ) -> SyncRollbackCheck {
-        guard let previous else { return .accept }
-        if importedGeneration < previous.generation {
+        guard let previous,
+              let recorded = previous.hostGenerations?[serverURL]
+        else { return .accept }
+        if importedGeneration < recorded {
             return .reject(
-                reason: "Refused older pack generation \(importedGeneration) (this phone has \(previous.generation))."
+                reason: "Refused older pack generation \(importedGeneration) (this phone already accepted \(recorded) from this host). Remove and re-add the vault in Settings if you reset your computer's vault."
             )
         }
-        if importedGeneration == previous.generation && importedExpiresUnix < previous.expiresUnix {
+        if importedGeneration == recorded,
+           let host,
+           previous.lastSyncedHost == host,
+           previous.generation == recorded,
+           importedExpiresUnix < previous.expiresUnix {
             return .reject(
-                reason: "Refused older key expiry for pack generation \(importedGeneration)."
+                reason: "Refused older key expiry for pack generation \(importedGeneration). Remove and re-add the vault in Settings if you reset your computer's vault."
             )
         }
-        let _ = importedPackHash
         return .accept
     }
 
-    /// Opens a synced `DBMX` export from a Tailscale host, enforcing
+    /// Opens a synced `DBMX` export from a Tailscale host, verifying that the
+    /// decrypted vault matches `expectedVaultID` and enforcing per-host
     /// anti-rollback before committing the new Keychain bundle and record.
     /// Returns both the committed record and the in-memory bundle so an already
     /// unlocked session can refresh immediately without a second Face ID prompt.
     static func importSyncedExport(
         _ data: Data,
+        expectedVaultID: String,
         label: String,
         packHash: String?,
         host: String,
+        serverURL: String,
         phoneSecret: Data? = nil,
         nowUnix: UInt64 = Self.now
     ) throws -> (record: VaultRecord, bundle: Data) {
@@ -162,39 +176,93 @@ enum VaultLibrary {
         let imported = try deadboltImport(
             vaultsDir: vaultsDir.path, export: data, phoneSecretBytes: secret, nowUnix: nowUnix
         )
-        let previous = existing.first { $0.id == imported.vaultId }
-        if case let .reject(reason) = checkAntiRollback(
-            previous: previous,
-            importedGeneration: imported.generation,
-            importedExpiresUnix: imported.expiresUnix,
-            importedPackHash: packHash
-        ) {
-            if previous?.packFile != imported.packFile {
+        let record = try commitSyncedImport(
+            imported,
+            expectedVaultID: expectedVaultID,
+            label: label,
+            packHash: packHash,
+            host: host,
+            serverURL: serverURL,
+            vaultsDir: vaultsDir,
+            existing: existing,
+            nowUnix: nowUnix
+        )
+        return (record, imported.bundle)
+    }
+
+    /// Validates `expectedVaultID` and per-host anti-rollback for a staged
+    /// synced import, cleaning up the staged pack file on any rejection before
+    /// committing via `commitImport`.
+    static func commitSyncedImport(
+        _ imported: ImportedVault,
+        expectedVaultID: String,
+        label: String,
+        packHash: String?,
+        host: String,
+        serverURL: String,
+        vaultsDir: URL = Self.vaultsDir,
+        existing: [VaultRecord],
+        nowUnix: UInt64 = Self.now,
+        newAccount: String? = nil,
+        bundleStore: BundleStore = .keychain,
+        saveRecords: ([VaultRecord]) throws -> Void = { try Self.save($0) },
+        prunePacks: (String, String, String) throws -> Void = {
+            try pruneVaultPacks(vaultsDir: $0, vaultId: $1, keepPackFile: $2)
+        }
+    ) throws -> VaultRecord {
+        let removeStagedIfUnused = {
+            let matchingExisting = existing.first { $0.id == imported.vaultId }
+            if matchingExisting?.packFile != imported.packFile {
                 let stagedPack = vaultsDir
                     .appendingPathComponent(imported.vaultId, isDirectory: true)
                     .appendingPathComponent(imported.packFile)
                 try? FileManager.default.removeItem(at: stagedPack)
             }
+        }
+
+        guard imported.vaultId == expectedVaultID else {
+            removeStagedIfUnused()
+            throw LibraryError.vaultMismatch(expected: expectedVaultID, actual: imported.vaultId)
+        }
+
+        let previous = existing.first { $0.id == imported.vaultId }
+        if case let .reject(reason) = checkAntiRollback(
+            previous: previous,
+            serverURL: serverURL,
+            importedGeneration: imported.generation,
+            importedExpiresUnix: imported.expiresUnix,
+            host: host
+        ) {
+            removeStagedIfUnused()
             throw LibraryError.rollbackRejected(reason)
         }
-        let record = try commitImport(
+
+        return try commitImport(
             imported,
             label: label,
+            vaultsDir: vaultsDir,
             existing: existing,
             nowUnix: nowUnix,
+            newAccount: newAccount,
             packHash: packHash,
             lastSyncedUnix: nowUnix,
-            lastSyncedHost: host
+            lastSyncedHost: host,
+            serverURL: serverURL,
+            bundleStore: bundleStore,
+            saveRecords: saveRecords,
+            prunePacks: prunePacks
         )
-        return (record, imported.bundle)
     }
 
-    /// Records a `304 Not Modified` sync check without touching the Keychain.
+    /// Records a `304 Not Modified` (or unchanged cached blob) sync check
+    /// without touching the Keychain.
     @discardableResult
     static func markSynced(
         vaultID: String,
         packHash: String?,
         host: String,
+        serverURL: String? = nil,
+        generation: UInt64? = nil,
         nowUnix: UInt64 = Self.now
     ) throws -> VaultRecord? {
         var all = records()
@@ -203,6 +271,11 @@ enum VaultLibrary {
         all[idx].lastSyncedHost = host
         if let packHash, !packHash.isEmpty {
             all[idx].packHash = packHash
+        }
+        if let serverURL, let generation {
+            var map = all[idx].hostGenerations ?? [:]
+            map[serverURL] = max(map[serverURL] ?? 0, generation)
+            all[idx].hostGenerations = map
         }
         try save(all)
         return all[idx]
@@ -220,6 +293,7 @@ enum VaultLibrary {
         packHash: String? = nil,
         lastSyncedUnix: UInt64? = nil,
         lastSyncedHost: String? = nil,
+        serverURL: String? = nil,
         bundleStore: BundleStore = .keychain,
         saveRecords: ([VaultRecord]) throws -> Void = { try Self.save($0) },
         prunePacks: (String, String, String) throws -> Void = {
@@ -240,6 +314,13 @@ enum VaultLibrary {
             throw error
         }
 
+        var mergedHostGenerations = previousRecord?.hostGenerations
+        if let serverURL {
+            var map = mergedHostGenerations ?? [:]
+            map[serverURL] = max(map[serverURL] ?? 0, imported.generation)
+            mergedHostGenerations = map
+        }
+
         let record = VaultRecord(
             id: imported.vaultId,
             label: label,
@@ -249,9 +330,10 @@ enum VaultLibrary {
             importedUnix: nowUnix,
             packFile: imported.packFile,
             bundleAccount: account,
-            packHash: packHash,
-            lastSyncedUnix: lastSyncedUnix,
-            lastSyncedHost: lastSyncedHost
+            packHash: packHash ?? previousRecord?.packHash,
+            lastSyncedUnix: lastSyncedUnix ?? previousRecord?.lastSyncedUnix,
+            lastSyncedHost: lastSyncedHost ?? previousRecord?.lastSyncedHost,
+            hostGenerations: mergedHostGenerations
         )
         var all = existing.filter { $0.id != record.id }
         all.append(record)
@@ -309,11 +391,12 @@ private func deadboltImport(vaultsDir: String, export: Data, phoneSecretBytes: D
     try importExport(vaultsDir: vaultsDir, export: export, phoneSecretBytes: phoneSecretBytes, nowUnix: nowUnix)
 }
 
-enum LibraryError: LocalizedError {
+enum LibraryError: LocalizedError, Equatable {
     case noPhoneKey
     case noBiometrics(String?)
     case keysMissing
     case rollbackRejected(String)
+    case vaultMismatch(expected: String, actual: String)
 
     var errorDescription: String? {
         switch self {
@@ -325,6 +408,8 @@ enum LibraryError: LocalizedError {
             return "This vault's keys are gone from the Keychain. Export it from your computer again."
         case let .rollbackRejected(reason):
             return reason
+        case let .vaultMismatch(expected, actual):
+            return "Server returned vault \(actual.prefix(8)) instead of requested vault \(expected.prefix(8))."
         }
     }
 }

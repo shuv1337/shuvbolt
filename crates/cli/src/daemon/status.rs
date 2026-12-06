@@ -278,7 +278,7 @@ impl Daemon {
     /// Locks if the idle timeout ran out. Called from a task of its own, so
     /// waiting for an unlock or lock in progress never stalls the daemon's
     /// accept loop; the wait is re-checked once it holds the transition.
-    pub(super) async fn check_idle(&self) {
+    pub(super) async fn check_idle(self: &std::sync::Arc<Self>) {
         if !self.idle_expired() {
             return;
         }
@@ -289,6 +289,7 @@ impl Daemon {
             return;
         }
         info!("idle timeout; locking");
+        self.refresh_mobile_caches_before_lock().await;
         self.interrupt_op();
         self.close_session(&transition).await;
         self.cancel_biometric_prompt();

@@ -13,6 +13,7 @@ pub(crate) mod store;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -42,8 +43,9 @@ pub const EXPORT_DAYS: u64 = 30;
 /// Re-seal proactively when cached keys have 7 days or fewer remaining.
 pub const RENEW_WINDOW_SECS: u64 = 7 * 24 * 60 * 60;
 
-/// Debounce window for background cache refresh after vault writes/syncs.
-const CACHE_REFRESH_DEBOUNCE: Duration = Duration::from_millis(250);
+/// Conservative cooldown between edit-triggered background cache refreshes so
+/// ordinary edits do not checkpoint on every keystroke or item write.
+const CACHE_REFRESH_COOLDOWN: Duration = Duration::from_secs(60);
 
 /// The largest pack an export carries, so its base64 fits in one reply line
 /// ([`crate::protocol::MAX_LINE`]).
@@ -179,10 +181,15 @@ impl Daemon {
         let (_, canonical_auth) = parse_auth_key(auth_key).context("reading the auth key")?;
         let now = super::session::now();
         let config = Config::load(&self.paths.config).unwrap_or_default();
+        let cache_enabled = config.mobile_sync_cache_enabled();
 
         let (vault_info, sealed) = self.with(|s| {
             let id = s.resolve(vault.as_deref())?;
-            let sealed = seal_vault_for_phone(s, id, &canonical_phone, true, now)?;
+            let sealed = if cache_enabled {
+                Some(seal_vault_for_phone(s, id, &canonical_phone, true, now)?)
+            } else {
+                None
+            };
             Ok((s.vault_info(&id), sealed))
         })?;
 
@@ -190,14 +197,14 @@ impl Daemon {
             fingerprint.clone(),
             clean,
             canonical_phone,
-            canonical_auth,
+            canonical_auth.clone(),
             vault_info.id.clone(),
             now,
         )?;
 
-        if config.mobile_sync_cache != Some(false) {
+        if let Some(sealed) = sealed {
             self.mobile_store
-                .write_cache(&sealed.meta, &fingerprint, &sealed.dbmx)
+                .write_cache(&sealed.meta, &fingerprint, &canonical_auth, &sealed.dbmx)
                 .context("seeding mobile sync cache")?;
         }
 
@@ -219,7 +226,7 @@ impl Daemon {
         let config = Config::load(&self.paths.config).unwrap_or_default();
         let phones = self
             .mobile_store
-            .list_phones()?
+            .list_phones()
             .into_iter()
             .filter(|p| {
                 vault_id
@@ -272,16 +279,64 @@ impl Daemon {
     }
 
     /// Marks vaults touched by `changes` so the background cache refresher
-    /// updates pre-sealed `DBMX` blobs for paired phones.
+    /// prunes removed vaults promptly and updates pre-sealed `DBMX` blobs on
+    /// its conservative cooldown.
     pub(super) fn notify_mobile_cache(&self, changes: &Changes) {
-        if changes.items.is_empty() && changes.edits.is_empty() {
+        let mut wake = false;
+        if changes.vaults || !changes.devices.is_empty() {
+            self.mobile_prune_pending.store(true, Ordering::SeqCst);
+            wake = true;
+        }
+        if !changes.items.is_empty() || !changes.edits.is_empty() {
+            let mut dirty = lock(&self.mobile_dirty);
+            dirty.extend(changes.items.iter().copied());
+            dirty.extend(changes.edits.iter().copied());
+            wake = true;
+        }
+        if wake {
+            self.mobile_refresh.notify_one();
+        }
+    }
+
+    /// Removes any vault this device no longer holds (or was removed from) out
+    /// of `phones.json` and deletes its `cache/<vault_id>/` directory.
+    pub(super) fn prune_missing_mobile_vaults(&self) {
+        if self.mobile_store.registry_snapshot().is_empty() {
             return;
         }
-        let mut dirty = lock(&self.mobile_dirty);
-        dirty.extend(changes.items.iter().copied());
-        dirty.extend(changes.edits.iter().copied());
-        drop(dirty);
-        self.mobile_refresh.notify_one();
+        let retained = self.with(|s| {
+            let mut ids: BTreeSet<String> = s
+                .vaults
+                .iter()
+                .filter(|(_, v)| v.is_member(&s.id))
+                .map(|(id, _)| id.to_string())
+                .collect();
+            ids.extend(s.unavailable.keys().map(ToString::to_string));
+            Ok(ids)
+        });
+        let Ok(retained) = retained else {
+            return;
+        };
+        if let Err(error) = self.mobile_store.prune_vaults_not_in(&retained) {
+            warn!("pruning removed vaults from mobile sync registry failed: {error:#}");
+        }
+    }
+
+    /// Refreshes locked-daemon `.dbmx` caches right before locking so the
+    /// latest edits stay available to paired phones while locked.
+    pub(super) async fn refresh_mobile_caches_before_lock(self: &Arc<Self>) {
+        if self.mobile_store.registry_snapshot().is_empty() {
+            return;
+        }
+        let daemon = self.clone();
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            daemon.prune_missing_mobile_vaults();
+            daemon.refresh_mobile_cache_for(None);
+        })
+        .await
+        {
+            warn!("pre-lock mobile sync cache refresh task failed: {error}");
+        }
     }
 
     /// Builds the `/v1/vaults` listing for an authenticated `phone`.
@@ -386,7 +441,7 @@ impl Daemon {
             let Some(id) = VaultId::from_hex(vault_id) else {
                 return Ok(ExportOutcome::VaultUnavailable);
             };
-            if s.held(&id).is_none() {
+            if s.held(&id).is_none() || !s.vault(&id).is_member(&s.id) {
                 return Ok(ExportOutcome::VaultUnavailable);
             }
             let needs_checkpoint = s.vault(&id).base().is_none()
@@ -440,9 +495,12 @@ impl Daemon {
                 });
             let sealed = seal_vault_for_phone(s, id, &phone.phone_key, false, now)?;
             if cache_enabled
-                && let Err(error) =
-                    self.mobile_store
-                        .write_cache(&sealed.meta, &phone.fingerprint, &sealed.dbmx)
+                && let Err(error) = self.mobile_store.write_cache(
+                    &sealed.meta,
+                    &phone.fingerprint,
+                    &phone.auth_key,
+                    &sealed.dbmx,
+                )
             {
                 warn!(
                     phone = %phone.fingerprint,
@@ -505,9 +563,7 @@ impl Daemon {
         if !config.mobile_sync_cache_enabled() {
             return;
         }
-        let Ok(phones) = self.mobile_store.list_phones() else {
-            return;
-        };
+        let phones = self.mobile_store.list_phones();
         if phones.is_empty() {
             return;
         }
@@ -530,7 +586,7 @@ impl Daemon {
                 continue;
             }
             let result = self.with(|s| {
-                if s.held(&id).is_none() {
+                if s.held(&id).is_none() || !s.vault(&id).is_member(&s.id) {
                     return Ok(());
                 }
                 let needs_checkpoint = s.vault(&id).base().is_none()
@@ -571,6 +627,7 @@ impl Daemon {
                             if let Err(error) = self.mobile_store.write_cache(
                                 &sealed.meta,
                                 &phone.fingerprint,
+                                &phone.auth_key,
                                 &sealed.dbmx,
                             ) {
                                 warn!(
@@ -607,17 +664,56 @@ impl Daemon {
     }
 }
 
-/// Session-scoped background task that keeps paired phones' pre-sealed `DBMX`
-/// cache up to date across unlocks, local edits, and device syncs.
+/// Session-scoped background task that prunes removed vaults promptly and
+/// refreshes paired phones' pre-sealed `DBMX` cache on unlock and after a
+/// conservative cooldown (`>= 60s`) following vault edits.
 pub(super) async fn run_cache_refresher(daemon: Arc<Daemon>) {
-    // Seed/renew any stale or expiring paired vault caches on unlock.
-    daemon.refresh_mobile_cache_for(None);
+    {
+        let daemon = daemon.clone();
+        drop(
+            tokio::task::spawn_blocking(move || {
+                daemon.prune_missing_mobile_vaults();
+                daemon.refresh_mobile_cache_for(None);
+            })
+            .await,
+        );
+    }
+    let mut last_edit_refresh = tokio::time::Instant::now();
     loop {
         daemon.mobile_refresh.notified().await;
-        tokio::time::sleep(CACHE_REFRESH_DEBOUNCE).await;
+
+        if daemon.mobile_prune_pending.swap(false, Ordering::SeqCst) {
+            let daemon = daemon.clone();
+            drop(tokio::task::spawn_blocking(move || daemon.prune_missing_mobile_vaults()).await);
+        }
+
+        if lock(&daemon.mobile_dirty).is_empty() {
+            continue;
+        }
+
+        // Coalesce edits behind a conservative >= 60s cooldown so ordinary
+        // edits do not trigger checkpoints every few hundred milliseconds.
+        let due = last_edit_refresh + CACHE_REFRESH_COOLDOWN;
+        let now = tokio::time::Instant::now();
+        if due > now {
+            tokio::time::sleep_until(due).await;
+        } else {
+            tokio::time::sleep(CACHE_REFRESH_COOLDOWN).await;
+        }
+
+        if daemon.mobile_prune_pending.swap(false, Ordering::SeqCst) {
+            let daemon = daemon.clone();
+            drop(tokio::task::spawn_blocking(move || daemon.prune_missing_mobile_vaults()).await);
+        }
+
         let dirty: BTreeSet<VaultId> = std::mem::take(&mut *lock(&daemon.mobile_dirty));
         if !dirty.is_empty() {
-            daemon.refresh_mobile_cache_for(Some(&dirty));
+            let daemon = daemon.clone();
+            drop(
+                tokio::task::spawn_blocking(move || daemon.refresh_mobile_cache_for(Some(&dirty)))
+                    .await,
+            );
+            last_edit_refresh = tokio::time::Instant::now();
         }
     }
 }

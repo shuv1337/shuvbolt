@@ -2,9 +2,10 @@
 //! Tailscale Serve).
 //!
 //! Every request is authenticated with the phone's Ed25519 `dbauth1…` key
-//! BEFORE routing. All authentication and authorization failures return an
-//! identical `401 Unauthorized` (`{"error":"unauthorized"}`) so unauthenticated
-//! callers learn nothing about routes, vault existence, or lock state.
+//! BEFORE routing, reading only the in-memory `Arc<PhoneRegistry>` (zero disk
+//! I/O). All authentication and authorization failures return an identical
+//! `401 Unauthorized` (`{"error":"unauthorized"}`) so unauthenticated callers
+//! learn nothing about routes, vault existence, or lock state.
 
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
@@ -25,36 +26,61 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tracing::{debug, info, warn};
 
-use super::auth::{is_valid_nonce, parse_auth_key, verify_request_signature};
+use super::auth::{is_valid_authority, is_valid_nonce, parse_auth_key, verify_request_signature};
 use super::store::{CacheMeta, PairedPhone};
 use super::{ExportOutcome, VaultSummary};
 use crate::browser::host::Bucket;
 use crate::daemon::Daemon;
 use crate::lock;
 
+const HEADER_HOST: &str = "x-shuvbolt-host";
 const HEADER_AUTH_KEY: &str = "x-shuvbolt-auth-key";
 const HEADER_TIMESTAMP: &str = "x-shuvbolt-timestamp";
 const HEADER_NONCE: &str = "x-shuvbolt-nonce";
 const HEADER_SIGNATURE: &str = "x-shuvbolt-signature";
 
 const MAX_CLOCK_SKEW_SECS: i128 = 60;
-const REPLAY_TTL: Duration = Duration::from_secs(120);
+/// `2 * MAX_CLOCK_SKEW_SECS + 10` so a nonce can never expire while its
+/// timestamp is still inside the skew window.
+const REPLAY_TTL: Duration = Duration::from_secs(130);
 const REPLAY_MAX_ENTRIES: usize = 4096;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONCURRENT_CONNS: usize = 64;
 /// Per-phone rate limit: burst 15, refill 2 req/sec.
 const PHONE_RATE_LIMIT: (u32, Duration) = (15, Duration::from_millis(500));
 
-/// Bounded replay window keyed by `(auth_key, nonce)` with FIFO eviction.
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplayOutcome {
+    Accepted,
+    Replay,
+    Full,
+}
+
+/// Bounded replay window keyed by `(auth_key, nonce)` that fails closed when
+/// full rather than evicting unexpired nonces.
 struct ReplayCache {
     seen: HashMap<(String, String), Instant>,
     order: VecDeque<(Instant, (String, String))>,
+    max_entries: usize,
+}
+
+impl Default for ReplayCache {
+    fn default() -> Self {
+        Self::with_capacity(REPLAY_MAX_ENTRIES)
+    }
 }
 
 impl ReplayCache {
-    fn check_and_record(&mut self, auth_key: &str, nonce: &str, now: Instant) -> bool {
-        while let Some((ts, key)) = self.order.front() {
+    fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            seen: HashMap::new(),
+            order: VecDeque::new(),
+            max_entries,
+        }
+    }
+
+    fn check_and_record(&mut self, auth_key: &str, nonce: &str, now: Instant) -> ReplayOutcome {
+        while let Some((ts, _)) = self.order.front() {
             if now.saturating_duration_since(*ts) >= REPLAY_TTL {
                 let Some((expired_ts, expired_key)) = self.order.pop_front() else {
                     break;
@@ -63,39 +89,45 @@ impl ReplayCache {
                     self.seen.remove(&expired_key);
                 }
             } else {
-                let _ = key;
                 break;
             }
         }
         let entry = (auth_key.to_owned(), nonce.to_owned());
         if self.seen.contains_key(&entry) {
-            return false;
+            return ReplayOutcome::Replay;
         }
-        while self.seen.len() >= REPLAY_MAX_ENTRIES {
-            let Some((old_ts, old_key)) = self.order.pop_front() else {
-                break;
-            };
-            if self.seen.get(&old_key) == Some(&old_ts) {
-                self.seen.remove(&old_key);
-            }
+        if self.seen.len() >= self.max_entries {
+            return ReplayOutcome::Full;
         }
         self.seen.insert(entry.clone(), now);
         self.order.push_back((now, entry));
-        true
+        ReplayOutcome::Accepted
     }
+}
+
+enum AuthResult {
+    Authenticated(PairedPhone),
+    Unauthorized,
+    ReplayFull,
 }
 
 struct ServerState {
     daemon: Arc<Daemon>,
+    expected_authority: Option<String>,
     replays: Mutex<ReplayCache>,
     rates: Mutex<HashMap<String, Bucket>>,
 }
 
 impl ServerState {
-    fn new(daemon: Arc<Daemon>) -> Arc<Self> {
+    fn new(
+        daemon: Arc<Daemon>,
+        expected_authority: Option<String>,
+        replay_capacity: usize,
+    ) -> Arc<Self> {
         Arc::new(Self {
             daemon,
-            replays: Mutex::default(),
+            expected_authority,
+            replays: Mutex::new(ReplayCache::with_capacity(replay_capacity)),
             rates: Mutex::default(),
         })
     }
@@ -112,8 +144,12 @@ impl ServerState {
     async fn handle(&self, req: Request<Incoming>) -> Response<Full<Bytes>> {
         // Authenticate BEFORE routing so unauthenticated callers never learn
         // whether a route, vault, or unlocked session exists.
-        let Some(phone) = self.authenticate(&req) else {
-            return unauthorized();
+        let phone = match self.authenticate(&req) {
+            AuthResult::Authenticated(phone) => phone,
+            AuthResult::Unauthorized => return unauthorized(),
+            AuthResult::ReplayFull => {
+                return json_error(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable");
+            }
         };
         if !self.take_rate_token(&phone.fingerprint) {
             return json_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
@@ -126,7 +162,7 @@ impl ServerState {
         }
         let path = req.uri().path();
         if path == "/v1/vaults" {
-            return self.handle_list_vaults(&phone);
+            return self.handle_list_vaults(phone).await;
         }
         if let Some(vault_id) = parse_export_path(path) {
             if !phone.vault_ids.iter().any(|id| id == vault_id) {
@@ -135,62 +171,102 @@ impl ServerState {
             let if_none_match = req
                 .headers()
                 .get(header::IF_NONE_MATCH)
-                .and_then(|v| v.to_str().ok());
-            return self.handle_export(&phone, vault_id, if_none_match);
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            return self
+                .handle_export(phone, vault_id.to_owned(), if_none_match)
+                .await;
         }
         json_error(StatusCode::NOT_FOUND, "not_found")
     }
 
-    fn authenticate(&self, req: &Request<Incoming>) -> Option<PairedPhone> {
+    fn authenticate(&self, req: &Request<Incoming>) -> AuthResult {
         let uri = req.uri();
         if uri.scheme().is_some() || uri.authority().is_some() || uri.query().is_some() {
-            return None;
+            return AuthResult::Unauthorized;
         }
-        let auth_header = single_header(req.headers(), HEADER_AUTH_KEY)?;
-        let ts_header = single_header(req.headers(), HEADER_TIMESTAMP)?;
-        let nonce_header = single_header(req.headers(), HEADER_NONCE)?;
-        let sig_header = single_header(req.headers(), HEADER_SIGNATURE)?;
+        let Some(host_header) = single_header(req.headers(), HEADER_HOST) else {
+            return AuthResult::Unauthorized;
+        };
+        let Some(auth_header) = single_header(req.headers(), HEADER_AUTH_KEY) else {
+            return AuthResult::Unauthorized;
+        };
+        let Some(ts_header) = single_header(req.headers(), HEADER_TIMESTAMP) else {
+            return AuthResult::Unauthorized;
+        };
+        let Some(nonce_header) = single_header(req.headers(), HEADER_NONCE) else {
+            return AuthResult::Unauthorized;
+        };
+        let Some(sig_header) = single_header(req.headers(), HEADER_SIGNATURE) else {
+            return AuthResult::Unauthorized;
+        };
+
+        if !is_valid_authority(host_header) {
+            return AuthResult::Unauthorized;
+        }
+        if let Some(expected) = self.expected_authority.as_deref()
+            && host_header != expected
+        {
+            return AuthResult::Unauthorized;
+        }
 
         if ts_header.is_empty() || !ts_header.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
+            return AuthResult::Unauthorized;
         }
-        let timestamp: u64 = ts_header.parse().ok()?;
+        let Ok(timestamp) = ts_header.parse::<u64>() else {
+            return AuthResult::Unauthorized;
+        };
         let now = crate::config::now();
         if (i128::from(now) - i128::from(timestamp)).abs() > MAX_CLOCK_SKEW_SECS {
-            return None;
+            return AuthResult::Unauthorized;
         }
         if !is_valid_nonce(nonce_header) {
-            return None;
+            return AuthResult::Unauthorized;
         }
-        let (verifying_key, canonical_auth) = parse_auth_key(auth_header).ok()?;
-        let phone = self
-            .daemon
-            .mobile_store
-            .find_by_auth_key(&canonical_auth)
-            .ok()??;
+        let Ok((verifying_key, canonical_auth)) = parse_auth_key(auth_header) else {
+            return AuthResult::Unauthorized;
+        };
+        // Non-blocking in-memory lookup (zero disk I/O).
+        let Some(phone) = self.daemon.mobile_store.find_by_auth_key(&canonical_auth) else {
+            return AuthResult::Unauthorized;
+        };
         let path = uri.path();
         if !verify_request_signature(
             &verifying_key,
+            host_header,
             req.method().as_str(),
             path,
             timestamp,
             nonce_header,
             sig_header,
         ) {
-            return None;
+            return AuthResult::Unauthorized;
         }
-        if !lock(&self.replays).check_and_record(&canonical_auth, nonce_header, Instant::now()) {
-            return None;
+        match lock(&self.replays).check_and_record(&canonical_auth, nonce_header, Instant::now()) {
+            ReplayOutcome::Accepted => AuthResult::Authenticated(phone),
+            ReplayOutcome::Replay => AuthResult::Unauthorized,
+            ReplayOutcome::Full => AuthResult::ReplayFull,
         }
-        Some(phone)
     }
 
-    fn handle_list_vaults(&self, phone: &PairedPhone) -> Response<Full<Bytes>> {
+    async fn handle_list_vaults(&self, phone: PairedPhone) -> Response<Full<Bytes>> {
         #[derive(Serialize)]
         struct Body {
             vaults: Vec<VaultSummary>,
         }
-        let vaults = self.daemon.mobile_vault_summaries(phone);
+        let daemon = self.daemon.clone();
+        let fp = phone.fingerprint.clone();
+        let vaults = match tokio::task::spawn_blocking(move || {
+            daemon.mobile_vault_summaries(&phone)
+        })
+        .await
+        {
+            Ok(vaults) => vaults,
+            Err(error) => {
+                warn!(phone = %fp, %error, "mobile /v1/vaults task panicked");
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+            }
+        };
         match serde_json::to_vec(&Body { vaults }) {
             Ok(bytes) => {
                 let mut resp = Response::new(Full::new(Bytes::from(bytes)));
@@ -199,49 +275,62 @@ impl ServerState {
                 resp
             }
             Err(error) => {
-                warn!(phone = %phone.fingerprint, %error, "serializing /v1/vaults failed");
+                warn!(phone = %fp, %error, "serializing /v1/vaults failed");
                 json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
             }
         }
     }
 
-    fn handle_export(
+    async fn handle_export(
         &self,
-        phone: &PairedPhone,
-        vault_id: &str,
-        if_none_match: Option<&str>,
+        phone: PairedPhone,
+        vault_id: String,
+        if_none_match: Option<String>,
     ) -> Response<Full<Bytes>> {
-        match self
-            .daemon
-            .serve_mobile_export(phone, vault_id, if_none_match)
-        {
-            Ok(ExportOutcome::NotModified { meta, cached }) => {
+        let daemon = self.daemon.clone();
+        let fp = phone.fingerprint.clone();
+        let short_vault = crate::daemon::short_id(&vault_id);
+        let outcome = tokio::task::spawn_blocking(move || {
+            daemon.serve_mobile_export(&phone, &vault_id, if_none_match.as_deref())
+        })
+        .await;
+        match outcome {
+            Ok(Ok(ExportOutcome::NotModified { meta, cached })) => {
                 let mut resp = Response::new(Full::new(Bytes::new()));
                 *resp.status_mut() = StatusCode::NOT_MODIFIED;
                 add_security_headers(&mut resp);
                 add_export_headers(&mut resp, &meta, cached);
                 resp
             }
-            Ok(ExportOutcome::Data { meta, dbmx, cached }) => {
+            Ok(Ok(ExportOutcome::Data { meta, dbmx, cached })) => {
                 let mut resp = Response::new(Full::new(Bytes::from(dbmx)));
                 *resp.status_mut() = StatusCode::OK;
                 add_common_headers(&mut resp, "application/octet-stream");
                 add_export_headers(&mut resp, &meta, cached);
                 resp
             }
-            Ok(ExportOutcome::LockedNoCache) => {
+            Ok(Ok(ExportOutcome::LockedNoCache)) => {
                 json_error(StatusCode::SERVICE_UNAVAILABLE, "vault_locked_no_cache")
             }
-            Ok(ExportOutcome::VaultUnavailable) => {
+            Ok(Ok(ExportOutcome::VaultUnavailable)) => {
                 json_error(StatusCode::SERVICE_UNAVAILABLE, "vault_unavailable")
             }
-            Err(error) => {
+            Ok(Err(error)) => {
                 warn!(
-                    phone = %phone.fingerprint,
-                    vault = %crate::daemon::short_id(vault_id),
+                    phone = %fp,
+                    vault = %short_vault,
                     "mobile sync export failed: {error:#}"
                 );
                 json_error(StatusCode::INTERNAL_SERVER_ERROR, "export_failed")
+            }
+            Err(error) => {
+                warn!(
+                    phone = %fp,
+                    vault = %short_vault,
+                    %error,
+                    "mobile sync export task panicked"
+                );
+                json_error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error")
             }
         }
     }
@@ -258,8 +347,19 @@ pub(crate) async fn bind(addr: SocketAddr) -> Result<TcpListener> {
 }
 
 /// Serves mobile sync HTTP/1.1 requests on an already-bound loopback listener.
-pub(crate) async fn serve_listener(daemon: Arc<Daemon>, listener: TcpListener) {
-    let state = ServerState::new(daemon);
+pub(crate) async fn serve_listener(
+    daemon: Arc<Daemon>,
+    listener: TcpListener,
+    expected_authority: Option<String>,
+) {
+    serve_with_state(
+        ServerState::new(daemon, expected_authority, REPLAY_MAX_ENTRIES),
+        listener,
+    )
+    .await;
+}
+
+async fn serve_with_state(state: Arc<ServerState>, listener: TcpListener) {
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
     if let Ok(local) = listener.local_addr() {
         info!(bind = %local, "mobile sync server listening");
@@ -405,6 +505,8 @@ fn add_export_headers(resp: &mut Response<Full<Bytes>>, meta: &CacheMeta, cached
 mod tests {
     use super::*;
 
+    const TEST_AUTHORITY: &str = "shuvdev.tail1234.ts.net:10019";
+
     #[test]
     fn etag_matching_handles_weak_and_quoted_values() {
         let hash = "a".repeat(64);
@@ -417,27 +519,55 @@ mod tests {
     }
 
     #[test]
-    fn replay_cache_rejects_duplicates_and_evicts_at_bound() {
-        let mut cache = ReplayCache::default();
+    fn replay_cache_rejects_duplicates_and_fails_closed_at_capacity() {
+        let mut cache = ReplayCache::with_capacity(4);
         let t0 = Instant::now();
-        assert!(cache.check_and_record("k1", "n1", t0));
-        assert!(!cache.check_and_record("k1", "n1", t0 + Duration::from_secs(1)));
-        assert!(cache.check_and_record("k2", "n1", t0 + Duration::from_secs(1)));
-        // After TTL expires, the nonce is accepted again.
-        assert!(cache.check_and_record("k1", "n1", t0 + REPLAY_TTL + Duration::from_secs(1)));
-
-        // Filling beyond REPLAY_MAX_ENTRIES evicts the oldest entry.
-        let t1 = t0 + Duration::from_secs(300);
-        for i in 0..REPLAY_MAX_ENTRIES {
-            assert!(cache.check_and_record("k1", &format!("nonce-{i:026}"), t1));
-        }
-        assert_eq!(cache.seen.len(), REPLAY_MAX_ENTRIES);
-        assert!(cache.check_and_record("k1", "overflow-nonce", t1));
-        assert_eq!(cache.seen.len(), REPLAY_MAX_ENTRIES);
+        assert_eq!(
+            cache.check_and_record("k1", "n1", t0),
+            ReplayOutcome::Accepted
+        );
+        assert_eq!(
+            cache.check_and_record("k1", "n1", t0 + Duration::from_secs(1)),
+            ReplayOutcome::Replay
+        );
+        assert_eq!(
+            cache.check_and_record("k2", "n1", t0 + Duration::from_secs(1)),
+            ReplayOutcome::Accepted
+        );
+        assert_eq!(
+            cache.check_and_record("k1", "n2", t0 + Duration::from_secs(2)),
+            ReplayOutcome::Accepted
+        );
+        assert_eq!(
+            cache.check_and_record("k1", "n3", t0 + Duration::from_secs(3)),
+            ReplayOutcome::Accepted
+        );
+        // At capacity: new nonces fail closed instead of evicting live ones.
+        assert_eq!(
+            cache.check_and_record("k1", "n4", t0 + Duration::from_secs(4)),
+            ReplayOutcome::Full
+        );
+        // Existing live nonce is still remembered and rejected as Replay.
+        assert_eq!(
+            cache.check_and_record("k1", "n1", t0 + Duration::from_secs(5)),
+            ReplayOutcome::Replay
+        );
+        // Still live at 125s (< 130s TTL).
+        assert_eq!(
+            cache.check_and_record("k1", "n1", t0 + Duration::from_secs(125)),
+            ReplayOutcome::Replay
+        );
+        // After 130s TTL expires, entries prune and new nonces are accepted.
+        assert_eq!(
+            cache.check_and_record("k1", "n4", t0 + REPLAY_TTL + Duration::from_secs(1)),
+            ReplayOutcome::Accepted
+        );
     }
 
-    async fn spawn_test_daemon(
+    async fn spawn_test_daemon_with(
         cache_enabled: bool,
+        expected_authority: Option<String>,
+        replay_capacity: usize,
     ) -> (
         tempfile::TempDir,
         Arc<Daemon>,
@@ -452,9 +582,15 @@ mod tests {
             lock: dir.path().join("daemon.lock"),
             log: dir.path().join("daemon.log"),
         };
+        let url_line = expected_authority
+            .as_deref()
+            .map(|a| format!("mobile_sync_url = \"https://{a}\"\n"))
+            .unwrap_or_default();
         std::fs::write(
             &paths.config,
-            format!("mobile_sync_bind = \"127.0.0.1:0\"\nmobile_sync_cache = {cache_enabled}\n"),
+            format!(
+                "mobile_sync_bind = \"127.0.0.1:0\"\nmobile_sync_cache = {cache_enabled}\n{url_line}"
+            ),
         )
         .unwrap();
         let fast = crate::disk::KdfParams {
@@ -469,38 +605,82 @@ mod tests {
             .unwrap();
         let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let server =
-            crate::daemon::AbortOnDrop(tokio::spawn(serve_listener(daemon.clone(), listener)));
+        let state = ServerState::new(daemon.clone(), expected_authority, replay_capacity);
+        let server = crate::daemon::AbortOnDrop(tokio::spawn(serve_with_state(state, listener)));
         (dir, daemon, addr, server)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "test helper for signed HTTP requests"
-    )]
-    async fn signed_http(
-        client: &reqwest::Client,
+    struct SignedClient {
+        client: reqwest::Client,
         addr: SocketAddr,
-        method: reqwest::Method,
-        path: &str,
-        signing: &ed25519_dalek::SigningKey,
-        timestamp: u64,
-        nonce: &str,
-        if_none_match: Option<&str>,
-    ) -> reqwest::Response {
-        let auth_key = super::super::auth::encode_auth_key(&signing.verifying_key().to_bytes());
-        let sig =
-            super::super::auth::sign_request(signing, method.as_str(), path, timestamp, nonce);
-        let mut req = client
-            .request(method, format!("http://{addr}{path}"))
-            .header(HEADER_AUTH_KEY, auth_key)
-            .header(HEADER_TIMESTAMP, timestamp.to_string())
-            .header(HEADER_NONCE, nonce)
-            .header(HEADER_SIGNATURE, sig);
-        if let Some(etag) = if_none_match {
-            req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+        signing: ed25519_dalek::SigningKey,
+        authority: String,
+    }
+
+    impl SignedClient {
+        fn new(addr: SocketAddr, signing: ed25519_dalek::SigningKey, authority: &str) -> Self {
+            rustls::crypto::ring::default_provider()
+                .install_default()
+                .ok();
+            Self {
+                client: reqwest::Client::builder().no_proxy().build().unwrap(),
+                addr,
+                signing,
+                authority: authority.to_owned(),
+            }
         }
-        req.send().await.unwrap()
+
+        async fn send(
+            &self,
+            method: reqwest::Method,
+            path: &str,
+            timestamp: u64,
+            nonce: &str,
+            if_none_match: Option<&str>,
+        ) -> reqwest::Response {
+            self.send_with_authority(
+                &self.authority,
+                method,
+                path,
+                timestamp,
+                nonce,
+                if_none_match,
+            )
+            .await
+        }
+
+        async fn send_with_authority(
+            &self,
+            authority: &str,
+            method: reqwest::Method,
+            path: &str,
+            timestamp: u64,
+            nonce: &str,
+            if_none_match: Option<&str>,
+        ) -> reqwest::Response {
+            let auth_key =
+                super::super::auth::encode_auth_key(&self.signing.verifying_key().to_bytes());
+            let sig = super::super::auth::sign_request(
+                &self.signing,
+                authority,
+                method.as_str(),
+                path,
+                timestamp,
+                nonce,
+            );
+            let mut req = self
+                .client
+                .request(method, format!("http://{}{path}", self.addr))
+                .header(HEADER_HOST, authority)
+                .header(HEADER_AUTH_KEY, auth_key)
+                .header(HEADER_TIMESTAMP, timestamp.to_string())
+                .header(HEADER_NONCE, nonce)
+                .header(HEADER_SIGNATURE, sig);
+            if let Some(etag) = if_none_match {
+                req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+            }
+            req.send().await.unwrap()
+        }
     }
 
     #[tokio::test]
@@ -510,7 +690,8 @@ mod tests {
         use deadbolt_viewer::{PackViewer, open_export, phone_key_text};
         use ed25519_dalek::SigningKey;
 
-        let (_dir, daemon, addr, _server) = spawn_test_daemon(true).await;
+        let (_dir, daemon, addr, _server) =
+            spawn_test_daemon_with(true, Some(TEST_AUTHORITY.to_owned()), REPLAY_MAX_ENTRIES).await;
         let vault_id = daemon
             .with(|s| {
                 let (id, _) = s.create_vault_with_kit("personal")?;
@@ -554,14 +735,12 @@ mod tests {
             .unwrap();
         assert!(matches!(reply, crate::protocol::Reply::MobilePaired { .. }));
 
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let tc = SignedClient::new(addr, signing, TEST_AUTHORITY);
         let now = crate::config::now();
 
-        // 1. Unauthenticated / bad auth / skew / replay / unauthorized vault -> uniform 401.
-        let unauth = client
+        // 1. Unauthenticated / host mismatch / skew / replay / unauthorized vault -> uniform 401.
+        let unauth = tc
+            .client
             .get(format!("http://{addr}/v1/vaults"))
             .send()
             .await
@@ -569,33 +748,46 @@ mod tests {
         assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(unauth.text().await.unwrap(), r#"{"error":"unauthorized"}"#);
 
-        let skewed = signed_http(
-            &client,
-            addr,
-            reqwest::Method::GET,
-            "/v1/vaults",
-            &signing,
-            now - 120,
-            "00000000000000000000000000000001",
-            None,
-        )
-        .await;
+        // X-Shuvbolt-Host mismatch -> uniform 401.
+        let wrong_host = tc
+            .send_with_authority(
+                "shuvbot.tail1234.ts.net:10019",
+                reqwest::Method::GET,
+                "/v1/vaults",
+                now,
+                "00000000000000000000000000000000",
+                None,
+            )
+            .await;
+        assert_eq!(wrong_host.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            wrong_host.text().await.unwrap(),
+            r#"{"error":"unauthorized"}"#
+        );
+
+        let skewed = tc
+            .send(
+                reqwest::Method::GET,
+                "/v1/vaults",
+                now - 120,
+                "00000000000000000000000000000001",
+                None,
+            )
+            .await;
         assert_eq!(skewed.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(skewed.text().await.unwrap(), r#"{"error":"unauthorized"}"#);
 
         // Unauthorized vault id returns identical 401.
         let wrong_vault = "f".repeat(64);
-        let unauth_vault = signed_http(
-            &client,
-            addr,
-            reqwest::Method::GET,
-            &format!("/v1/vaults/{wrong_vault}/export"),
-            &signing,
-            now,
-            "00000000000000000000000000000002",
-            None,
-        )
-        .await;
+        let unauth_vault = tc
+            .send(
+                reqwest::Method::GET,
+                &format!("/v1/vaults/{wrong_vault}/export"),
+                now,
+                "00000000000000000000000000000002",
+                None,
+            )
+            .await;
         assert_eq!(unauth_vault.status(), StatusCode::UNAUTHORIZED);
         assert_eq!(
             unauth_vault.text().await.unwrap(),
@@ -603,32 +795,22 @@ mod tests {
         );
 
         // Authenticated non-GET returns 405.
-        let post = signed_http(
-            &client,
-            addr,
-            reqwest::Method::POST,
-            "/v1/vaults",
-            &signing,
-            now,
-            "00000000000000000000000000000003",
-            None,
-        )
-        .await;
+        let post = tc
+            .send(
+                reqwest::Method::POST,
+                "/v1/vaults",
+                now,
+                "00000000000000000000000000000003",
+                None,
+            )
+            .await;
         assert_eq!(post.status(), StatusCode::METHOD_NOT_ALLOWED);
 
         // 2. Authenticated GET /v1/vaults lists the paired vault.
         let list_nonce = "00000000000000000000000000000004";
-        let list_resp = signed_http(
-            &client,
-            addr,
-            reqwest::Method::GET,
-            "/v1/vaults",
-            &signing,
-            now,
-            list_nonce,
-            None,
-        )
-        .await;
+        let list_resp = tc
+            .send(reqwest::Method::GET, "/v1/vaults", now, list_nonce, None)
+            .await;
         assert_eq!(list_resp.status(), StatusCode::OK);
         let list_json: serde_json::Value =
             serde_json::from_slice(&list_resp.bytes().await.unwrap()).unwrap();
@@ -638,32 +820,22 @@ mod tests {
         assert_eq!(list_json["vaults"][0]["cached"], true);
 
         // Replaying the exact same nonce fails with 401.
-        let replay = signed_http(
-            &client,
-            addr,
-            reqwest::Method::GET,
-            "/v1/vaults",
-            &signing,
-            now,
-            list_nonce,
-            None,
-        )
-        .await;
+        let replay = tc
+            .send(reqwest::Method::GET, "/v1/vaults", now, list_nonce, None)
+            .await;
         assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
 
         // 3. Authenticated GET /v1/vaults/<id>/export returns valid DBMX + ETag.
         let export_path = format!("/v1/vaults/{vid}/export");
-        let resp = signed_http(
-            &client,
-            addr,
-            reqwest::Method::GET,
-            &export_path,
-            &signing,
-            now,
-            "00000000000000000000000000000005",
-            None,
-        )
-        .await;
+        let resp = tc
+            .send(
+                reqwest::Method::GET,
+                &export_path,
+                now,
+                "00000000000000000000000000000005",
+                None,
+            )
+            .await;
         assert_eq!(resp.status(), StatusCode::OK);
         let etag = resp
             .headers()
@@ -704,20 +876,19 @@ mod tests {
         );
 
         // 4. Same ETag (including weak W/ prefix) -> 304 Not Modified.
-        let not_mod = signed_http(
-            &client,
-            addr,
-            reqwest::Method::GET,
-            &export_path,
-            &signing,
-            now,
-            "00000000000000000000000000000006",
-            Some(&format!("W/{etag}")),
-        )
-        .await;
+        let not_mod = tc
+            .send(
+                reqwest::Method::GET,
+                &export_path,
+                now,
+                "00000000000000000000000000000006",
+                Some(&format!("W/{etag}")),
+            )
+            .await;
         assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
 
-        // 5. Modify item while unlocked -> next pull checkpoints and returns 200 with updated secret.
+        // 5. Modify item while unlocked, then lock immediately WITHOUT pulling first:
+        //    pre-lock refresh must checkpoint and capture secret-v2 in the 0600 cache!
         daemon
             .with(|s| {
                 deadbolt_engine::items::set_with(
@@ -737,19 +908,28 @@ mod tests {
                 )
             })
             .unwrap();
-        let updated = signed_http(
-            &client,
-            addr,
-            reqwest::Method::GET,
-            &export_path,
-            &signing,
-            now,
-            "00000000000000000000000000000007",
-            Some(&etag),
-        )
-        .await;
-        assert_eq!(updated.status(), StatusCode::OK);
-        let etag2 = updated
+        daemon.lock().await;
+
+        let locked_200 = tc
+            .send(
+                reqwest::Method::GET,
+                &export_path,
+                now,
+                "00000000000000000000000000000007",
+                Some(&etag),
+            )
+            .await;
+        assert_eq!(locked_200.status(), StatusCode::OK);
+        assert_eq!(
+            locked_200
+                .headers()
+                .get("x-shuvbolt-cached")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "true"
+        );
+        let etag2 = locked_200
             .headers()
             .get(reqwest::header::ETAG)
             .unwrap()
@@ -757,7 +937,7 @@ mod tests {
             .unwrap()
             .to_owned();
         assert_ne!(etag2, etag);
-        let gen2: u64 = updated
+        let gen2: u64 = locked_200
             .headers()
             .get("x-shuvbolt-generation")
             .unwrap()
@@ -766,7 +946,7 @@ mod tests {
             .parse()
             .unwrap();
         assert!(gen2 > gen1);
-        let dbmx2 = updated.bytes().await.unwrap();
+        let dbmx2 = locked_200.bytes().await.unwrap();
         let opened2 = open_export(&phone_kem, &dbmx2).unwrap();
         let blocks2 = MemBlocks::new();
         blocks2
@@ -787,40 +967,15 @@ mod tests {
             Some("secret-v2")
         );
 
-        // 6. Lock daemon -> serves from pre-sealed cache with X-Shuvbolt-Cached: true.
-        daemon.lock().await;
-        let locked_200 = signed_http(
-            &client,
-            addr,
-            reqwest::Method::GET,
-            &export_path,
-            &signing,
-            now,
-            "00000000000000000000000000000008",
-            None,
-        )
-        .await;
-        assert_eq!(locked_200.status(), StatusCode::OK);
-        assert_eq!(
-            locked_200
-                .headers()
-                .get("x-shuvbolt-cached")
-                .unwrap()
-                .to_str()
-                .unwrap(),
-            "true"
-        );
-        let locked_304 = signed_http(
-            &client,
-            addr,
-            reqwest::Method::GET,
-            &export_path,
-            &signing,
-            now,
-            "00000000000000000000000000000009",
-            Some(&etag2),
-        )
-        .await;
+        let locked_304 = tc
+            .send(
+                reqwest::Method::GET,
+                &export_path,
+                now,
+                "00000000000000000000000000000008",
+                Some(&etag2),
+            )
+            .await;
         assert_eq!(locked_304.status(), StatusCode::NOT_MODIFIED);
         assert_eq!(
             locked_304
@@ -832,25 +987,116 @@ mod tests {
             "true"
         );
 
-        // 7. Revoke phone while locked -> deletes cache and rejects requests with 401.
+        // 6. Revoke phone while locked via the daemon command dispatcher ->
+        //    deletes cache and rejects subsequent HTTP requests with 401.
+        let (a, _b) = tokio::net::UnixStream::pair().unwrap();
+        let (_, write) = a.into_split();
+        let (_tx, answers) = tokio::sync::mpsc::channel(1);
+        let (_closed_tx, closed) = tokio::sync::watch::channel(false);
+        let conv = crate::daemon::Conversation {
+            write: tokio::sync::Mutex::new(write),
+            answers: tokio::sync::Mutex::new(answers),
+            closed,
+        };
+        let ctx = crate::daemon::commands::ReqCtx::for_tests(&conv);
+        let rev_reply = daemon
+            .clone()
+            .run(
+                crate::protocol::Command::MobileRevoke {
+                    vault: None,
+                    phone: "Kyle's iPhone".into(),
+                },
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            rev_reply,
+            crate::protocol::Reply::MobileRevoked { .. }
+        ));
+        assert!(daemon.mobile_store.list_phones().is_empty());
+
+        let revoked = tc
+            .send(
+                reqwest::Method::GET,
+                &export_path,
+                now,
+                "00000000000000000000000000000009",
+                None,
+            )
+            .await;
+        assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn replay_cache_full_returns_503_without_evicting_live_nonces() {
+        use deadbolt_core::v2::KemSecret;
+        use deadbolt_viewer::phone_key_text;
+        use ed25519_dalek::SigningKey;
+
+        let (_dir, daemon, addr, _server) =
+            spawn_test_daemon_with(true, Some(TEST_AUTHORITY.to_owned()), 2).await;
+        let vault_id = daemon
+            .with(|s| Ok(s.create_vault_with_kit("personal")?.0))
+            .unwrap();
+        let phone_kem = KemSecret::from_bytes(&[15u8; 32]);
+        let signing = SigningKey::from_bytes(&[25u8; 32]);
         daemon
-            .mobile_command(crate::protocol::Command::MobileRevoke {
-                vault: None,
-                phone: "Kyle's iPhone".into(),
+            .mobile_command(crate::protocol::Command::MobilePair {
+                vault: Some(vault_id.to_string()),
+                name: "iPhone".into(),
+                phone_key: phone_key_text(&phone_kem.public_key()),
+                auth_key: super::super::auth::encode_auth_key(&signing.verifying_key().to_bytes()),
             })
             .unwrap();
-        let revoked = signed_http(
-            &client,
-            addr,
-            reqwest::Method::GET,
-            &export_path,
-            &signing,
-            now,
-            "0000000000000000000000000000000a",
-            None,
-        )
-        .await;
-        assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
+
+        let tc = SignedClient::new(addr, signing, TEST_AUTHORITY);
+        let now = crate::config::now();
+
+        let r1 = tc
+            .send(
+                reqwest::Method::GET,
+                "/v1/vaults",
+                now,
+                "00000000000000000000000000000001",
+                None,
+            )
+            .await;
+        assert_eq!(r1.status(), StatusCode::OK);
+        let r2 = tc
+            .send(
+                reqwest::Method::GET,
+                "/v1/vaults",
+                now,
+                "00000000000000000000000000000002",
+                None,
+            )
+            .await;
+        assert_eq!(r2.status(), StatusCode::OK);
+
+        // Cache is now full (2/2): a 3rd fresh nonce fails closed with 503.
+        let r3 = tc
+            .send(
+                reqwest::Method::GET,
+                "/v1/vaults",
+                now,
+                "00000000000000000000000000000003",
+                None,
+            )
+            .await;
+        assert_eq!(r3.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Live nonce 1 was NOT evicted: replaying it still fails with 401.
+        let replay = tc
+            .send(
+                reqwest::Method::GET,
+                "/v1/vaults",
+                now,
+                "00000000000000000000000000000001",
+                None,
+            )
+            .await;
+        assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
@@ -859,7 +1105,9 @@ mod tests {
         use deadbolt_viewer::phone_key_text;
         use ed25519_dalek::SigningKey;
 
-        let (_dir, daemon, addr, _server) = spawn_test_daemon(false).await;
+        let (_dir, daemon, addr, _server) =
+            spawn_test_daemon_with(false, Some(TEST_AUTHORITY.to_owned()), REPLAY_MAX_ENTRIES)
+                .await;
         let vault_id = daemon
             .with(|s| Ok(s.create_vault_with_kit("personal")?.0))
             .unwrap();
@@ -880,22 +1128,17 @@ mod tests {
             .unwrap();
 
         daemon.lock().await;
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let tc = SignedClient::new(addr, signing, TEST_AUTHORITY);
         let now = crate::config::now();
-        let resp = signed_http(
-            &client,
-            addr,
-            reqwest::Method::GET,
-            &format!("/v1/vaults/{vid}/export"),
-            &signing,
-            now,
-            "00000000000000000000000000000010",
-            None,
-        )
-        .await;
+        let resp = tc
+            .send(
+                reqwest::Method::GET,
+                &format!("/v1/vaults/{vid}/export"),
+                now,
+                "00000000000000000000000000000010",
+                None,
+            )
+            .await;
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
             resp.text().await.unwrap(),

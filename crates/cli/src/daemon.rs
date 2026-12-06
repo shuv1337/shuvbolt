@@ -312,6 +312,8 @@ pub struct Daemon {
     mobile_store: mobile::store::MobileSyncStore,
     /// Vaults modified while unlocked whose mobile sync cache needs refreshing.
     mobile_dirty: Mutex<std::collections::BTreeSet<deadbolt_core::VaultId>>,
+    /// Set when vault membership/existence changes and removed vaults should be pruned.
+    mobile_prune_pending: AtomicBool,
     /// Wakes the session's mobile cache refresher task.
     mobile_refresh: Notify,
 }
@@ -363,6 +365,7 @@ impl Daemon {
             update: Mutex::default(),
             mobile_store,
             mobile_dirty: Mutex::default(),
+            mobile_prune_pending: AtomicBool::new(false),
             mobile_refresh: Notify::new(),
         })
     }
@@ -1361,22 +1364,23 @@ impl Daemon {
         Ok(())
     }
 
-    async fn lock(&self) {
+    async fn lock(self: &Arc<Self>) {
         self.lock_at(None).await;
     }
 
     /// Locks unless the session `epoch` was captured for is gone: a lock and
     /// a fresh unlock after the event already ended it, and locking now
     /// would destroy the newer session.
-    async fn lock_if_epoch(&self, epoch: u64) {
+    async fn lock_if_epoch(self: &Arc<Self>, epoch: u64) {
         self.lock_at(Some(epoch)).await;
     }
 
-    async fn lock_at(&self, epoch: Option<u64>) {
+    async fn lock_at(self: &Arc<Self>, epoch: Option<u64>) {
         let transition = self.transition.lock().await;
         if epoch.is_some_and(|epoch| lock(&self.session).as_ref().map(|s| s.epoch) != Some(epoch)) {
             return;
         }
+        self.refresh_mobile_caches_before_lock().await;
         self.interrupt_op();
         self.close_session(&transition).await;
         self.cancel_biometric_prompt();

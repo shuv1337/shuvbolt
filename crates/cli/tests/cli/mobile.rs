@@ -106,7 +106,7 @@ fn mobile_pair_list_and_revoke_cli_flow() {
     ]);
     assert!(err.contains("https://"), "{err}");
 
-    // Pair with combined token + HTTPS URL.
+    // Pair without mobile_sync_bind configured: registers phone without writing cache.
     let out = a.run(&[
         "mobile",
         "pair",
@@ -128,7 +128,25 @@ fn mobile_pair_list_and_revoke_cli_flow() {
             .unwrap()
             .starts_with("shuvbolt-sync:v1:")
     );
-    assert!(paired["phone"]["cached_generation"].as_u64().is_some());
+    assert!(paired["phone"]["cached_generation"].is_null());
+
+    // Enable mobile_sync_bind in config.toml and re-pair -> cache is seeded.
+    let cfg_path = a.path("config/deadbolt/config.toml");
+    std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    std::fs::write(&cfg_path, "mobile_sync_bind = \"127.0.0.1:0\"\n").unwrap();
+    let out2 = a.run(&[
+        "mobile",
+        "pair",
+        "--name",
+        "Kyle's iPhone",
+        "--phone",
+        &token,
+        "--url",
+        "https://shuvdev.tail1234.ts.net/",
+        "--json",
+    ]);
+    let paired2: serde_json::Value = serde_json::from_str(out2.trim()).unwrap();
+    assert!(paired2["phone"]["cached_generation"].as_u64().is_some());
 
     // List paired phones.
     let list_out = a.run(&["mobile", "list", "--json"]);
@@ -136,7 +154,8 @@ fn mobile_pair_list_and_revoke_cli_flow() {
     assert_eq!(listed["phones"].as_array().unwrap().len(), 1);
     assert_eq!(listed["phones"][0]["fingerprint"], fp);
 
-    // Revoke phone.
+    // Lock daemon and revoke phone while locked.
+    a.run(&["lock"]);
     let rev_out = a.run(&["mobile", "revoke", &fp, "--json"]);
     let revoked: serde_json::Value = serde_json::from_str(rev_out.trim()).unwrap();
     assert_eq!(revoked["fingerprint"], fp);
