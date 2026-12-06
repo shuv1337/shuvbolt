@@ -86,7 +86,8 @@ pub use status::{
     UnlockMethod, UpdateInfo, VaultInfo,
 };
 pub use wire::{
-    Answer, Change, CreatedVault, ErrorCode, Event, Message, MigratedVault, Reply, Secret,
+    Answer, Change, CreatedVault, ErrorCode, Event, Message, MigratedVault, MobilePhoneInfo, Reply,
+    Secret,
 };
 
 // `tests.rs` reads these through `super::*`.

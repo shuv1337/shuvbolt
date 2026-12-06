@@ -3,7 +3,7 @@
 Shuvbolt fills and saves logins, passkeys, identities, and payment cards in
 Chromium browsers (`extension/`) via `shuvbolt browser-host` and on macOS via
 `DeadboltAutoFill.appex` (`crates/app/autofill/`). For the native messaging wire
-schema (`BROWSER_PROTOCOL_VERSION = 4`, `DAEMON_PROTOCOL_VERSION = 41`), see
+schema (`BROWSER_PROTOCOL_VERSION = 4`, `DAEMON_PROTOCOL_VERSION = 42`), see
 [`docs/autofill-protocol.md`](autofill-protocol.md).
 
 ```text

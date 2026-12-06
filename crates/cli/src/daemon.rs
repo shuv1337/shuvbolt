@@ -18,6 +18,7 @@ mod macos_autofill;
 #[cfg(feature = "v1-migrate")]
 pub(crate) mod migrate_v1;
 mod mobile;
+pub(crate) use mobile::auth as mobile_auth;
 mod pairing;
 mod passkeys;
 mod recovery;
@@ -307,6 +308,14 @@ pub struct Daemon {
     stopping: watch::Sender<bool>,
     /// What the background update check last found (`updates`).
     update: Mutex<Option<crate::protocol::UpdateInfo>>,
+    /// Mobile sync phone registry (`phones.json`) and pre-sealed `DBMX` cache.
+    mobile_store: mobile::store::MobileSyncStore,
+    /// Vaults modified while unlocked whose mobile sync cache needs refreshing.
+    mobile_dirty: Mutex<std::collections::BTreeSet<deadbolt_core::VaultId>>,
+    /// Set when vault membership/existence changes and removed vaults should be pruned.
+    mobile_prune_pending: AtomicBool,
+    /// Wakes the session's mobile cache refresher task.
+    mobile_refresh: Notify,
 }
 
 impl Daemon {
@@ -318,6 +327,7 @@ impl Daemon {
             biometric::note_reset(&paths.touch_id_reset(), false);
         }
         biometric::spawn_background_refresh();
+        let mobile_store = mobile::store::MobileSyncStore::new(&paths.data);
         Arc::new(Daemon {
             paths,
             local_net,
@@ -353,6 +363,10 @@ impl Daemon {
             send_server: tokio::sync::Mutex::default(),
             stopping: watch::channel(false).0,
             update: Mutex::default(),
+            mobile_store,
+            mobile_dirty: Mutex::default(),
+            mobile_prune_pending: AtomicBool::new(false),
+            mobile_refresh: Notify::new(),
         })
     }
 
@@ -1333,6 +1347,9 @@ impl Daemon {
             s.health_task = Some(AbortOnDrop(tokio::spawn(health::run_background(
                 self.clone(),
             ))));
+            s.mobile_cache_task = Some(AbortOnDrop(tokio::spawn(mobile::run_cache_refresher(
+                self.clone(),
+            ))));
             Ok(())
         });
         if let Err(error) = started {
@@ -1347,22 +1364,23 @@ impl Daemon {
         Ok(())
     }
 
-    async fn lock(&self) {
+    async fn lock(self: &Arc<Self>) {
         self.lock_at(None).await;
     }
 
     /// Locks unless the session `epoch` was captured for is gone: a lock and
     /// a fresh unlock after the event already ended it, and locking now
     /// would destroy the newer session.
-    async fn lock_if_epoch(&self, epoch: u64) {
+    async fn lock_if_epoch(self: &Arc<Self>, epoch: u64) {
         self.lock_at(Some(epoch)).await;
     }
 
-    async fn lock_at(&self, epoch: Option<u64>) {
+    async fn lock_at(self: &Arc<Self>, epoch: Option<u64>) {
         let transition = self.transition.lock().await;
         if epoch.is_some_and(|epoch| lock(&self.session).as_ref().map(|s| s.epoch) != Some(epoch)) {
             return;
         }
+        self.refresh_mobile_caches_before_lock().await;
         self.interrupt_op();
         self.close_session(&transition).await;
         self.cancel_biometric_prompt();
@@ -1385,6 +1403,8 @@ impl Daemon {
     async fn close_session(&self, _transition: &tokio::sync::MutexGuard<'_, ()>) {
         self.settle_activity(true);
         *lock(&self.biometric_cooldown_until) = None;
+        lock(&self.mobile_dirty).clear();
+        self.mobile_prune_pending.store(false, Ordering::SeqCst);
         let session = lock(&self.session).take();
         self.members
             .write()
@@ -1397,6 +1417,7 @@ impl Daemon {
         *lock(&self.idle) = Idle::default();
         if let Some(mut session) = session {
             self.watchers.locked();
+            session.mobile_cache_task.take();
             session.health_task.take();
             session.sync_task.take();
             session.node.shutdown().await;

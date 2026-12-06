@@ -257,6 +257,22 @@ pub struct CreatedVault {
     pub recovery_kit: Secret,
 }
 
+/// A paired phone authorized to pull pre-sealed `DBMX` exports over loopback
+/// mobile sync. Contains only public keys and non-secret metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MobilePhoneInfo {
+    pub fingerprint: String,
+    pub name: String,
+    pub phone_key: String,
+    pub auth_key: String,
+    pub vaults: Vec<String>,
+    pub paired_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_expires_unix: Option<u64>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "reply", rename_all = "kebab-case")]
 pub enum Reply {
@@ -303,6 +319,27 @@ pub enum Reply {
         generation: u64,
         expires_unix: u64,
         fingerprint: String,
+    },
+    /// `mobile-pair`: the paired phone, the vault it was paired to, and the
+    /// configured `mobile_sync_url`, if any.
+    MobilePaired {
+        phone: MobilePhoneInfo,
+        vault: VaultInfo,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sync_url: Option<String>,
+    },
+    /// `mobile-list`: paired phones and the daemon's configured sync endpoint.
+    MobilePhones {
+        phones: Vec<MobilePhoneInfo>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sync_url: Option<String>,
+    },
+    /// `mobile-revoke`: the phone that was revoked (or removed from a vault).
+    MobileRevoked {
+        fingerprint: String,
+        name: String,
     },
     /// A vault's remote, redacted; `None` once removed or never set.
     Remote {

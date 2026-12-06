@@ -30,6 +30,7 @@ blake3 = { workspace = true, features = ["zeroize"] }
 thiserror = { workspace = true }
 clap = { version = "4.6.7", features = ["derive"] }
 data-encoding = { workspace = true }
+ed25519-dalek = { workspace = true }
 getrandom = { workspace = true }
 indexmap = "2.14"
 deadbolt-client = { path = "../client" }
@@ -84,5 +85,3 @@ deadbolt-core = { path = "../core", features = ["sim"] }
 deadbolt-net = { path = "../net", features = ["sim"] }
 tokio = { workspace = true, features = ["test-util"] }
 memchr = "2.8"
-# DELETABLE(v1-migrate): signs the v1 entries of the store.redb test fixture.
-ed25519-dalek = { workspace = true }

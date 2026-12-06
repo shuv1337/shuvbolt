@@ -52,6 +52,8 @@ pub fn tier(command: &Command) -> Tier {
         | C::VaultConfirmReinstated { .. }
         | C::RecoveryRotate { .. }
         | C::MobileExport { .. }
+        | C::MobilePair { .. }
+        | C::MobileRevoke { .. }
         | C::RemoteSet { .. }
         | C::RemoteRemove { .. }
         | C::Recover { .. }
@@ -65,6 +67,7 @@ pub fn tier(command: &Command) -> Tier {
         | C::VaultList
         | C::Devices { .. }
         | C::VaultStatus { .. }
+        | C::MobileList { .. }
         | C::RemoteShow { .. }
         | C::ItemList { .. }
         | C::TagList { .. }

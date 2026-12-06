@@ -78,6 +78,7 @@ impl Daemon {
             self.ready.send_replace(false);
             session.sync_task.take();
             session.health_task.take();
+            session.mobile_cache_task.take();
             self.cancel_biometric_prompt();
             self.interrupt_op();
             self.watchers.locked();
@@ -87,7 +88,9 @@ impl Daemon {
         }
         // Publish even if `f` failed: it may have committed earlier changes.
         if !session.changes.is_empty() {
-            self.watchers.changed(&std::mem::take(&mut session.changes));
+            let changes = std::mem::take(&mut session.changes);
+            self.notify_mobile_cache(&changes);
+            self.watchers.changed(&changes);
         }
         result
     }
@@ -275,7 +278,7 @@ impl Daemon {
     /// Locks if the idle timeout ran out. Called from a task of its own, so
     /// waiting for an unlock or lock in progress never stalls the daemon's
     /// accept loop; the wait is re-checked once it holds the transition.
-    pub(super) async fn check_idle(&self) {
+    pub(super) async fn check_idle(self: &std::sync::Arc<Self>) {
         if !self.idle_expired() {
             return;
         }
@@ -283,6 +286,12 @@ impl Daemon {
         if !self.idle_expired() {
             // A request started (busy) or a touch moved the deadline while
             // this waited.
+            return;
+        }
+        self.refresh_mobile_caches_before_lock().await;
+        if !self.idle_expired() {
+            // A request arrived or a touch moved the deadline while refreshing
+            // mobile caches.
             return;
         }
         info!("idle timeout; locking");

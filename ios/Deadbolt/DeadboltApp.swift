@@ -16,6 +16,9 @@ struct DeadboltApp: App {
         .onChange(of: phase) { _, phase in
             // Secrets never outlive the app on screen: leaving it locks.
             if phase == .background { model.lock() }
+            if phase == .active {
+                Task { await model.syncNow(silent: true) }
+            }
         }
     }
 }
