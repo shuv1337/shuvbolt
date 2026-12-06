@@ -135,6 +135,14 @@ pub enum Command {
         vault: Option<String>,
         words: Secret,
     },
+    /// Checkpoints the vault and seals its new pack's viewer keys to a
+    /// phone's key (`deadbolt-viewer`'s mobile export). Replies
+    /// `mobile-export`.
+    MobileExport {
+        vault: Option<String>,
+        /// The phone key the iOS app shows (`dbphone1…`).
+        phone_key: String,
+    },
     /// Sets the vault's blind remote. Replies `remote`.
     RemoteSet {
         vault: Option<String>,
@@ -771,6 +779,7 @@ impl Command {
             | Self::DeviceRemoveStolen { .. }
             | Self::VaultConfirmReinstated { .. }
             | Self::VaultStatus { .. }
+            | Self::MobileExport { .. }
             | Self::RemoteShow { .. }
             | Self::RemoteSync { .. }
             | Self::RemoteRemove { .. }
@@ -840,6 +849,7 @@ impl Command {
             Self::VaultConfirmReinstated { .. } => "vault-confirm-reinstated",
             Self::VaultStatus { .. } => "vault-status",
             Self::RecoveryRotate { .. } => "recovery-rotate",
+            Self::MobileExport { .. } => "mobile-export",
             Self::RemoteSet { .. } => "remote-set",
             Self::RemoteShow { .. } => "remote-show",
             Self::RemoteSync { .. } => "remote-sync",

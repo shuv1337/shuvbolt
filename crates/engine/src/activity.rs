@@ -51,6 +51,7 @@ pub fn tier(command: &Command) -> Tier {
         | C::DeviceRemoveStolen { .. }
         | C::VaultConfirmReinstated { .. }
         | C::RecoveryRotate { .. }
+        | C::MobileExport { .. }
         | C::RemoteSet { .. }
         | C::RemoteRemove { .. }
         | C::Recover { .. }

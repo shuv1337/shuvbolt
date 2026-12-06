@@ -17,7 +17,7 @@ use std::path::Path;
 
 use deadbolt_core::ItemId;
 use deadbolt_core::site;
-use deadbolt_pack::names::{GEN_PREFIX, GEN_SUFFIX, parse_numbered};
+use deadbolt_pack::names::{GEN_PREFIX, GEN_SUFFIX};
 use deadbolt_pack::pack::{ItemRef, PackIndex};
 use deadbolt_pack::{BlockReader, Blocks, FsBlocks, PackKeys, PackReader};
 
@@ -115,6 +115,11 @@ impl<R: BlockReader> PackViewer<R> {
         &self.device_kem
     }
 
+    /// Unix seconds the key bundle expires.
+    pub fn expires_unix(&self) -> u64 {
+        self.expires_unix
+    }
+
     pub fn generation(&self) -> u64 {
         self.reader.header().generation
     }
@@ -167,6 +172,24 @@ impl<R: BlockReader> PackViewer<R> {
         }
         hits.sort_by(|(a, x), (b, y)| a.cmp(b).then_with(|| x.title.cmp(&y.title)));
         Ok(hits.into_iter().map(|(_, hit)| hit).collect())
+    }
+
+    /// Every login and passkey in the pack, by title: what the app lists.
+    /// Reads every Head, so the extension, which looks up one site, never
+    /// calls it.
+    pub fn list(&self) -> Result<Vec<ViewerHit>> {
+        self.ensure_live()?;
+        let mut hits = Vec::with_capacity(self.index.items().len());
+        for item in self.index.items() {
+            hits.extend(self.head(item)?);
+        }
+        hits.sort_by(|a, b| {
+            a.title
+                .to_lowercase()
+                .cmp(&b.title.to_lowercase())
+                .then_with(|| a.item_id.cmp(&b.item_id))
+        });
+        Ok(hits)
     }
 
     /// The passkeys for relying party `rp_id` exactly.
@@ -270,17 +293,38 @@ fn wall_clock() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// The newest `gen-<n>.pack` whose header hashes to `pack_id`. Reads 136
-/// bytes per pack it looks at; normally there is one.
+/// Parses a pack file name: either `gen-<n>.pack` or `gen-<n>-<8hex>.pack`.
+pub(crate) fn parse_pack_name(name: &str) -> Option<u64> {
+    let body = name.strip_prefix(GEN_PREFIX)?.strip_suffix(GEN_SUFFIX)?;
+    if let Some((gen_str, tag)) = body.split_once('-') {
+        if tag.len() == 8 && tag.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return parse_gen_number(gen_str);
+        }
+        return None;
+    }
+    parse_gen_number(body)
+}
+
+fn parse_gen_number(text: &str) -> Option<u64> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if text.len() > 1 && text.starts_with('0') {
+        return None;
+    }
+    text.parse().ok()
+}
+
+/// The newest `gen-<n>[ -<8hex> ].pack` whose header hashes to `pack_id`. Reads
+/// 136 bytes per pack it looks at; normally there is one.
 fn find_pack<B: Blocks>(blocks: &B, pack_id: &[u8; 32]) -> Result<PackReader<B::Reader>> {
-    let mut gens: Vec<u64> = blocks
+    let mut candidates: Vec<(u64, String)> = blocks
         .list_prefix(GEN_PREFIX)?
-        .iter()
-        .filter_map(|name| parse_numbered(name, GEN_PREFIX, GEN_SUFFIX))
+        .into_iter()
+        .filter_map(|name| Some((parse_pack_name(&name)?, name)))
         .collect();
-    gens.sort_unstable_by(|a, b| b.cmp(a));
-    for n in gens {
-        let name = deadbolt_pack::names::gen_pack(n);
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    for (n, name) in candidates {
         let reader = match PackReader::open(blocks, &name) {
             Ok(reader) => reader,
             // Deleted by a compaction since the listing, or cut short: not it.
