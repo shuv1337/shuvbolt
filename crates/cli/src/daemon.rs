@@ -1403,6 +1403,8 @@ impl Daemon {
     async fn close_session(&self, _transition: &tokio::sync::MutexGuard<'_, ()>) {
         self.settle_activity(true);
         *lock(&self.biometric_cooldown_until) = None;
+        lock(&self.mobile_dirty).clear();
+        self.mobile_prune_pending.store(false, Ordering::SeqCst);
         let session = lock(&self.session).take();
         self.members
             .write()

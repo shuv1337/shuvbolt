@@ -300,38 +300,51 @@ impl Daemon {
 
     /// Removes any vault this device no longer holds (or was removed from) out
     /// of `phones.json` and deletes its `cache/<vault_id>/` directory.
+    ///
+    /// Runs under `self.with` (preserving the `session -> mobile_store.io` lock
+    /// order) so a concurrent vault creation or `MobilePair` cannot slip
+    /// between snapshotting live vault IDs and pruning the mobile store.
     pub(super) fn prune_missing_mobile_vaults(&self) {
         if self.mobile_store.registry_snapshot().is_empty() {
             return;
         }
-        let retained = self.with(|s| {
-            let mut ids: BTreeSet<String> = s
+        let result = self.with(|s| {
+            let mut retained: BTreeSet<String> = s
                 .vaults
                 .iter()
                 .filter(|(_, v)| v.is_member(&s.id))
                 .map(|(id, _)| id.to_string())
                 .collect();
-            ids.extend(s.unavailable.keys().map(ToString::to_string));
-            Ok(ids)
+            retained.extend(s.unavailable.keys().map(ToString::to_string));
+            self.mobile_store.prune_vaults_not_in(&retained)
         });
-        let Ok(retained) = retained else {
-            return;
-        };
-        if let Err(error) = self.mobile_store.prune_vaults_not_in(&retained) {
+        if let Err(error) = result
+            && !matches!(
+                crate::client::code(&error),
+                Some(ErrorCode::Locked | ErrorCode::NotInitialized)
+            )
+        {
             warn!("pruning removed vaults from mobile sync registry failed: {error:#}");
         }
     }
 
-    /// Refreshes locked-daemon `.dbmx` caches right before locking so the
-    /// latest edits stay available to paired phones while locked.
+    /// Flushes pending vault prunes and dirty vaults into the locked-daemon
+    /// `.dbmx` cache right before locking so recent edits stay available to
+    /// paired phones while locked without scanning untouched vaults.
     pub(super) async fn refresh_mobile_caches_before_lock(self: &Arc<Self>) {
-        if self.mobile_store.registry_snapshot().is_empty() {
+        let prune = self.mobile_prune_pending.swap(false, Ordering::SeqCst);
+        let dirty: BTreeSet<VaultId> = std::mem::take(&mut *lock(&self.mobile_dirty));
+        if (dirty.is_empty() && !prune) || self.mobile_store.registry_snapshot().is_empty() {
             return;
         }
         let daemon = self.clone();
         if let Err(error) = tokio::task::spawn_blocking(move || {
-            daemon.prune_missing_mobile_vaults();
-            daemon.refresh_mobile_cache_for(None);
+            if prune {
+                daemon.prune_missing_mobile_vaults();
+            }
+            if !dirty.is_empty() {
+                daemon.refresh_mobile_cache_for(Some(&dirty));
+            }
         })
         .await
         {
@@ -342,40 +355,39 @@ impl Daemon {
     /// Builds the `/v1/vaults` listing for an authenticated `phone`.
     pub(super) fn mobile_vault_summaries(&self, phone: &PairedPhone) -> Vec<VaultSummary> {
         let now = super::session::now();
-        let live_names: std::collections::HashMap<String, (String, Option<(u64, String)>)> = self
-            .with(|s| {
-                let mut map = std::collections::HashMap::new();
-                for vid in &phone.vault_ids {
-                    let Some(id) = VaultId::from_hex(vid) else {
-                        continue;
-                    };
-                    if s.held(&id).is_none() {
-                        continue;
-                    }
-                    let info = s.vault_info(&id);
-                    let pack_info = s.store.load_pack(id).ok().flatten().and_then(|pack| {
-                        let header = PackHeader::decode(&pack)?;
-                        let hash = blake3::hash(&pack).to_hex().to_string();
-                        Some((header.generation, hash))
-                    });
-                    map.insert(vid.clone(), (info.name, pack_info));
+        let live = self.with(|s| {
+            let mut map = std::collections::HashMap::new();
+            for vid in &phone.vault_ids {
+                let Some(id) = VaultId::from_hex(vid) else {
+                    continue;
+                };
+                if s.held(&id).is_none() || !s.vault(&id).is_member(&s.id) {
+                    continue;
                 }
-                Ok(map)
-            })
-            .unwrap_or_default();
+                let info = s.vault_info(&id);
+                let pack_info = s.store.load_pack(id).ok().flatten().and_then(|pack| {
+                    let header = PackHeader::decode(&pack)?;
+                    let hash = blake3::hash(&pack).to_hex().to_string();
+                    Some((header.generation, hash))
+                });
+                map.insert(vid.clone(), (info.name, pack_info));
+            }
+            Ok(map)
+        });
 
-        phone
-            .vault_ids
-            .iter()
-            .map(|vid| {
-                let cache = self
-                    .mobile_store
-                    .read_cache_meta(vid, &phone.fingerprint)
-                    .ok()
-                    .flatten();
-                let valid_cache = cache.as_ref().filter(|m| m.expires_unix > now);
-                if let Some((live_name, pack_info)) = live_names.get(vid) {
-                    if let Some(meta) = valid_cache {
+        match live {
+            Ok(live_names) => phone
+                .vault_ids
+                .iter()
+                .filter_map(|vid| {
+                    let (live_name, pack_info) = live_names.get(vid)?;
+                    let cache = self
+                        .mobile_store
+                        .read_cache_meta(vid, &phone.fingerprint)
+                        .ok()
+                        .flatten();
+                    let valid_cache = cache.as_ref().filter(|m| m.expires_unix > now);
+                    Some(if let Some(meta) = valid_cache {
                         VaultSummary {
                             id: vid.clone(),
                             name: live_name.clone(),
@@ -397,31 +409,44 @@ impl Daemon {
                             expires_unix: 0,
                             cached: false,
                         }
+                    })
+                })
+                .collect(),
+            Err(_) => phone
+                .vault_ids
+                .iter()
+                .map(|vid| {
+                    let cache = self
+                        .mobile_store
+                        .read_cache_meta(vid, &phone.fingerprint)
+                        .ok()
+                        .flatten();
+                    let valid_cache = cache.as_ref().filter(|m| m.expires_unix > now);
+                    if let Some(meta) = valid_cache {
+                        VaultSummary {
+                            id: vid.clone(),
+                            name: meta.vault_name.clone(),
+                            generation: meta.generation,
+                            pack_hash: meta.pack_hash.clone(),
+                            expires_unix: meta.expires_unix,
+                            cached: true,
+                        }
+                    } else {
+                        let fallback_name = cache
+                            .map(|m| m.vault_name)
+                            .unwrap_or_else(|| super::short_id(vid));
+                        VaultSummary {
+                            id: vid.clone(),
+                            name: fallback_name,
+                            generation: 0,
+                            pack_hash: String::new(),
+                            expires_unix: 0,
+                            cached: false,
+                        }
                     }
-                } else if let Some(meta) = valid_cache {
-                    VaultSummary {
-                        id: vid.clone(),
-                        name: meta.vault_name.clone(),
-                        generation: meta.generation,
-                        pack_hash: meta.pack_hash.clone(),
-                        expires_unix: meta.expires_unix,
-                        cached: true,
-                    }
-                } else {
-                    let fallback_name = cache
-                        .map(|m| m.vault_name)
-                        .unwrap_or_else(|| super::short_id(vid));
-                    VaultSummary {
-                        id: vid.clone(),
-                        name: fallback_name,
-                        generation: 0,
-                        pack_hash: String::new(),
-                        expires_unix: 0,
-                        cached: false,
-                    }
-                }
-            })
-            .collect()
+                })
+                .collect(),
+        }
     }
 
     /// Serves `GET /v1/vaults/<vault_id>/export` for an authorized `phone`.

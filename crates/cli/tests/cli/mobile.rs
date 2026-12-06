@@ -130,11 +130,17 @@ fn mobile_pair_list_and_revoke_cli_flow() {
     );
     assert!(paired["phone"]["cached_generation"].is_null());
 
-    // Enable mobile_sync_bind in config.toml and re-pair -> cache is seeded.
+    // Enable mobile_sync_bind and mobile_sync_url in config.toml.
     let cfg_path = a.path("config/deadbolt/config.toml");
     std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
-    std::fs::write(&cfg_path, "mobile_sync_bind = \"127.0.0.1:0\"\n").unwrap();
-    let out2 = a.run(&[
+    std::fs::write(
+        &cfg_path,
+        "mobile_sync_bind = \"127.0.0.1:0\"\nmobile_sync_url = \"https://shuvdev.tail1234.ts.net\"\n",
+    )
+    .unwrap();
+
+    // Mismatched --url authority is rejected before pairing.
+    let mismatch_err = a.fail(&[
         "mobile",
         "pair",
         "--name",
@@ -142,10 +148,25 @@ fn mobile_pair_list_and_revoke_cli_flow() {
         "--phone",
         &token,
         "--url",
-        "https://shuvdev.tail1234.ts.net/",
+        "https://other.tail1234.ts.net",
+    ]);
+    assert!(
+        mismatch_err.contains("does not match configured mobile_sync_url authority"),
+        "{mismatch_err}"
+    );
+
+    // Re-pair without --url uses configured mobile_sync_url and seeds cache.
+    let out2 = a.run(&[
+        "mobile",
+        "pair",
+        "--name",
+        "Kyle's iPhone",
+        "--phone",
+        &token,
         "--json",
     ]);
     let paired2: serde_json::Value = serde_json::from_str(out2.trim()).unwrap();
+    assert_eq!(paired2["sync_url"], "https://shuvdev.tail1234.ts.net");
     assert!(paired2["phone"]["cached_generation"].as_u64().is_some());
 
     // List paired phones.

@@ -288,8 +288,13 @@ impl Daemon {
             // this waited.
             return;
         }
-        info!("idle timeout; locking");
         self.refresh_mobile_caches_before_lock().await;
+        if !self.idle_expired() {
+            // A request arrived or a touch moved the deadline while refreshing
+            // mobile caches.
+            return;
+        }
+        info!("idle timeout; locking");
         self.interrupt_op();
         self.close_session(&transition).await;
         self.cancel_biometric_prompt();

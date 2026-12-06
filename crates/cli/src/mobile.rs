@@ -10,8 +10,10 @@ use data_encoding::BASE64;
 use deadbolt_net::{QrStyle, render_qr};
 use deadbolt_viewer::{parse_phone_key, phone_key_text};
 
-use crate::config::validate_mobile_sync_url;
-use crate::daemon::mobile_auth::{encode_sync_payload, parse_auth_key, parse_phone_pairing_token};
+use crate::config::{Config, validate_mobile_sync_url};
+use crate::daemon::mobile_auth::{
+    authority_from_https_url, encode_sync_payload, parse_auth_key, parse_phone_pairing_token,
+};
 use crate::paths::Paths;
 use crate::protocol::{Command, Reply};
 use crate::{client, prompt, request};
@@ -46,7 +48,7 @@ pub enum MobileCommand {
         /// Phone request-signing key (`dbauth1…`), when not using `--phone`.
         #[arg(long = "auth", value_name = "AUTH_KEY")]
         auth_key: Option<String>,
-        /// HTTPS sync URL for this host (overrides `mobile_sync_url` in config.toml).
+        /// HTTPS sync URL for this host (must match `mobile_sync_url` in config.toml if set).
         #[arg(long, value_name = "HTTPS_URL")]
         url: Option<String>,
         /// Print pairing details as one JSON line.
@@ -193,6 +195,14 @@ async fn pair(
         Some(raw) => Some(validate_mobile_sync_url(&raw)?),
         None => None,
     };
+    if let (Some(override_url), Some(configured_url)) = (
+        url_override.as_deref(),
+        Config::load(&paths.config)
+            .ok()
+            .and_then(|c| c.mobile_sync_url()),
+    ) {
+        ensure_matching_url_authority(override_url, &configured_url)?;
+    }
 
     client::ensure_running(paths).await?;
     let reply = request(
@@ -214,6 +224,11 @@ async fn pair(
     else {
         bail!("unexpected reply");
     };
+    if let (Some(override_url), Some(configured_url)) =
+        (url_override.as_deref(), sync_url.as_deref())
+    {
+        ensure_matching_url_authority(override_url, configured_url)?;
+    }
 
     let effective_url = url_override.or(sync_url);
     let host_name = prompt::device_name(None);
@@ -250,8 +265,8 @@ async fn pair(
         eprintln!("Scan the QR code or paste the sync payload in Shuvbolt on your iPhone.");
     } else {
         eprintln!(
-            "Tip: set `mobile_sync_bind` and `mobile_sync_url` in config.toml \
-             (or pass `--url https://...`) to print a QR code for the iOS app."
+            "Tip: set both `mobile_sync_bind` and `mobile_sync_url` in config.toml \
+             and restart the daemon to enable sync and print a QR code for the iOS app."
         );
     }
     Ok(())
@@ -326,6 +341,20 @@ async fn revoke(
         );
     } else {
         println!("revoked {name} ({fingerprint})");
+    }
+    Ok(())
+}
+
+fn ensure_matching_url_authority(override_url: &str, configured_url: &str) -> Result<()> {
+    let override_auth = authority_from_https_url(override_url)
+        .with_context(|| format!("invalid --url `{override_url}`"))?;
+    let configured_auth = authority_from_https_url(configured_url)
+        .with_context(|| format!("invalid configured mobile_sync_url `{configured_url}`"))?;
+    if override_auth != configured_auth {
+        bail!(
+            "--url authority `{override_auth}` does not match configured mobile_sync_url \
+             authority `{configured_auth}`; update `mobile_sync_url` in config.toml or omit --url"
+        );
     }
     Ok(())
 }

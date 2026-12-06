@@ -108,22 +108,19 @@ impl ReplayCache {
 enum AuthResult {
     Authenticated(PairedPhone),
     Unauthorized,
+    RateLimited,
     ReplayFull,
 }
 
 struct ServerState {
     daemon: Arc<Daemon>,
-    expected_authority: Option<String>,
+    expected_authority: String,
     replays: Mutex<ReplayCache>,
     rates: Mutex<HashMap<String, Bucket>>,
 }
 
 impl ServerState {
-    fn new(
-        daemon: Arc<Daemon>,
-        expected_authority: Option<String>,
-        replay_capacity: usize,
-    ) -> Arc<Self> {
+    fn new(daemon: Arc<Daemon>, expected_authority: String, replay_capacity: usize) -> Arc<Self> {
         Arc::new(Self {
             daemon,
             expected_authority,
@@ -147,13 +144,13 @@ impl ServerState {
         let phone = match self.authenticate(&req) {
             AuthResult::Authenticated(phone) => phone,
             AuthResult::Unauthorized => return unauthorized(),
+            AuthResult::RateLimited => {
+                return json_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
+            }
             AuthResult::ReplayFull => {
                 return json_error(StatusCode::SERVICE_UNAVAILABLE, "service_unavailable");
             }
         };
-        if !self.take_rate_token(&phone.fingerprint) {
-            return json_error(StatusCode::TOO_MANY_REQUESTS, "rate_limited");
-        }
         if *req.method() != Method::GET {
             let mut resp = json_error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed");
             resp.headers_mut()
@@ -201,11 +198,9 @@ impl ServerState {
             return AuthResult::Unauthorized;
         };
 
-        if !is_valid_authority(host_header) {
-            return AuthResult::Unauthorized;
-        }
-        if let Some(expected) = self.expected_authority.as_deref()
-            && host_header != expected
+        if !is_valid_authority(&self.expected_authority)
+            || !is_valid_authority(host_header)
+            || host_header != self.expected_authority
         {
             return AuthResult::Unauthorized;
         }
@@ -241,6 +236,9 @@ impl ServerState {
             sig_header,
         ) {
             return AuthResult::Unauthorized;
+        }
+        if !self.take_rate_token(&phone.fingerprint) {
+            return AuthResult::RateLimited;
         }
         match lock(&self.replays).check_and_record(&canonical_auth, nonce_header, Instant::now()) {
             ReplayOutcome::Accepted => AuthResult::Authenticated(phone),
@@ -350,7 +348,7 @@ pub(crate) async fn bind(addr: SocketAddr) -> Result<TcpListener> {
 pub(crate) async fn serve_listener(
     daemon: Arc<Daemon>,
     listener: TcpListener,
-    expected_authority: Option<String>,
+    expected_authority: String,
 ) {
     serve_with_state(
         ServerState::new(daemon, expected_authority, REPLAY_MAX_ENTRIES),
@@ -566,7 +564,7 @@ mod tests {
 
     async fn spawn_test_daemon_with(
         cache_enabled: bool,
-        expected_authority: Option<String>,
+        expected_authority: &str,
         replay_capacity: usize,
     ) -> (
         tempfile::TempDir,
@@ -582,14 +580,10 @@ mod tests {
             lock: dir.path().join("daemon.lock"),
             log: dir.path().join("daemon.log"),
         };
-        let url_line = expected_authority
-            .as_deref()
-            .map(|a| format!("mobile_sync_url = \"https://{a}\"\n"))
-            .unwrap_or_default();
         std::fs::write(
             &paths.config,
             format!(
-                "mobile_sync_bind = \"127.0.0.1:0\"\nmobile_sync_cache = {cache_enabled}\n{url_line}"
+                "mobile_sync_bind = \"127.0.0.1:0\"\nmobile_sync_cache = {cache_enabled}\nmobile_sync_url = \"https://{expected_authority}\"\n"
             ),
         )
         .unwrap();
@@ -605,7 +599,11 @@ mod tests {
             .unwrap();
         let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let state = ServerState::new(daemon.clone(), expected_authority, replay_capacity);
+        let state = ServerState::new(
+            daemon.clone(),
+            expected_authority.to_owned(),
+            replay_capacity,
+        );
         let server = crate::daemon::AbortOnDrop(tokio::spawn(serve_with_state(state, listener)));
         (dir, daemon, addr, server)
     }
@@ -691,7 +689,7 @@ mod tests {
         use ed25519_dalek::SigningKey;
 
         let (_dir, daemon, addr, _server) =
-            spawn_test_daemon_with(true, Some(TEST_AUTHORITY.to_owned()), REPLAY_MAX_ENTRIES).await;
+            spawn_test_daemon_with(true, TEST_AUTHORITY, REPLAY_MAX_ENTRIES).await;
         let vault_id = daemon
             .with(|s| {
                 let (id, _) = s.create_vault_with_kit("personal")?;
@@ -1034,8 +1032,7 @@ mod tests {
         use deadbolt_viewer::phone_key_text;
         use ed25519_dalek::SigningKey;
 
-        let (_dir, daemon, addr, _server) =
-            spawn_test_daemon_with(true, Some(TEST_AUTHORITY.to_owned()), 2).await;
+        let (_dir, daemon, addr, _server) = spawn_test_daemon_with(true, TEST_AUTHORITY, 2).await;
         let vault_id = daemon
             .with(|s| Ok(s.create_vault_with_kit("personal")?.0))
             .unwrap();
@@ -1106,8 +1103,7 @@ mod tests {
         use ed25519_dalek::SigningKey;
 
         let (_dir, daemon, addr, _server) =
-            spawn_test_daemon_with(false, Some(TEST_AUTHORITY.to_owned()), REPLAY_MAX_ENTRIES)
-                .await;
+            spawn_test_daemon_with(false, TEST_AUTHORITY, REPLAY_MAX_ENTRIES).await;
         let vault_id = daemon
             .with(|s| Ok(s.create_vault_with_kit("personal")?.0))
             .unwrap();
@@ -1143,6 +1139,82 @@ mod tests {
         assert_eq!(
             resp.text().await.unwrap(),
             r#"{"error":"vault_locked_no_cache"}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn rate_limited_phone_does_not_fill_replay_cache_for_other_phones() {
+        use deadbolt_core::v2::KemSecret;
+        use deadbolt_viewer::phone_key_text;
+        use ed25519_dalek::SigningKey;
+
+        // Burst is 15 requests; capacity 18 with 25 rapid requests guarantees
+        // phone A triggers multiple 429s and would exhaust the replay cache
+        // (returning 503 for phone B) if 429s inserted into the replay cache.
+        let (_dir, daemon, addr, _server) = spawn_test_daemon_with(true, TEST_AUTHORITY, 18).await;
+        let vault_id = daemon
+            .with(|s| Ok(s.create_vault_with_kit("personal")?.0))
+            .unwrap();
+        let vid = vault_id.to_string();
+
+        let kem_a = KemSecret::from_bytes(&[31u8; 32]);
+        let sign_a = SigningKey::from_bytes(&[41u8; 32]);
+        daemon
+            .mobile_command(crate::protocol::Command::MobilePair {
+                vault: Some(vid.clone()),
+                name: "Phone A".into(),
+                phone_key: phone_key_text(&kem_a.public_key()),
+                auth_key: super::super::auth::encode_auth_key(&sign_a.verifying_key().to_bytes()),
+            })
+            .unwrap();
+
+        let kem_b = KemSecret::from_bytes(&[32u8; 32]);
+        let sign_b = SigningKey::from_bytes(&[42u8; 32]);
+        daemon
+            .mobile_command(crate::protocol::Command::MobilePair {
+                vault: Some(vid),
+                name: "Phone B".into(),
+                phone_key: phone_key_text(&kem_b.public_key()),
+                auth_key: super::super::auth::encode_auth_key(&sign_b.verifying_key().to_bytes()),
+            })
+            .unwrap();
+
+        let client_a = SignedClient::new(addr, sign_a, TEST_AUTHORITY);
+        let client_b = SignedClient::new(addr, sign_b, TEST_AUTHORITY);
+        let now = crate::config::now();
+
+        let mut ok_count = 0usize;
+        let mut limited_count = 0usize;
+        for i in 0..25usize {
+            let nonce = format!("{i:032x}");
+            let resp = client_a
+                .send(reqwest::Method::GET, "/v1/vaults", now, &nonce, None)
+                .await;
+            match resp.status() {
+                StatusCode::OK => ok_count += 1,
+                StatusCode::TOO_MANY_REQUESTS => limited_count += 1,
+                other => panic!("unexpected status {other} on request {i}"),
+            }
+        }
+        assert!(ok_count <= 17, "expected at most 17 ok, got {ok_count}");
+        assert!(
+            limited_count >= 5,
+            "expected at least 5 rate-limited requests, got {limited_count}"
+        );
+
+        let resp_b = client_b
+            .send(
+                reqwest::Method::GET,
+                "/v1/vaults",
+                now,
+                "ffffffffffffffffffffffffffffffff",
+                None,
+            )
+            .await;
+        assert_eq!(
+            resp_b.status(),
+            StatusCode::OK,
+            "phone A's 429s must not exhaust replay slots for phone B"
         );
     }
 }

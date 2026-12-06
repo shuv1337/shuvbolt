@@ -253,8 +253,19 @@ impl MobileSyncStore {
         if phones.len() != phones_before {
             changed = true;
         }
+        let retained_pairs: BTreeSet<(String, String)> = phones
+            .iter()
+            .flat_map(|p| {
+                p.vault_ids
+                    .iter()
+                    .map(|vid| (vid.clone(), p.fingerprint.clone()))
+            })
+            .collect();
 
-        // Remove cache directories for every pruned vault and any orphaned cache dir.
+        // Remove cache directories for every pruned vault and any orphaned
+        // vault directories or per-phone cache files while leaving live
+        // paired `(vault_id, fingerprint)` entries (and in-flight `.tmp`
+        // staging files) untouched.
         for vid in &pruned_vaults {
             if validate_vault_id(vid).is_ok() {
                 fs::remove_dir_all(self.cache_root().join(vid)).ok();
@@ -265,10 +276,27 @@ impl MobileSyncStore {
                 let path = entry.path();
                 if path.is_dir()
                     && let Some(name) = path.file_name().and_then(|n| n.to_str())
-                    && !retained_vaults.contains(name)
                 {
-                    fs::remove_dir_all(&path).ok();
-                    pruned_vaults.insert(name.to_owned());
+                    if !retained_vaults.contains(name) {
+                        fs::remove_dir_all(&path).ok();
+                        pruned_vaults.insert(name.to_owned());
+                    } else if let Ok(files) = fs::read_dir(&path) {
+                        for file in files.flatten() {
+                            let file_path = file.path();
+                            let Some(fname) = file_path.file_name().and_then(|n| n.to_str()) else {
+                                continue;
+                            };
+                            let fp = fname
+                                .strip_suffix(".dbmx")
+                                .or_else(|| fname.strip_suffix(".meta.json"));
+                            if let Some(fp) = fp
+                                && !retained_pairs.contains(&(name.to_owned(), fp.to_owned()))
+                            {
+                                fs::remove_file(&file_path).ok();
+                            }
+                        }
+                        fs::remove_dir(&path).ok();
+                    }
                 }
             }
         }
