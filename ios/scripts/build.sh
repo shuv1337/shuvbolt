@@ -132,6 +132,32 @@ if [[ -n ${DEADBOLT_IOS_ASC_KEY:-} ]]; then
     -authenticationKeyIssuerID "${DEADBOLT_IOS_ASC_ISSUER:?DEADBOLT_IOS_ASC_KEY needs DEADBOLT_IOS_ASC_ISSUER}")
 fi
 
+# Redact App Store Connect credentials from xcodebuild output while preserving
+# its exact exit code.
+run_xcodebuild() {
+  if [[ -z ${DEADBOLT_IOS_ASC_KEY:-} ]]; then
+    xcodebuild "$@" >&2
+    return
+  fi
+  local log="$scratch/xcodebuild.log" status=0
+  xcodebuild "$@" >"$log" 2>&1 || status=$?
+  DEADBOLT_IOS_ASC_KEY="$DEADBOLT_IOS_ASC_KEY" \
+  DEADBOLT_IOS_ASC_KEY_ID="${DEADBOLT_IOS_ASC_KEY_ID:-}" \
+  DEADBOLT_IOS_ASC_ISSUER="${DEADBOLT_IOS_ASC_ISSUER:-}" \
+  python3 - "$log" <<'PY' >&2
+import os, sys
+secrets = [os.environ.get(k, "") for k in ("DEADBOLT_IOS_ASC_KEY", "DEADBOLT_IOS_ASC_KEY_ID", "DEADBOLT_IOS_ASC_ISSUER")]
+secrets = sorted((s for s in secrets if s), key=len, reverse=True)
+with open(sys.argv[1], "r", errors="replace") as fh:
+    for line in fh:
+        for s in secrets:
+            line = line.replace(s, "[REDACTED]")
+        sys.stderr.write(line)
+PY
+  rm -f "$log"
+  return "$status"
+}
+
 if $app || $test; then
   destination="platform=iOS Simulator,id=${DEADBOLT_IOS_SIMULATOR:-$(simulator)}"
   xcodebuild -project "$ios/Shuvbolt.xcodeproj" -scheme Shuvbolt -configuration Debug \
@@ -160,9 +186,9 @@ PY
 )
     [[ -n $udid ]] || { echo "No paired iPhone found; connect one or set DEADBOLT_IOS_DEVICE." >&2; exit 1; }
   fi
-  xcodebuild -project "$ios/Shuvbolt.xcodeproj" -scheme Shuvbolt -configuration Debug \
+  run_xcodebuild -project "$ios/Shuvbolt.xcodeproj" -scheme Shuvbolt -configuration Debug \
     -destination "id=$udid" -derivedDataPath "$ios/build" -allowProvisioningUpdates ${auth[@]+"${auth[@]}"} \
-    DEVELOPMENT_TEAM="$DEADBOLT_IOS_TEAM" DEADBOLT_BUNDLE_ID="$DEADBOLT_IOS_BUNDLE_ID" -quiet build >&2
+    DEVELOPMENT_TEAM="$DEADBOLT_IOS_TEAM" DEADBOLT_BUNDLE_ID="$DEADBOLT_IOS_BUNDLE_ID" -quiet build
   app_path="$ios/build/Build/Products/Debug-iphoneos/Shuvbolt.app"
   xcrun devicectl device install app --device "$udid" "$app_path" >&2
   echo "$app_path"
@@ -174,10 +200,10 @@ if $archive; then
   version_args=()
   [[ -n ${DEADBOLT_IOS_VERSION:-} ]] && version_args+=(MARKETING_VERSION="$DEADBOLT_IOS_VERSION")
   [[ -n ${DEADBOLT_IOS_BUILD_NUMBER:-} ]] && version_args+=(CURRENT_PROJECT_VERSION="$DEADBOLT_IOS_BUILD_NUMBER")
-  xcodebuild -project "$ios/Shuvbolt.xcodeproj" -scheme Shuvbolt -configuration Release \
+  run_xcodebuild -project "$ios/Shuvbolt.xcodeproj" -scheme Shuvbolt -configuration Release \
     -destination "generic/platform=iOS" -derivedDataPath "$ios/build" \
     -archivePath "$archive_path" -allowProvisioningUpdates ${auth[@]+"${auth[@]}"} \
     DEVELOPMENT_TEAM="$DEADBOLT_IOS_TEAM" DEADBOLT_BUNDLE_ID="$DEADBOLT_IOS_BUNDLE_ID" \
-    ${version_args[@]+"${version_args[@]}"} -quiet archive >&2
+    ${version_args[@]+"${version_args[@]}"} -quiet archive
   echo "$archive_path"
 fi

@@ -28,7 +28,6 @@ struct ItemDetailView: View {
                     HStack {
                         Text(revealed ? password : String(repeating: "•", count: 12))
                             .font(.body.monospaced())
-                            .textSelection(.enabled)
                             .accessibilityIdentifier("password")
                         Spacer()
                         Button(revealed ? "Hide" : "Reveal") { revealed.toggle() }

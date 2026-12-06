@@ -12,6 +12,8 @@ struct VaultRecord: Codable, Identifiable, Equatable, Sendable {
     var itemCount: UInt64
     var expiresUnix: UInt64
     var importedUnix: UInt64
+    /// Pack file under `vaults/<id>/`; nil for records saved before this field existed.
+    var packFile: String? = nil
 
     var expires: Date { Date(timeIntervalSince1970: TimeInterval(expiresUnix)) }
 
@@ -64,28 +66,50 @@ enum VaultLibrary {
     static var now: UInt64 { UInt64(Date().timeIntervalSince1970) }
 
     /// Opens a desktop export (`shuvbolt mobile export --to <phone key>`)
-    /// with this phone's key: installs the pack, keeps the bundle in the
-    /// Keychain behind biometrics, and records the vault.
+    /// with this phone's key: installs the validated pack without disturbing
+    /// older packs, commits the vault record and biometric Keychain bundle
+    /// (rolling back on error), and prunes superseded packs only after commit.
     static func importExport(_ data: Data, label: String) throws -> VaultRecord {
         guard let secret = try Keychain.phoneKey() else {
             throw LibraryError.noPhoneKey
         }
         try FileManager.default.createDirectory(at: vaultsDir, withIntermediateDirectories: true)
+        let existing = records()
         let imported = try deadboltImport(
             vaultsDir: vaultsDir.path, export: data, phoneSecretBytes: secret, nowUnix: now
         )
-        try Keychain.setBundle(imported.bundle, vault: imported.vaultId)
+        let previousRecord = existing.first { $0.id == imported.vaultId }
+        let isNewPackFile = previousRecord?.packFile != imported.packFile
+        let newPackURL = vaultsDir
+            .appendingPathComponent(imported.vaultId, isDirectory: true)
+            .appendingPathComponent(imported.packFile)
         let record = VaultRecord(
             id: imported.vaultId,
             label: label,
             generation: imported.generation,
             itemCount: imported.itemCount,
             expiresUnix: imported.expiresUnix,
-            importedUnix: now
+            importedUnix: now,
+            packFile: imported.packFile
         )
-        var all = records().filter { $0.id != record.id }
+        var all = existing.filter { $0.id != record.id }
         all.append(record)
-        try save(all)
+        do {
+            try save(all)
+        } catch {
+            if isNewPackFile { try? FileManager.default.removeItem(at: newPackURL) }
+            throw error
+        }
+        do {
+            try Keychain.setBundle(imported.bundle, vault: imported.vaultId)
+        } catch {
+            try? save(existing)
+            if isNewPackFile { try? FileManager.default.removeItem(at: newPackURL) }
+            throw error
+        }
+        try? pruneVaultPacks(
+            vaultsDir: vaultsDir.path, vaultId: imported.vaultId, keepPackFile: imported.packFile
+        )
         return record
     }
 

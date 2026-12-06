@@ -174,7 +174,6 @@ def canonical(c):
         f"DEADBOLT_BUNDLE_ID: {APP_ID}.ios",
         "CFBundleDisplayName: Shuvbolt",
         "PRODUCT_NAME: Shuvbolt",
-        "ITSAppUsesNonExemptEncryption: false",
         "ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon",
         forbidden=("anomaly.deadbolt.ios", "anomaly.deadbolt.mobile-export"),
     )

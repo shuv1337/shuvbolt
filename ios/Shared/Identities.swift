@@ -12,6 +12,21 @@ enum Identities {
         return (String(parts[0]), String(parts[1]))
     }
 
+    /// Confirms a QuickType password suggestion still matches `item` in the
+    /// requested site's hits, guarding against stale suggestions after re-import.
+    static func matchPassword(item: String, in siteHits: [ViewerHit]) -> ViewerHit? {
+        siteHits.first { $0.itemId == item && $0.hasPassword }
+    }
+
+    /// Confirms a QuickType passkey suggestion still matches the item's
+    /// relying party and credential id.
+    static func matchesPasskey(_ hit: ViewerHit, rpID: String, credentialID: Data) -> Bool {
+        guard let hitRp = hit.passkeyRpId,
+              let hitCred = hit.passkeyCredentialId.flatMap(Base64URL.decode)
+        else { return false }
+        return hitRp.caseInsensitiveCompare(rpID) == .orderedSame && hitCred == credentialID
+    }
+
     static func identities(of vaults: [OpenVault]) -> [any ASCredentialIdentity] {
         var out: [any ASCredentialIdentity] = []
         for vault in vaults {

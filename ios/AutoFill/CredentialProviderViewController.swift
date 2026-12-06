@@ -58,9 +58,21 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         }
         if let passkey = credentialRequest as? ASPasskeyCredentialRequest,
            let identity = passkey.credentialIdentity as? ASPasskeyCredentialIdentity {
-            model.start(.one(vault: vault, item: item, passkey: (identity.relyingPartyIdentifier, passkey.clientDataHash)))
+            model.start(.one(
+                vault: vault,
+                item: item,
+                target: .passkey(
+                    rpID: identity.relyingPartyIdentifier,
+                    credentialID: identity.credentialID,
+                    clientDataHash: passkey.clientDataHash
+                )
+            ))
         } else {
-            model.start(.one(vault: vault, item: item, passkey: nil))
+            model.start(.one(
+                vault: vault,
+                item: item,
+                target: .password(service: credentialRequest.credentialIdentity.serviceIdentifier.identifier)
+            ))
         }
     }
 
@@ -83,6 +95,8 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 authenticatorData: assertion.authenticatorData,
                 credentialID: assertion.credentialID
             ))
+        case .notFound:
+            extensionContext.cancelRequest(withError: ASExtensionError(.credentialIdentityNotFound))
         case .failed:
             extensionContext.cancelRequest(withError: ASExtensionError(.failed))
         }

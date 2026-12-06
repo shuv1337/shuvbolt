@@ -81,4 +81,36 @@ final class ListTests: XCTestCase {
         XCTAssertNil(Identities.parse("nocolon"))
         XCTAssertNil(Identities.parse(nil))
     }
+
+    func testQuickTypePasswordMatchRequiresItemInSiteHitsWithPassword() {
+        let login = ViewerHit(
+            itemId: "item-1", title: "GitHub", username: "sam",
+            urls: ["https://github.com"], passkeyRpId: nil,
+            passkeyCredentialId: nil, passkeyUserHandle: nil,
+            hasPassword: true, hasTotp: false
+        )
+        let noPassword = ViewerHit(
+            itemId: "item-2", title: "GitHub", username: "sam",
+            urls: ["https://github.com"], passkeyRpId: "github.com",
+            passkeyCredentialId: "AQID", passkeyUserHandle: nil,
+            hasPassword: false, hasTotp: false
+        )
+        XCTAssertEqual(Identities.matchPassword(item: "item-1", in: [login, noPassword])?.itemId, "item-1")
+        XCTAssertNil(Identities.matchPassword(item: "item-stale", in: [login]))
+        XCTAssertNil(Identities.matchPassword(item: "item-2", in: [login, noPassword]))
+    }
+
+    func testQuickTypePasskeyMatchRequiresSameRpAndCredentialId() {
+        let cred = Data([1, 2, 3, 4])
+        let hit = ViewerHit(
+            itemId: "pk-1", title: "Example", username: "sam",
+            urls: [], passkeyRpId: "example.com",
+            passkeyCredentialId: Base64URL.encode(cred), passkeyUserHandle: nil,
+            hasPassword: false, hasTotp: false
+        )
+        XCTAssertTrue(Identities.matchesPasskey(hit, rpID: "example.com", credentialID: cred))
+        XCTAssertTrue(Identities.matchesPasskey(hit, rpID: "EXAMPLE.COM", credentialID: cred))
+        XCTAssertFalse(Identities.matchesPasskey(hit, rpID: "other.com", credentialID: cred))
+        XCTAssertFalse(Identities.matchesPasskey(hit, rpID: "example.com", credentialID: Data([9, 9])))
+    }
 }

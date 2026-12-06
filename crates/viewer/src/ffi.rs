@@ -12,14 +12,14 @@ use deadbolt_core::ItemId;
 use deadbolt_core::v2::KemSecret;
 use deadbolt_pack::blocks::FsReader;
 use deadbolt_pack::names::{self, hex};
-use deadbolt_pack::{Blocks, FsBlocks};
+use deadbolt_pack::{Blocks, FsBlocks, MemBlocks, PackReader};
 use zeroize::Zeroizing;
 
 use crate::bundle::ViewerKeyBundle;
 use crate::error::{Result, ViewerError};
 use crate::item::{ViewerHit, ViewerSecret};
 use crate::outbox::{OutboxMutation, queue_save};
-use crate::reader::PackViewer;
+use crate::reader::{PackViewer, parse_pack_name};
 use crate::transfer::{open_export, phone_key_fingerprint, phone_key_text};
 
 /// A login the user chose to save from the extension. Swift's copy of the
@@ -223,6 +223,8 @@ pub fn phone_key_restore(secret: Vec<u8>) -> Result<PhoneKey> {
 pub struct ImportedVault {
     /// 64 hex digits: the directory under the vaults directory.
     pub vault_id: String,
+    /// The pack file written under `<vaults_dir>/<vault_id>/`.
+    pub pack_file: String,
     pub generation: u64,
     pub item_count: u64,
     pub expires_unix: u64,
@@ -234,15 +236,17 @@ impl std::fmt::Debug for ImportedVault {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ImportedVault")
             .field("vault_id", &self.vault_id)
+            .field("pack_file", &self.pack_file)
             .field("generation", &self.generation)
             .finish_non_exhaustive()
     }
 }
 
-/// Opens a desktop export with the phone key's secret, writes its pack to
-/// `<vaults_dir>/<vault id>/gen-<n>.pack` (create-new, then deleting every
-/// other generation there), and checks the bundle opens it. The bundle
-/// itself is returned for the Keychain, never written to disk.
+/// Opens a desktop export with the phone key's secret, validates the pack and
+/// its bundle in memory, and writes the pack to
+/// `<vaults_dir>/<vault id>/gen-<n>-<8hex>.pack` without removing or modifying
+/// any existing packs. Call [`prune_vault_packs`] only after the Keychain
+/// bundle and vault record are committed.
 #[uniffi::export]
 pub fn import_export(
     vaults_dir: String,
@@ -257,32 +261,79 @@ pub fn import_export(
             expires_unix: opened.bundle.expires_unix,
         });
     }
+    let pack_hash = blake3::hash(opened.pack);
+    let tag = hex(&pack_hash.as_bytes()[..4]);
+    let name = format!(
+        "{}{}-{tag}{}",
+        names::GEN_PREFIX,
+        opened.header.generation,
+        names::GEN_SUFFIX
+    );
+    // Validate the pack's trailer, index, and keys in memory before touching
+    // disk, so a corrupt or mismatched export never alters an existing vault.
+    let mem = MemBlocks::new();
+    mem.create_new(&name, opened.pack)?;
+    PackReader::open(&mem, &name)?.verify_trailer()?;
+    let viewer = PackViewer::open(&mem, &opened.bundle, now_unix)?;
     let vault_id = hex(&opened.bundle.vault);
     let dir = PathBuf::from(vaults_dir).join(&vault_id);
     let blocks = FsBlocks::open(&dir)?;
-    let name = names::gen_pack(opened.header.generation);
     match blocks.read_all(&name) {
         Ok(bytes) if bytes == opened.pack => {}
         Ok(_) => {
-            blocks.delete(&name)?;
-            blocks.create_new(&name, opened.pack)?;
+            return Err(ViewerError::corrupt(
+                "a different pack already exists at this name",
+            ));
         }
         Err(err) if err.is_not_found() => blocks.create_new(&name, opened.pack)?,
         Err(err) => return Err(err.into()),
     }
-    let viewer = PackViewer::open(&blocks, &opened.bundle, now_unix)?;
-    for old in blocks.list_prefix(names::GEN_PREFIX)? {
-        if old != name {
-            blocks.delete(&old)?;
-        }
-    }
     Ok(ImportedVault {
         vault_id,
+        pack_file: name,
         generation: viewer.generation(),
         item_count: viewer.item_count() as u64,
         expires_unix: opened.bundle.expires_unix,
         bundle: opened.bundle.encode().to_vec(),
     })
+}
+
+/// Removes every pack file in `<vaults_dir>/<vault_id>/` other than
+/// `keep_pack_file`, after verifying `keep_pack_file` is present there.
+#[uniffi::export]
+pub fn prune_vault_packs(
+    vaults_dir: String,
+    vault_id: String,
+    keep_pack_file: String,
+) -> Result<()> {
+    if vault_id.len() != 64
+        || !vault_id
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(ViewerError::invalid(
+            "a vault id is 64 lowercase hex digits",
+        ));
+    }
+    if keep_pack_file.contains('/')
+        || keep_pack_file.contains('\\')
+        || keep_pack_file.contains("..")
+        || parse_pack_name(&keep_pack_file).is_none()
+    {
+        return Err(ViewerError::invalid("not a pack file name"));
+    }
+    let dir = PathBuf::from(vaults_dir).join(&vault_id);
+    let blocks = FsBlocks::open(&dir)?;
+    let existing = blocks.list_prefix(names::GEN_PREFIX)?;
+    if !existing.iter().any(|name| name == &keep_pack_file) {
+        return Err(ViewerError::PackNotFound);
+    }
+    for old in existing {
+        if parse_pack_name(&old).is_some() && old != keep_pack_file {
+            blocks.delete(&old)?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether the Keychain bundle's bytes are malformed or past their expiry,

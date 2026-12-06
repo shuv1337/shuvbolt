@@ -58,7 +58,6 @@ targets:
         CFBundleDisplayName: Shuvbolt
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
-        ITSAppUsesNonExemptEncryption: false
         DeadboltKeychainGroup: "$(DEADBOLT_KEYCHAIN_GROUP)"
         DeadboltAppGroup: "$(DEADBOLT_APP_GROUP)"
         NSFaceIDUsageDescription: Shuvbolt uses Face ID to unlock your vaults.
@@ -117,7 +116,6 @@ targets:
         CFBundleDisplayName: Shuvbolt
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
-        ITSAppUsesNonExemptEncryption: false
         DeadboltKeychainGroup: "$(DEADBOLT_KEYCHAIN_GROUP)"
         DeadboltAppGroup: "$(DEADBOLT_APP_GROUP)"
         NSFaceIDUsageDescription: Shuvbolt uses Face ID before it fills a password or passkey.

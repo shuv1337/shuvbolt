@@ -131,11 +131,11 @@ pub struct OpenedExport<'a> {
 /// The phone's side: opens an export with its phone key's secret.
 pub fn open_export<'a>(phone: &KemSecret, export: &'a [u8]) -> Result<OpenedExport<'a>> {
     if export.len() < PACK_OFF {
-        return Err(ViewerError::corrupt("not a Deadbolt mobile export"));
+        return Err(ViewerError::corrupt("not a valid mobile export"));
     }
     let (prefix, rest) = export.split_at(PREFIX_LEN);
     if prefix[..4] != *MAGIC || prefix[4] != VERSION {
-        return Err(ViewerError::corrupt("not a Deadbolt mobile export"));
+        return Err(ViewerError::corrupt("not a valid mobile export"));
     }
     let (wrap, rest) = rest.split_at(WRAP_LEN);
     let (nonce, rest) = rest.split_at(NONCE_LEN);
