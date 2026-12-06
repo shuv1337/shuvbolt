@@ -33,7 +33,7 @@ struct RootView: View {
             }
         }
         .alert(
-            "Deadbolt",
+            "Shuvbolt",
             isPresented: Binding(get: { model.message != nil }, set: { if !$0 { model.message = nil } }),
             presenting: model.message
         ) { _ in

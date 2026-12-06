@@ -12,7 +12,7 @@ import Security
 ///
 /// Both live in the access group the app and its AutoFill extension share.
 enum Keychain {
-    static let service = "anomaly.deadbolt.ios"
+    static let service = "dev.shuv.shuvbolt.ios"
     private static let phoneAccount = "phone-key"
 
     enum Failure: LocalizedError {

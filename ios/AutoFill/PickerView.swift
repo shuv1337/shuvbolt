@@ -28,15 +28,15 @@ struct PickerView: View {
         case .locked:
             VStack(spacing: 16) {
                 Image(systemName: "faceid").font(.system(size: 48)).foregroundStyle(.tint)
-                Text("Unlock Deadbolt to fill").foregroundStyle(.secondary)
+                Text("Unlock Shuvbolt to fill").foregroundStyle(.secondary)
                 Button("Unlock") { Task { await model.unlock() } }
                     .buttonStyle(.borderedProminent)
             }
         case .configured:
             ContentUnavailableView(
-                "Deadbolt is on",
+                "Shuvbolt is on",
                 systemImage: "checkmark.shield",
-                description: Text("Deadbolt offers your logins and passkeys above the keyboard. Open the app to add or update a vault.")
+                description: Text("Shuvbolt offers your logins and passkeys above the keyboard. Open the app to add or update a vault.")
             )
         case let .failed(message):
             ContentUnavailableView("Can't fill", systemImage: "exclamationmark.lock", description: Text(message))

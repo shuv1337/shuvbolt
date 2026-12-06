@@ -168,6 +168,18 @@ def canonical(c):
     c.tokens("crates/app/autofill/Client.swift", '"Helpers/shuvbolt"')
     c.tokens("crates/app/autofill/Info.plist.in", f"<string>{APP_ID}.autofill</string>")
     c.tokens("crates/enclave/swift/Info.plist", f"<string>{APP_ID}.enclave</string>")
+    c.tokens(
+        "ios/project.yml",
+        "name: Shuvbolt",
+        f"DEADBOLT_BUNDLE_ID: {APP_ID}.ios",
+        "CFBundleDisplayName: Shuvbolt",
+        "PRODUCT_NAME: Shuvbolt",
+        "ITSAppUsesNonExemptEncryption: false",
+        "ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon",
+        forbidden=("anomaly.deadbolt.ios", "anomaly.deadbolt.mobile-export"),
+    )
+    c.tokens("ios/Shared/Keychain.swift", f"{APP_ID}.ios", forbidden=("anomaly.deadbolt.ios",))
+    c.tokens("crates/cli/src/mobile.rs", "open it in Shuvbolt.")
     for page in ("popup", "menu"):
         c.tokens(f"extension/static/{page}.html", "<title>Shuvbolt</title>")
         # Markup the extension shows: no Deadbolt text outside comments.

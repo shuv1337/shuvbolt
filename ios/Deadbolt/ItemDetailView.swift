@@ -57,7 +57,7 @@ struct ItemDetailView: View {
                 } header: {
                     Text("Passkey")
                 } footer: {
-                    Text("Sign in with this passkey from Safari or an app: Deadbolt offers it after Face ID. Passkeys are read-only on this phone.")
+                    Text("Sign in with this passkey from Safari or an app: Shuvbolt offers it after Face ID. Passkeys are read-only on this phone.")
                 }
             }
             Section {

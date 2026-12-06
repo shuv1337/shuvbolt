@@ -51,7 +51,7 @@ final class PickerModel {
         switch request {
         case let .sites(sites): sites.first.map(Self.host) ?? "Passwords"
         case let .passkeys(rp, _, _): rp
-        case .one, .configuration: "Deadbolt"
+        case .one, .configuration: "Shuvbolt"
         }
     }
 
@@ -76,12 +76,12 @@ final class PickerModel {
     func unlock() async {
         do {
             if VaultLibrary.records().isEmpty {
-                phase = .failed("No vault on this iPhone yet. Open Deadbolt to add one.")
+                phase = .failed("No vault on this iPhone yet. Open Shuvbolt to add one.")
                 return
             }
-            let (open, _) = try await VaultLibrary.unlock(reason: "Fill from Deadbolt")
+            let (open, _) = try await VaultLibrary.unlock(reason: "Fill from Shuvbolt")
             guard !open.isEmpty else {
-                phase = .failed("Deadbolt's keys expired. Open Deadbolt and export the vault again.")
+                phase = .failed("Shuvbolt's keys expired. Open Shuvbolt and export the vault again.")
                 return
             }
             try find(in: open)
@@ -117,7 +117,7 @@ final class PickerModel {
             guard let vault = open.first(where: { $0.record.id == vaultID }),
                   let hit = try vault.handle.lookupItem(itemId: item)
             else {
-                phase = .failed("That item is no longer in Deadbolt on this iPhone.")
+                phase = .failed("That item is no longer in Shuvbolt on this iPhone.")
                 return
             }
             choose(Candidate(vault: vault, hit: hit))

@@ -122,7 +122,7 @@ final class AppModel {
         }
     }
 
-    /// Exports waiting in Documents (Files → On My iPhone → Deadbolt, or an
+    /// Exports waiting in Documents (Files → On My iPhone → Shuvbolt, or an
     /// AirDrop's inbox).
     func waitingExports() -> [URL] {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -150,6 +150,6 @@ final class AppModel {
 }
 
 extension UTType {
-    /// A Deadbolt mobile export (`deadbolt mobile export`).
-    static let deadboltExport = UTType(exportedAs: "anomaly.deadbolt.mobile-export")
+    /// A Shuvbolt mobile export (`shuvbolt mobile export`).
+    static let deadboltExport = UTType(exportedAs: "dev.shuv.shuvbolt.mobile-export")
 }

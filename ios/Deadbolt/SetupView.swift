@@ -21,7 +21,7 @@ struct SetupView: View {
                 }
                 .padding()
             }
-            .navigationTitle("Deadbolt")
+            .navigationTitle("Shuvbolt")
             .navigationBarTitleDisplayMode(.inline)
         }
     }
@@ -38,7 +38,7 @@ struct AddVaultSteps: View {
                 PhoneKeyCard()
             }
             Step(number: 2, title: "On your computer, run") {
-                Text("deadbolt mobile export --to <phone key>")
+                Text("shuvbolt mobile export --to <phone key>")
                     .font(.system(.footnote, design: .monospaced))
                     .textSelection(.enabled)
                     .padding(10)
@@ -48,7 +48,7 @@ struct AddVaultSteps: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
-            Step(number: 3, title: "Open the file in Deadbolt") {
+            Step(number: 3, title: "Open the file in Shuvbolt") {
                 let waiting = model.waitingExports()
                 ForEach(waiting, id: \.self) { url in
                     Button {

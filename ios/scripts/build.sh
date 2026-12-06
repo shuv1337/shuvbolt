@@ -4,25 +4,31 @@
 #   ios/Generated/DeadboltViewer.xcframework   deadbolt-viewer's static library
 #                                              for iPhone and the Simulator
 #   ios/Generated/deadbolt_viewer.swift        its UniFFI Swift bindings
-#   ios/Deadbolt.xcodeproj                     from ios/project.yml (xcodegen)
+#   ios/Shuvbolt.xcodeproj                     from ios/project.yml (xcodegen)
 #
-#   ios/scripts/build.sh [--debug] [--app] [--test] [--device]
+#   ios/scripts/build.sh [--debug] [--app] [--test] [--device] [--archive]
 #
-# --debug: build the Rust library without optimizations (faster to build).
-# --app:   also build Deadbolt.app for the Simulator with xcodebuild, into
-#          ios/build/ (unsigned: "Sign to Run Locally").
-# --test:  also run the app's unit tests on a Simulator.
-# --device: build signed for a connected iPhone and install it there.
-#          Needs DEADBOLT_IOS_TEAM (your team id) and DEADBOLT_IOS_BUNDLE_ID
-#          (an id of your own, e.g. com.example.deadbolt: the App Group and
-#          Keychain group derive from it); DEADBOLT_IOS_DEVICE picks a phone
-#          by UDID, else the first paired one. -allowProvisioningUpdates
-#          registers the ids and capabilities, as the Apple ID signed in to
-#          Xcode or with an App Store Connect API key (DEADBOLT_IOS_ASC_KEY,
-#          the .p8's path, with DEADBOLT_IOS_ASC_KEY_ID and
-#          DEADBOLT_IOS_ASC_ISSUER). Neither can attach an App Group to an App
-#          ID: do that once at developer.apple.com (Identifiers → the App ID →
-#          App Groups → Configure → Save) for both the app and .autofill.
+# --debug:   build the Rust library without optimizations (faster to build).
+# --app:     also build Shuvbolt.app for the Simulator with xcodebuild, into
+#            ios/build/ (unsigned: "Sign to Run Locally").
+# --test:    also run the app's unit tests on a Simulator.
+# --device:  build signed for a connected iPhone and install it there.
+#            Needs DEADBOLT_IOS_TEAM (your team id); DEADBOLT_IOS_BUNDLE_ID
+#            defaults to dev.shuv.shuvbolt.ios (the App Group and Keychain
+#            group derive from it); DEADBOLT_IOS_DEVICE picks a phone by UDID,
+#            else the first paired one. -allowProvisioningUpdates registers the
+#            ids and capabilities, as the Apple ID signed in to Xcode or with
+#            an App Store Connect API key (DEADBOLT_IOS_ASC_KEY, the .p8's
+#            path, with DEADBOLT_IOS_ASC_KEY_ID and DEADBOLT_IOS_ASC_ISSUER).
+#            Neither can attach an App Group to an App ID: do that once at
+#            developer.apple.com (Identifiers → the App ID → App Groups →
+#            Configure → Save) for both the app and .autofill.
+# --archive: build a signed Release archive (ios/build/Shuvbolt.xcarchive) for
+#            generic/platform=iOS (TestFlight / App Store Connect). Forces
+#            release Rust build. Needs DEADBOLT_IOS_TEAM; optionally honors
+#            DEADBOLT_IOS_BUNDLE_ID, DEADBOLT_IOS_VERSION (MARKETING_VERSION),
+#            DEADBOLT_IOS_BUILD_NUMBER (CURRENT_PROJECT_VERSION), and the
+#            DEADBOLT_IOS_ASC_* flags above.
 #
 # Needs Xcode, xcodegen (brew install xcodegen) and the Rust targets
 # aarch64-apple-ios and aarch64-apple-ios-sim (rustup target add …).
@@ -34,19 +40,25 @@ profile=release
 app=false
 test=false
 device=false
+archive=false
 while [[ ${1:-} == --* ]]; do
   case $1 in
     --debug) profile=debug; shift ;;
     --app) app=true; shift ;;
     --test) test=true; shift ;;
     --device) device=true; shift ;;
+    --archive) archive=true; profile=release; shift ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
 done
-[[ $# -eq 0 ]] || { echo "Usage: $0 [--debug] [--app] [--test] [--device]" >&2; exit 1; }
-if $device; then
-  : "${DEADBOLT_IOS_TEAM:?--device needs DEADBOLT_IOS_TEAM, your Apple team id}"
-  : "${DEADBOLT_IOS_BUNDLE_ID:?--device needs DEADBOLT_IOS_BUNDLE_ID, a bundle id of your own}"
+[[ $# -eq 0 ]] || { echo "Usage: $0 [--debug] [--app] [--test] [--device] [--archive]" >&2; exit 1; }
+if $archive; then
+  profile=release
+fi
+
+DEADBOLT_IOS_BUNDLE_ID=${DEADBOLT_IOS_BUNDLE_ID:-dev.shuv.shuvbolt.ios}
+if $device || $archive; then
+  : "${DEADBOLT_IOS_TEAM:?--device/--archive needs DEADBOLT_IOS_TEAM, your Apple team id}"
 fi
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -103,7 +115,7 @@ xcodebuild -create-xcframework \
 cp "$scratch/ffi/deadbolt_viewer.swift" "$gen/"
 
 (cd "$ios" && xcodegen generate --quiet --spec project.yml)
-echo "$ios/Deadbolt.xcodeproj"
+echo "$ios/Shuvbolt.xcodeproj"
 
 simulator() {
   xcrun simctl list devices available -j | python3 -c '
@@ -113,15 +125,22 @@ phones = [d for d in devices if d["name"].startswith("iPhone")]
 print((phones or devices)[0]["udid"])'
 }
 
+auth=()
+if [[ -n ${DEADBOLT_IOS_ASC_KEY:-} ]]; then
+  auth=(-authenticationKeyPath "$DEADBOLT_IOS_ASC_KEY"
+    -authenticationKeyID "${DEADBOLT_IOS_ASC_KEY_ID:?DEADBOLT_IOS_ASC_KEY needs DEADBOLT_IOS_ASC_KEY_ID}"
+    -authenticationKeyIssuerID "${DEADBOLT_IOS_ASC_ISSUER:?DEADBOLT_IOS_ASC_KEY needs DEADBOLT_IOS_ASC_ISSUER}")
+fi
+
 if $app || $test; then
   destination="platform=iOS Simulator,id=${DEADBOLT_IOS_SIMULATOR:-$(simulator)}"
-  xcodebuild -project "$ios/Deadbolt.xcodeproj" -scheme Deadbolt -configuration Debug \
+  xcodebuild -project "$ios/Shuvbolt.xcodeproj" -scheme Shuvbolt -configuration Debug \
     -destination "$destination" -derivedDataPath "$ios/build" \
     CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO -quiet build >&2
-  echo "$ios/build/Build/Products/Debug-iphonesimulator/Deadbolt.app"
+  echo "$ios/build/Build/Products/Debug-iphonesimulator/Shuvbolt.app"
 fi
 if $test; then
-  xcodebuild -project "$ios/Deadbolt.xcodeproj" -scheme Deadbolt -configuration Debug \
+  xcodebuild -project "$ios/Shuvbolt.xcodeproj" -scheme Shuvbolt -configuration Debug \
     -destination "$destination" -derivedDataPath "$ios/build" \
     CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO -quiet test >&2
 fi
@@ -141,16 +160,24 @@ PY
 )
     [[ -n $udid ]] || { echo "No paired iPhone found; connect one or set DEADBOLT_IOS_DEVICE." >&2; exit 1; }
   fi
-  auth=()
-  if [[ -n ${DEADBOLT_IOS_ASC_KEY:-} ]]; then
-    auth=(-authenticationKeyPath "$DEADBOLT_IOS_ASC_KEY"
-      -authenticationKeyID "${DEADBOLT_IOS_ASC_KEY_ID:?DEADBOLT_IOS_ASC_KEY needs DEADBOLT_IOS_ASC_KEY_ID}"
-      -authenticationKeyIssuerID "${DEADBOLT_IOS_ASC_ISSUER:?DEADBOLT_IOS_ASC_KEY needs DEADBOLT_IOS_ASC_ISSUER}")
-  fi
-  xcodebuild -project "$ios/Deadbolt.xcodeproj" -scheme Deadbolt -configuration Debug \
+  xcodebuild -project "$ios/Shuvbolt.xcodeproj" -scheme Shuvbolt -configuration Debug \
     -destination "id=$udid" -derivedDataPath "$ios/build" -allowProvisioningUpdates ${auth[@]+"${auth[@]}"} \
     DEVELOPMENT_TEAM="$DEADBOLT_IOS_TEAM" DEADBOLT_BUNDLE_ID="$DEADBOLT_IOS_BUNDLE_ID" -quiet build >&2
-  app_path="$ios/build/Build/Products/Debug-iphoneos/Deadbolt.app"
+  app_path="$ios/build/Build/Products/Debug-iphoneos/Shuvbolt.app"
   xcrun devicectl device install app --device "$udid" "$app_path" >&2
   echo "$app_path"
+fi
+
+if $archive; then
+  archive_path="$ios/build/Shuvbolt.xcarchive"
+  rm -rf "$archive_path"
+  version_args=()
+  [[ -n ${DEADBOLT_IOS_VERSION:-} ]] && version_args+=(MARKETING_VERSION="$DEADBOLT_IOS_VERSION")
+  [[ -n ${DEADBOLT_IOS_BUILD_NUMBER:-} ]] && version_args+=(CURRENT_PROJECT_VERSION="$DEADBOLT_IOS_BUILD_NUMBER")
+  xcodebuild -project "$ios/Shuvbolt.xcodeproj" -scheme Shuvbolt -configuration Release \
+    -destination "generic/platform=iOS" -derivedDataPath "$ios/build" \
+    -archivePath "$archive_path" -allowProvisioningUpdates ${auth[@]+"${auth[@]}"} \
+    DEVELOPMENT_TEAM="$DEADBOLT_IOS_TEAM" DEADBOLT_BUNDLE_ID="$DEADBOLT_IOS_BUNDLE_ID" \
+    ${version_args[@]+"${version_args[@]}"} -quiet archive >&2
+  echo "$archive_path"
 fi

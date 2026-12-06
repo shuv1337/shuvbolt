@@ -39,7 +39,7 @@ struct SettingsView: View {
                             .font(.footnote).multilineTextAlignment(.trailing)
                     }
                 } footer: {
-                    Text("Turn on Deadbolt there to fill passwords and sign in with passkeys in Safari and apps.")
+                    Text("Turn on Shuvbolt there to fill passwords and sign in with passkeys in Safari and apps.")
                 }
             }
             .navigationTitle("Settings")

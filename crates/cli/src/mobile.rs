@@ -90,7 +90,7 @@ pub async fn mobile(
             vault.name
         );
         println!("sealed to the phone key {fingerprint}: check the app shows the same");
-        eprintln!("Send it to the phone (AirDrop, or Files) and open it in Deadbolt.");
+        eprintln!("Send it to the phone (AirDrop, or Files) and open it in Shuvbolt.");
     }
     Ok(())
 }

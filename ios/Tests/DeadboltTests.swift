@@ -1,7 +1,7 @@
 import CryptoKit
 import XCTest
 
-@testable import Deadbolt
+@testable import Shuvbolt
 
 final class PasskeyTests: XCTestCase {
     func testAssertionVerifiesUnderThePasskeysPublicKey() throws {

@@ -47,7 +47,7 @@ struct ItemListView: View {
                 }
             }
             .searchable(text: $query, prompt: "Search logins and passkeys")
-            .navigationTitle("Deadbolt")
+            .navigationTitle("Shuvbolt")
             .navigationDestination(for: Entry.self) { ItemDetailView(entry: $0) }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {

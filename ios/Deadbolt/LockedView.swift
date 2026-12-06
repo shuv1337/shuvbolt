@@ -20,7 +20,7 @@ struct LockedView: View {
             Image(systemName: "lock.fill")
                 .font(.system(size: 56))
                 .foregroundStyle(.tint)
-            Text("Deadbolt is locked")
+            Text("Shuvbolt is locked")
                 .font(.title2.bold())
             VStack(spacing: 4) {
                 ForEach(model.records) { record in

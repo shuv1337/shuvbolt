@@ -31,7 +31,7 @@ struct OpenVault: Sendable {
 enum VaultLibrary {
     /// From Info.plist (`DeadboltAppGroup`, `group.$(DEADBOLT_BUNDLE_ID)`).
     static var appGroup: String {
-        Bundle.main.object(forInfoDictionaryKey: "DeadboltAppGroup") as? String ?? "group.anomaly.deadbolt.ios"
+        Bundle.main.object(forInfoDictionaryKey: "DeadboltAppGroup") as? String ?? "group.dev.shuv.shuvbolt.ios"
     }
 
     /// The App Group container, which the extension shares; the app's own
@@ -42,7 +42,7 @@ enum VaultLibrary {
             return group
         }
         return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Deadbolt", isDirectory: true)
+            .appendingPathComponent("Shuvbolt", isDirectory: true)
     }
 
     static var vaultsDir: URL { root.appendingPathComponent("vaults", isDirectory: true) }
@@ -63,7 +63,7 @@ enum VaultLibrary {
 
     static var now: UInt64 { UInt64(Date().timeIntervalSince1970) }
 
-    /// Opens a desktop export (`deadbolt mobile export --to <phone key>`)
+    /// Opens a desktop export (`shuvbolt mobile export --to <phone key>`)
     /// with this phone's key: installs the pack, keeps the bundle in the
     /// Keychain behind biometrics, and records the vault.
     static func importExport(_ data: Data, label: String) throws -> VaultRecord {
@@ -136,9 +136,9 @@ enum LibraryError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .noPhoneKey:
-            return "This phone has no key yet. Open Deadbolt to make one."
+            return "This phone has no key yet. Open Shuvbolt to make one."
         case let .noBiometrics(why):
-            return "Deadbolt unlocks with Face ID or Touch ID. Set one up in Settings." + (why.map { " (\($0))" } ?? "")
+            return "Shuvbolt unlocks with Face ID or Touch ID. Set one up in Settings." + (why.map { " (\($0))" } ?? "")
         case .keysMissing:
             return "This vault's keys are gone from the Keychain. Export it from your computer again."
         }
