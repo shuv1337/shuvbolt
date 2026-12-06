@@ -1,4 +1,5 @@
 import CryptoKit
+import os
 import XCTest
 
 @testable import Shuvbolt
@@ -267,5 +268,330 @@ final class ImportCommitTests: XCTestCase {
         XCTAssertEqual(prunedKeep, newPack)
         XCTAssertFalse(FileManager.default.fileExists(atPath: vaultDir.appendingPathComponent(oldPack).path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: vaultDir.appendingPathComponent(newPack).path))
+    }
+}
+
+final class SyncAuthTests: XCTestCase {
+    /// Identical vector to Rust (`crates/cli/src/daemon/mobile/auth.rs`):
+    /// seed `[0x42; 32]`, `GET /v1/vaults`, timestamp `1_700_000_000`,
+    /// nonce `"0123456789abcdef0123456789abcdef"`.
+    private let sharedAuthKey = "dbauth1efjprum3peosirjsilqv6lvlns3476t3njpngaexsyhangeb3mjeeim65m"
+    private let sharedSig = "D0YUQIjse-9d0xNl5UOUl9EVb9Uul4qkITYI7b8rZMPwklJbGo9m9L7Hw2XAbiCMC4fGW0Ru_3wDJgGqlY3NAw"
+
+    func testDbauth1MatchesRustTestVectorAndRejectsTampering() throws {
+        let seed = Data(repeating: 0x42, count: 32)
+        let key = try SyncAuthKey(rawRepresentation: seed)
+        XCTAssertEqual(key.authKeyText.count, 65)
+        XCTAssertEqual(key.authKeyText, sharedAuthKey)
+
+        let parsed = try SyncAuthKey.parseAuthKey(sharedAuthKey)
+        XCTAssertEqual(parsed, key.publicKeyData)
+        XCTAssertEqual(try SyncAuthKey.parseAuthKey("  \(sharedAuthKey.uppercased())  "), key.publicKeyData)
+
+        // Flip a character and confirm checksum rejects it.
+        var chars = Array(sharedAuthKey)
+        chars[10] = chars[10] == "a" ? "b" : "a"
+        XCTAssertThrowsError(try SyncAuthKey.parseAuthKey(String(chars)))
+        XCTAssertThrowsError(try SyncAuthKey.parseAuthKey("wrongprefix"))
+    }
+
+    func testCanonicalRequestSigningVerifiesWithCryptoKit() throws {
+        let seed = Data(repeating: 0x42, count: 32)
+        let key = try SyncAuthKey(rawRepresentation: seed)
+        let nonce = "0123456789abcdef0123456789abcdef"
+        let headers = try key.signRequest(
+            method: "GET",
+            path: "/v1/vaults",
+            timestamp: 1_700_000_000,
+            nonce: nonce
+        )
+
+        XCTAssertEqual(headers["X-Shuvbolt-Auth-Key"], sharedAuthKey)
+        XCTAssertEqual(headers["X-Shuvbolt-Timestamp"], "1700000000")
+        XCTAssertEqual(headers["X-Shuvbolt-Nonce"], nonce)
+        XCTAssertEqual(headers["X-Shuvbolt-Signature"], sharedSig)
+
+        let sigBytes = try XCTUnwrap(headers["X-Shuvbolt-Signature"].flatMap(Base64URL.decode))
+        let pub = try Curve25519.Signing.PublicKey(rawRepresentation: key.publicKeyData)
+        let msg = SyncAuthKey.canonicalMessage(
+            method: "GET", path: "/v1/vaults", timestamp: 1_700_000_000, nonce: nonce
+        )
+        XCTAssertTrue(pub.isValidSignature(sigBytes, for: msg))
+
+        let wrongMsg = SyncAuthKey.canonicalMessage(
+            method: "GET", path: "/v1/vaults", timestamp: 1_700_000_001, nonce: nonce
+        )
+        XCTAssertFalse(pub.isValidSignature(sigBytes, for: wrongMsg))
+    }
+}
+
+final class SyncConfigTests: XCTestCase {
+    func testParsesSyncPayloadAndHttpsURLsStrictly() throws {
+        let json = Data(#"{"v":1,"name":"shuvdev","url":"https://shuvdev.tail1234.ts.net/"}"#.utf8)
+        let payload = "shuvbolt-sync:v1:" + Base64URL.encode(json)
+        let parsed = try SyncConfig.parse(payload)
+        XCTAssertEqual(parsed.name, "shuvdev")
+        XCTAssertEqual(parsed.url, "https://shuvdev.tail1234.ts.net")
+
+        let plain = try SyncConfig.parse("https://SHUVBOT.tail1234.ts.net/sync/")
+        XCTAssertEqual(plain.name, "shuvbot")
+        XCTAssertEqual(plain.url, "https://shuvbot.tail1234.ts.net/sync")
+
+        for invalid in [
+            "",
+            "http://shuvdev.tail1234.ts.net",
+            "https://user:pass@shuvdev.tail1234.ts.net",
+            "https://shuvdev.tail1234.ts.net?foo=1",
+            "https://shuvdev.tail1234.ts.net#frag",
+            "https://",
+            "shuvbolt-sync:v1:not-valid-json",
+        ] {
+            XCTAssertThrowsError(try SyncConfig.parse(invalid), "should reject \(invalid)")
+        }
+    }
+
+    func testUpsertDeduplicatesByNormalizedURL() throws {
+        let first = try SyncConfig.parse("https://shuvdev.tail1234.ts.net/")
+        let r1 = SyncConfig.upsert(first, into: [], nowUnix: 100)
+        XCTAssertEqual(r1.servers.count, 1)
+
+        let renamed = ParsedSyncServer(name: "Shuvdev Primary", url: "https://shuvdev.tail1234.ts.net")
+        let r2 = SyncConfig.upsert(renamed, into: r1.servers, nowUnix: 200)
+        XCTAssertEqual(r2.servers.count, 1)
+        XCTAssertEqual(r2.servers[0].name, "Shuvdev Primary")
+    }
+}
+
+final class SyncClientTests: XCTestCase {
+    private let vaultID = String(repeating: "a", count: 64)
+    private let packHash = String(repeating: "b", count: 64)
+
+    private struct FakeState: Sendable {
+        var records: [VaultRecord] = []
+        var importCalls = 0
+        var markSyncedCalls = 0
+        var requestedHosts: [String] = []
+    }
+
+    func testFailoverFromUnreachableServerToSecondServer() async throws {
+        let authKey = try SyncAuthKey(rawRepresentation: Data(repeating: 0x09, count: 32))
+        let s1 = SyncServer(id: UUID(), name: "shuvdev", url: "https://shuvdev.tail.ts.net", addedUnix: 1)
+        let s2 = SyncServer(id: UUID(), name: "shuvbot", url: "https://shuvbot.tail.ts.net", addedUnix: 2)
+        let state = OSAllocatedUnfairLock(initialState: FakeState())
+        let vaultID = self.vaultID
+        let packHash = self.packHash
+
+        let transport: SyncClient.HTTPTransport = { request in
+            let url = request.url!
+            let host = url.host ?? ""
+            state.withLock { $0.requestedHosts.append(host) }
+            if host == "shuvdev.tail.ts.net" {
+                throw URLError(.cannotConnectToHost)
+            }
+            if url.path == "/v1/vaults" {
+                let body = Data(#"{"vaults":[{"id":"\#(vaultID)","name":"personal","generation":1,"pack_hash":"\#(packHash)","expires_unix":2000000000,"cached":true}]}"#.utf8)
+                return (body, HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!)
+            }
+            return (
+                Data("DBMX-stub".utf8),
+                HTTPURLResponse(
+                    url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+                    headerFields: ["ETag": "\"\(packHash)\"", "X-Shuvbolt-Vault-Name": "personal"]
+                )!
+            )
+        }
+
+        let bridge = SyncClient.VaultBridge(
+            loadRecords: { state.withLock { $0.records } },
+            importExport: { _, label, hash, host, _, now in
+                let rec = VaultRecord(
+                    id: vaultID, label: label, generation: 1, itemCount: 1,
+                    expiresUnix: 2_000_000_000, importedUnix: now,
+                    packHash: hash, lastSyncedUnix: now, lastSyncedHost: host
+                )
+                state.withLock {
+                    $0.importCalls += 1
+                    $0.records = [rec]
+                }
+                return (rec, Data("bundle".utf8))
+            },
+            markSynced: { _, _, _, _ in nil }
+        )
+
+        let outcome = await SyncClient(transport: transport, bridge: bridge)
+            .syncAll(servers: [s1, s2], authKey: authKey, phoneSecret: nil, nowUnix: 1_700_000_000)
+
+        XCTAssertNil(outcome.error)
+        XCTAssertEqual(outcome.usedHost, "shuvbot")
+        XCTAssertEqual(outcome.updatedVaultIDs, [vaultID])
+        XCTAssertNotNil(outcome.servers[0].lastError)
+        XCTAssertEqual(outcome.servers[1].lastSuccessUnix, 1_700_000_000)
+    }
+
+    func testFailoverFrom503ToSecondServer() async throws {
+        let authKey = try SyncAuthKey(rawRepresentation: Data(repeating: 0x11, count: 32))
+        let s1 = SyncServer(id: UUID(), name: "shuvdev", url: "https://shuvdev.tail.ts.net", addedUnix: 1)
+        let s2 = SyncServer(id: UUID(), name: "shuvbot", url: "https://shuvbot.tail.ts.net", addedUnix: 2)
+        let state = OSAllocatedUnfairLock(initialState: FakeState())
+        let vaultID = self.vaultID
+        let packHash = self.packHash
+
+        let transport: SyncClient.HTTPTransport = { request in
+            let url = request.url!
+            let host = url.host ?? ""
+            state.withLock { $0.requestedHosts.append(host) }
+
+            // Primary server returns 503 (locked with no cache) on /export.
+            if host == "shuvdev.tail.ts.net" {
+                if url.path == "/v1/vaults" {
+                    let body = Data(#"{"vaults":[{"id":"\#(vaultID)","name":"personal","generation":2,"pack_hash":"\#(packHash)","expires_unix":2000000000,"cached":false}]}"#.utf8)
+                    return (body, HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!)
+                }
+                let body = Data(#"{"error":"vault_locked_no_cache"}"#.utf8)
+                return (body, HTTPURLResponse(url: url, statusCode: 503, httpVersion: "HTTP/1.1", headerFields: nil)!)
+            }
+
+            // Secondary server succeeds with 200.
+            if url.path == "/v1/vaults" {
+                let body = Data(#"{"vaults":[{"id":"\#(vaultID)","name":"personal","generation":2,"pack_hash":"\#(packHash)","expires_unix":2000000000,"cached":true}]}"#.utf8)
+                return (body, HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!)
+            }
+            return (
+                Data("DBMX-stub".utf8),
+                HTTPURLResponse(
+                    url: url, statusCode: 200, httpVersion: "HTTP/1.1",
+                    headerFields: ["ETag": "\"\(packHash)\"", "X-Shuvbolt-Vault-Name": "personal"]
+                )!
+            )
+        }
+
+        let bridge = SyncClient.VaultBridge(
+            loadRecords: { state.withLock { $0.records } },
+            importExport: { _, label, hash, host, _, now in
+                let rec = VaultRecord(
+                    id: vaultID, label: label, generation: 2, itemCount: 3,
+                    expiresUnix: 2_000_000_000, importedUnix: now,
+                    packHash: hash, lastSyncedUnix: now, lastSyncedHost: host
+                )
+                state.withLock {
+                    $0.importCalls += 1
+                    $0.records = [rec]
+                }
+                return (rec, Data("bundle".utf8))
+            },
+            markSynced: { _, _, _, _ in nil }
+        )
+
+        let outcome = await SyncClient(transport: transport, bridge: bridge)
+            .syncAll(servers: [s1, s2], authKey: authKey, phoneSecret: nil, nowUnix: 1_700_000_000)
+
+        XCTAssertNil(outcome.error)
+        XCTAssertEqual(outcome.usedHost, "shuvbot")
+        XCTAssertEqual(outcome.updatedVaultIDs, [vaultID])
+        XCTAssertEqual(state.withLock { $0.importCalls }, 1)
+        XCTAssertNotNil(outcome.servers[0].lastError)
+        XCTAssertEqual(outcome.servers[1].lastSuccessUnix, 1_700_000_000)
+    }
+
+    func testNotModified304UpdatesTimestampWithoutReimporting() async throws {
+        let authKey = try SyncAuthKey(rawRepresentation: Data(repeating: 0x22, count: 32))
+        let server = SyncServer(id: UUID(), name: "shuvdev", url: "https://shuvdev.tail.ts.net", addedUnix: 1)
+        let now: UInt64 = 1_700_000_000
+        let existing = VaultRecord(
+            id: vaultID, label: "personal", generation: 2, itemCount: 3,
+            expiresUnix: now + 20 * 86_400, importedUnix: now - 3600,
+            packHash: packHash, lastSyncedUnix: now - 3600, lastSyncedHost: "shuvdev"
+        )
+        let state = OSAllocatedUnfairLock(initialState: FakeState(records: [existing]))
+        let vaultID = self.vaultID
+        let packHash = self.packHash
+
+        let transport: SyncClient.HTTPTransport = { request in
+            let url = request.url!
+            if url.path == "/v1/vaults" {
+                let body = Data(#"{"vaults":[{"id":"\#(vaultID)","name":"personal","generation":2,"pack_hash":"\#(packHash)","expires_unix":\#(now + 20 * 86_400),"cached":true}]}"#.utf8)
+                return (body, HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!)
+            }
+            XCTAssertEqual(request.value(forHTTPHeaderField: "If-None-Match"), "\"\(packHash)\"")
+            return (
+                Data(),
+                HTTPURLResponse(
+                    url: url, statusCode: 304, httpVersion: "HTTP/1.1",
+                    headerFields: ["ETag": "\"\(packHash)\""]
+                )!
+            )
+        }
+
+        let bridge = SyncClient.VaultBridge(
+            loadRecords: { state.withLock { $0.records } },
+            importExport: { _, _, _, _, _, _ in
+                XCTFail("304 must not re-import or touch Keychain")
+                throw LibraryError.keysMissing
+            },
+            markSynced: { _, hash, host, ts in
+                state.withLock {
+                    $0.markSyncedCalls += 1
+                    $0.records[0].lastSyncedUnix = ts
+                    $0.records[0].lastSyncedHost = host
+                    $0.records[0].packHash = hash
+                    return $0.records[0]
+                }
+            }
+        )
+
+        let outcome = await SyncClient(transport: transport, bridge: bridge)
+            .syncAll(servers: [server], authKey: authKey, phoneSecret: nil, nowUnix: now)
+
+        XCTAssertNil(outcome.error)
+        XCTAssertTrue(outcome.updatedVaultIDs.isEmpty)
+        XCTAssertEqual(outcome.syncedVaultCount, 1)
+        XCTAssertEqual(state.withLock { $0.markSyncedCalls }, 1)
+        XCTAssertEqual(state.withLock { $0.records[0].lastSyncedUnix }, now)
+    }
+
+    func testAntiRollbackRejectsOlderGenerationAndAcceptsKeyRenewal() {
+        let previous = VaultRecord(
+            id: vaultID, label: "personal", generation: 5, itemCount: 10,
+            expiresUnix: 1_800_000_000, importedUnix: 1_700_000_000,
+            packHash: packHash
+        )
+
+        // Older generation -> rejected.
+        if case .reject = VaultLibrary.checkAntiRollback(
+            previous: previous, importedGeneration: 4,
+            importedExpiresUnix: 1_900_000_000, importedPackHash: packHash
+        ) {
+            // expected
+        } else {
+            XCTFail("expected older generation to be rejected")
+        }
+
+        // Same generation with older expiry -> rejected.
+        if case .reject = VaultLibrary.checkAntiRollback(
+            previous: previous, importedGeneration: 5,
+            importedExpiresUnix: 1_799_999_999, importedPackHash: packHash
+        ) {
+            // expected
+        } else {
+            XCTFail("expected backwards expiry at same generation to be rejected")
+        }
+
+        // Same generation with renewed expiry -> accepted.
+        XCTAssertEqual(
+            VaultLibrary.checkAntiRollback(
+                previous: previous, importedGeneration: 5,
+                importedExpiresUnix: 1_900_000_000, importedPackHash: packHash
+            ),
+            .accept
+        )
+
+        // Newer generation -> accepted.
+        XCTAssertEqual(
+            VaultLibrary.checkAntiRollback(
+                previous: previous, importedGeneration: 6,
+                importedExpiresUnix: 1_900_000_000, importedPackHash: String(repeating: "c", count: 64)
+            ),
+            .accept
+        )
     }
 }

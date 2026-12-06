@@ -192,6 +192,19 @@ pub struct Config {
     /// values; still logged in Activity). Example: `["Agent"]`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub auto_approve_vaults: Vec<String>,
+    /// Loopback socket address for the authenticated mobile sync HTTP server
+    /// (for example `127.0.0.1:7847`, fronted by Tailscale Serve). Must be loopback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mobile_sync_bind: Option<SocketAddr>,
+    /// Optional HTTPS sync URL (for example `https://host.tail1234.ts.net`)
+    /// used as the default `--url` in `shuvbolt mobile pair`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mobile_sync_url: Option<String>,
+    /// Whether to write pre-sealed `DBMX` ciphertext blobs on checkpoint/sync
+    /// so paired phones can sync while the daemon is locked. Defaults to `true`
+    /// when `mobile_sync_bind` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mobile_sync_cache: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extensions: Vec<ExtensionDir>,
 }
@@ -253,6 +266,17 @@ impl Config {
         }
         let _ = self.passkey_verify_grace()?;
         let _ = self.passphrase_after()?;
+        if let Some(addr) = self.mobile_sync_bind
+            && !addr.ip().is_loopback()
+        {
+            bail!(
+                "mobile_sync_bind ({addr}) must be a loopback address \
+                 (for example 127.0.0.1:7847 or [::1]:7847)"
+            );
+        }
+        if let Some(url) = self.mobile_sync_url.as_deref() {
+            validate_mobile_sync_url(url).context("invalid mobile_sync_url")?;
+        }
         Ok(())
     }
 
@@ -340,6 +364,44 @@ impl Config {
                 && (entry.eq_ignore_ascii_case(vault_name) || entry.eq_ignore_ascii_case(vault_id))
         })
     }
+
+    /// Whether pre-sealed `DBMX` ciphertext caching is enabled. Defaults to
+    /// `true` whenever `mobile_sync_bind` is configured.
+    pub fn mobile_sync_cache_enabled(&self) -> bool {
+        self.mobile_sync_cache
+            .unwrap_or_else(|| self.mobile_sync_bind.is_some())
+    }
+
+    /// The normalized `mobile_sync_url`, if configured and valid.
+    pub fn mobile_sync_url(&self) -> Option<String> {
+        self.mobile_sync_url
+            .as_deref()
+            .and_then(|raw| validate_mobile_sync_url(raw).ok())
+    }
+}
+
+/// Validates and normalizes an HTTPS mobile sync URL (no userinfo, query, or
+/// fragment; trailing slash stripped).
+pub fn validate_mobile_sync_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let parsed =
+        url::Url::parse(trimmed).with_context(|| format!("not a valid URL: {trimmed:?}"))?;
+    if parsed.scheme() != "https" {
+        bail!(
+            "mobile sync URL must use https:// (got {}://)",
+            parsed.scheme()
+        );
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        bail!("mobile sync URL must have a host");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("mobile sync URL must not include credentials");
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        bail!("mobile sync URL must not include a query string or fragment");
+    }
+    Ok(parsed.as_str().trim_end_matches('/').to_owned())
 }
 
 /// Where this process posts OTLP traces. `setting` is
@@ -1087,5 +1149,48 @@ mod tests {
         let cfg = Config::load(&path).unwrap();
         assert_eq!(cfg.passphrase_after.as_deref(), Some("never"));
         assert_eq!(cfg.passphrase_after().unwrap(), None);
+    }
+
+    #[test]
+    fn mobile_sync_config_requires_loopback_and_https_url() {
+        let cfg = Config::parse(
+            "mobile_sync_bind = \"127.0.0.1:7847\"\n\
+             mobile_sync_url = \"https://shuvdev.tail1234.ts.net/\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.mobile_sync_bind,
+            Some("127.0.0.1:7847".parse().unwrap())
+        );
+        assert_eq!(
+            cfg.mobile_sync_url().as_deref(),
+            Some("https://shuvdev.tail1234.ts.net")
+        );
+        assert!(cfg.mobile_sync_cache_enabled());
+
+        let v6 = Config::parse("mobile_sync_bind = \"[::1]:7847\"\nmobile_sync_cache = false\n")
+            .unwrap();
+        assert!(!v6.mobile_sync_cache_enabled());
+        assert!(!Config::default().mobile_sync_cache_enabled());
+
+        for bad_bind in ["0.0.0.0:7847", "192.168.1.5:7847", "[::]:7847"] {
+            let err = Config::parse(&format!("mobile_sync_bind = \"{bad_bind}\"\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("loopback"), "{bad_bind}: {err}");
+        }
+
+        for bad_url in [
+            "http://shuvdev.tail1234.ts.net",
+            "https://user:pass@shuvdev.tail1234.ts.net",
+            "https://shuvdev.tail1234.ts.net?foo=1",
+            "https://shuvdev.tail1234.ts.net#frag",
+            "not-a-url",
+        ] {
+            assert!(
+                Config::parse(&format!("mobile_sync_url = \"{bad_url}\"\n")).is_err(),
+                "should reject {bad_url}"
+            );
+        }
     }
 }

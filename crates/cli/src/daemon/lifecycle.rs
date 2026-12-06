@@ -177,6 +177,24 @@ pub async fn serve(paths: Paths, old_name: bool) -> Result<()> {
     let _sources = system::spawn(system);
     let _follow = AbortOnDrop(tokio::spawn(daemon.clone().follow_system(events)));
     let _updates = AbortOnDrop(tokio::spawn(updates::run(daemon.clone())));
+    let _mobile_sync = match crate::config::Config::load(&daemon.paths.config) {
+        Ok(cfg) => match cfg.mobile_sync_bind {
+            Some(addr) => match super::mobile::server::bind(addr).await {
+                Ok(listener) => Some(AbortOnDrop(tokio::spawn(
+                    super::mobile::server::serve_listener(daemon.clone(), listener),
+                ))),
+                Err(error) => {
+                    warn!(%addr, "mobile sync server failed to bind: {error:#}");
+                    None
+                }
+            },
+            None => None,
+        },
+        Err(error) => {
+            warn!("loading config for mobile sync failed: {error:#}");
+            None
+        }
+    };
 
     let mut connections = JoinSet::new();
     let mut terminate = signal(SignalKind::terminate())?;

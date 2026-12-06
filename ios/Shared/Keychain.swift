@@ -14,6 +14,7 @@ import Security
 enum Keychain {
     static let service = "dev.shuv.shuvbolt.ios"
     private static let phoneAccount = "phone-key"
+    private static let syncAuthAccount = "sync-auth-key"
 
     enum Failure: LocalizedError {
         case status(OSStatus, String)
@@ -58,6 +59,18 @@ enum Keychain {
         var query = base(phoneAccount)
         query[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         try replace(query, value: secret, what: "phone key")
+    }
+
+    // MARK: Sync auth key
+
+    static func syncAuthKey() throws -> Data? {
+        try read(base(syncAuthAccount), what: "sync auth key")
+    }
+
+    static func setSyncAuthKey(_ secret: Data) throws {
+        var query = base(syncAuthAccount)
+        query[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        try replace(query, value: secret, what: "sync auth key")
     }
 
     // MARK: Viewer key bundles

@@ -18,6 +18,7 @@ mod macos_autofill;
 #[cfg(feature = "v1-migrate")]
 pub(crate) mod migrate_v1;
 mod mobile;
+pub(crate) use mobile::auth as mobile_auth;
 mod pairing;
 mod passkeys;
 mod recovery;
@@ -307,6 +308,12 @@ pub struct Daemon {
     stopping: watch::Sender<bool>,
     /// What the background update check last found (`updates`).
     update: Mutex<Option<crate::protocol::UpdateInfo>>,
+    /// Mobile sync phone registry (`phones.json`) and pre-sealed `DBMX` cache.
+    mobile_store: mobile::store::MobileSyncStore,
+    /// Vaults modified while unlocked whose mobile sync cache needs refreshing.
+    mobile_dirty: Mutex<std::collections::BTreeSet<deadbolt_core::VaultId>>,
+    /// Wakes the session's mobile cache refresher task.
+    mobile_refresh: Notify,
 }
 
 impl Daemon {
@@ -318,6 +325,7 @@ impl Daemon {
             biometric::note_reset(&paths.touch_id_reset(), false);
         }
         biometric::spawn_background_refresh();
+        let mobile_store = mobile::store::MobileSyncStore::new(&paths.data);
         Arc::new(Daemon {
             paths,
             local_net,
@@ -353,6 +361,9 @@ impl Daemon {
             send_server: tokio::sync::Mutex::default(),
             stopping: watch::channel(false).0,
             update: Mutex::default(),
+            mobile_store,
+            mobile_dirty: Mutex::default(),
+            mobile_refresh: Notify::new(),
         })
     }
 
@@ -1333,6 +1344,9 @@ impl Daemon {
             s.health_task = Some(AbortOnDrop(tokio::spawn(health::run_background(
                 self.clone(),
             ))));
+            s.mobile_cache_task = Some(AbortOnDrop(tokio::spawn(mobile::run_cache_refresher(
+                self.clone(),
+            ))));
             Ok(())
         });
         if let Err(error) = started {
@@ -1397,6 +1411,7 @@ impl Daemon {
         *lock(&self.idle) = Idle::default();
         if let Some(mut session) = session {
             self.watchers.locked();
+            session.mobile_cache_task.take();
             session.health_task.take();
             session.sync_task.take();
             session.node.shutdown().await;

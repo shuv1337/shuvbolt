@@ -17,6 +17,12 @@ struct VaultRecord: Codable, Identifiable, Equatable, Sendable {
     /// Keychain account holding this generation's viewer key bundle; nil for
     /// records saved before staged Keychain commits existed.
     var bundleAccount: String? = nil
+    /// Lowercase BLAKE3 hex hash of the checkpoint pack (ETag for incremental sync).
+    var packHash: String? = nil
+    /// Last successful Tailscale sync timestamp (Unix seconds).
+    var lastSyncedUnix: UInt64? = nil
+    /// Display name of the host that served the last successful sync.
+    var lastSyncedHost: String? = nil
 
     var effectiveBundleAccount: String {
         bundleAccount ?? Keychain.legacyBundleAccount(id)
@@ -101,6 +107,107 @@ enum VaultLibrary {
         return try commitImport(imported, label: label, existing: existing)
     }
 
+    enum SyncRollbackCheck: Equatable, Sendable {
+        case accept
+        case reject(reason: String)
+    }
+
+    /// Anti-rollback guard for synced `DBMX` exports:
+    /// - Rejects any export with `importedGeneration < previous.generation`.
+    /// - At the same generation, allows key renewals (`importedExpiresUnix >= previous.expiresUnix`)
+    ///   and clean pack-hash updates, while rejecting backwards expiry.
+    static func checkAntiRollback(
+        previous: VaultRecord?,
+        importedGeneration: UInt64,
+        importedExpiresUnix: UInt64,
+        importedPackHash: String?
+    ) -> SyncRollbackCheck {
+        guard let previous else { return .accept }
+        if importedGeneration < previous.generation {
+            return .reject(
+                reason: "Refused older pack generation \(importedGeneration) (this phone has \(previous.generation))."
+            )
+        }
+        if importedGeneration == previous.generation && importedExpiresUnix < previous.expiresUnix {
+            return .reject(
+                reason: "Refused older key expiry for pack generation \(importedGeneration)."
+            )
+        }
+        let _ = importedPackHash
+        return .accept
+    }
+
+    /// Opens a synced `DBMX` export from a Tailscale host, enforcing
+    /// anti-rollback before committing the new Keychain bundle and record.
+    /// Returns both the committed record and the in-memory bundle so an already
+    /// unlocked session can refresh immediately without a second Face ID prompt.
+    static func importSyncedExport(
+        _ data: Data,
+        label: String,
+        packHash: String?,
+        host: String,
+        phoneSecret: Data? = nil,
+        nowUnix: UInt64 = Self.now
+    ) throws -> (record: VaultRecord, bundle: Data) {
+        let secret: Data
+        if let provided = phoneSecret {
+            secret = provided
+        } else if let stored = try Keychain.phoneKey() {
+            secret = stored
+        } else {
+            throw LibraryError.noPhoneKey
+        }
+        try FileManager.default.createDirectory(at: vaultsDir, withIntermediateDirectories: true)
+        let existing = records()
+        let imported = try deadboltImport(
+            vaultsDir: vaultsDir.path, export: data, phoneSecretBytes: secret, nowUnix: nowUnix
+        )
+        let previous = existing.first { $0.id == imported.vaultId }
+        if case let .reject(reason) = checkAntiRollback(
+            previous: previous,
+            importedGeneration: imported.generation,
+            importedExpiresUnix: imported.expiresUnix,
+            importedPackHash: packHash
+        ) {
+            if previous?.packFile != imported.packFile {
+                let stagedPack = vaultsDir
+                    .appendingPathComponent(imported.vaultId, isDirectory: true)
+                    .appendingPathComponent(imported.packFile)
+                try? FileManager.default.removeItem(at: stagedPack)
+            }
+            throw LibraryError.rollbackRejected(reason)
+        }
+        let record = try commitImport(
+            imported,
+            label: label,
+            existing: existing,
+            nowUnix: nowUnix,
+            packHash: packHash,
+            lastSyncedUnix: nowUnix,
+            lastSyncedHost: host
+        )
+        return (record, imported.bundle)
+    }
+
+    /// Records a `304 Not Modified` sync check without touching the Keychain.
+    @discardableResult
+    static func markSynced(
+        vaultID: String,
+        packHash: String?,
+        host: String,
+        nowUnix: UInt64 = Self.now
+    ) throws -> VaultRecord? {
+        var all = records()
+        guard let idx = all.firstIndex(where: { $0.id == vaultID }) else { return nil }
+        all[idx].lastSyncedUnix = nowUnix
+        all[idx].lastSyncedHost = host
+        if let packHash, !packHash.isEmpty {
+            all[idx].packHash = packHash
+        }
+        try save(all)
+        return all[idx]
+    }
+
     /// Commits a staged pack import without mutating the previous Keychain
     /// account or `vaults.json` until the new Keychain entry is written.
     static func commitImport(
@@ -110,6 +217,9 @@ enum VaultLibrary {
         existing: [VaultRecord],
         nowUnix: UInt64 = Self.now,
         newAccount: String? = nil,
+        packHash: String? = nil,
+        lastSyncedUnix: UInt64? = nil,
+        lastSyncedHost: String? = nil,
         bundleStore: BundleStore = .keychain,
         saveRecords: ([VaultRecord]) throws -> Void = { try Self.save($0) },
         prunePacks: (String, String, String) throws -> Void = {
@@ -138,7 +248,10 @@ enum VaultLibrary {
             expiresUnix: imported.expiresUnix,
             importedUnix: nowUnix,
             packFile: imported.packFile,
-            bundleAccount: account
+            bundleAccount: account,
+            packHash: packHash,
+            lastSyncedUnix: lastSyncedUnix,
+            lastSyncedHost: lastSyncedHost
         )
         var all = existing.filter { $0.id != record.id }
         all.append(record)
@@ -200,6 +313,7 @@ enum LibraryError: LocalizedError {
     case noPhoneKey
     case noBiometrics(String?)
     case keysMissing
+    case rollbackRejected(String)
 
     var errorDescription: String? {
         switch self {
@@ -209,6 +323,8 @@ enum LibraryError: LocalizedError {
             return "Shuvbolt unlocks with Face ID or Touch ID. Set one up in Settings." + (why.map { " (\($0))" } ?? "")
         case .keysMissing:
             return "This vault's keys are gone from the Keychain. Export it from your computer again."
+        case let .rollbackRejected(reason):
+            return reason
         }
     }
 }

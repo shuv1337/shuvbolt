@@ -12,8 +12,8 @@ settings:
     SWIFT_VERSION: "6.0"
     SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
     GCC_TREAT_WARNINGS_AS_ERRORS: YES
-    MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "0.2.0"
+    CURRENT_PROJECT_VERSION: "2"
     # Set DEVELOPMENT_TEAM (and drop the ad hoc identity) to run on a phone.
     DEVELOPMENT_TEAM: ""
     CODE_SIGN_STYLE: Automatic
@@ -61,6 +61,7 @@ targets:
         DeadboltKeychainGroup: "$(DEADBOLT_KEYCHAIN_GROUP)"
         DeadboltAppGroup: "$(DEADBOLT_APP_GROUP)"
         NSFaceIDUsageDescription: Shuvbolt uses Face ID to unlock your vaults.
+        NSCameraUsageDescription: Shuvbolt uses the camera to scan a sync pairing QR code from your computer.
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait

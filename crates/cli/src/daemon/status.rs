@@ -78,6 +78,7 @@ impl Daemon {
             self.ready.send_replace(false);
             session.sync_task.take();
             session.health_task.take();
+            session.mobile_cache_task.take();
             self.cancel_biometric_prompt();
             self.interrupt_op();
             self.watchers.locked();
@@ -87,7 +88,9 @@ impl Daemon {
         }
         // Publish even if `f` failed: it may have committed earlier changes.
         if !session.changes.is_empty() {
-            self.watchers.changed(&std::mem::take(&mut session.changes));
+            let changes = std::mem::take(&mut session.changes);
+            self.notify_mobile_cache(&changes);
+            self.watchers.changed(&changes);
         }
         result
     }

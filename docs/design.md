@@ -275,7 +275,7 @@ the phone's own X25519 key.
 
 ## CLI & daemon control protocol
 
-- **Protocol version:** `DAEMON_PROTOCOL_VERSION = 41`
+- **Protocol version:** `DAEMON_PROTOCOL_VERSION = 42`
   (`crates/proto/src/lib.rs`). `status` and `stop` stay version-independent so
   `deadbolt_client::ensure_running` cleanly stops an older daemon and starts its
   own binary, while refusing a newer daemon. Legacy `deadbolt agent` /

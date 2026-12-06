@@ -76,3 +76,73 @@ fn an_export_opens_only_on_the_phone_it_was_sealed_to() {
         Some("hunter2")
     );
 }
+
+#[test]
+fn mobile_pair_list_and_revoke_cli_flow() {
+    let a = Device::new();
+    a.run(&["init", "--device-name", "alpha"]);
+    new(
+        &a,
+        &["login", "username=kyle", "url=example.com", "password=p1"],
+    );
+
+    let phone = KemSecret::from_bytes(&[7; 32]);
+    let phone_key = phone_key_text(&phone.public_key());
+    let fp = phone_key_fingerprint(&phone.public_key());
+    // Same shared vector as auth.rs / DeadboltTests.swift (seed [0x42; 32]).
+    let auth_key = "dbauth1efjprum3peosirjsilqv6lvlns3476t3njpngaexsyhangeb3mjeeim65m";
+    let token = format!("shuvbolt-phone:v1:{phone_key}:{auth_key}");
+
+    // Bad URL rejected client-side.
+    let err = a.fail(&[
+        "mobile",
+        "pair",
+        "--name",
+        "Kyle's iPhone",
+        "--phone",
+        &token,
+        "--url",
+        "http://insecure.example.com",
+    ]);
+    assert!(err.contains("https://"), "{err}");
+
+    // Pair with combined token + HTTPS URL.
+    let out = a.run(&[
+        "mobile",
+        "pair",
+        "--name",
+        "Kyle's iPhone",
+        "--phone",
+        &token,
+        "--url",
+        "https://shuvdev.tail1234.ts.net/",
+        "--json",
+    ]);
+    let paired: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(paired["phone"]["fingerprint"], fp);
+    assert_eq!(paired["phone"]["name"], "Kyle's iPhone");
+    assert_eq!(paired["sync_url"], "https://shuvdev.tail1234.ts.net");
+    assert!(
+        paired["sync_payload"]
+            .as_str()
+            .unwrap()
+            .starts_with("shuvbolt-sync:v1:")
+    );
+    assert!(paired["phone"]["cached_generation"].as_u64().is_some());
+
+    // List paired phones.
+    let list_out = a.run(&["mobile", "list", "--json"]);
+    let listed: serde_json::Value = serde_json::from_str(list_out.trim()).unwrap();
+    assert_eq!(listed["phones"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["phones"][0]["fingerprint"], fp);
+
+    // Revoke phone.
+    let rev_out = a.run(&["mobile", "revoke", &fp, "--json"]);
+    let revoked: serde_json::Value = serde_json::from_str(rev_out.trim()).unwrap();
+    assert_eq!(revoked["fingerprint"], fp);
+    assert_eq!(revoked["name"], "Kyle's iPhone");
+
+    let after = a.run(&["mobile", "list", "--json"]);
+    let listed_after: serde_json::Value = serde_json::from_str(after.trim()).unwrap();
+    assert!(listed_after["phones"].as_array().unwrap().is_empty());
+}

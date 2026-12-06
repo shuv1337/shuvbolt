@@ -24,18 +24,69 @@ struct ItemListView: View {
         .filter { $0.matches(query) }
     }
 
+    private var syncStatusFooter: String? {
+        guard !model.records.isEmpty else { return nil }
+        let now = Date()
+        let soonestExpiry = model.records.map(\.expiresUnix).min() ?? 0
+        let remainingSecs = Int64(soonestExpiry) - Int64(now.timeIntervalSince1970)
+        let days = max(0, Int(remainingSecs / 86_400))
+        let validity = remainingSecs <= 0 ? "keys expired" : "keys valid \(days)d"
+
+        if let latest = model.records
+            .compactMap({ r -> (UInt64, String)? in
+                guard let ts = r.lastSyncedUnix else { return nil }
+                return (ts, r.lastSyncedHost ?? "server")
+            })
+            .max(by: { $0.0 < $1.0 })
+        {
+            let date = Date(timeIntervalSince1970: TimeInterval(latest.0))
+            let relative = date.formatted(.relative(presentation: .named))
+            return "Synced \(relative) via \(latest.1) · \(validity)"
+        }
+        return validity.prefix(1).uppercased() + validity.dropFirst()
+    }
+
     var body: some View {
         NavigationStack {
             List {
-                Picker("Show", selection: $filter) {
-                    ForEach(Filter.allCases) { Text($0.rawValue).tag($0) }
+                if let error = model.syncError {
+                    Section {
+                        HStack(spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text(error)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                            Spacer(minLength: 0)
+                            Button {
+                                model.syncError = nil
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Dismiss sync error")
+                        }
+                    }
                 }
-                .pickerStyle(.segmented)
-                .listRowBackground(Color.clear)
-                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                ForEach(shown) { entry in
-                    NavigationLink(value: entry) { ItemRow(entry: entry, showVault: model.records.count > 1) }
+                Section {
+                    Picker("Show", selection: $filter) {
+                        ForEach(Filter.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                    ForEach(shown) { entry in
+                        NavigationLink(value: entry) { ItemRow(entry: entry, showVault: model.records.count > 1) }
+                    }
+                } footer: {
+                    if let footer = syncStatusFooter {
+                        Text(footer)
+                    }
                 }
+            }
+            .refreshable {
+                await model.syncNow(silent: false)
             }
             .overlay {
                 if shown.isEmpty {
@@ -53,6 +104,21 @@ struct ItemListView: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Button { settings = true } label: { Image(systemName: "gearshape") }
                         .accessibilityLabel("Settings")
+                }
+                if !model.syncServers.isEmpty {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button {
+                            Task { await model.syncNow(silent: false) }
+                        } label: {
+                            if model.syncing {
+                                ProgressView()
+                            } else {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                            }
+                        }
+                        .disabled(model.syncing)
+                        .accessibilityLabel("Sync now")
+                    }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { model.lock() } label: { Image(systemName: "lock") }

@@ -143,6 +143,27 @@ pub enum Command {
         /// The phone key the iOS app shows (`dbphone1…`).
         phone_key: String,
     },
+    /// Pairs an iPhone for authenticated E2EE sync, checkpointing the vault and
+    /// seeding its pre-sealed `DBMX` cache. Replies `mobile-paired`.
+    MobilePair {
+        vault: Option<String>,
+        name: String,
+        /// The phone encryption key (`dbphone1…`).
+        phone_key: String,
+        /// The phone Ed25519 request-signing key (`dbauth1…`).
+        auth_key: String,
+    },
+    /// Lists phones paired for mobile sync (optionally filtered to `vault`).
+    /// Replies `mobile-phones`.
+    MobileList {
+        vault: Option<String>,
+    },
+    /// Revokes a paired phone (or removes `vault` from its access list) and
+    /// deletes its cached `DBMX` blobs. Replies `mobile-revoked`.
+    MobileRevoke {
+        vault: Option<String>,
+        phone: String,
+    },
     /// Sets the vault's blind remote. Replies `remote`.
     RemoteSet {
         vault: Option<String>,
@@ -780,6 +801,9 @@ impl Command {
             | Self::VaultConfirmReinstated { .. }
             | Self::VaultStatus { .. }
             | Self::MobileExport { .. }
+            | Self::MobilePair { .. }
+            | Self::MobileList { .. }
+            | Self::MobileRevoke { .. }
             | Self::RemoteShow { .. }
             | Self::RemoteSync { .. }
             | Self::RemoteRemove { .. }
@@ -850,6 +874,9 @@ impl Command {
             Self::VaultStatus { .. } => "vault-status",
             Self::RecoveryRotate { .. } => "recovery-rotate",
             Self::MobileExport { .. } => "mobile-export",
+            Self::MobilePair { .. } => "mobile-pair",
+            Self::MobileList { .. } => "mobile-list",
+            Self::MobileRevoke { .. } => "mobile-revoke",
             Self::RemoteSet { .. } => "remote-set",
             Self::RemoteShow { .. } => "remote-show",
             Self::RemoteSync { .. } => "remote-sync",

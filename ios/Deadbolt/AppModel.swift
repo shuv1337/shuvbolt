@@ -38,9 +38,21 @@ final class AppModel {
     private(set) var records: [VaultRecord] = []
     private(set) var entries: [Entry] = []
     private(set) var phoneKey: PhoneKey?
+    private(set) var syncAuthKey: SyncAuthKey?
+    private(set) var syncServers: [SyncServer] = []
+    private(set) var syncing = false
+    var syncError: String?
     private var open: [OpenVault] = []
+    private var lastAutoSyncAt: Date?
     var message: String?
     var busy = false
+
+    private static let foregroundSyncThrottle: TimeInterval = 60
+
+    var pairingToken: String? {
+        guard let phone = phoneKey, let auth = syncAuthKey else { return nil }
+        return SyncAuthKey.pairingToken(phoneKey: phone.text, authKey: auth.authKeyText)
+    }
 
     init() {
         reload()
@@ -48,6 +60,7 @@ final class AppModel {
 
     func reload() {
         records = VaultLibrary.records()
+        syncServers = SyncConfig.load()
         if records.isEmpty {
             lock()
             state = .empty
@@ -56,6 +69,7 @@ final class AppModel {
         }
         do {
             phoneKey = try Self.loadPhoneKey()
+            syncAuthKey = try SyncAuthKey.loadOrCreate()
         } catch {
             message = error.localizedDescription
         }
@@ -82,10 +96,7 @@ final class AppModel {
         do {
             let (open, failed) = try await VaultLibrary.unlock(reason: "Unlock your vaults")
             self.open = open
-            entries = open.flatMap { vault in
-                ((try? vault.handle.list()) ?? []).map { Entry(vault: vault.record, hit: $0) }
-            }
-            .sorted { $0.hit.title.localizedStandardCompare($1.hit.title) == .orderedAscending }
+            rebuildEntries()
             state = .unlocked
             if let (record, error) = failed.first {
                 message = "\(record.label): \(Self.describe(error))"
@@ -100,6 +111,105 @@ final class AppModel {
         open = []
         entries = []
         if state == .unlocked { state = .locked }
+    }
+
+    @discardableResult
+    func addSyncServer(input: String) throws -> SyncServer {
+        let parsed = try SyncConfig.parse(input)
+        let result = SyncConfig.upsert(parsed, into: syncServers)
+        try SyncConfig.save(result.servers)
+        syncServers = result.servers
+        syncError = nil
+        return result.server
+    }
+
+    func removeSyncServer(_ server: SyncServer) {
+        let updated = SyncConfig.remove(id: server.id, from: syncServers)
+        do {
+            try SyncConfig.save(updated)
+            syncServers = updated
+        } catch {
+            message = error.localizedDescription
+        }
+    }
+
+    /// Pulls updated vaults from configured Tailscale Serve hosts in failover
+    /// order. When `silent` is true (foreground auto-sync), throttles to once
+    /// every 60 seconds.
+    func syncNow(silent: Bool) async {
+        guard !syncing else { return }
+        guard !syncServers.isEmpty, let authKey = syncAuthKey else { return }
+        if silent, let last = lastAutoSyncAt, Date().timeIntervalSince(last) < Self.foregroundSyncThrottle {
+            return
+        }
+        syncing = true
+        defer { syncing = false }
+
+        let client = SyncClient()
+        let outcome = await client.syncAll(
+            servers: syncServers,
+            authKey: authKey,
+            phoneSecret: phoneKey?.secret
+        )
+        syncServers = outcome.servers
+        try? SyncConfig.save(outcome.servers)
+        lastAutoSyncAt = Date()
+        records = VaultLibrary.records()
+        syncError = outcome.error
+
+        if !outcome.updatedVaultIDs.isEmpty {
+            if state == .unlocked {
+                refreshOpenVaults(updatedBundles: outcome.updatedBundles)
+                await Identities.publish(open)
+            } else if state == .empty && !records.isEmpty {
+                state = .locked
+            }
+        } else if state == .unlocked {
+            // Refresh records on open vaults so "Synced just now via <host>" stays current.
+            let byID = Dictionary(uniqueKeysWithValues: records.map { ($0.id, $0) })
+            open = open.map { vault in
+                OpenVault(record: byID[vault.record.id] ?? vault.record, handle: vault.handle)
+            }
+            rebuildEntries()
+        }
+    }
+
+    private func refreshOpenVaults(updatedBundles: [String: Data]) {
+        let byID = Dictionary(uniqueKeysWithValues: records.map { ($0.id, $0) })
+        var refreshed: [OpenVault] = []
+        var handledIDs: Set<String> = []
+        let now = VaultLibrary.now
+
+        for existing in open {
+            let id = existing.record.id
+            guard let record = byID[id] else { continue }
+            if let bundle = updatedBundles[id] {
+                let dir = VaultLibrary.vaultsDir.appendingPathComponent(id).path
+                if let handle = try? ViewerHandle.open(vaultDir: dir, bundle: bundle, nowUnix: now) {
+                    refreshed.append(OpenVault(record: record, handle: handle))
+                    handledIDs.insert(id)
+                    continue
+                }
+            }
+            refreshed.append(OpenVault(record: record, handle: existing.handle))
+            handledIDs.insert(id)
+        }
+        for (id, bundle) in updatedBundles where !handledIDs.contains(id) {
+            guard let record = byID[id] else { continue }
+            let dir = VaultLibrary.vaultsDir.appendingPathComponent(id).path
+            if let handle = try? ViewerHandle.open(vaultDir: dir, bundle: bundle, nowUnix: now) {
+                refreshed.append(OpenVault(record: record, handle: handle))
+            }
+        }
+        open = refreshed
+        rebuildEntries()
+    }
+
+    private func rebuildEntries() {
+        entries = open.flatMap { vault in
+            ((try? vault.handle.list()) ?? []).map { Entry(vault: vault.record, hit: $0) }
+        }
+        .sorted { $0.hit.title.localizedStandardCompare($1.hit.title) == .orderedAscending }
     }
 
     /// Imports a `.dbmobile` file the desktop wrote for this phone.
