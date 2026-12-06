@@ -46,7 +46,7 @@ enum Keychain {
         return query
     }
 
-    private static func bundleAccount(_ vault: String) -> String { "bundle-\(vault)" }
+    static func legacyBundleAccount(_ vault: String) -> String { "bundle-\(vault)" }
 
     // MARK: Phone key
 
@@ -62,29 +62,29 @@ enum Keychain {
 
     // MARK: Viewer key bundles
 
-    /// Stores `bundle` so only a biometric match on this device reads it.
-    static func setBundle(_ bundle: Data, vault: String) throws {
+    /// Stores `bundle` under `account` so only a biometric match on this device reads it.
+    static func setBundle(_ bundle: Data, account: String) throws {
         var error: Unmanaged<CFError>?
         guard let access = SecAccessControlCreateWithFlags(
             nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly, .biometryCurrentSet, &error
         ) else {
             throw error!.takeRetainedValue() as Error
         }
-        var query = base(bundleAccount(vault))
+        var query = base(account)
         query[kSecAttrAccessControl as String] = access
         try replace(query, value: bundle, what: "vault keys")
     }
 
-    /// Reads a bundle with a context Face ID or Touch ID already evaluated,
-    /// so one match opens every vault.
-    static func bundle(vault: String, context: LAContext) throws -> Data? {
-        var query = base(bundleAccount(vault))
+    /// Reads the bundle stored under `account` with a context Face ID or Touch ID
+    /// already evaluated, so one match opens every vault.
+    static func bundle(account: String, context: LAContext) throws -> Data? {
+        var query = base(account)
         query[kSecUseAuthenticationContext as String] = context
         return try read(query, what: "vault keys")
     }
 
-    static func deleteBundle(vault: String) throws {
-        try delete(base(bundleAccount(vault)), what: "vault keys")
+    static func deleteBundle(account: String) throws {
+        try delete(base(account), what: "vault keys")
     }
 
     // MARK: Plumbing

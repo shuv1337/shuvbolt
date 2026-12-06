@@ -39,7 +39,8 @@ struct AddVaultSteps: View {
             }
             Step(number: 2, title: "On your computer, run") {
                 Text("shuvbolt mobile export --to <phone key>")
-                    .font(.system(.footnote, design: .monospaced))
+                    .font(.caption.monospaced())
+                    .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)

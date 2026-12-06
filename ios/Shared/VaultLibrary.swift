@@ -14,6 +14,13 @@ struct VaultRecord: Codable, Identifiable, Equatable, Sendable {
     var importedUnix: UInt64
     /// Pack file under `vaults/<id>/`; nil for records saved before this field existed.
     var packFile: String? = nil
+    /// Keychain account holding this generation's viewer key bundle; nil for
+    /// records saved before staged Keychain commits existed.
+    var bundleAccount: String? = nil
+
+    var effectiveBundleAccount: String {
+        bundleAccount ?? Keychain.legacyBundleAccount(id)
+    }
 
     var expires: Date { Date(timeIntervalSince1970: TimeInterval(expiresUnix)) }
 
@@ -65,10 +72,23 @@ enum VaultLibrary {
 
     static var now: UInt64 { UInt64(Date().timeIntervalSince1970) }
 
+    struct BundleStore {
+        let write: (Data, String) throws -> Void
+        let delete: (String) throws -> Void
+
+        static var keychain: BundleStore {
+            BundleStore(
+                write: { try Keychain.setBundle($0, account: $1) },
+                delete: { try Keychain.deleteBundle(account: $0) }
+            )
+        }
+    }
+
     /// Opens a desktop export (`shuvbolt mobile export --to <phone key>`)
     /// with this phone's key: installs the validated pack without disturbing
-    /// older packs, commits the vault record and biometric Keychain bundle
-    /// (rolling back on error), and prunes superseded packs only after commit.
+    /// older packs, stages the biometric Keychain bundle under a fresh account,
+    /// commits `vaults.json`, and prunes superseded packs and the previous
+    /// Keychain account only after commit.
     static func importExport(_ data: Data, label: String) throws -> VaultRecord {
         guard let secret = try Keychain.phoneKey() else {
             throw LibraryError.noPhoneKey
@@ -78,43 +98,67 @@ enum VaultLibrary {
         let imported = try deadboltImport(
             vaultsDir: vaultsDir.path, export: data, phoneSecretBytes: secret, nowUnix: now
         )
+        return try commitImport(imported, label: label, existing: existing)
+    }
+
+    /// Commits a staged pack import without mutating the previous Keychain
+    /// account or `vaults.json` until the new Keychain entry is written.
+    static func commitImport(
+        _ imported: ImportedVault,
+        label: String,
+        vaultsDir: URL = Self.vaultsDir,
+        existing: [VaultRecord],
+        nowUnix: UInt64 = Self.now,
+        newAccount: String? = nil,
+        bundleStore: BundleStore = .keychain,
+        saveRecords: ([VaultRecord]) throws -> Void = { try Self.save($0) },
+        prunePacks: (String, String, String) throws -> Void = {
+            try pruneVaultPacks(vaultsDir: $0, vaultId: $1, keepPackFile: $2)
+        }
+    ) throws -> VaultRecord {
         let previousRecord = existing.first { $0.id == imported.vaultId }
         let isNewPackFile = previousRecord?.packFile != imported.packFile
         let newPackURL = vaultsDir
             .appendingPathComponent(imported.vaultId, isDirectory: true)
             .appendingPathComponent(imported.packFile)
+        let account = newAccount ?? "bundle-\(imported.vaultId)-\(UUID().uuidString.lowercased())"
+
+        do {
+            try bundleStore.write(imported.bundle, account)
+        } catch {
+            if isNewPackFile { try? FileManager.default.removeItem(at: newPackURL) }
+            throw error
+        }
+
         let record = VaultRecord(
             id: imported.vaultId,
             label: label,
             generation: imported.generation,
             itemCount: imported.itemCount,
             expiresUnix: imported.expiresUnix,
-            importedUnix: now,
-            packFile: imported.packFile
+            importedUnix: nowUnix,
+            packFile: imported.packFile,
+            bundleAccount: account
         )
         var all = existing.filter { $0.id != record.id }
         all.append(record)
         do {
-            try save(all)
+            try saveRecords(all)
         } catch {
+            try? bundleStore.delete(account)
             if isNewPackFile { try? FileManager.default.removeItem(at: newPackURL) }
             throw error
         }
-        do {
-            try Keychain.setBundle(imported.bundle, vault: imported.vaultId)
-        } catch {
-            try? save(existing)
-            if isNewPackFile { try? FileManager.default.removeItem(at: newPackURL) }
-            throw error
+
+        try? prunePacks(vaultsDir.path, imported.vaultId, imported.packFile)
+        if let previous = previousRecord, previous.effectiveBundleAccount != account {
+            try? bundleStore.delete(previous.effectiveBundleAccount)
         }
-        try? pruneVaultPacks(
-            vaultsDir: vaultsDir.path, vaultId: imported.vaultId, keepPackFile: imported.packFile
-        )
         return record
     }
 
     static func remove(_ record: VaultRecord) throws {
-        try Keychain.deleteBundle(vault: record.id)
+        try Keychain.deleteBundle(account: record.effectiveBundleAccount)
         try? FileManager.default.removeItem(at: vaultsDir.appendingPathComponent(record.id))
         try save(records().filter { $0.id != record.id })
     }
@@ -133,7 +177,7 @@ enum VaultLibrary {
         var failed: [(VaultRecord, Error)] = []
         for record in records() {
             do {
-                guard let bundle = try Keychain.bundle(vault: record.id, context: context) else {
+                guard let bundle = try Keychain.bundle(account: record.effectiveBundleAccount, context: context) else {
                     throw LibraryError.keysMissing
                 }
                 let dir = vaultsDir.appendingPathComponent(record.id).path

@@ -114,3 +114,158 @@ final class ListTests: XCTestCase {
         XCTAssertFalse(Identities.matchesPasskey(hit, rpID: "example.com", credentialID: Data([9, 9])))
     }
 }
+
+final class ImportCommitTests: XCTestCase {
+    private enum FakeError: Error {
+        case keychainWriteFailed
+        case recordSaveFailed
+    }
+
+    private let vaultID = String(repeating: "a", count: 64)
+    private let oldPack = "gen-1-11111111.pack"
+    private let newPack = "gen-2-22222222.pack"
+    private let oldBundle = Data("old-bundle".utf8)
+    private let newBundle = Data("new-bundle".utf8)
+
+    private func makeTempVaultDir() throws -> (root: URL, vaultDir: URL) {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("shuvbolt-commit-test-\(UUID().uuidString)", isDirectory: true)
+        let vaultDir = root.appendingPathComponent(vaultID, isDirectory: true)
+        try FileManager.default.createDirectory(at: vaultDir, withIntermediateDirectories: true)
+        try Data("pack-1".utf8).write(to: vaultDir.appendingPathComponent(oldPack))
+        try Data("pack-2".utf8).write(to: vaultDir.appendingPathComponent(newPack))
+        return (root, vaultDir)
+    }
+
+    private func stagedImport() -> ImportedVault {
+        ImportedVault(
+            vaultId: vaultID,
+            packFile: newPack,
+            generation: 2,
+            itemCount: 12,
+            expiresUnix: 2_000_000_000,
+            bundle: newBundle
+        )
+    }
+
+    func testRefreshKeychainWriteFailurePreservesPreviousVault() throws {
+        let (root, vaultDir) = try makeTempVaultDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let oldAccount = "bundle-\(vaultID)-old"
+        let oldRecord = VaultRecord(
+            id: vaultID, label: "personal", generation: 1, itemCount: 5,
+            expiresUnix: 1_900_000_000, importedUnix: 1_800_000_000,
+            packFile: oldPack, bundleAccount: oldAccount
+        )
+        var keychain: [String: Data] = [oldAccount: oldBundle]
+        var saved: [VaultRecord] = [oldRecord]
+        var pruned = false
+
+        let store = VaultLibrary.BundleStore(
+            write: { _, _ in throw FakeError.keychainWriteFailed },
+            delete: { keychain.removeValue(forKey: $0) }
+        )
+
+        XCTAssertThrowsError(try VaultLibrary.commitImport(
+            stagedImport(),
+            label: "personal",
+            vaultsDir: root,
+            existing: saved,
+            nowUnix: 1_850_000_000,
+            newAccount: "bundle-\(vaultID)-new",
+            bundleStore: store,
+            saveRecords: { saved = $0 },
+            prunePacks: { _, _, _ in pruned = true }
+        ))
+
+        XCTAssertEqual(saved, [oldRecord])
+        XCTAssertEqual(keychain, [oldAccount: oldBundle])
+        XCTAssertFalse(pruned)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: vaultDir.appendingPathComponent(oldPack).path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: vaultDir.appendingPathComponent(newPack).path))
+    }
+
+    func testRefreshRecordSaveFailureCleansUpStagedKeychainAndPack() throws {
+        let (root, vaultDir) = try makeTempVaultDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let oldAccount = "bundle-\(vaultID)-old"
+        let oldRecord = VaultRecord(
+            id: vaultID, label: "personal", generation: 1, itemCount: 5,
+            expiresUnix: 1_900_000_000, importedUnix: 1_800_000_000,
+            packFile: oldPack, bundleAccount: oldAccount
+        )
+        var keychain: [String: Data] = [oldAccount: oldBundle]
+        let saved: [VaultRecord] = [oldRecord]
+        var pruned = false
+
+        let store = VaultLibrary.BundleStore(
+            write: { keychain[$1] = $0 },
+            delete: { keychain.removeValue(forKey: $0) }
+        )
+
+        XCTAssertThrowsError(try VaultLibrary.commitImport(
+            stagedImport(),
+            label: "personal",
+            vaultsDir: root,
+            existing: saved,
+            nowUnix: 1_850_000_000,
+            newAccount: "bundle-\(vaultID)-new",
+            bundleStore: store,
+            saveRecords: { _ in throw FakeError.recordSaveFailed },
+            prunePacks: { _, _, _ in pruned = true }
+        ))
+
+        XCTAssertEqual(keychain, [oldAccount: oldBundle])
+        XCTAssertFalse(pruned)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: vaultDir.appendingPathComponent(oldPack).path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: vaultDir.appendingPathComponent(newPack).path))
+    }
+
+    func testSuccessfulRefreshSwitchesBundleAccountAndPrunesOldState() throws {
+        let (root, vaultDir) = try makeTempVaultDir()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // Legacy record (bundleAccount == nil) resolves to Keychain.legacyBundleAccount.
+        let legacyAccount = Keychain.legacyBundleAccount(vaultID)
+        let oldRecord = VaultRecord(
+            id: vaultID, label: "personal", generation: 1, itemCount: 5,
+            expiresUnix: 1_900_000_000, importedUnix: 1_800_000_000,
+            packFile: oldPack
+        )
+        var keychain: [String: Data] = [legacyAccount: oldBundle]
+        var saved: [VaultRecord] = [oldRecord]
+        var prunedKeep: String?
+
+        let store = VaultLibrary.BundleStore(
+            write: { keychain[$1] = $0 },
+            delete: { keychain.removeValue(forKey: $0) }
+        )
+
+        let newAccount = "bundle-\(vaultID)-new"
+        let committed = try VaultLibrary.commitImport(
+            stagedImport(),
+            label: "personal",
+            vaultsDir: root,
+            existing: saved,
+            nowUnix: 1_850_000_000,
+            newAccount: newAccount,
+            bundleStore: store,
+            saveRecords: { saved = $0 },
+            prunePacks: { _, _, keep in
+                prunedKeep = keep
+                try FileManager.default.removeItem(at: vaultDir.appendingPathComponent(self.oldPack))
+            }
+        )
+
+        XCTAssertEqual(committed.bundleAccount, newAccount)
+        XCTAssertEqual(committed.effectiveBundleAccount, newAccount)
+        XCTAssertEqual(committed.packFile, newPack)
+        XCTAssertEqual(saved, [committed])
+        XCTAssertEqual(keychain, [newAccount: newBundle])
+        XCTAssertEqual(prunedKeep, newPack)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: vaultDir.appendingPathComponent(oldPack).path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: vaultDir.appendingPathComponent(newPack).path))
+    }
+}
