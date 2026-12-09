@@ -130,11 +130,11 @@ pub(in crate::panel) fn card(s: &App, k: &Kit) -> Option<(El, El)> {
             );
         } else {
             let note_copy = if ask.remote {
-                "Touch ID confirms this approval — key stays in Deadbolt's broker on your other device."
+                "Touch ID confirms this approval — key stays in Shuvbolt's broker on your other device."
             } else if let Some(confirm) = &ask.confirm {
                 confirm.note.as_str()
             } else {
-                "Key stays in Deadbolt — process only gets a localhost placeholder."
+                "Key stays in Shuvbolt — process only gets a localhost placeholder."
             };
             unlocked_body = unlocked_body.child(
                 row()

@@ -8,7 +8,11 @@ changes belong on `shuv/dev`. See [UPSTREAM_SYNC.md](UPSTREAM_SYNC.md).
 The first fork delta is `74b0257` (QUIC Retry only under handshake pressure:
 ordinary multipath races can connect without unconditional Retry). Keep that
 commit in the ancestry. Later deltas are the Shuvbolt product identity, disabled
-self-update and publishing, and the executable `bun run check:fork` boundary.
+self-update and publishing, the executable `bun run check:fork` boundary, and
+targeted compatibility/UX patches kept minimal so upstream can supersede them:
+pre-#317 checkpoint compat reader (`#8`), opt-in Apple Watch approval (`#11`),
+opt-in passkey verification grace window (`#12`), and WebAuthn client
+extensions / 64 KiB challenge compatibility (`#9`/`#14`/`#16`/`#17`).
 
 | Class | Families and decisions |
 | --- | --- |

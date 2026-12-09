@@ -730,7 +730,7 @@ fn the_quick_panels_palette_is_compact_and_filters_too() {
     assert_eq!([ox, oy, ow, oh], [cx, cy, cw, ch], "the card's own");
     assert!(rt.state.palette_query.focused);
 
-    type_text(&mut rt, "deadbolt");
+    type_text(&mut rt, "shuvbolt");
     assert_eq!(shown(&rt), [Action::Window]);
     tap(&mut rt, Key::Escape);
     assert!(rt.state.nav.palette.is_some(), "Esc clears first");

@@ -624,7 +624,7 @@ fn activity(now: u64) -> Vec<deadbolt_proto::daemon::ActivityEntry> {
             more: 0,
         };
     vec![
-        entry(4, 40, "Deadbolt", "copy", "github.com", "password"),
+        entry(4, 40, "Shuvbolt", "copy", "github.com", "password"),
         entry(
             3,
             130,
@@ -636,7 +636,7 @@ fn activity(now: u64) -> Vec<deadbolt_proto::daemon::ActivityEntry> {
         entry(
             2,
             9 * 60,
-            "Brave › Deadbolt extension",
+            "Brave › Shuvbolt extension",
             "autofill",
             "Linear",
             "password",

@@ -178,7 +178,7 @@ fn format_safety_code(fp: &str) -> String {
 }
 
 fn locked_err() -> anyhow::Error {
-    fail(ErrorCode::Locked, "locked: run `deadbolt unlock`")
+    fail(ErrorCode::Locked, "locked: run `shuvbolt unlock`")
 }
 
 fn ensure_interactive_qr_terminal(
@@ -188,12 +188,12 @@ fn ensure_interactive_qr_terminal(
 ) -> Result<()> {
     if !stdout_tty {
         bail!(
-            "refusing to print pairing QR secret to non-terminal stdout; run `deadbolt pair --qr` in an interactive terminal"
+            "refusing to print pairing QR secret to non-terminal stdout; run `shuvbolt pair --qr` in an interactive terminal"
         );
     }
     if !(stdin_tty && stderr_tty) {
         bail!(
-            "`deadbolt pair --qr` requires an interactive terminal to confirm the joining device"
+            "`shuvbolt pair --qr` requires an interactive terminal to confirm the joining device"
         );
     }
     Ok(())
@@ -243,7 +243,7 @@ pub async fn run(
                 } = *ready;
                 if !std::io::stdout().is_terminal() {
                     bail!(
-                        "refusing to print pairing QR secret to non-terminal stdout; run `deadbolt pair --qr` in an interactive terminal"
+                        "refusing to print pairing QR secret to non-terminal stdout; run `shuvbolt pair --qr` in an interactive terminal"
                     );
                 }
                 let rendered = Zeroizing::new(render_qr(uri.expose(), QrStyle::DarkOnLight)?);
@@ -259,7 +259,7 @@ pub async fn run(
                         "Tip: pass --all or --vault a --vault b to pair multiple vaults at once."
                     );
                 }
-                eprintln!("Scan with Deadbolt on iPhone (expires in 5 minutes)…");
+                eprintln!("Scan with Shuvbolt on iPhone (expires in 5 minutes)…");
                 Ok(None)
             }
             Event::QrConfirm(confirm) => {

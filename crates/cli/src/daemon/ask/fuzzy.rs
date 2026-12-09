@@ -295,7 +295,7 @@ impl Daemon {
             if local.is_empty() && !fanned_out {
                 return Err(fail(
                     ErrorCode::InteractionRequired,
-                    "no matching credential approved; check Deadbolt and try again",
+                    "no matching credential approved; check Shuvbolt and try again",
                 ));
             }
             if !local.is_empty() {
@@ -303,7 +303,7 @@ impl Daemon {
                 if !self.deliver_prompt_to_app(card.choose(local)).await && !fanned_out {
                     return Err(fail(
                         ErrorCode::InteractionRequired,
-                        "Deadbolt's desktop app isn't running to select a credential; open Deadbolt and retry",
+                        "Shuvbolt's desktop app isn't running to select a credential; open Shuvbolt and retry",
                     ));
                 }
             }

@@ -360,7 +360,7 @@ fn actions(s: &App, k: &Kit, window: Option<f32>) -> El {
             Line::Heading { on_item } => heading(
                 k,
                 heading_key(on_item),
-                if on_item { "Item" } else { "Deadbolt" },
+                if on_item { "Item" } else { "Shuvbolt" },
             ),
             Line::Row(i) => action_row(s, k, list[i], i == at),
         });

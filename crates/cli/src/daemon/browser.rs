@@ -123,7 +123,7 @@ impl Daemon {
         let not_enrolled = || {
             fail(
                 ErrorCode::NotEnrolled,
-                "this browser isn't connected to Deadbolt yet: pick \"Connect this browser\" in Deadbolt's menu",
+                "this browser isn't connected to Shuvbolt yet: pick \"Connect this browser\" in Shuvbolt's menu",
             )
         };
         let id = profile
@@ -206,7 +206,7 @@ impl Daemon {
     ) -> Result<()> {
         if self.can_verify() {
             self.ensure_confirm_not_cooling(COOLING)?;
-            let reason = format!("connect {label} to Deadbolt, so it can fill your passwords");
+            let reason = format!("connect {label} to Shuvbolt, so it can fill your passwords");
             let verified = self
                 .verify_user(conv, Verify::Required, &reason, None)
                 .await;
@@ -237,7 +237,7 @@ impl Daemon {
                 field: "browser profile",
                 destination: "this computer",
                 title: &title,
-                note: "This browser profile can list and fill your logins until you run deadbolt browser forget.",
+                note: "This browser profile can list and fill your logins until you run shuvbolt browser forget.",
                 allow: "Connect",
             },
         )

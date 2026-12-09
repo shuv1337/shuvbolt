@@ -6566,7 +6566,7 @@ const hostControl = (run: Run, line: Record<string, unknown>) => appendFile(run.
  * back locked, and the helper can't talk to the daemon that's running.
  */
 async function lifecycle() {
-  const run = await launch({ reloadable: true, unlock: "a newer Deadbolt daemon is running (protocol 9, this is 8)" })
+  const run = await launch({ reloadable: true, unlock: "a newer Shuvbolt daemon is running (protocol 9, this is 8)" })
   const page = await run.context.newPage()
   const menus = () => page.frames().filter((f) => f.url().includes("/menu.html"))
   const hosts = () => page.evaluate(() => document.querySelectorAll("[popover=manual]").length)
@@ -6635,29 +6635,29 @@ async function lifecycle() {
 
     // The daemon stops (quit, or restarting for an update): nothing is locked, so nothing offers to unlock.
     await hostControl(run, { push: { type: "changed", change: "stopped" } })
-    const stopped = await until("the popup says Deadbolt isn't running", async () => {
+    const stopped = await until("the popup says Shuvbolt isn't running", async () => {
       const q = await popup(run, site)
       const text = (await q.locator("#app").innerText().catch(() => "")) ?? ""
       await q.close()
-      return text.includes("Deadbolt isn't running") ? text : null
+      return text.includes("Shuvbolt isn't running") ? text : null
     }, 15_000)
     check(!!stopped && !/unlock/i.test(stopped), "a stopped daemon is said as that in the popup, with no Unlock")
     await page.click("h1")
     await page.click("#city")
     await Bun.sleep(1500)
-    check(!/Unlock Deadbolt/.test(await menuText()), "and no menu on a field offers to unlock it")
+    check(!/Unlock Shuvbolt/.test(await menuText()), "and no menu on a field offers to unlock it")
 
     // A daemon runs again, locked, and it's one this helper can't talk to: the unlock says exactly that.
     await hostControl(run, { status: "locked" })
     await hostControl(run, { push: { type: "changed", change: "started" } })
-    await until("the popup says Deadbolt is locked", async () => {
+    await until("the popup says Shuvbolt is locked", async () => {
       const q = await popup(run, site)
       const text = (await q.locator("#app").innerText().catch(() => "")) ?? ""
       await q.close()
-      return text.includes("Unlock Deadbolt")
+      return text.includes("Unlock Shuvbolt")
     }, 15_000)
     const locked = await openOn("#first", "the locked menu offers to unlock", "button.row")
-    check(!!locked && /Unlock Deadbolt/.test((await locked.locator("button.row").first().innerText()) ?? ""), "locked, the menu offers Unlock Deadbolt")
+    check(!!locked && /Unlock Shuvbolt/.test((await locked.locator("button.row").first().innerText()) ?? ""), "locked, the menu offers Unlock Shuvbolt")
     if (locked) {
       await settled(locked)
       // What hello answers once the unlock has failed: the daemon is one this helper can't use.
@@ -6672,16 +6672,16 @@ async function lifecycle() {
       await page.keyboard.press("Enter")
       const said = await until("the menu says why", async () => {
         const text = await footText(locked)
-        return /newer Deadbolt/.test(text) ? text : null
+        return /newer Shuvbolt/.test(text) ? text : null
       })
-      check(said === "A newer Deadbolt is running than this browser helper. Update Deadbolt, then try again.", `a failed unlock says why, not "pick again" (${said ?? (await footText(locked))})`)
-      // The failure asks the host how Deadbolt stands (hello), and the menu follows the answer with its reason still said.
+      check(said === "A newer Shuvbolt is running than this browser helper. Update Shuvbolt, then try again.", `a failed unlock says why, not "pick again" (${said ?? (await footText(locked))})`)
+      // The failure asks the host how Shuvbolt stands (hello), and the menu follows the answer with its reason still said.
       const settledOn = await until("the menu follows the status the host gives next", async () => (/isn't available/.test(await menuText()) ? await menuText() : null), 10_000)
-      check(!!settledOn && !/Unlock Deadbolt/.test(settledOn), "the failed unlock asks how Deadbolt stands: locked becomes unavailable in the open menu, with no unlock offered")
-      check(menus().length === 1 && /newer Deadbolt/.test(await footText(locked)), "and the menu stays up to be read while the status settles")
+      check(!!settledOn && !/Unlock Shuvbolt/.test(settledOn), "the failed unlock asks how Shuvbolt stands: locked becomes unavailable in the open menu, with no unlock offered")
+      check(menus().length === 1 && /newer Shuvbolt/.test(await footText(locked)), "and the menu stays up to be read while the status settles")
       check((await hostLog(run)).filter((r) => r.type === "unlock-prompt").length === 1, "one unlock was asked of the host")
       const q = await popup(run, site)
-      check(/Deadbolt couldn't start/.test((await q.locator("#app").innerText().catch(() => "")) ?? ""), "the popup says the same")
+      check(/Shuvbolt couldn't start/.test((await q.locator("#app").innerText().catch(() => "")) ?? ""), "the popup says the same")
       await q.close()
       // Read, it goes: a menu over a daemon that can't be used holds nothing open (nor an update's reload).
       check(!!(await until("the read menu goes", async () => menus().length === 0 && (await hosts()) === 0, 15_000)), "once read, the menu closes by itself")

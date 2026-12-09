@@ -30,7 +30,7 @@ interface Pending {
  * (crates/cli's browser/host/protocol.rs NOT_RUNNING): `locked` by code,
  * since the protocol has no nearer one, and these words.
  */
-const NOT_RUNNING = /^Deadbolt isn't running/
+const NOT_RUNNING = /^(?:Deadbolt|Shuvbolt) isn't running/
 
 /** The browser's message when no manifest for the host is installed. */
 const NOT_FOUND = /native messaging host not found/i

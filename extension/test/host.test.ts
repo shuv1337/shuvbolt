@@ -342,7 +342,7 @@ describe("Host", () => {
     host.onChange((_s, change) => changes.push(change))
     // The request beat the host's `stopped` push here.
     const list = host.send({ type: "list", origin: "https://github.com" }).catch((e: HostError) => e.code)
-    ports[0].push({ id: ports[0].sent[1].id, type: "error", code: "locked", message: "Deadbolt isn't running" })
+    ports[0].push({ id: ports[0].sent[1].id, type: "error", code: "locked", message: "Shuvbolt isn't running" })
     expect(await list).toBe("locked")
     expect(host.status).toEqual({ state: "stopped" })
     expect(changes).toEqual(["stopped"])

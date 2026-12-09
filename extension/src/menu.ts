@@ -257,11 +257,11 @@ function rowWords(item: Row, i: number): [HTMLElement, string, string] {
     const { unlock } = item
     // The corner offer's one row while locked: Deadbolt's keyhole for its tile (it has no band to say Deadbolt), what's locked, and where (its Unlock button says the rest, see row).
     if (unlock.enroll) {
-      const how = unlock.touchId ? "Touch ID approves it" : "Approve it in Deadbolt"
+      const how = unlock.touchId ? "Touch ID approves it" : "Approve it in Shuvbolt"
       if (universal) return [avatar("", icon("keyhole")), "Connect this browser", lockedSite || how]
       return [avatar("", icon("lock")), unlock.touchId ? "Connect this browser · Touch ID" : "Connect this browser", `${how}, then pick a login here`]
     }
-    if (universal) return [avatar("", icon("keyhole")), "Deadbolt is locked", lockedSite || (unlock.touchId ? "Touch ID unlocks it" : "Deadbolt unlocks it")]
+    if (universal) return [avatar("", icon("keyhole")), "Shuvbolt is locked", lockedSite || (unlock.touchId ? "Touch ID unlocks it" : "Shuvbolt unlocks it")]
     return [
       avatar("", icon("lock")),
       unlock.touchId ? "Unlock Shuvbolt · Touch ID" : "Unlock Shuvbolt",

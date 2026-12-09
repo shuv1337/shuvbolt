@@ -825,8 +825,8 @@ mod tests {
         fs::write(&outside, b"").unwrap();
 
         // A symlink shaped like a macOS app bundle pointing outside must NOT be treated as bundled.
-        let fake_exe = dir.path().join("Fake.app/Contents/MacOS/Deadbolt");
-        let fake_helper = dir.path().join("Fake.app/Contents/Helpers/deadbolt");
+        let fake_exe = dir.path().join("Fake.app/Contents/MacOS/Shuvbolt");
+        let fake_helper = dir.path().join("Fake.app/Contents/Helpers/shuvbolt");
         fs::create_dir_all(fake_exe.parent().unwrap()).unwrap();
         fs::create_dir_all(fake_helper.parent().unwrap()).unwrap();
         fs::write(&fake_helper, b"").unwrap();
@@ -851,8 +851,8 @@ mod tests {
     #[test]
     fn install_replaces_moved_link_with_unique_temp_name_without_touching_pid_file() {
         let dir = tempfile::tempdir().unwrap();
-        let old = helper(dir.path(), "Old/Deadbolt.app");
-        let new = helper(dir.path(), "New/Deadbolt.app");
+        let old = helper(dir.path(), "Old/Shuvbolt.app");
+        let new = helper(dir.path(), "New/Shuvbolt.app");
         let bin = dir.path().join("bin");
         fs::create_dir_all(&bin).unwrap();
         let destination = bin.join("deadbolt");

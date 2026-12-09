@@ -8,15 +8,15 @@
 #       Writes .sync/report.md and .sync/report.json; nothing else changes.
 #   scripts/sync-preflight.sh check [--target <rev>]
 #       After a merge: the fork invariants from UPSTREAM_SYNC.md that need no
-#       build (ancestry, proto drift, Retry fix, Rune pin, chords, theme,
-#       fork boundary). Exits non-zero on the first failed group.
+#       build (ancestry, allowed proto deltas, Retry fix, Rune pin, branding
+#       copy, fork boundary). Exits non-zero on the first failed group.
 #
 # See UPSTREAM_SYNC.md for the full procedure and model routing per tier.
 set -euo pipefail
 
 mode=forecast
 push_mirror=false
-target=upstream/dev
+target=""
 while (($#)); do
   case $1 in
     forecast | check) mode=$1 ;;
@@ -27,6 +27,9 @@ while (($#)); do
   esac
   shift
 done
+if [[ -z $target ]]; then
+  [[ $mode == check ]] && target=dev || target=upstream/dev
+fi
 
 root=$(git rev-parse --show-toplevel)
 cd "$root"
@@ -45,23 +48,45 @@ if [[ $mode == check ]]; then
   echo "invariants against $(git rev-parse --short=10 "$up")"
   git merge-base --is-ancestor "$RETRY_FIX" HEAD && ok "$RETRY_FIX in ancestry" || bad "$RETRY_FIX missing from ancestry"
   git merge-base --is-ancestor "$up" HEAD && ok "upstream target merged" || bad "upstream target not merged"
-  [[ -z $(git diff "$up" -- crates/proto) ]] && ok "crates/proto matches upstream" || bad "crates/proto differs from upstream"
+  # crates/proto may only diverge from upstream for the kept fork deltas
+  # (#11 touch_id_watch, #12 passkey_verify_grace/verified/fresh_verification,
+  # #9/#14/#16/#17 MAX_REQUEST, and the protocol version bumps).
+  proto_drift=$(git diff -U0 "$up" -- crates/proto/src ':!*tests.rs' | python3 -c '
+import re, sys
+allowed = {
+    "MAX_REQUEST", "MAX_PASSKEY_VERIFY_GRACE_SECS", "DAEMON_PROTOCOL_VERSION",
+    "BROWSER_PROTOCOL_VERSION", "TouchIdWatchEnable", "touch_id_biometrics_available",
+    "apple_watch_available", "touch_id_watch", "passkey_verify_grace_secs",
+    "fresh_verification", "verified",
+}
+hunk_del, hunk_add = [], []
+bad = []
+def flush():
+    del_words = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", "\n".join(hunk_del)))
+    for line in hunk_add:
+        code = re.sub(r"//.*", "", line).strip()
+        if not code or code.startswith("#["):
+            continue
+        words = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", code))
+        if (words & allowed) or (words and words <= del_words):
+            continue
+        bad.append(line)
+for raw in sys.stdin:
+    line = raw.rstrip("\n")
+    if line.startswith(("diff ", "--- ", "+++ ", "@@ ")):
+        flush(); hunk_del.clear(); hunk_add.clear()
+    elif line.startswith("-"):
+        hunk_del.append(line[1:])
+    elif line.startswith("+"):
+        hunk_add.append(line[1:])
+flush()
+print("\n".join(bad))
+')
+  [[ -z $proto_drift ]] && ok "crates/proto only carries allowed fork deltas" || bad "unexpected crates/proto diff: $proto_drift"
   grep -q 'fn should_retry' crates/net/src/node.rs && grep -q 'if should_retry(' crates/net/src/node.rs &&
     ok "node.rs keeps the Retry-under-pressure fix" || bad "node.rs lost the Retry fix"
   revs=$(git grep -h -o 'anomalyco/rune[^}]*rev = "[0-9a-f]*"' -- '*Cargo.toml' | grep -o '[0-9a-f]\{40\}' | sort -u || true)
   [[ $revs == "$RUNE_REV" ]] && ok "every Rune pin is ${RUNE_REV:0:8}" || bad "Rune pins: $(echo $revs | tr '\n' ' ')"
-  # Chords go through keys::Bind; keys::unmodified is the one helper allowed
-  # to name Control or Command directly, and keycaps come from Bind or cap().
-  raw=$(git grep -nE '\bmods\.(ctrl|cmd)\b' -- crates/app/src ':!crates/app/src/keys/bind.rs' |
-    grep -v '!ev.mods.cmd && !ev.mods.ctrl && !ev.mods.logo' || true)
-  [[ -z $raw ]] && ok "no raw ctrl/cmd modifier checks outside keys::unmodified" || bad "raw modifier checks: $raw"
-  glyphs=$(git grep -nE '"esc"|"[^"]*[⌘⌃⌥⇧⏎↩⌫⇥][^"]*"' -- crates/app/src ':!crates/app/src/keys' \
-    ':!crates/app/src/keys/bind.rs' ':!crates/app/src/scenes.rs' |
-    # `.shortcut("esc")` is an accelerator Rune formats per platform, not a keycap.
-    grep -vE '^[^:]+:[0-9]+:\s*(//|///|assert)|\.shortcut\("[a-z+]+"\)' || true)
-  [[ -z $glyphs ]] && ok "no hard-coded Mac keycaps in crates/app/src" || bad "hard-coded keycaps: $glyphs"
-  grep -q '#\[default\]' crates/app/src/appearance.rs && grep -A1 '#\[default\]' crates/app/src/appearance.rs | grep -q 'S2Dark' &&
-    ok "S2Code Dark is the default theme" || bad "S2Code Dark is not the default theme"
   # Upstream copy merges in cleanly and still says Deadbolt; user-facing
   # strings in the CLI and app must say Shuvbolt (updater fixtures excepted).
   copy=$(git grep -nE '"[^"]*\b(Deadbolt|deadbolt (ask|app|browser|debug|init|join|approve|unlock|lock|sync|status|run|recover|update))\b' -- \

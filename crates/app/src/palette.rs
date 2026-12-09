@@ -282,7 +282,7 @@ pub fn label(s: &App, a: Action) -> String {
         Action::Trash => "Recently deleted".into(),
         Action::Settings => "Settings".into(),
         Action::Lock => "Lock".into(),
-        Action::Window => "Open Deadbolt".into(),
+        Action::Window => "Open Shuvbolt".into(),
     }
 }
 

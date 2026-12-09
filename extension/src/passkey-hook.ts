@@ -38,27 +38,6 @@ window.addEventListener(
     window.removeEventListener("message", accept, true)
     port = event.ports[0]
     port.onmessage = (m: MessageEvent<Reply & { op?: string }>) => {
-
-window.addEventListener(
-  "message",
-  function accept(event) {
-    if (port || event.source !== window || event.data?.deadbolt !== "passkey-port" || !event.ports?.[0]) return
-    event.stopImmediatePropagation()
-    window.removeEventListener("message", accept, true)
-    port = event.ports[0]
-    port.onmessage = (m: MessageEvent<Reply>) => {
-      const w = waiting.get(m.data?.id)
-      if (!w) return
-      waiting.delete(m.data.id)
-      if (m.data.ok) return w.resolve(m.data.result)
-      const name = m.data.error?.name && ERRORS.has(m.data.error.name) ? m.data.error.name : "NotAllowedError"
-      w.reject(new DOMException(m.data.error?.message || "The operation either timed out or was not allowed.", name))
-    }
-    port.postMessage({ op: "ack" })
-  },
-  true,
-)
-
       if (m.data?.op === "retry") return [...lent].forEach((take) => take())
       const w = waiting.get(m.data?.id)
       if (!w) return

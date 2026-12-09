@@ -24,7 +24,7 @@ export interface PendingUnlock {
   at: number
 }
 
-const GENERIC = "Couldn't unlock here. Open Deadbolt to unlock it."
+const GENERIC = "Couldn't unlock here. Open Shuvbolt to unlock it."
 
 /**
  * Why an unlock asked from the browser didn't happen, as it is. The host's
@@ -36,27 +36,27 @@ export function unlockFailure(err: unknown): string {
   if (!(err instanceof HostError)) return GENERIC
   switch (err.code) {
     case "cancelled":
-      // Connecting this profile asks on Touch ID or Deadbolt's card (crates/cli's browser/host/unlock.rs).
+      // Connecting this profile asks on Touch ID or Shuvbolt's card (crates/cli's browser/host/unlock.rs).
       if (/turned down/i.test(err.message)) return "Connecting this browser was turned down. Try again in a minute."
       if (/Connecting this browser/i.test(err.message)) return "Connecting this browser was cancelled."
       return "Touch ID was cancelled."
     case "rate_limited":
       return "Too many tries. Wait a moment, then try again."
     case "disconnected":
-      return "Deadbolt's browser helper isn't connected. Reconnecting…"
+      return "Shuvbolt's browser helper isn't connected. Reconnecting…"
     case "timeout":
-      return "Deadbolt didn't answer in time. Try again."
+      return "Shuvbolt didn't answer in time. Try again."
     case "locked":
-      if (/set up/i.test(err.message)) return "Deadbolt isn't set up yet. Open Deadbolt to set it up."
-      return /isn't running/i.test(err.message) ? "Deadbolt isn't running. Open Deadbolt, then unlock it there." : GENERIC
+      if (/set up/i.test(err.message)) return "Shuvbolt isn't set up yet. Open Shuvbolt to set it up."
+      return /isn't running/i.test(err.message) ? "Shuvbolt isn't running. Open Shuvbolt, then unlock it there." : GENERIC
   }
-  if (/newer Deadbolt daemon/i.test(err.message)) return "A newer Deadbolt is running than this browser helper. Update Deadbolt, then try again."
-  if (/daemon of another build/i.test(err.message)) return "Another build of Deadbolt is running. Quit it, then try again."
+  if (/newer (?:Deadbolt|Shuvbolt) daemon/i.test(err.message)) return "A newer Shuvbolt is running than this browser helper. Update Shuvbolt, then try again."
+  if (/daemon of another build/i.test(err.message)) return "Another build of Shuvbolt is running. Quit it, then try again."
   // A daemon that isn't this helper's own (another copy of the program), or one serving another vault's store.
-  if (/not talking to the daemon/i.test(err.message)) return "Another copy of Deadbolt is running. Quit it, then try again."
-  if (/serves another store/i.test(err.message)) return "Deadbolt is running for another vault here. Quit it, then try again."
-  if (/daemon did not start|starting the daemon/i.test(err.message)) return "Deadbolt couldn't start. Open Deadbolt, then try again."
-  if (/couldn't open Deadbolt/i.test(err.message)) return "Couldn't open Deadbolt. Open it yourself, then unlock it there."
+  if (/not talking to the daemon/i.test(err.message)) return "Another copy of Shuvbolt is running. Quit it, then try again."
+  if (/serves another store/i.test(err.message)) return "Shuvbolt is running for another vault here. Quit it, then try again."
+  if (/daemon did not start|starting the daemon/i.test(err.message)) return "Shuvbolt couldn't start. Open Shuvbolt, then try again."
+  if (/couldn't open (?:Deadbolt|Shuvbolt)/i.test(err.message)) return "Couldn't open Shuvbolt. Open it yourself, then unlock it there."
   return GENERIC
 }
 

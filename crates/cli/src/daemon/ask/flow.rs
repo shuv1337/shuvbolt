@@ -419,7 +419,7 @@ impl Daemon {
         if !may_decide_ask(caller) {
             return Err(fail(
                 ErrorCode::Forbidden,
-                "only Deadbolt's desktop app may answer approval prompts",
+                "only Shuvbolt's desktop app may answer approval prompts",
             ));
         }
         if let Some(reply) = self.decide_remote_ask(conv, id, decision, &chosen).await? {

@@ -125,19 +125,21 @@ describe("an unlock that didn't happen says why, and asks how Deadbolt stands", 
   test.each([
     [failed("cancelled", "Touch ID was cancelled"), "Touch ID was cancelled."],
     [failed("rate_limited", "slow down"), "Too many tries. Wait a moment, then try again."],
-    [failed("disconnected", "Deadbolt's browser helper stopped."), "Deadbolt's browser helper isn't connected. Reconnecting…"],
-    [failed("timeout", "no answer"), "Deadbolt didn't answer in time. Try again."],
-    [failed("locked", "Set up Deadbolt first, in its app"), "Deadbolt isn't set up yet. Open Deadbolt to set it up."],
-    [failed("failed", "a newer Deadbolt daemon is running (protocol 9, this is 8)"), "A newer Deadbolt is running than this browser helper. Update Deadbolt, then try again."],
-    [failed("failed", "a daemon of another build is running"), "Another build of Deadbolt is running. Quit it, then try again."],
-    [failed("failed", "couldn't open Deadbolt: no such app"), "Couldn't open Deadbolt. Open it yourself, then unlock it there."],
-    [failed("locked", "Deadbolt isn't running"), "Deadbolt isn't running. Open Deadbolt, then unlock it there."],
-    [failed("failed", "not talking to the daemon: the daemon (pid 7) runs another program"), "Another copy of Deadbolt is running. Quit it, then try again."],
-    [failed("failed", "the Deadbolt daemon running here (pid 7) serves another store: a, not b"), "Deadbolt is running for another vault here. Quit it, then try again."],
-    [failed("failed", "the daemon did not start; see the log"), "Deadbolt couldn't start. Open Deadbolt, then try again."],
-    [failed("failed", "starting the daemon from a path: no such file"), "Deadbolt couldn't start. Open Deadbolt, then try again."],
-    [failed("failed", "something else"), "Couldn't unlock here. Open Deadbolt to unlock it."],
-    [new Error("not the host's"), "Couldn't unlock here. Open Deadbolt to unlock it."],
+    [failed("disconnected", "Shuvbolt's browser helper stopped."), "Shuvbolt's browser helper isn't connected. Reconnecting…"],
+    [failed("timeout", "no answer"), "Shuvbolt didn't answer in time. Try again."],
+    [failed("locked", "Set up Shuvbolt first, in its app"), "Shuvbolt isn't set up yet. Open Shuvbolt to set it up."],
+    [failed("failed", "a newer Shuvbolt daemon is running (protocol 9, this is 8)"), "A newer Shuvbolt is running than this browser helper. Update Shuvbolt, then try again."],
+    [failed("failed", "a newer Deadbolt daemon is running (protocol 9, this is 8)"), "A newer Shuvbolt is running than this browser helper. Update Shuvbolt, then try again."],
+    [failed("failed", "a daemon of another build is running"), "Another build of Shuvbolt is running. Quit it, then try again."],
+    [failed("failed", "couldn't open Shuvbolt: no such app"), "Couldn't open Shuvbolt. Open it yourself, then unlock it there."],
+    [failed("failed", "couldn't open Deadbolt: no such app"), "Couldn't open Shuvbolt. Open it yourself, then unlock it there."],
+    [failed("locked", "Shuvbolt isn't running"), "Shuvbolt isn't running. Open Shuvbolt, then unlock it there."],
+    [failed("failed", "not talking to the daemon: the daemon (pid 7) runs another program"), "Another copy of Shuvbolt is running. Quit it, then try again."],
+    [failed("failed", "the Shuvbolt daemon running here (pid 7) serves another store: a, not b"), "Shuvbolt is running for another vault here. Quit it, then try again."],
+    [failed("failed", "the daemon did not start; see the log"), "Shuvbolt couldn't start. Open Shuvbolt, then try again."],
+    [failed("failed", "starting the daemon from a path: no such file"), "Shuvbolt couldn't start. Open Shuvbolt, then try again."],
+    [failed("failed", "something else"), "Couldn't unlock here. Open Shuvbolt to unlock it."],
+    [new Error("not the host's"), "Couldn't unlock here. Open Shuvbolt to unlock it."],
   ])("%p", (err, message) => {
     expect(unlockFailure(err)).toBe(message)
   })
@@ -146,9 +148,9 @@ describe("an unlock that didn't happen says why, and asks how Deadbolt stands", 
     const token = await lockedMenu()
     await autofill.menuLoad(token, menuSender(), SITE)
     prompted = () => {
-      throw failed("failed", "a newer Deadbolt daemon is running (protocol 9, this is 8)")
+      throw failed("failed", "a newer Shuvbolt daemon is running (protocol 9, this is 8)")
     }
-    expect(await autofill.menuUnlock(token, menuSender())).toEqual({ ok: false, message: "A newer Deadbolt is running than this browser helper. Update Deadbolt, then try again." })
+    expect(await autofill.menuUnlock(token, menuSender())).toEqual({ ok: false, message: "A newer Shuvbolt is running than this browser helper. Update Shuvbolt, then try again." })
     expect(host.asked).toEqual(["hello"])
     expect(autofill.unlocker.pending).toBeNull()
     // The menu that heard why is the one kept through the status that follows.
@@ -160,9 +162,9 @@ describe("an unlock that didn't happen says why, and asks how Deadbolt stands", 
     const token = await lockedMenu()
     await autofill.menuLoad(token, menuSender(), SITE)
     prompted = () => {
-      throw failed("disconnected", "Deadbolt's browser helper stopped.")
+      throw failed("disconnected", "Shuvbolt's browser helper stopped.")
     }
-    expect(await autofill.menuUnlock(token, menuSender())).toMatchObject({ ok: false, message: "Deadbolt's browser helper isn't connected. Reconnecting…" })
+    expect(await autofill.menuUnlock(token, menuSender())).toMatchObject({ ok: false, message: "Shuvbolt's browser helper isn't connected. Reconnecting…" })
     expect(host.asked).toEqual(["reconnect"])
     prompted = () => {
       throw failed("cancelled", "Touch ID was cancelled")

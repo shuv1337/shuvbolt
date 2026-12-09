@@ -511,7 +511,7 @@ impl App {
             self.onboarding.notice = Some(Notice::new(
                 Severity::Caution,
                 "Save your recovery kit first",
-                "Deadbolt won’t show these 24 words again once this window closes.",
+                "Shuvbolt won’t show these 24 words again once this window closes.",
             ));
             return false;
         }

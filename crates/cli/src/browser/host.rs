@@ -418,7 +418,7 @@ async fn triage(
             id,
             Refusal {
                 code: Code::NotEnrolled,
-                message: "Update Deadbolt's browser extension: this one doesn't say which browser profile it is".into(),
+                message: "Update Shuvbolt's browser extension: this one doesn't say which browser profile it is".into(),
             },
         ));
     }

@@ -138,7 +138,7 @@ pub(crate) fn recovery_lost(s: &App, k: &Kit) -> Option<El> {
             &Notice::new(
                 Severity::Caution,
                 "Your recovery words weren’t saved",
-                "Deadbolt locked before you saved them, and it can’t show them again. If you \
+                "Shuvbolt locked before you saved them, and it can’t show them again. If you \
                  wrote them down, keep them safe; if not, this vault has no recovery kit.",
             ),
         )

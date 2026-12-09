@@ -199,7 +199,7 @@ fn choose_step(
         .gap(14.0)
         .child(head(k, "pair-title", "Pair iPhone"))
         .child(
-            text("Choose which vaults to add to Deadbolt on iPhone in a single scan.")
+            text("Choose which vaults to add to Shuvbolt on iPhone in a single scan.")
                 .key("pair-about")
                 .font(k.ty.text_small)
                 .color(k.c.text_muted)
@@ -317,7 +317,7 @@ fn qr_step(
         .gap(14.0)
         .child(head(k, "pair-title", "Scan with iPhone"))
         .child(
-            text("Open Deadbolt on iPhone and scan this QR code.")
+            text("Open Shuvbolt on iPhone and scan this QR code.")
                 .key("pair-about")
                 .font(k.ty.text_small)
                 .color(k.c.text_muted)

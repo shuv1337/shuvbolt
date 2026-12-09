@@ -27,7 +27,7 @@ pub async fn list(paths: &Paths, json: bool) -> Result<()> {
     }
     if profiles.is_empty() {
         println!(
-            "no browser is connected yet: pick \"Connect this browser\" in Deadbolt's menu in it"
+            "no browser is connected yet: pick \"Connect this browser\" in Shuvbolt's menu in it"
         );
         return Ok(());
     }

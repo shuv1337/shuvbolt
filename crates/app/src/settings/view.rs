@@ -602,15 +602,15 @@ mod tests {
 
     #[test]
     fn backticks_mark_commands_and_a_lone_one_stays() {
-        let (words, commands) = code_ranges("Run `deadbolt join`, then `deadbolt approve`.");
-        assert_eq!(words, "Run deadbolt join, then deadbolt approve.");
+        let (words, commands) = code_ranges("Run `shuvbolt join`, then `shuvbolt approve`.");
+        assert_eq!(words, "Run shuvbolt join, then shuvbolt approve.");
         let marked: Vec<&str> = commands.iter().map(|c| &words[c.clone()]).collect();
-        assert_eq!(marked, ["deadbolt join", "deadbolt approve"]);
+        assert_eq!(marked, ["shuvbolt join", "shuvbolt approve"]);
 
-        let (words, commands) = code_ranges("Run `deadbolt update` or it`s stale");
-        assert_eq!(words, "Run deadbolt update or it`s stale");
+        let (words, commands) = code_ranges("Run `shuvbolt update` or it`s stale");
+        assert_eq!(words, "Run shuvbolt update or it`s stale");
         assert_eq!(commands.len(), 1);
-        assert_eq!(&words[commands[0].clone()], "deadbolt update");
+        assert_eq!(&words[commands[0].clone()], "shuvbolt update");
 
         let (words, commands) = code_ranges("No commands, just a ` here");
         assert_eq!(words, "No commands, just a ` here");

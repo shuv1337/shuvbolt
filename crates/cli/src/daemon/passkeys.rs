@@ -17,7 +17,9 @@ use super::session::{self, Session, unhex};
 use super::{Conversation, Daemon, biometric, fail};
 use crate::config::Config;
 use crate::lock;
-use crate::protocol::{CallerClass, CallerInfo, Check, Command, ErrorCode, Reply, Secret, Verify};
+#[cfg(test)]
+use crate::protocol::CallerInfo;
+use crate::protocol::{CallerClass, Check, Command, ErrorCode, Reply, Secret, Verify};
 use crate::webauthn;
 
 /// Owns `passkey_prompt` for one ceremony: however the task ends, aborted
@@ -104,9 +106,11 @@ impl Session {
     }
 }
 
-fn can_reuse_passkey_verification(caller: &CallerInfo) -> bool {
-    caller.class == CallerClass::BrowserHost
-        || (cfg!(target_os = "linux") && matches!(caller.check, Check::Unverified | Check::None))
+fn can_reuse_passkey_verification(ctx: &ReqCtx<'_>) -> bool {
+    ctx.caller.class == CallerClass::BrowserHost
+        || (cfg!(target_os = "linux")
+            && matches!(ctx.caller.check, Check::Unverified | Check::None)
+            && ctx.profile.is_some())
 }
 
 impl Daemon {
@@ -119,7 +123,7 @@ impl Daemon {
             Command::PasskeyList { origin, rp_id } => {
                 let (rp_id, passkeys, verified) = self.with(|s| {
                     let (rp_id, mut passkeys) = list(s, &origin, rp_id.as_deref())?;
-                    let grace = if can_reuse_passkey_verification(ctx.caller) {
+                    let grace = if can_reuse_passkey_verification(ctx) {
                         self.passkey_verify_grace()
                     } else {
                         Duration::ZERO
@@ -267,7 +271,7 @@ impl Daemon {
         }
         if !fresh_verification
             && passphrase.is_none()
-            && can_reuse_passkey_verification(ctx.caller)
+            && can_reuse_passkey_verification(ctx)
             && self.with(|s| {
                 s.check_passkey_epoch(epoch)?;
                 Ok(s.recently_verified(vault, self.passkey_verify_grace(), Instant::now()))
@@ -1100,23 +1104,33 @@ pub(super) mod tests {
                 .await
                 .unwrap();
 
-            for (class, check, allowed) in [
-                (CallerClass::BrowserHost, Check::Signature, true),
-                (CallerClass::Caller, Check::Signature, false),
-                (CallerClass::App, Check::Signature, false),
-                (CallerClass::AutoFill, Check::Signature, false),
+            let profile = crate::protocol::Secret::new("11".repeat(32));
+            for (class, check, with_profile, allowed) in [
+                (CallerClass::BrowserHost, Check::Signature, false, true),
+                (CallerClass::Caller, Check::Signature, false, false),
+                (CallerClass::App, Check::Signature, false, false),
+                (CallerClass::AutoFill, Check::Signature, false, false),
                 (
                     CallerClass::Caller,
                     Check::Unverified,
+                    true,
                     cfg!(target_os = "linux"),
                 ),
-                (CallerClass::Caller, Check::None, cfg!(target_os = "linux")),
+                (
+                    CallerClass::Caller,
+                    Check::None,
+                    true,
+                    cfg!(target_os = "linux"),
+                ),
+                (CallerClass::Caller, Check::Unverified, false, false),
+                (CallerClass::Caller, Check::None, false, false),
             ] {
                 let mut caller = CallerInfo::unverified("test");
                 caller.class = class;
                 caller.check = check;
                 let ctx = ReqCtx {
                     caller: &caller,
+                    profile: with_profile.then_some(&profile),
                     ..ReqCtx::for_tests(&conv)
                 };
                 let listed = daemon

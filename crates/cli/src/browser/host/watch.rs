@@ -65,7 +65,7 @@ pub(super) async fn hello(paths: &Paths, profile: bool) -> (Body, bool) {
         // doesn't name its profile.
         Ok(_) if !profile => (
             HostStatus::Unavailable,
-            Some("Update Deadbolt's browser extension: this one doesn't say which browser profile it is".into()),
+            Some("Update Shuvbolt's browser extension: this one doesn't say which browser profile it is".into()),
         ),
         Ok(status) => match client::simple(paths, Command::BrowserProfile).await {
             Ok(Reply::BrowserProfile { enrolled: true }) => (HostStatus::Ready, None),
@@ -75,13 +75,13 @@ pub(super) async fn hello(paths: &Paths, profile: bool) -> (Body, bool) {
                 touch_id_ready = status.touch_id_ready;
                 (
                     HostStatus::Locked,
-                    Some("Connect this browser to Deadbolt to fill passwords".into()),
+                    Some("Connect this browser to Shuvbolt to fill passwords".into()),
                 )
             }
             // Locked between the two: say so, as the status would have.
             Err(error) if error.code() == Some(ErrorCode::Locked) => (
                 HostStatus::Locked,
-                Some("Unlock Deadbolt to fill passwords".to_string()),
+                Some("Unlock Shuvbolt to fill passwords".to_string()),
             ),
             Ok(_) => (HostStatus::Unavailable, Some("unexpected reply from the daemon".into())),
             Err(error) => (HostStatus::Unavailable, Some(format!("{error:#}"))),

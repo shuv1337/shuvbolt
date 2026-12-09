@@ -491,7 +491,7 @@ describe("a daemon that isn't running", () => {
 
     const token = await menu()
     expect(await forms.menuLoad(token, menuSender(), SITE)).toMatchObject({ kind: "status", unlock: true })
-    expect(await forms.menuUnlock(token, menuSender())).toEqual({ ok: false, message: "A newer Deadbolt is running than this browser helper. Update Deadbolt, then try again." })
+    expect(await forms.menuUnlock(token, menuSender())).toEqual({ ok: false, message: "A newer Shuvbolt is running than this browser helper. Update Shuvbolt, then try again." })
     expect(host.asked).toEqual(["hello"])
     const sent = fake.delivered.length
     // hello's answer: the daemon this helper could unlock has gone.

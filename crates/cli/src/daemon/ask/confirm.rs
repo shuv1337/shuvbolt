@@ -76,7 +76,7 @@ impl Daemon {
                 self.settle_ask(&id, Outcome::Cancelled);
                 return Err(fail(
                     ErrorCode::InteractionRequired,
-                    "Deadbolt's desktop app isn't running to approve this; start Deadbolt and try again",
+                    "Shuvbolt's desktop app isn't running to approve this; start Shuvbolt and try again",
                 ));
             }
         }
