@@ -30,12 +30,14 @@ export interface FillHost {
 /** The fields the last fill in this document wrote, and whether the user submitted since. */
 let lastFilled: HTMLInputElement[] = []
 let submittedSinceFill = false
+let chooserSubmitted = false
 /** When the user last clicked a submit control or pressed Enter in a field themselves (content.ts). */
 let submitGestureAt = -Infinity
 
 export function resetFillState() {
   lastFilled = []
   submittedSinceFill = false
+  chooserSubmitted = false
 }
 
 export function formsStateOf(state: PageState): FormsState {
@@ -48,7 +50,7 @@ export function formsStateOf(state: PageState): FormsState {
  * background's db:approve fixed for this fill. Answers with what was written.
  */
 export async function applyFill(h: FillHost, message: Extract<ToContent, { type: "db:fill" }>): Promise<FillAck> {
-  if (message.automatic && (!h.isTop || document.hidden || !(await signInEnabled()))) return { filled: [] }
+  if (message.automatic && (document.hidden || !(await signInEnabled()))) return { filled: [] }
   // A sign-in session's step (no pick) fills nothing while the tab learns: the user signs in by hand.
   if (message.notice && learning()) return { filled: [] }
   // A pick from the menu folded it into a pill on the field, which stays to
@@ -65,8 +67,9 @@ export async function applyFill(h: FillHost, message: Extract<ToContent, { type:
   state.rescan()
   if (state.form() !== message.form) return { filled: [] }
   // A generated password the boxes' pattern won't take (the page changed it since the menu opened).
+  const genRole = message.intoPassword === true ? "password" : "new-password"
   const approved = approvals.get(String(message.approval), message.form)
-  if (message.values.newPassword && approved && !fitsPattern(approved, message.values.newPassword)) return { filled: [], rejected: true }
+  if (message.values.newPassword && approved && !fitsPattern(approved, message.values.newPassword, genRole)) return { filled: [], rejected: true }
   // Only the fields approved for this fill, never one that became fillable since.
   const targets = approvals.take(String(message.approval), message.form, state.targets())
   if (!targets?.length) return { filled: [] }
@@ -75,14 +78,15 @@ export async function applyFill(h: FillHost, message: Extract<ToContent, { type:
   // (see ownPill). Each write checks again.
   if (h.mode() === "pill") await h.pillSettled(700)
   if (state.form() !== message.form) return { filled: [] }
-  const { filled, last, written } = await fillFields(targets, message.values, (el) => (!message.automatic || !document.hidden) && fillable(el, h.ownPill()))
-  if (filled.includes("new-password") && message.values.newPassword && typeof message.generated === "string")
+  const { filled, last, written } = await fillFields(targets, message.values, (el) => (!message.automatic || !document.hidden) && fillable(el, h.ownPill()), message.intoPassword === true)
+  if (filled.includes(genRole) && message.values.newPassword && typeof message.generated === "string")
     rememberGenerated(message.generated, message.values.newPassword)
   if (filled.length) {
+    chooserSubmitted = false
     lastFilled = written
     submittedSinceFill = false
-    // A pick's (or the popup's) fill lights the fields it wrote, once.
-    if (!message.automatic && typeof message.notice !== "string") sweep(written)
+    // Every login fill lights the fields it wrote, once (staggered on multi-field steps).
+    sweep(written)
   }
   last?.focus({ preventScroll: true })
   // A sign-in session's step, filled without a pick: a pill on the field
@@ -121,7 +125,8 @@ export async function applyFormsFill(h: FillHost, message: Extract<ToContent, { 
   return { filled }
 }
 
-export function markSubmitted() {
+export function markSubmitted(chooser = false) {
+  if (chooser) chooserSubmitted = true
   if (lastFilled.length) submittedSinceFill = true
 }
 
@@ -137,6 +142,7 @@ export function noteSubmitGesture() {
  * document.
  */
 export function stepped(state: PageState): boolean {
+  if (chooserSubmitted) return true
   if (!lastFilled.length) return false
   if (submittedSinceFill) return true
   // The filled fields going away counts only right after the user's own

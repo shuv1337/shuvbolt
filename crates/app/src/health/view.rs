@@ -6,7 +6,6 @@ use rune::{Anim, Color, El, Shadow, Transition, col, el, icon, row, spacer, text
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 
 use super::Tab;
-use crate::keys::cap;
 use crate::model::App;
 use crate::view::theme::{FACT, PAGE_W, TITLE, kind_icon};
 use crate::view::{LIST_EDGE, hint, scroll_col, tnum};
@@ -370,7 +369,7 @@ fn foot(s: &App, k: &Kit) -> El {
         hints.push(hint(
             k,
             "h-fix",
-            &[cap("Enter")],
+            &["⏎"],
             if on_ignored { "Restore" } else { "Fix" },
         ));
         if !on_ignored {
@@ -378,7 +377,7 @@ fn foot(s: &App, k: &Kit) -> El {
             hints.push(hint(k, "h-ignore", &["I"], "Ignore"));
         }
     }
-    hints.push(hint(k, "h-esc", &[cap("Esc")], "Back"));
+    hints.push(hint(k, "h-esc", &["esc"], "Back"));
 
     col()
         .key("security-foot")
@@ -415,8 +414,12 @@ fn foot(s: &App, k: &Kit) -> El {
                         .children(hints),
                 )
                 .child(spacer())
-                // Security keeps ⌘K's actions off, so only the `?` shows.
-                .child(crate::view::help_hint(k)),
+                .child(
+                    row()
+                        .key("h-help")
+                        .label("Shortcuts")
+                        .child(crate::view::keycap::keys(k, &["?"])),
+                ),
         )
 }
 

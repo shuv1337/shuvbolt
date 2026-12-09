@@ -14,10 +14,8 @@ export type Row =
   | { generate: true }
   | { identity: FormIdentity }
   | { card: FormCard }
-  /** "Unlock Deadbolt": Touch ID when it's ready, else Deadbolt's window (see bg/unlock.ts). */
-  | { unlock: { touchId: boolean } }
-
-export const CHEVRON = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`
+  /** "Unlock Deadbolt": Touch ID when it's ready, else Deadbolt's window (see bg/unlock.ts). `enroll`: "Connect this browser", Touch ID or Deadbolt's approval card. */
+  | { unlock: { touchId: boolean; enroll?: true } }
 
 /** "Visa ••4242 · 08/28": the brand (or the card's name), its last digits, and when it expires. */
 export function cardLine(card: FormCard): string {

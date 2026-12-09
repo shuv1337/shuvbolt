@@ -85,6 +85,7 @@ fn every_state_renders_in_both_appearances() {
         ),
         ("create-typing", &["Fair.", "Doesn't match the passphrase."]),
         ("create-ready", &["Strong.", "Matches"]),
+        ("create-shown", &["Strong.", "Matches"]),
         ("create-invalid", &["Too short", "Use a-z, 0-9"]),
         ("create-failed", &["Couldn’t create the vault"]),
         (
@@ -327,6 +328,70 @@ fn the_create_form_confirms_in_place() {
     rt.frame(FRAME);
     assert_eq!(rt.state.onboarding.step, Step::Welcome);
     assert!(rt.state.onboarding.passphrase.text.is_empty());
+}
+
+#[test]
+fn an_eye_shows_and_hides_its_own_passphrase() {
+    let mut rt = runtime("create-ready", true);
+    settle(&mut rt, 0.4);
+    let eye = |rt: &Runtime<App>, field: &str| {
+        rt.elements()
+            .into_iter()
+            .rfind(|e| e.key.as_deref() == Some("reveal") && e.path.contains(field))
+            .unwrap_or_else(|| panic!("{field}'s eye is on screen"))
+    };
+    let press = |rt: &mut Runtime<App>, field: &str| {
+        let e = eye(rt, field);
+        let (x, y) = (e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        settle(rt, 0.2);
+    };
+
+    press(&mut rt, "passphrase-input");
+    let o = &rt.state.onboarding;
+    assert!(o.passphrase_shown, "a click shows it, and it stays shown");
+    assert!(!o.repeat_shown, "each eye shows only its own field");
+    assert_eq!(
+        eye(&rt, "passphrase-input").label.as_deref(),
+        Some("Hide passphrase")
+    );
+
+    press(&mut rt, "repeat-input");
+    assert!(rt.state.onboarding.repeat_shown);
+    assert!(rt.state.onboarding.passphrase_shown);
+
+    press(&mut rt, "passphrase-input");
+    assert!(
+        !rt.state.onboarding.passphrase_shown,
+        "a second click hides it"
+    );
+
+    // From the keyboard: Tab from the repeat field lands on its eye, and
+    // Space turns it off.
+    rt.update(|s, _| s.onboarding.repeat.focused = true);
+    settle(&mut rt, 0.1);
+    rt.key(key(Key::Tab));
+    settle(&mut rt, 0.1);
+    assert!(
+        eye(&rt, "repeat-input").focused,
+        "Tab reaches the repeat field's eye"
+    );
+    rt.key(key(Key::Text(" ".into())));
+    settle(&mut rt, 0.2);
+    assert!(!rt.state.onboarding.repeat_shown);
+    assert_eq!(rt.state.onboarding.step, Step::Create);
+
+    // Going back forgets both.
+    rt.update(|s, _| {
+        s.onboarding.passphrase_shown = true;
+        s.onboarding.passphrase.focused = true;
+    });
+    rt.frame(FRAME);
+    rt.key(key(Key::Escape));
+    rt.frame(FRAME);
+    assert_eq!(rt.state.onboarding.step, Step::Welcome);
+    assert!(!rt.state.onboarding.passphrase_shown);
 }
 
 /// Creation hands the daemon's 24 words to a save step; nothing opens the
@@ -683,7 +748,15 @@ fn a_lock_wipes_the_recovery_kit_on_screen() {
         code: Some(ErrorCode::Locked),
         message: "locked".into(),
     };
-    for done in [Done::Locked(Ok(())), Done::FileSaved(Err(locked()))] {
+    for done in [
+        Done::Locked(Ok(())),
+        Done::FileSaved {
+            id: "doc-1".into(),
+            title: "Document".into(),
+            field: "file".into(),
+            result: Err(locked()),
+        },
+    ] {
         let mut rt = runtime("recovery", true);
         rt.frame(FRAME);
         assert!(matches!(rt.state.onboarding.step, Step::Recovery(_)));
@@ -890,4 +963,119 @@ fn a_tall_step_stays_under_the_title_bar_and_scrolls() {
         "scrolled to the button: {submit:?}"
     );
     assert_eq!(rect(&rt, "back"), back, "Back stays in the band");
+}
+
+#[test]
+fn onboarding_progress_drops_stale_seq_wrong_screen_and_locked_recovery_kit() {
+    const WORDS: &str = "abandon ability able about above absent absorb abstract absurd \
+                         abuse access accident across act action actor adapt add address \
+                         admit adult advance advice aerobic";
+    let make_created = || Created {
+        vault: deadbolt_proto::daemon::VaultInfo {
+            id: "b3f9c21a1d4e".into(),
+            name: "personal".into(),
+            default: true,
+            members: 1,
+            member: true,
+            error: None,
+        },
+        kit: Some(RecoveryKit::new(WORDS)),
+    };
+    let locked_status = || {
+        let mut st = runtime("locked", false).state.status.unwrap();
+        st.vaults.clear();
+        st
+    };
+
+    // 1. Stale progress arriving while on Screen::Locked is dropped: no RecoveryKit retained, no screen hijack.
+    let mut rt = runtime("creating", true);
+    let stale_seq = rt.state.onboarding.seq();
+    rt.update(|s, tx| s.apply(Done::Locked(Ok(())), tx));
+    assert_eq!(rt.state.screen, Screen::Locked);
+    assert_ne!(rt.state.onboarding.seq(), stale_seq);
+    rt.update(|s, _| {
+        s.onboarding.worker = Worker::scripted_with_seq(
+            stale_seq,
+            vec![(0.0, Progress::Created(Ok(make_created())))],
+        );
+    });
+    settle(&mut rt, moment::OPEN + 0.4);
+    assert_eq!(rt.state.screen, Screen::Locked);
+    assert_eq!(rt.state.onboarding.step, Step::Welcome);
+
+    // 2. Stale seq progress is dropped even after returning to Screen::Onboarding.
+    let mut rt = runtime("creating", true);
+    let old_seq = rt.state.onboarding.seq();
+    rt.update(|s, tx| {
+        s.apply(Done::Locked(Ok(())), tx);
+        let mut unlocked_empty = locked_status();
+        unlocked_empty.unlocked = true;
+        s.apply(Done::Status(Some(unlocked_empty)), tx);
+        s.onboarding.worker =
+            Worker::scripted_with_seq(old_seq, vec![(0.0, Progress::Created(Ok(make_created())))]);
+    });
+    assert_eq!(rt.state.screen, Screen::Onboarding);
+    assert_ne!(rt.state.onboarding.seq(), old_seq);
+    settle(&mut rt, moment::OPEN + 0.4);
+    assert_eq!(rt.state.screen, Screen::Onboarding);
+    assert_eq!(rt.state.onboarding.step, Step::Welcome);
+
+    // 3. Created(Ok(kit)) arriving on Screen::Onboarding while status is locked
+    //    must drop the RecoveryKit, note recovery_lost, and transition to Locked.
+    let mut rt = runtime("creating", true);
+    let seq = rt.state.onboarding.seq();
+    rt.update(|s, tx| {
+        s.apply(Done::Status(Some(locked_status())), tx);
+        s.onboarding.worker =
+            Worker::scripted_with_seq(seq, vec![(0.0, Progress::Created(Ok(make_created())))]);
+    });
+    assert_eq!(rt.state.screen, Screen::Onboarding);
+    settle(&mut rt, 0.2);
+    assert_eq!(rt.state.screen, Screen::Locked);
+    assert_eq!(rt.state.onboarding.step, Step::Welcome);
+    assert!(rt.state.recovery_lost);
+
+    // 3b. Locking while Step::Recovery shows (where forget_recovery resets step
+    //     to Welcome before busy() runs) still clears stage, pairing, done_at, and phase.
+    let mut rt = runtime("recovery", true);
+    rt.update(|s, _| {
+        s.onboarding.stage = Some(Stage::CreatingVault);
+        s.onboarding.pairing = Some(deadbolt_app::onboarding::Pairing {
+            vault: "personal".into(),
+            inviter: "studio".into(),
+        });
+        s.onboarding.done_at = Some(1.0);
+        s.onboarding.phase = 2;
+    });
+    rt.update(|s, tx| s.apply(Done::Locked(Ok(())), tx));
+    assert_eq!(rt.state.screen, Screen::Locked);
+    assert_eq!(rt.state.onboarding.step, Step::Welcome);
+    assert_eq!(rt.state.onboarding.stage, None);
+    assert_eq!(rt.state.onboarding.pairing, None);
+    assert_eq!(rt.state.onboarding.done_at, None);
+    assert_eq!(rt.state.onboarding.phase, 0);
+
+    // 4. Joined(Ok(vault)) arriving while locked transitions to Locked, never Vault.
+    let mut rt = runtime("joining", true);
+    let seq = rt.state.onboarding.seq();
+    rt.update(|s, tx| {
+        s.apply(Done::Status(Some(locked_status())), tx);
+        s.onboarding.worker = Worker::scripted_with_seq(
+            seq,
+            vec![(
+                0.0,
+                Progress::Joined(Ok(deadbolt_proto::daemon::VaultInfo {
+                    id: "v-1".into(),
+                    name: "personal".into(),
+                    default: true,
+                    members: 2,
+                    member: true,
+                    error: None,
+                })),
+            )],
+        );
+    });
+    settle(&mut rt, moment::OPEN + 0.4);
+    assert_eq!(rt.state.screen, Screen::Locked);
+    assert_eq!(rt.state.onboarding.step, Step::Welcome);
 }

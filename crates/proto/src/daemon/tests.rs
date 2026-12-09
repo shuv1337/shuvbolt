@@ -147,12 +147,10 @@ fn import_reports_read_as_lines() {
     let json = serde_json::to_string(&Reply::Import {
         report: empty,
         created: Vec::new(),
-        error: None,
     })
     .unwrap();
     assert!(json.contains(r#""source":"apple-passwords""#), "{json}");
     assert!(!json.contains("created"), "{json}");
-    assert!(!json.contains("error"), "{json}");
 }
 
 /// A re-import's updates and a `by_vault` import's vaults read as lines too.
@@ -207,6 +205,7 @@ fn app_activate_and_its_replies_are_flat_json_lines() {
     let request = serde_json::to_string(&Request {
         v: PROTOCOL_VERSION,
         trace: None,
+        profile: None,
         command: Command::AppActivate {
             token: Some("launcher-token".into()),
         },
@@ -234,6 +233,7 @@ fn watch_round_trips_as_flat_json_lines() {
     let request = serde_json::to_string(&Request {
         v: PROTOCOL_VERSION,
         trace: None,
+        profile: None,
         command: Command::Watch { app: true },
     })
     .unwrap();
@@ -291,6 +291,7 @@ fn a_status_request_is_just_its_version_and_command() {
     let line = serde_json::to_string(&Request {
         v: PROTOCOL_VERSION,
         trace: None,
+        profile: None,
         command: Command::Status,
     })
     .unwrap();
@@ -328,6 +329,7 @@ fn generate_round_trips() {
     let request = serde_json::to_string(&Request {
         v: PROTOCOL_VERSION,
         trace: None,
+        profile: None,
         command: Command::Generate {
             length: 20,
             symbols: false,
@@ -443,7 +445,7 @@ fn every_command_has_a_policy() {
     // Settings changes are use, and a field left out keeps its setting:
     // `Some(0)` is how "never" travels.
     let settings: Command = serde_json::from_str(
-        r#"{"cmd":"settings-set","unlock_timeout_secs":0,"passkey_verify_grace_secs":300,"lock_on_sleep":false}"#,
+        r#"{"cmd":"settings-set","unlock_timeout_secs":0,"passkey_verify_grace_secs":300,"lock_on_sleep":false,"lock_on_screen_lock":false}"#,
     )
     .unwrap();
     assert!(matches!(
@@ -452,6 +454,7 @@ fn every_command_has_a_policy() {
             unlock_timeout_secs: Some(0),
             passkey_verify_grace_secs: Some(300),
             lock_on_sleep: Some(false),
+            lock_on_screen_lock: Some(false),
             clipboard_clear_secs: None,
             unlock_method: None,
             passphrase_after_secs: None,
@@ -466,6 +469,7 @@ fn every_command_has_a_policy() {
             unlock_timeout_secs: None,
             passkey_verify_grace_secs: None,
             lock_on_sleep: None,
+            lock_on_screen_lock: None,
             clipboard_clear_secs: None,
             unlock_method: None,
             passphrase_after_secs: None,
@@ -579,6 +583,7 @@ fn a_trace_parent_round_trips_and_stays_optional() {
     let request = serde_json::to_string(&Request {
         v: PROTOCOL_VERSION,
         trace: Some(parent.clone()),
+        profile: None,
         command: Command::Status,
     })
     .unwrap();
@@ -590,6 +595,7 @@ fn a_trace_parent_round_trips_and_stays_optional() {
     let plain = serde_json::to_string(&Request {
         v: PROTOCOL_VERSION,
         trace: None,
+        profile: None,
         command: Command::Status,
     })
     .unwrap();
@@ -634,6 +640,7 @@ fn names_match_the_wire() {
         ErrorCode::RateLimited,
         ErrorCode::InteractionRequired,
         ErrorCode::Cancelled,
+        ErrorCode::NotEnrolled,
         ErrorCode::Failed,
     ] {
         assert_eq!(serde_json::to_value(code).unwrap(), code.name());
@@ -654,6 +661,9 @@ fn names_match_the_wire() {
         r#"{"cmd":"unlock","passphrase":"hunter22","timeout_secs":null}"#,
         r#"{"cmd":"autofill-status"}"#,
         r#"{"cmd":"send-list"}"#,
+        r#"{"cmd":"browser-enroll"}"#,
+        r#"{"cmd":"browser-profile"}"#,
+        r#"{"cmd":"browser-forget","id":"ab12"}"#,
     ] {
         let command: Command = serde_json::from_str(json).unwrap();
         let tag = serde_json::from_str::<serde_json::Value>(json).unwrap()["cmd"].clone();
@@ -694,4 +704,30 @@ fn a_login_ref_is_its_vault_and_item_in_lowercase_hex() {
     ] {
         assert_eq!(bad.parse::<LoginRef>(), Err(InvalidLoginRef), "{bad:?}");
     }
+}
+
+#[test]
+fn qr_ready_event_redacts_uri_in_debug_and_roundtrips_json() {
+    let ev = Event::QrReady(Box::new(QrReadyEvent {
+        uri: Secret::new("dbjoin1:super-secret-key"),
+        fingerprint: "a1b2c3d4".into(),
+        transport_label: "Local Wi-Fi".into(),
+        listen_hint: "Same Wi-Fi · 192.168.1.42:51234".into(),
+        vaults: vec!["personal".into(), "work".into()],
+        total_member_vaults: 3,
+        expires_unix: 1_800_000_300,
+    }));
+    let dbg = format!("{ev:?}");
+    assert!(dbg.contains("<redacted>"));
+    assert!(!dbg.contains("super-secret-key"));
+    let json = serde_json::to_string(&Message::Event { event: ev }).unwrap();
+    let decoded: Message = serde_json::from_str(&json).unwrap();
+    let Message::Event {
+        event: Event::QrReady(ready),
+    } = decoded
+    else {
+        panic!("expected QrReady");
+    };
+    assert_eq!(ready.fingerprint, "a1b2c3d4");
+    assert_eq!(ready.vaults, ["personal", "work"]);
 }

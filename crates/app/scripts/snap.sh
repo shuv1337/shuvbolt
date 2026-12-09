@@ -10,7 +10,7 @@ mkdir -p "$out"
 bin=$(cargo build --release --quiet -p deadbolt-app --bin shuvbolt-ui --message-format=json | sed -n 's/.*"executable":"\([^"]*\/shuvbolt-ui\)".*/\1/p' | tail -1)
 app() { "$bin" "$@"; }
 for scene in command-offer install-command command-installed locked locked-error vault search revealed code-copied empty failed \
-  welcome welcome-set-up create create-typing create-ready create-invalid create-failed \
+  welcome welcome-set-up create create-typing create-ready create-shown create-invalid create-failed \
   join code join-wrong-code join-cancelled join-failed; do
   app --scene "$scene" --snap "$out/$scene.png" "$@"
 done
@@ -32,10 +32,10 @@ for theme in dark light; do
     app --scene "$scene" --theme "$theme" --snap "$out/$scene-$theme.png" "$@"
   done
 done
-# The keys, dark and light: ⇥ into a login's fields, the ⌘K action menu, the
-# ? shortcut sheet, and the ⌘, Settings page on its second row.
+# The keys, dark and light: ⇥ into a login's fields, the ⌘K palette (open,
+# filtered, matching nothing, and its tag picker), the ? shortcut sheet, and the ⌘, Settings page on its second row.
 for theme in dark light; do
-  for scene in field actions sheet settings-page security vault-risk fix-password; do
+  for scene in field actions actions-filtered actions-none palette-tags sheet settings-page security vault-risk fix-password; do
     app --scene "$scene" --theme "$theme" --snap "$out/$scene-$theme.png" "$@"
   done
 done
@@ -78,16 +78,16 @@ done
 # card number, the delete confirm, and an edit another device changed
 # meanwhile.
 for theme in dark light; do
-  for scene in new-login picker-open picker-key new-card new-note new-ssh new-identity new-api new-database new-wifi new-document edit edit-ssh edit-ssh-revealed edit-invalid delete-confirm edit-conflict; do
+  for scene in new-login new-login-generated picker-open picker-key new-card new-note new-ssh new-identity new-api new-database new-wifi new-document edit edit-ssh edit-ssh-revealed edit-invalid delete-confirm edit-conflict; do
     app --scene "$scene" --theme "$theme" --snap "$out/$scene-$theme.png" "$@"
   done
 done
-# The quick panel, dark and light: just opened, filtering, nothing found, an
+# The quick panel, dark and light: just opened, filtering, its ⌘K, nothing found, an
 # empty vault, locked, a wrong passphrase, not set up, failed, an agent's Ask
 # (a browser sign-in, a brokered API key, and one waiting on an unlock), and
 # 0.6 s after a copy (the footer shows the countdown).
 for theme in dark light; do
-  for scene in empty filtering no-match empty-vault locked locked-error locked-touch-id locked-touch-id-reset not-set-up failed ask-broker ask-locked; do
+  for scene in empty filtering actions no-match empty-vault locked locked-error locked-touch-id locked-touch-id-reset not-set-up failed ask-broker ask-locked; do
     app --window panel --scene "$scene" --theme "$theme" --snap "$out/panel-$scene-$theme.png" "$@"
   done
   app --window panel --scene copied --at 0.6 --theme "$theme" --snap "$out/panel-copied-$theme.png" "$@"

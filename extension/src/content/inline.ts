@@ -37,15 +37,18 @@ import { asksNewPassword, ownerOf, type Field, type FieldOwner, type FormControl
 import { approvedForms, approveForms, offScreen, onScreen } from "./formfill"
 import { sectionFields, type FormField } from "./forms"
 import { hideRing } from "./ring"
+import { clearSweeps } from "./sweep"
+import { createHoldController } from "./inline/hold"
+import { atEnd, scoped } from "./lifetime"
 import { readPageIcon } from "./site-icon"
 import { fillable, ownValue, successor, visibleBox } from "./fill"
 import { fieldRules, keptGenerated } from "./generate"
 import { learning } from "./learn"
 import { deepActiveElement, eventTarget, markOwnHost } from "./shadow"
 import {
-  boxNow, corner, covered, formOf, frameAround, frameStyle, GESTURE_WINDOW_MS, hostTag, important, isControl,
-  labelTop, MAX_RAISES, MENU_CHROME, MENU_MARGIN, MENU_MIN_WIDTH, MENU_ROW, menuGap, menuPlace, modalAround, pageAccount, PILL_MAX,
-  RADIUS, REVEAL_LATEST_MS, SAVE_CAP_MS, SAVE_GUESS, SAVE_LOAD_MS, send, SHADOW, SIGNIN_GUESS, unzoom, within,
+  boxNow, canOpenPasskeySurface, corner, covered, flushRetiring, formOf, frameAround, frameStyle, GESTURE_WINDOW_MS, hostTag, important, isControl,
+  labelTop, MAX_RAISES, MENU_CHROME, MENU_MARGIN, MENU_MIN_WIDTH, MENU_ROW, menuGap, menuPlace, modalAround, pageAccount, passkeyRect, PILL_MAX,
+  CORNER_RADIUS, RADIUS, retireHost, REVEAL_LATEST_MS, SAVE_CAP_MS, SAVE_GUESS, SAVE_LOAD_MS, send, SHADOW, SIGNIN_GUESS, unzoom, within,
   type AnchorBox, type MenuSide, type Rect,
 } from "./inline/dom"
 import {
@@ -55,8 +58,9 @@ import {
   clearTileTimer, framedGone, getFramedFor, onFrameScroll, pointAtProvider, pointAtTile, trackFramed,
 } from "./inline/framed"
 import { createPlacementGuard } from "./inline/guard"
-import { CHIP, CURTAIN_MS, REDUCED_CURTAIN_MS, union, type CurtainPlan } from "../ui/curtain"
+import { CHIP, CURTAIN_MS, REDUCED_CURTAIN_MS, union, type CurtainPlan, type FoldPlan } from "../ui/curtain"
 import { fieldChip, type FieldChip } from "./inline/chip"
+import { hideKeyhole, onKeyhole, showKeyhole, wakeKeyhole } from "./inline/keyhole"
 
 export { markSubmitted, noteSubmitGesture, send }
 
@@ -113,17 +117,30 @@ let side: MenuSide | null = null
  * then planned and handed to it, then on (the host still on the plan's union),
  * till the chip lands. `at` is where the field was when it was planned: the
  * host follows only the field's scrolling from there. A size the frame asks
- * for meanwhile waits for the landing (`later`).
+ * for meanwhile waits for the landing (`later`). The corner offer's pick
+ * folds the same way (menu/fold-view.ts), with no field to follow (`at`
+ * null), and lands when the frame says it has (db:curtain-landed).
  */
 let lift = false
 /** Where a pick's chip rests on the field, read as the list opens (see fieldChip). */
 let chipAt: FieldChip | null = null
-let curtain: { plan: CurtainPlan; on: boolean; at: { left: number; top: number }; timer?: ReturnType<typeof setTimeout>; later?: () => void } | null = null
+let curtain: { plan: CurtainPlan | FoldPlan; on: boolean; at: { left: number; top: number } | null; timer?: ReturnType<typeof setTimeout>; later?: () => void } | null = null
 let raises = 0
 /** Set while Deadbolt itself hides and shows the host. */
 let raising = false
-/** The surface is out of the top layer for a moment, while frames below are measured (see hold). */
-let held = false
+/** Coalesced top-layer hold while frames below are measured (see inline/hold.ts). */
+const pillHold = createHoldController({
+  host: () => host,
+  mode: () => mode,
+  closing: () => closing,
+  setRaising: (on) => { raising = on },
+  restore: (target) => {
+    show(target)
+    cancelAnimationFrame(raf)
+    position()
+  },
+})
+const hold = (on: boolean) => pillHold.hold(on)
 /** Which mode the surface is in, and the size the frame asked for in it. */
 let mode: SurfaceMode = "accounts"
 let wanted = { width: 0, height: 0 }
@@ -179,7 +196,7 @@ const guard = createPlacementGuard({
   frame: () => frame,
   port: () => port,
   written: () => written,
-  held: () => held,
+  held: () => pillHold.isHeld(),
   closing: () => closing,
   raising: () => raising,
   tellMoved,
@@ -190,7 +207,8 @@ const fillHost = {
   state: () => state,
   mode: () => mode,
   isTop,
-  host: () => host,
+  // A surface on its way out is no one's to fill through: a new one opens over it.
+  host: () => (closing ? null : host),
   closeMenu: () => closeMenu(),
   clearGesture: () => { lastGestureAt = 0 },
   pillSettled,
@@ -232,7 +250,8 @@ function show(el: HTMLElement) {
  * MAX_RAISES the page is fighting for the top, and the menu closes.
  */
 function raise() {
-  if (!host) return
+  if (mode === "passkey") return closeMenu()
+  if (!host || closing) return
   // Checked again next frame, resting or not.
   coveredAt = -Infinity
   if (++raises > MAX_RAISES) return closeMenu()
@@ -243,6 +262,11 @@ function raise() {
 
 /** Where the surface goes in its mode, in the viewport. */
 function targetRect(): Rect | null {
+  if (mode === "passkey" && !closing) return passkeyRect(wanted)
+  // A surface on its way out holds the box it had, mid-fold or not (see leave).
+  if (closing) return lastTarget
+  // The corner offer's fold holds still where it is.
+  if (curtain && !curtain.at) return curtain.on ? curtain.plan.union : curtain.plan.menu
   // The corner offers, each at its own guess until its frame says its size.
   if (mode === "save" || mode === "signin") {
     const guess = mode === "save" ? SAVE_GUESS : SIGNIN_GUESS
@@ -254,7 +278,7 @@ function targetRect(): Rect | null {
   if (mode === "pill" && !anchor && !anchorBox) return corner(Math.min(wanted.width || 180, 320), CHIP.height)
   const r = anchor ? anchor.getBoundingClientRect() : boxNow(anchorBox)
   if (!r) return null
-  if (curtain) {
+  if (curtain?.at) {
     // The tuck holds still where it was planned, moving only as its field scrolls (see curtain).
     const box = curtain.on ? curtain.plan.union : curtain.plan.menu
     return { ...box, left: box.left + r.left - curtain.at.left, top: box.top + r.top - curtain.at.top }
@@ -307,10 +331,11 @@ function retarget(duration: number) {
 }
 
 function position() {
+  if (mode === "passkey" && (document.hidden || document.fullscreenElement || document.querySelector("dialog:modal"))) return closeMenu()
   if (!host) return
   // A pill's field re-rendered by the page as it filled: the pill moves to the box now in its place.
   if (anchor instanceof HTMLInputElement && !anchor.isConnected && mode === "pill" && anchorOwner) anchor = successor({ el: anchor, owner: anchorOwner }) ?? anchor
-  if ((anchor && !anchor.isConnected) || !host.isConnected || (!held && !host.matches(":popover-open"))) return closeMenu()
+  if ((anchor && !anchor.isConnected) || !host.isConnected || (!pillHold.isHeld() && !host.matches(":popover-open"))) return closeMenu()
   guard.beforePosition()
   const to = targetRect()
   if (!to) return closeMenu()
@@ -332,7 +357,7 @@ function position() {
     height: `${at.height}px`,
     margin: "0",
     // Held, it isn't drawn at all: it may sit on a frame's field being checked (see hold).
-    display: held ? "none" : "block",
+    display: pillHold.isHeld() ? "none" : "block",
     "z-index": "2147483647",
     // While it fades out, and through a tuck, it lets clicks through: the
     // tuck's box is padded round the list and the chip, over the field's own
@@ -355,7 +380,7 @@ function position() {
   // read as a cover): only a surface still in use goes back on top. The
   // tuck's padded box covers the field round it by design, so it never
   // counts as covered while it plays.
-  if (!closing && !held && !curtain?.on) {
+  if (!closing && !pillHold.isHeld() && !curtain?.on) {
     // A corner surface that has landed, with nothing moving, rests: nothing
     // is written, and it hit-tests itself every IDLE_MS instead of every
     // frame. Its frame is still asked for every time, so it keeps its place
@@ -410,7 +435,7 @@ function openMenu(el: FormControl | null, t: string, rows: number, as: SurfaceMo
   root.adoptedStyleSheets = [sheet]
   const cornerOffer = as === "save" || as === "signin"
   // The save offer comes in as its compact pill; the sign-in offer is the list's shell, with the list's corners.
-  const radius = as === "save" ? SAVE_GUESS.height / 2 : RADIUS
+  const radius = as === "save" ? SAVE_GUESS.height / 2 : as === "signin" ? CORNER_RADIUS : RADIUS
   frame = document.createElement("iframe")
   // No token in the URL: the menu asks for it (see onMenuReady).
   frame.src = chrome.runtime.getURL("menu.html")
@@ -449,23 +474,20 @@ function openMenu(el: FormControl | null, t: string, rows: number, as: SurfaceMo
     // frame itself stays opaque and still while the visibility dwell runs.
     const r = anchor ? anchor.getBoundingClientRect() : boxNow(anchorBox)
     const origin = !r || (lastTarget?.top ?? r.bottom) >= r.bottom ? "top left" : "bottom left"
-    port?.postMessage(cornerOffer ? { type: "db:reveal", corner: true } : { type: "db:reveal", origin, ...pillGeometry() })
+    // `at`: the frame plays its part of the entry from this instant, in step with the shadow here.
+    port?.postMessage(cornerOffer ? { type: "db:reveal", corner: true, at: epochNow() } : { type: "db:reveal", origin, ...pillGeometry() })
     const shadow = document.createElement("div")
-    shadow.style.cssText = `all:initial;position:absolute;inset:0;border-radius:${radius}px;box-shadow:${SHADOW()};pointer-events:none;${cornerOffer ? "" : `transform-origin:${origin};`}`
+    // A corner offer comes in where it rests, from its corner, never past the frame's edges.
+    shadow.style.cssText = `all:initial;position:absolute;inset:0;border-radius:${radius}px;box-shadow:${SHADOW()};pointer-events:none;transform-origin:${cornerOffer ? "100% 0" : origin};`
     root.insertBefore(shadow, f)
     f.style.boxShadow = "none"
     const anim = shadow.animate(
       reducedMotion()
         ? [{ opacity: 0 }, { opacity: 1 }]
-        : cornerOffer
-          ? [
-              { opacity: 0, transform: "translate(17px, -17px)" },
-              { opacity: 1, transform: "none" },
-            ]
-          : [
-              { opacity: 0, transform: "scale(0.96)" },
-              { opacity: 1, transform: "none" },
-            ],
+        : [
+            { opacity: 0, transform: "scale(0.96)" },
+            { opacity: 1, transform: "none" },
+          ],
       timing(cornerOffer ? MENU_MOTION.openCorner : MENU_MOTION.open),
     )
     const restore = () => {
@@ -534,7 +556,7 @@ function resize(height: number, width: number | undefined, next: SurfaceMode | u
   }
 }
 
-/** The pill's corner: 6px, scaled down with it on a short field (see chipHeight). */
+/** The pill's corner (CHIP.radius), scaled down with it on a short field (see chipHeight). */
 const pillRadius = () => (CHIP.radius * (targetRect()?.height ?? CHIP.height)) / CHIP.height
 
 /** The chip's place on the field, for the frame to size and tint its pill by (db:reveal). */
@@ -558,20 +580,15 @@ function startCurtain(): boolean {
   lift = false
   const r = anchor ? anchor.getBoundingClientRect() : boxNow(anchorBox)
   const chip = targetRect()
-  if (!r || !chip || !written || !port || !frame) return false
+  // A field's list whose field is gone has nothing to tuck under: the frame just springs.
+  if (!chip || !written || !port || !frame || (!r && (anchor || anchorBox))) return false
   const menu = { ...written }
-  const plan: CurtainPlan = {
-    menu,
-    field: { left: r.left, top: r.top, width: r.width, height: r.height },
-    chip,
-    union: union(menu, chip, { width: innerWidth, height: innerHeight }),
-    side: side ?? "below",
-    reduced: reducedMotion(),
-  }
+  const fold: FoldPlan = { menu, chip, union: union(menu, chip, { width: innerWidth, height: innerHeight }), reduced: reducedMotion() }
   for (const s of Object.values(offset)) s.jump(0)
-  curtain = { plan, on: false, at: { left: r.left, top: r.top } }
-  lastTarget = targetRect()
+  const plan: FoldPlan | CurtainPlan = r ? { ...fold, field: { left: r.left, top: r.top, width: r.width, height: r.height }, side: side ?? "below" } : fold
+  curtain = { plan, on: false, at: r ? { left: r.left, top: r.top } : null }
   port.postMessage({ type: "db:curtain", plan })
+  lastTarget = targetRect()
   // A frame that never answers lands anyway.
   curtain.timer = setTimeout(endCurtain, 400)
   return true
@@ -593,8 +610,12 @@ function curtainOn() {
   }
   cancelAnimationFrame(raf)
   position()
-  if (curtain) curtain.timer = setTimeout(endCurtain, curtain.plan.reduced ? REDUCED_CURTAIN_MS : CURTAIN_MS)
+  // The corner's fold says when it has landed (db:curtain-landed); this is for one whose frames stopped.
+  if (curtain) curtain.timer = setTimeout(endCurtain, !curtain.at ? FOLD_LANDS_BY_MS : curtain.plan.reduced ? REDUCED_CURTAIN_MS : CURTAIN_MS)
 }
+
+/** The longest the corner offer's fold holds the host before it lands anyway. */
+const FOLD_LANDS_BY_MS = 900
 
 /** The chip has landed: the host jumps onto it and takes its corner and shadow, and the frame lays out the pill. */
 function endCurtain() {
@@ -607,8 +628,11 @@ function endCurtain() {
   port?.postMessage({ type: "db:curtain-end" })
   lastTarget = targetRect()
   if (frame) {
+    const shadow = SHADOW()
     frame.style.borderRadius = `${pillRadius()}px`
-    frame.style.boxShadow = SHADOW()
+    frame.style.boxShadow = shadow
+    if (!reducedMotion() && typeof frame.animate === "function")
+      frame.animate([{ boxShadow: "none" }, { boxShadow: shadow }], { duration: 140, easing: "cubic-bezier(.2,.7,.3,1)" })
   }
   if (host) {
     cancelAnimationFrame(raf)
@@ -621,17 +645,35 @@ function endCurtain() {
  * Fades the surface out, then removes it. `travel`: a saved login leaves
  * toward the toolbar button at the top right, where it now lives.
  */
-function leave(travel = false) {
+function leave(travel = false, dismissed = false) {
   if (closing) return
-  if (!host || !frame) return closeMenu()
+  // Nothing of it showed yet: nothing to fade.
+  if (!host || !frame || reveal) return closeMenu(false, dismissed)
   closing = true
+  // Its session ends now, not when the fade does: the background and the
+  // frame hear nothing more of it, and nothing the frame says lands.
+  if (token) void send({ type: "db:menu-close", token, dismissed })
+  token = null
+  port?.close()
+  port = null
+  guard.reset()
   // Left mid-tuck: the tuck's timer mustn't land a surface that's going.
+  pillHold.reset(false)
   clearTimeout(curtain?.timer)
   curtain = null
   revealAnim?.cancel()
+  // It fades in the box it was last drawn in, mid-spring or mid-fold, with
+  // nothing moving (see targetRect)...
+  lastTarget = written ?? lastTarget
+  for (const s of Object.values(offset)) s.jump(0)
+  // ...and lets clicks through before this returns: the next press, an
+  // elementFromPoint or Esc reaches the page, not a surface that's going.
+  cancelAnimationFrame(raf)
+  position()
   const f = frame
+  if (!f) return
   const done = () => {
-    if (frame === f) closeMenu()
+    if (frame === f) closeMenu(false, dismissed)
   }
   if (typeof f.animate !== "function") return done()
   const keyframes = reducedMotion()
@@ -659,48 +701,8 @@ function leave(travel = false) {
  * field covers it, so the checks of a frame's fields (see Forms.menuPick and
  * Autofill.measured) run with it put away for a moment. Only a pill.
  */
-function hold(on: boolean): boolean {
-  if (!host || mode !== "pill" || closing) return false
-  held = on
-  raising = true
-  try {
-    if (on) {
-      host.hidePopover()
-      host.style.setProperty("display", "none", "important")
-    }
-  } catch {
-    // Not shown: nothing to put away.
-  } finally {
-    raising = false
-  }
-  if (!on) show(host)
-  return true
-}
-
 /** The element the open menu hangs from, if one is open. */
 export const menuHost = (): HTMLElement | null => host
-
-
-/**
- * Dismissed menu hosts, kept hidden briefly so an in-flight key event in their
- * OOPIF finishes acking before detach (Linux). Each has its own 80 ms timer:
- * dismissing a menu and opening another within that time leaves the first
- * host where it is, still acking, instead of taking it away under the key.
- */
-const retiring = new Set<HTMLElement>()
-const RETIRE_MS = 80
-
-function retire(el: HTMLElement) {
-  retiring.add(el)
-  setTimeout(() => {
-    if (retiring.delete(el)) el.remove()
-  }, RETIRE_MS)
-}
-
-function flushRetiring() {
-  for (const el of retiring) el.remove()
-  retiring.clear()
-}
 
 export function closeMenu(refocus = false, dismissed = false) {
   cancelAnimationFrame(raf)
@@ -722,7 +724,7 @@ export function closeMenu(refocus = false, dismissed = false) {
   const focused = !!el && el.matches(":focus-within")
   host = frame = anchor = null
   anchorBox = null
-  held = false
+  pillHold.reset()
   token = null
   mode = "accounts"
   closing = false
@@ -746,7 +748,7 @@ export function closeMenu(refocus = false, dismissed = false) {
     el.style.cssText = important({ all: "initial", display: "none", "pointer-events": "none" })
     if (refocus) field?.focus({ preventScroll: true })
     else el.blur()
-    retire(el)
+    retireHost(el)
   } else {
     el?.remove()
     if (refocus) field?.focus({ preventScroll: true })
@@ -771,7 +773,7 @@ export function openSaveSurface(t: string) {
 /** Never replaces a menu, a save, or the person's typing; never focuses. */
 function openSignInSurface(t: string) {
   const active = deepActiveElement()
-  if (!isTop || document.hidden || host || learning() || (active instanceof HTMLInputElement && active.value)) return false
+  if (!isTop || document.hidden || (host && !closing) || learning() || (active instanceof HTMLInputElement && active.value)) return false
   // It stays until it's answered, dismissed or the page moves on: past its
   // minute the background renews it on use while the page still qualifies,
   // or takes it away (bg/universal.ts token).
@@ -805,7 +807,7 @@ function pillSettled(ms: number): Promise<void> {
   return new Promise((resolve) => {
     const check = () => {
       const still = mode === "pill" && !curtain && Object.values(offset).every((s) => Math.abs(s.value - s.target) < 1) && ownPill() !== null
-      if (still || !host || performance.now() > until) return resolve()
+      if (still || !host || closing || performance.now() > until) return resolve()
       requestAnimationFrame(check)
     }
     check()
@@ -822,7 +824,7 @@ const emptyUntil = new WeakMap<Element, number>()
  * focus ("again"). A click or more counts as explicit for the locked row
  * (see Autofill.query).
  */
-type Asked = "focus" | "click" | "again"
+type Asked = "focus" | "click" | "again" | "force"
 
 /**
  * `scanned`: the caller just scanned the page (see refreshMenu), so the field
@@ -835,8 +837,11 @@ async function maybeOpen(el: FormControl, how: Asked = "focus", scanned = false)
   // The save offer stays until it's answered or its time runs out, and a
   // menu already open on the field stays as it is: in a frame, the one the
   // background opened in the top page for it (a rescan mustn't open it again).
-  if (host && (mode === "save" || anchor === el)) return
+  if (host && !closing && (mode === "save" || mode === "passkey" || anchor === el)) return
   const explicit = how !== "focus"
+  const force = how === "force"
+  // Asked for outright (↓, the keyhole) counts as asked again, and more.
+  const again = how === "again" || force
   if (!explicit && ((emptyUntil.get(el) ?? 0) > Date.now() || quiet.has(el) || getFramedFor() === el)) return
   // The form as it is now, not as the last scan (up to 750 ms ago) saw it:
   // a password box the page just showed, say. A menu opened on an older
@@ -845,7 +850,7 @@ async function maybeOpen(el: FormControl, how: Asked = "focus", scanned = false)
   const t = el instanceof HTMLInputElement ? targetFor(el) : undefined
   if (!t || !(el instanceof HTMLInputElement)) return maybeOpenForms(el, explicit)
   // Out of the way while the user types for themselves (see onInput).
-  if (!quiet.has(el) && byHand.has(formOf(el)) && how !== "again") return
+  if (!quiet.has(el) && byHand.has(formOf(el)) && !again) return
   if (!MENU_ROLES.includes(t.role)) return
   const kind = state.kind()
   const generating = t.role === "new-password"
@@ -867,12 +872,12 @@ async function maybeOpen(el: FormControl, how: Asked = "focus", scanned = false)
     // and never hides the menu for it.
     const onPage = later && !named ? pageAccount(el, box) : undefined
     // A pattern outside what generate.ts reads, or lengths that can't meet: no generated password.
-    const rules = generating ? fieldRules(state.targets()) : undefined
+    const rules = generating ? fieldRules(state.targets()) : isTop && again && t.role === "password" && kind === "login" && state.targets().filter((x) => x.role === "password").length === 1 ? (fieldRules(state.targets(), "password") ?? undefined) : undefined
     const reply =
       rules === null
         ? null
-        : await send<QueryReply>({ type: "db:query", roles, focused: t.role, form: state.form(), kind, rules, explicit, again: how === "again", ...(named ? { identifier: named } : {}), ...(onPage ? { pageAccount: onPage } : {}), ...(at ? { box: at } : {}), ...(asksNewPassword(state.targets()) ? { asksNew: true } : {}), ...(state.teaching?.() ? { teach: true } : {}) })
-    if (!reply?.rows) emptyUntil.set(el, Date.now() + 15_000)
+        : await send<QueryReply>({ type: "db:query", roles, focused: t.role, form: state.form(), kind, rules, explicit, again, ...(force ? { force } : {}), ...(named ? { identifier: named } : {}), ...(onPage ? { pageAccount: onPage } : {}), ...(at ? { box: at } : {}), ...(asksNewPassword(state.targets()) ? { asksNew: true } : {}), ...(state.teaching?.() ? { teach: true } : {}) })
+    if (!reply?.rows) { if (!reply?.deferred) emptyUntil.set(el, Date.now() + 15_000) }
     else if (!isTop) trackFramed(el)
     else if (reply.token && deepActiveElement() === el) openMenu(el, reply.token, reply.rows)
   })().finally(() => (querying = null))
@@ -901,8 +906,33 @@ async function maybeOpenForms(el: FormControl, explicit: boolean) {
 }
 
 
+/**
+ * The keyhole on the focused login field (inline/keyhole.ts), hushed while a
+ * pill is on it: pressed, it opens the field's list as asked for outright
+ * (`force`, past a corner offer), or puts that list away.
+ */
+function syncKeyhole(el: Element | null = deepActiveElement()) {
+  const role = el instanceof HTMLInputElement && !el.readOnly && !el.disabled && !learning() ? targetFor(el)?.role : undefined
+  if (role && MENU_ROLES.includes(role)) showKeyhole(el as HTMLInputElement, keyholePressed, () => isTop && !!host && mode === "pill")
+  else hideKeyhole()
+}
+
+function keyholePressed(el: HTMLInputElement) {
+  dismissedFor = null
+  if (isTop ? !!host && !closing && mode === "accounts" && anchor === el : getFramedFor() === el) {
+    dismissedFor = el
+    return isTop ? closeMenu(true) : framedGone(true)
+  }
+  lastGestureAt = Date.now()
+  quiet.delete(el)
+  byHand.delete(formOf(el))
+  emptyUntil.delete(el)
+  void maybeOpen(el, "force")
+}
+
 function onFocusIn(event: FocusEvent) {
   const el = eventTarget(event)
+  syncKeyhole(el instanceof Element ? el : null)
   // Focus moved on from the menu's field, by the user or the page's own
   // script (an identifier-first sign-in focusing the password box it just
   // opened below): the list for the field it left goes, so it never sits
@@ -989,16 +1019,19 @@ function onPointerMove(event: PointerEvent) {
 function onPointerDown(event: PointerEvent) {
   if (!event.isTrusted) return
   lastGestureAt = Date.now()
+  // The keyhole's own press is about its field: see keyholePressed.
+  if (onKeyhole(event)) return
   const target = eventTarget(event)
+  if (isControl(target)) wakeKeyhole()
   lastPointer = target ?? null
   if (!isTop && getFramedFor() && target !== getFramedFor()) framedGone(true)
   // Clicking a field that already has focus (e.g. autofocus) opens the menu too.
   // (Not a frame's field the top page's menu is open for: it's open already.)
-  if (isControl(target) && target === deepActiveElement() && !host && getFramedFor() !== target) {
+  if (isControl(target) && target === deepActiveElement() && (!host || closing) && getFramedFor() !== target) {
     if (dismissedFor === target) dismissedFor = null
-    void maybeOpen(target, "again")
+    void maybeOpen(target, "force")
   }
-  if (!host) return
+  if (!host || closing) return
   // A click in the page while the offer shows: the user is getting on with
   // it. The offer shrinks to a dot in the corner (as when its time runs
   // out), still there to reopen for a while.
@@ -1013,8 +1046,20 @@ function onPointerDown(event: PointerEvent) {
 }
 
 function onKeyDown(event: KeyboardEvent) {
+  if (mode === "passkey" && event.isTrusted && event.key === "ArrowDown" && frame) {
+    event.preventDefault()
+    port?.postMessage({ type: "db:menu-enter" })
+    frame.focus({ preventScroll: true })
+    return
+  }
   if (!event.isTrusted) return
-  if (mode === "signin" && event.key === "Escape") return closeMenu(false, true)
+  // It goes as it came, in place: clicks pass straight through to the page meanwhile (see position).
+  if (host && !closing && mode === "passkey" && event.key === "Escape") {
+    event.preventDefault()
+    event.stopPropagation()
+    return closeMenu(false, true)
+  }
+  if (host && !closing && mode === "signin" && event.key === "Escape") return leave(false, true)
   lastGestureAt = Date.now()
   lastPointer = null
   const target = eventTarget(event)
@@ -1029,13 +1074,13 @@ function onKeyDown(event: KeyboardEvent) {
   // Enter in the field goes on with the form (Continue, sign in): the list
   // isn't what the user is answering, and the next step may open under it.
   if (!isTop && event.key === "Enter" && !event.isComposing && getFramedFor() && target === getFramedFor()) return framedGone(true)
-  if (!host) {
+  if (!host || closing) {
     // ↓ in a field that has no menu (dismissed, or focused from script) asks for one.
     if (event.key === "ArrowDown" && target instanceof HTMLInputElement && (targetFor(target) || state.formFields().some((f) => f.el === target))) {
       dismissedFor = null
       emptyUntil.delete(target)
       quiet.delete(target)
-      void maybeOpen(target, "again")
+      void maybeOpen(target, "force")
     }
     return
   }
@@ -1100,8 +1145,9 @@ function onPortMessage(e: MessageEvent<{ type?: unknown; travel?: unknown; count
   }
   if (e.data?.type === "db:surface-done") return leave(e.data.travel === true)
   // A pick's tuck (see startCurtain): the frame lifted its row, then is ready to play it.
-  if (e.data?.type === "db:curtain-lift") return void (lift = mode === "accounts" && (!!anchor || !!anchorBox))
+  if (e.data?.type === "db:curtain-lift") return void (lift = (mode === "accounts" && (!!anchor || !!anchorBox)) || mode === "signin")
   if (e.data?.type === "db:curtain-ready") return curtainOn()
+  if (e.data?.type === "db:curtain-landed") return endCurtain()
   // The offer changing shape (pill, card, dot): its corners follow its frame's size.
   if (e.data?.type === "db:radius" && mode === "save" && frame && typeof e.data.radius === "number") return roundTo(Math.min(Math.max(e.data.radius, 0), 20))
   if (e.data?.type !== "db:matches" || mode !== "accounts" || !anchor || e.data.count !== 0) return
@@ -1190,35 +1236,42 @@ function onFullscreen() {
 export function initMenu(page: PageState) {
   state = page
   // Before any page script: see onHostToggle.
-  window.addEventListener("beforetoggle", guard.onHostToggle, true)
-  window.addEventListener("toggle", guard.onHostToggle, true)
+  window.addEventListener("beforetoggle", guard.onHostToggle, scoped(true))
+  window.addEventListener("toggle", guard.onHostToggle, scoped(true))
   if (isTop) {
-    document.addEventListener("beforetoggle", onBeforeToggle, true)
-    addEventListener("resize", guard.onResize, true)
-    addEventListener("blur", onWindowBlur)
-    document.addEventListener("fullscreenchange", onFullscreen)
-    new MutationObserver(onDialogs).observe(document, { subtree: true, attributes: true, attributeFilter: ["open"] })
+    document.addEventListener("beforetoggle", onBeforeToggle, scoped(true))
+    addEventListener("resize", guard.onResize, scoped(true))
+    addEventListener("blur", onWindowBlur, scoped())
+    document.addEventListener("fullscreenchange", onFullscreen, scoped())
+    const dialogs = new MutationObserver(onDialogs)
+    dialogs.observe(document, { subtree: true, attributes: true, attributeFilter: ["open"] })
+    atEnd(() => dialogs.disconnect())
   }
-  window.addEventListener("message", onMenuReady, true)
-  document.addEventListener("focusin", onFocusIn, true)
-  document.addEventListener("pointerdown", onPointerDown, true)
-  document.addEventListener("keydown", onKeyDown, true)
-  document.addEventListener("input", onInput, true)
-  document.addEventListener("contextmenu", onContextMenu, true)
-  window.addEventListener("pointermove", onPointerMove, { capture: true, passive: true })
-  if (!isTop) window.addEventListener("scroll", onFrameScroll, { capture: true, passive: true })
+  window.addEventListener("message", onMenuReady, scoped(true))
+  document.addEventListener("focusin", onFocusIn, scoped(true))
+  document.addEventListener("focusout", () => requestAnimationFrame(() => syncKeyhole()), scoped(true))
+  document.addEventListener("pointerdown", onPointerDown, scoped(true))
+  document.addEventListener("keydown", onKeyDown, scoped(true))
+  document.addEventListener("input", onInput, scoped(true))
+  document.addEventListener("contextmenu", onContextMenu, scoped(true))
+  window.addEventListener("pointermove", onPointerMove, scoped(true, true))
+  if (!isTop) window.addEventListener("scroll", onFrameScroll, scoped(true, true))
   // Leaving the page (or entering the back/forward cache) takes the menu
-  // along; coming back is a new visit.
-  window.addEventListener("pagehide", () => {
+  // along; coming back is a new visit. So does this script retiring.
+  const leave = () => {
     closeMenu()
     flushRetiring()
+    hideKeyhole(true)
     hideRing()
+    clearSweeps()
     clearTileTimer()
     dismissedFor = null
     lastGestureAt = 0
     lastPointer = null
     resetFillState()
-  })
+  }
+  window.addEventListener("pagehide", leave, scoped())
+  atEnd(leave)
   // Answering tells the background the message reached a live document.
   chrome.runtime.onMessage.addListener((message: ToContent, _sender, respond) => {
     switch (message?.type) {
@@ -1239,13 +1292,36 @@ export function initMenu(page: PageState) {
       case "db:move-at":
         return void respond(moveAt(String(message.token), message.box))
       case "db:hold":
+        if (message.keep && message.token !== token) return void respond(false)
         // Only the surface the asker owns. Asked about another, it says
         // whether nothing of Deadbolt's shows, which the measuring needs.
-        if (message.token !== token) return void respond(!host)
+        if (message.token !== token) {
+          const clear = !!message.clear && !!host && (mode === "accounts" || mode === "signin" || (mode === "save" && message.clear === "all"))
+          if (!closing && !clear) return void respond(!host)
+          if (!closing && mode === "accounts") dismissedFor = anchor
+          closeMenu()
+          if (!message.clear || document.hidden) return void respond(true)
+          requestAnimationFrame(() => requestAnimationFrame(() => respond(!host)))
+          return true
+        }
         if (!message.hold) return void respond(hold(false))
+        if (message.keep) {
+          const keepable = () => !pillHold.isHeld() && mode === "pill" && !anchor && !anchorBox && !closing
+          if (keepable()) return void respond(true)
+          if (pillHold.isHeld() || mode !== "signin" || closing || anchor || anchorBox || document.hidden) return void respond(false)
+          requestAnimationFrame(() => requestAnimationFrame(() => respond(message.token === token && keepable())))
+          return true
+        }
+        if (pillHold.isHeld()) return void respond(hold(true))
         pillSettled(900).then(() => {
-          const ok = hold(true)
-          if (!ok || document.hidden) return respond(ok)
+          if (!host) return respond(true)
+          if (closing && !token) {
+            closeMenu()
+            return document.hidden ? respond(true) : requestAnimationFrame(() => requestAnimationFrame(() => respond(!host)))
+          }
+          const wasHeld = pillHold.isHeld()
+          const ok = message.token === token && hold(true)
+          if (!ok || wasHeld || document.hidden) return respond(ok)
           requestAnimationFrame(() => requestAnimationFrame(() => respond(ok)))
         })
         return true
@@ -1255,18 +1331,28 @@ export function initMenu(page: PageState) {
       case "db:menu-gone":
         framedGone(false)
         return void respond(true)
+      case "db:menu-flow":
+        if (message.token === token && (mode === "pill" || mode === "signin")) port?.postMessage({ type: "db:menu-flow", state: message.state, message: message.message })
+        return void respond(true)
       case "db:close-menu":
         if (message.token === token) {
           if (mode === "accounts") {
             dismissedFor = anchor
             closeMenu(true)
-          } else if (mode === "signin") closeMenu(true)
-          else leave()
+          } else leave()
         }
         return void respond(true)
       case "db:resize-menu":
         if (message.token === token) resize(message.height, message.width, message.mode)
         return void respond(true)
+      case "db:passkey-surface": {
+        if (!isTop || !canOpenPasskeySurface()) return void respond(false)
+        const t = String(message.token)
+        openMenu(null, t, 0, "passkey")
+        if (token !== t) return void respond(false)
+        saveTimers = [setTimeout(() => token === t && wanted.height === 0 && closeMenu(), SAVE_LOAD_MS)]
+        return void respond(true)
+      }
       case "db:surface":
         return void respond(openSaveSurface(String(message.token)))
       case "db:signin-offer":
@@ -1302,7 +1388,7 @@ export function initMenu(page: PageState) {
  * "pill", see Autofill.fill). Top page only.
  */
 function openAt(t: string, rows: number, box: Box, as: "accounts" | "pill"): boolean {
-  if (!isTop || document.hidden || (host && (mode === "save" || as === "pill"))) return false
+  if (!isTop || document.hidden || (host && !closing && (mode === "save" || mode === "passkey" || as === "pill"))) return false
   if (as === "accounts" && !(Number.isFinite(rows) && rows >= 1)) return false
   if (!box || ![box.left, box.top, box.right, box.bottom].every(Number.isFinite)) return false
   openMenu(null, t, as === "pill" ? 0 : rows, as, box)
@@ -1353,7 +1439,7 @@ function manualOpen(at: EventTarget | null, fromContext: boolean): boolean {
   quiet.delete(el)
   if (el instanceof HTMLInputElement) byHand.delete(formOf(el))
   emptyUntil.delete(el)
-  void maybeOpen(el, "again")
+  void maybeOpen(el, "force")
   return true
 }
 
@@ -1367,7 +1453,7 @@ function onContextMenu(event: MouseEvent) {
  * user's next Enter picks its first login rather than submitting the form.
  */
 function resumed(t: string): boolean {
-  if (!host || t !== token || mode !== "accounts" || closing) return false
+  if (!host || t !== token || (mode !== "accounts" && mode !== "signin") || closing) return false
   const enter = () => {
     port?.postMessage({ type: "db:menu-enter" })
     frame?.focus()
@@ -1382,7 +1468,7 @@ function resumed(t: string): boolean {
   const back = (event: FocusEvent) => {
     if (event.target instanceof Node) return
     stopResume()
-    if (host && token === t && mode === "accounts" && !closing) enter()
+    if (host && token === t && (mode === "accounts" || mode === "signin") && !closing) enter()
   }
   window.addEventListener("focus", back)
   stopResume = () => {
@@ -1397,5 +1483,6 @@ let stopResume = () => {}
 
 /** Called after each page scan: offer the menu on an already-focused field (scanned just now, so not again). */
 export function refreshMenu(focused: HTMLInputElement) {
-  if (!host) void maybeOpen(focused, "focus", true)
+  syncKeyhole(focused)
+  if (!host || closing) void maybeOpen(focused, "focus", true)
 }

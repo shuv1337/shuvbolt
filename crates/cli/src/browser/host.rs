@@ -6,7 +6,10 @@
 //! Requests are answered in order, but for passkey ceremonies, which answer
 //! when done ([`super::passkeys`]), and their cancels, which answer at once
 //! however busy the daemon is; `changed` messages from the daemon's watch
-//! stream are pushed in between. It exits when stdin closes.
+//! stream are pushed in between. It exits when stdin closes, or once an
+//! update has replaced its own program and nothing waits on it ([`watch`]):
+//! it stops reading, what it had read is answered and written, and the
+//! browser then starts the new one.
 //!
 //! The host only checks requests' shape and turns them into daemon commands:
 //! the daemon finds a page's site from its origin and decides what it gets.
@@ -35,16 +38,17 @@ use super::passkeys::{self, Ceremonies};
 use super::{EXTENSION_ID, extension_origin};
 use crate::client;
 use crate::paths::Paths;
-use crate::protocol::{Command, FieldInput, FormKind, LoginRef, Reply};
+use crate::protocol::{Command, FieldInput, FormKind, LoginRef, Reply, Secret};
 use learn::{learn, learn_read, learn_session};
-pub(crate) use protocol::Bucket;
 use protocol::MAX_REQUEST;
 pub(super) use protocol::{Body, Code, Envelope, Refusal, encode, parse_ref};
+pub(crate) use protocol::{Bucket, InFlight};
+use protocol::{Entered, NOT_RUNNING};
 use protocol::{
     Head, MAX_TITLE, MAX_URL, Request, check_login, field_rules, form_fields, form_kinds,
-    generated_id, invalid, refuse, site, write_frames,
+    generated_id, invalid, profile_secret, refuse, site, write_frames,
 };
-use watch::{Announce, EXTENSION_POLL, RECONNECT, hello, watch};
+use watch::{Announce, Binary, EXTENSION_POLL, RECONNECT, hello, watch};
 
 /// Checks are a password oracle and fills hand out secrets, so a runaway
 /// or hostile caller gets them slowly: a burst, then one per interval.
@@ -65,6 +69,8 @@ pub async fn run(paths: Paths, origin: &str) -> Result<()> {
     let input = stdin()?;
     let (frames, outbox) = mpsc::channel(16);
     let mut writer = tokio::spawn(write_frames(tokio::io::stdout(), outbox));
+    // Before anything is served: the program as the browser started it.
+    let binary = Binary::current();
     let mut host = Host::new(paths);
     let watcher = tokio::spawn(watch(
         host.serial.paths.clone(),
@@ -72,6 +78,8 @@ pub async fn run(paths: Paths, origin: &str) -> Result<()> {
         host.serial.announce.clone(),
         RECONNECT,
         EXTENSION_POLL,
+        binary,
+        host.serial.in_flight.clone(),
     ));
     // One span for this browser session, and the trace every daemon command
     // it makes hangs from: the extension's work reads as one trace end to end.
@@ -92,11 +100,25 @@ pub async fn run(paths: Paths, origin: &str) -> Result<()> {
     }
     span.end();
     watcher.abort();
+    // The watch found this program replaced, with nothing under way, and
+    // `serve` stopped reading for it: what it had read is answered by now.
+    let replaced = host.serial.in_flight.leaving();
+    if replaced {
+        // A ceremony begun as the host was told: it ends as it would have.
+        let in_flight = host.serial.in_flight.clone();
+        in_flight.drained().await;
+    }
     // Stdin EOF ends every ceremony this connection had going: Touch ID
     // mustn't stay up for a browser that has gone.
     drop(host);
     drop(frames);
     let written = writer.await?;
+    if replaced && served.is_ok() && written.is_ok() {
+        // Everything answered and pushed is written. Then out, whatever
+        // stdin is doing: the browser sees the port close and connects
+        // again, which runs the program that replaced this one.
+        std::process::exit(0);
+    }
     served.and(written)
 }
 
@@ -142,6 +164,52 @@ struct Host {
     ceremonies: Ceremonies,
 }
 
+/// This connection's browser profile, pinned by the first hello that names
+/// one, as it's read: a passkey ceremony read right behind it carries it.
+#[derive(Clone, Default)]
+struct Pin(Arc<std::sync::Mutex<Option<Secret>>>);
+
+impl Pin {
+    /// Pins `profile`, which every daemon request carries from then on. A
+    /// hello naming another later is refused: one profile per connection.
+    fn set(&self, profile: &Secret) -> Result<(), Refusal> {
+        let secret = profile_secret(profile)?;
+        let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match &*held {
+            Some(known) if *known != secret => {
+                Err(Refusal::bad("this connection already has a profile"))
+            }
+            Some(_) => Ok(()),
+            None => {
+                deadbolt_client::carry_profile(secret.clone());
+                *held = Some(secret);
+                Ok(())
+            }
+        }
+    }
+
+    fn is_set(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+    }
+}
+
+/// What the host answers before the extension names its profile: hello,
+/// and what never reaches the vault (unlocking, the app, recording a site,
+/// a generator's rules, a cancel).
+fn open_without_profile(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::Hello { .. }
+            | Request::UnlockPrompt
+            | Request::OpenApp
+            | Request::Learn { .. }
+            | Request::LearnRead { .. }
+            | Request::LearnDelete { .. }
+            | Request::GenerateCheck { .. }
+            | Request::PasskeyCancel(_)
+    )
+}
+
 /// The state of requests answered in order.
 struct Serial {
     paths: Paths,
@@ -159,6 +227,14 @@ struct Serial {
     open_app: unlock::OpenApp,
     /// What `copy-card` put on the clipboard and has yet to clear.
     copies: clipboard::Copies,
+    /// What this connection has under way, ceremonies included.
+    in_flight: InFlight,
+    /// The browser profile its extension named in hello.
+    pin: Pin,
+    /// Whether a request that reaches the vault needs that profile first.
+    /// Always, but for tests of requests themselves (and a debug build's
+    /// `DEADBOLT_TEST_UNPROFILED_HOST=1`).
+    require_profile: bool,
 }
 
 /// Where a request goes once read.
@@ -177,7 +253,9 @@ const QUEUED: usize = 64;
 impl Host {
     fn new(paths: Paths) -> Self {
         let now = Instant::now();
+        let in_flight = InFlight::default();
         Self {
+            ceremonies: Ceremonies::new(now, in_flight.clone()),
             serial: Serial {
                 paths,
                 announce: Arc::new(Announce::new(false)),
@@ -188,8 +266,12 @@ impl Host {
                 unlocks: Bucket::new(UNLOCKS, now),
                 open_app: None,
                 copies: clipboard::Copies::system(),
+                in_flight,
+                pin: Pin::default(),
+                require_profile: !cfg!(test)
+                    && crate::config::test_env("DEADBOLT_TEST_UNPROFILED_HOST").as_deref()
+                        != Some("1"),
             },
-            ceremonies: Ceremonies::new(now),
         }
     }
 
@@ -198,13 +280,19 @@ impl Host {
         mut input: impl AsyncRead + Unpin,
         frames: &mpsc::Sender<Zeroizing<Vec<u8>>>,
     ) -> Result<()> {
-        let (queue, mut queued) = mpsc::channel::<(Value, Request)>(QUEUED);
+        let (queue, mut queued) = mpsc::channel::<(Value, Request, Entered)>(QUEUED);
         let Self { serial, ceremonies } = self;
         let paths = serial.paths.clone();
+        let pin = (serial.pin.clone(), serial.require_profile);
+        let in_flight = serial.in_flight.clone();
         let answering = async {
-            while let Some((id, request)) = queued.recv().await {
+            // Under way until its answer is the writer's: the host never
+            // leaves between an answer and its frame.
+            while let Some((id, request, under_way)) = queued.recv().await {
                 let envelope = serial.answer(id, request).await;
-                if frames.send(encode(&envelope)?).await.is_err() {
+                let sent = frames.send(encode(&envelope)?).await;
+                drop(under_way);
+                if sent.is_err() {
                     break;
                 }
             }
@@ -213,7 +301,15 @@ impl Host {
         let reading = async move {
             loop {
                 let mut prefix = [0u8; 4];
-                match input.read_exact(&mut prefix).await {
+                // A host that is leaving reads no more: the queue closes
+                // behind what was read, and `answering` ends once it's
+                // answered. Only between requests, so none is cut short.
+                let read = tokio::select! {
+                    biased;
+                    () = in_flight.left() => return Ok(()),
+                    read = input.read_exact(&mut prefix) => read,
+                };
+                match read {
                     Ok(_) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
                     Err(e) => return Err(e.into()),
@@ -239,16 +335,18 @@ impl Host {
                         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
                         Err(e) => return Err(e.into()),
                     }
-                    match triage(&paths, ceremonies, &body, frames).await {
+                    match triage(&paths, &pin, ceremonies, &body, frames).await {
                         Triage::Now(envelope) => envelope,
                         Triage::Later => continue,
-                        Triage::Queue(id, request) => match queue.try_send((id, request)) {
-                            Ok(()) => continue,
-                            Err(mpsc::error::TrySendError::Full((id, _))) => {
-                                refuse(id, Refusal::slow_down())
+                        Triage::Queue(id, request) => {
+                            match queue.try_send((id, request, in_flight.enter())) {
+                                Ok(()) => continue,
+                                Err(mpsc::error::TrySendError::Full((id, ..))) => {
+                                    refuse(id, Refusal::slow_down())
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => return Ok(()),
                             }
-                            Err(mpsc::error::TrySendError::Closed(_)) => return Ok(()),
-                        },
+                        }
                     }
                 };
                 if frames.send(encode(&envelope)?).await.is_err() {
@@ -268,7 +366,8 @@ impl Host {
         body: &[u8],
         frames: &mpsc::Sender<Zeroizing<Vec<u8>>>,
     ) -> Option<Envelope> {
-        match triage(&self.serial.paths, &mut self.ceremonies, body, frames).await {
+        let pin = (self.serial.pin.clone(), self.serial.require_profile);
+        match triage(&self.serial.paths, &pin, &mut self.ceremonies, body, frames).await {
             Triage::Now(envelope) => Some(envelope),
             Triage::Later => None,
             Triage::Queue(id, request) => Some(self.serial.answer(id, request).await),
@@ -276,10 +375,13 @@ impl Host {
     }
 }
 
-/// Reads one request: answers it at once if it's malformed or a passkey
-/// cancel, starts it if it's a passkey ceremony, else queues it.
+/// Reads one request: answers it at once if it's malformed, a passkey
+/// cancel or one that needs a profile none named, starts it if it's a
+/// passkey ceremony, else queues it. `pin`: the connection's profile, and
+/// whether one is needed.
 async fn triage(
     paths: &Paths,
+    (pin, require_profile): &(Pin, bool),
     ceremonies: &mut Ceremonies,
     body: &[u8],
     frames: &mpsc::Sender<Zeroizing<Vec<u8>>>,
@@ -302,6 +404,24 @@ async fn triage(
         Ok(request) => request,
         Err(e) => return Triage::Now(refuse(id, Refusal::bad(invalid(&e)))),
     };
+    if let Request::Hello {
+        profile: Some(profile),
+    } = &request
+        && let Err(refusal) = pin.set(profile)
+    {
+        return Triage::Now(refuse(id, refusal));
+    }
+    // The daemon holds a profile to its enrollment; a request naming none
+    // would be any caller's, so the extension has to name one.
+    if *require_profile && !pin.is_set() && !open_without_profile(&request) {
+        return Triage::Now(refuse(
+            id,
+            Refusal {
+                code: Code::NotEnrolled,
+                message: "Update Shuvbolt's browser extension: this one doesn't say which browser profile it is".into(),
+            },
+        ));
+    }
     let ceremony = match request {
         Request::PasskeyCreate(create) => passkeys::create_command(create),
         Request::PasskeyGet(get) => passkeys::get_command(get),
@@ -321,19 +441,30 @@ impl Serial {
     async fn answer(&mut self, id: Value, request: Request) -> Envelope {
         match self.handle(request).await {
             Ok(body) => Envelope { id: Some(id), body },
-            Err(refusal) => refuse(id, refusal),
+            Err(refusal) => {
+                // No daemon, and the watch may not have had one to see go:
+                // the browser takes this for `stopped`, so the next daemon
+                // found has to be said.
+                if refusal.message == NOT_RUNNING {
+                    *self.announce.lock().await = true;
+                }
+                refuse(id, refusal)
+            }
         }
     }
 
     async fn handle(&mut self, request: Request) -> Result<Body, Refusal> {
         match request {
-            Request::Hello => {
+            // Its profile was pinned as it was read (`triage`).
+            Request::Hello { .. } => {
                 // Held across the call: the daemon this hello may start is
                 // announced only once hello knows whether one answered, and
                 // the watcher can't read the answer mid-flight.
                 let mut announce = self.announce.lock().await;
                 *announce = false;
-                let (body, reached) = hello(&self.paths).await;
+                // A host that needs no profile (a test's) is served as one that has it.
+                let profiled = self.pin.is_set() || !self.require_profile;
+                let (body, reached) = hello(&self.paths, profiled).await;
                 *announce = !reached;
                 Ok(body)
             }
@@ -679,6 +810,12 @@ impl Serial {
                 }
                 passkeys::list(&self.paths, list).await
             }
+            Request::PasskeySignal { origin, signal } => {
+                if !self.passkey_lists.take(Instant::now()) {
+                    return Err(Refusal::slow_down());
+                }
+                passkeys::signal(&self.paths, &origin, signal).await
+            }
             Request::PasskeyCreate(_) | Request::PasskeyGet(_) | Request::PasskeyCancel(_) => {
                 Err(unexpected("passkey-list"))
             }
@@ -709,7 +846,7 @@ impl Serial {
                 if !self.unlocks.take(Instant::now()) {
                     return Err(Refusal::slow_down());
                 }
-                unlock::prompt(&self.paths, self.open_app).await
+                unlock::prompt(&self.paths, self.open_app, self.pin.is_set()).await
             }
             // Starting the app takes as long as an unlock prompt: same burst.
             Request::OpenApp => {
@@ -747,6 +884,18 @@ impl Serial {
                     "save-recipe",
                 )?;
                 Ok(Body::SaveRecipe)
+            }
+            Request::NoteUsed { origin, login } => {
+                site(&origin)?;
+                let login = parse_ref(&login)?;
+                if !self.checks.take(Instant::now()) {
+                    return Err(Refusal::slow_down());
+                }
+                done(
+                    call(&self.paths, Command::SiteUsed { origin, login }).await?,
+                    "note-used",
+                )?;
+                Ok(Body::NoteUsed)
             }
         }
     }

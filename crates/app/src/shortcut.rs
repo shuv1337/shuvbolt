@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 pub mod recorder;
 
 use rune::{AppHandle, El, Shortcut, ShortcutError, Transition, Tx, row, text};
-use rune_kit::{Keybind, Kit, shortcut_error_message};
+use rune_kit::{Kit, shortcut_error_message};
 
 pub use recorder::Recorder;
 
@@ -338,9 +338,7 @@ fn refusal(
 
 /// "⇧⌘Space".
 pub fn name(shortcut: &Shortcut) -> String {
-    shortcut
-        .keycaps()
-        .join(if cfg!(target_os = "macos") { "" } else { "+" })
+    shortcut.keycaps().concat()
 }
 
 impl App {
@@ -460,7 +458,7 @@ impl App {
     }
 
     /// While the default shortcut couldn't be registered, it still works
-    /// inside Shuvbolt (`panel::window::is_shortcut`). The menus show the
+    /// inside Deadbolt (`panel::window::is_shortcut`). The menus show the
     /// chosen one.
     fn shortcut_changed(&mut self) {
         let h = &self.hotkey;
@@ -615,7 +613,7 @@ fn recorder(s: &App, k: &Kit, refused: bool) -> El {
             .font(k.ty.ui_compact)
             .color(k.c.text_faint)
     } else {
-        Keybind::new(&caps).build(k)
+        crate::view::keycap::keys(k, &caps)
     };
     let mut field = row()
         .key("recorder")
@@ -657,29 +655,4 @@ fn recorder(s: &App, k: &Kit, refused: bool) -> El {
             s.hotkey.recorder.begin();
         })
         .on_physical_input(|s: &mut App, event, tx| s.record_input(event, tx))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn name_joins_keycaps_with_plus_off_macos_only() {
-        let default = default();
-        let alt_mod: Shortcut = if cfg!(target_os = "macos") {
-            "Alt+Super+Space"
-        } else {
-            "Ctrl+Alt+Space"
-        }
-        .parse()
-        .unwrap();
-        if cfg!(target_os = "macos") {
-            assert_eq!(name(&default), "⇧⌘Space");
-            assert!(!name(&alt_mod).contains('+'));
-        } else {
-            assert_eq!(name(&default), "Ctrl+Shift+Space");
-            assert_eq!(name(&alt_mod), "Ctrl+Alt+Space");
-            assert!(!name(&default).contains(['⌘', '⇧', '⌥', '⌃']));
-        }
-    }
 }

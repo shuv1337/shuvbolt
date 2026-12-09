@@ -2,18 +2,18 @@
 //! Quick Panel", `--panel`, the main window's hint off macOS) and how its
 //! window opens, closes and is placed.
 //! The window is Rune's launcher panel: it takes keys without activating
-//! Shuvbolt, opens under the pointer, and clicking away dismisses it. The
+//! Deadbolt, opens under the pointer, and clicking away dismisses it. The
 //! shortcut itself is `crate::shortcut`.
 
 use rune::{
-    Align, AppHandle, ConfiguredWindowOptions, DisplayTarget, El, KeyEvent, MenuError, MenuItem,
-    OverlayPlacement, ScreenEdge, Shortcut, WindowOptions,
+    Align, AppHandle, ConfiguredWindowOptions, DisplayTarget, El, Key, KeyEvent, MenuError,
+    MenuItem, OverlayPlacement, ScreenEdge, Shortcut, WindowOptions,
 };
-use rune_kit::{IconButton, IconButtonVariant, Kit};
+use rune_kit::Kit;
 
-use crate::appearance::Theme;
-use crate::model::App;
 use deadbolt_proto::daemon::AskPrompt;
+
+use crate::model::App;
 
 /// Where the panel opens: centred near the top of the display under the
 /// pointer, the window's top this many points down. Rune falls back to the
@@ -34,10 +34,22 @@ pub const FLAG: &str = "--panel";
 /// an incoming `Change::Ask` without flashing the main window or search bar.
 pub const ASK_HOST_FLAG: &str = "--ask-host";
 
-/// The default shortcut pressed inside Shuvbolt: ⇧⌘Space (Ctrl+Shift+Space
+/// The default shortcut pressed inside Deadbolt: ⇧⌘Space (Ctrl+Shift+Space
 /// off macOS). Only while it isn't registered globally (`App::shortcut_fallback`).
 pub fn is_shortcut(ev: &KeyEvent) -> bool {
-    crate::keys::Bind::PanelFallback.matches(ev)
+    is_default_shortcut(ev, cfg!(target_os = "macos"))
+}
+
+/// `crate::shortcut::DEFAULT`'s chord for a platform: its modifiers and no
+/// others. The fallback used to ask for ⌘ everywhere, so off macOS the
+/// shortcut the app names (Ctrl+Shift+Space) did nothing inside Deadbolt.
+fn is_default_shortcut(ev: &KeyEvent, macos: bool) -> bool {
+    let (primary, other) = if macos {
+        (ev.mods.cmd, ev.mods.ctrl)
+    } else {
+        (ev.mods.ctrl, ev.mods.cmd)
+    };
+    ev.key == Key::Text(" ".into()) && primary && !other && ev.mods.shift && !ev.mods.alt
 }
 
 /// Borderless, transparent and non-activating: it takes keys while the app
@@ -70,8 +82,10 @@ impl Windows {
     /// Brings the panel up fresh (see `App::summon`), placed under the pointer and in front.
     pub fn summon_panel(&self) {
         self.panel.update(|s, tx| {
-            s.cancel_pending_ask();
-            s.summon(tx);
+            if !s.ask_verifying() {
+                s.cancel_pending_ask();
+                s.summon(tx);
+            }
         });
         self.present_panel();
     }
@@ -131,13 +145,6 @@ impl Windows {
         self.panel.update(move |s, _| s.shortcut_fallback = on);
     }
 
-    pub fn set_theme(&self, theme: Theme) {
-        self.panel.update(move |s, tx| {
-            tx.instant();
-            s.theme = theme;
-        });
-    }
-
     /// Shows `shortcut` beside the menus' "Open Quick Panel".
     pub fn set_menu(&self, shortcut: Option<&Shortcut>) {
         match self.panel.set_menu(menu(shortcut)) {
@@ -146,31 +153,40 @@ impl Windows {
         }
     }
 
-    /// "Import Passwords…": the main window, in front, with its import view.
+    /// "Import Passwords…": the main window, in front, with its import view
+    /// (⌘K's card, open under the menu's key equivalent, closed first).
     pub fn show_import(&self) {
-        self.main.update(|s, _| s.show_import());
+        self.main.update(|s, tx| {
+            s.yield_palette(tx);
+            s.show_import();
+        });
         self.open_main();
     }
 
-    /// "Settings…": the main window, in front, on Settings.
+    /// "Settings…": the main window, in front, on Settings (⌘K's card closed
+    /// first, as for Import).
     pub fn show_settings(&self) {
-        self.main.update(|s, _| s.open_settings());
+        self.main.update(|s, tx| {
+            s.yield_palette(tx);
+            s.open_settings();
+        });
         self.open_main();
     }
 
     /// "New Item": the main window, in front, with a form for a new login.
     pub fn new_item(&self) {
-        self.main.update(|s, _| s.from_menu(App::new_item));
+        self.main.update(|s, tx| s.from_menu(App::new_item, tx));
     }
 
     /// "Edit Item": the main window, in front, editing the selected item.
     pub fn edit_item(&self) {
-        self.main.update(|s, _| s.from_menu(App::edit_selected));
+        self.main
+            .update(|s, tx| s.from_menu(App::edit_selected, tx));
     }
 
     /// "Delete Item…": the main window, in front, asking to delete the selected item.
     pub fn delete_item(&self) {
-        self.main.update(|s, _| s.from_menu(App::ask_delete));
+        self.main.update(|s, tx| s.from_menu(App::ask_delete, tx));
     }
 
     /// Quits from the main window through the panel, so the panel clears its copy first.
@@ -198,9 +214,7 @@ pub fn menu(shortcut: Option<&Shortcut>) -> Vec<MenuItem<App>> {
         .id("dock-quick")
         .dock();
     let import = MenuItem::new(crate::import::MENU, |s: &mut App, _| {
-        if let Some(windows) = &s.windows {
-            windows.show_import();
-        }
+        windows(s, Windows::show_import)
     })
     .menu("File")
     .key_equivalent(import_shortcut());
@@ -259,37 +273,31 @@ pub fn import_shortcut() -> Shortcut {
     "shift+super+i".parse().expect("parses")
 }
 
-/// The main window's way in off macOS, where there are no native menus: a
-/// compact sidebar icon button whose tooltip shows the shortcut.
+/// The main window's way in off macOS, where there are no native menus: the
+/// hint bar shows the shortcut, and a click opens the panel.
 pub fn entry(s: &App, k: &Kit) -> Option<El> {
     if cfg!(target_os = "macos") {
         return None;
     }
-    let mut button = IconButton::new(&crate::view::theme::QUICK_PANEL)
-        .variant(IconButtonVariant::GhostMuted)
-        .label("Open quick panel")
-        .help("Quick panel")
-        .on_press(|s: &mut App| s.open_panel());
-    if let Some(shortcut) = s.hotkey.shortcut.as_ref() {
-        button = button.shortcut(crate::shortcut::name(shortcut));
-    }
-    Some(button.build(k).key("h-panel"))
+    let keys = s
+        .hotkey
+        .shortcut
+        .as_ref()
+        .map(rune::Shortcut::keycaps)
+        .unwrap_or_default();
+    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+    Some(
+        crate::view::hint(k, "h-panel", &keys, "Quick panel")
+            .label("Open quick panel")
+            .on_press(|s: &mut App| s.open_panel()),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use rune::{Key, KeyEvent, Mods, Shortcut};
 
-    use super::is_shortcut;
-
-    fn is_default_shortcut(ev: &KeyEvent, macos: bool) -> bool {
-        let platform = if macos {
-            rune::KeyPlatform::Mac
-        } else {
-            rune::KeyPlatform::Linux
-        };
-        crate::keys::Bind::PanelFallback.matches_on(ev, platform)
-    }
+    use super::{is_default_shortcut, is_shortcut};
 
     fn space(mods: Mods) -> KeyEvent {
         KeyEvent {
@@ -298,13 +306,12 @@ mod tests {
         }
     }
 
-    /// The fallback inside Shuvbolt is the default shortcut's own chord on
+    /// The fallback inside Deadbolt is the default shortcut's own chord on
     /// each platform: ⇧⌘Space on macOS, Ctrl+Shift+Space elsewhere.
     #[test]
     fn the_fallback_is_the_default_shortcut_on_each_platform() {
         let cmd = Mods {
             cmd: true,
-            logo: true,
             shift: true,
             ..Mods::default()
         };
@@ -324,7 +331,7 @@ mod tests {
             for extra in [
                 Mods { alt: true, ..own },
                 Mods {
-                    logo: true,
+                    cmd: true,
                     ctrl: true,
                     ..own
                 },

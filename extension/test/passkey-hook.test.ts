@@ -1,6 +1,6 @@
 // The page-world hook over a fake navigator.credentials: what the extension
 // and the browser's own flow each get from the page's options.
-import { afterEach, expect, test } from "bun:test"
+import { afterEach, expect, jest, test } from "bun:test"
 
 const CHALLENGE = new Uint8Array(16)
 const id = (n: number) => new Uint8Array([n, n >> 8, 7])
@@ -24,11 +24,12 @@ const copiesListening: Array<() => MessagePort> = []
 afterEach(() => {
   for (const offer of copiesListening.splice(0)) offer().close()
 })
-/** A fresh copy of the hook, as a page gets it, over a fake CredentialsContainer and PublicKeyCredential (or `pkc`). */
-async function hooked(pkc?: unknown) {
+/** A fresh copy of the hook, as a page gets it, over a fake CredentialsContainer. */
+async function hooked(nativeGet?: (o: any) => Promise<unknown>) {
   const native: Seen[] = []
   class CredentialsContainer {
     async get(o: any) {
+      if (nativeGet) return nativeGet(o)
       native.push({ kind: "get", allow: read(o.publicKey.allowCredentials), signal: o.signal })
       return "native"
     }
@@ -37,39 +38,21 @@ async function hooked(pkc?: unknown) {
       return "native"
     }
   }
-  // The browser's own capability answers, as Chromium gives them without a platform authenticator (Linux).
-  const probes: string[] = []
-  class PublicKeyCredential {
-    static async isUserVerifyingPlatformAuthenticatorAvailable() {
-      probes.push("uvpa")
-      return false
-    }
-    static async isConditionalMediationAvailable() {
-      probes.push("conditional")
-      return false
-    }
-    static async getClientCapabilities() {
-      probes.push("capabilities")
-      return { conditionalCreate: false, hybridTransport: true, userVerifyingPlatformAuthenticator: false }
-    }
-  }
-  const g = globalThis as { CredentialsContainer?: unknown; PublicKeyCredential?: unknown }
-  const browserPKC = g.PublicKeyCredential
+  const g = globalThis as { CredentialsContainer?: unknown }
   g.CredentialsContainer = CredentialsContainer
-  g.PublicKeyCredential = pkc ?? PublicKeyCredential
   // A query makes a new module instance; the hook installs on load.
   const path = `../src/passkey-hook.ts?copy=${++copies}`
   await import(path)
   delete g.CredentialsContainer
-  if (browserPKC === undefined) delete g.PublicKeyCredential
-  else g.PublicKeyCredential = browserPKC
-  const offer = () => {
+  const offer = (trusted = true) => {
     const channel = new MessageChannel()
-    window.dispatchEvent(new MessageEvent("message", { data: { deadbolt: "passkey-port" }, source: window, ports: [channel.port2] }))
+    const event = new MessageEvent("message", { data: { deadbolt: "passkey-port" }, source: window, ports: [channel.port2] })
+    if (trusted) Object.defineProperty(event, "isTrusted", { value: true })
+    window.dispatchEvent(event)
     return channel.port1
   }
   copiesListening.push(offer)
-  return { credentials: new CredentialsContainer(), native, offer, PublicKeyCredential: PublicKeyCredential as any, probes }
+  return { credentials: new CredentialsContainer(), native, offer }
 }
 
 /** Answers every call on `port` with a credential Deadbolt made. */
@@ -82,16 +65,6 @@ function answering(port: MessagePort) {
         ? { credentialId: b64(id(1)), clientDataJSON: bytes(8), authenticatorData: bytes(37), publicKey: bytes(91), attestationObject: bytes(16) }
         : { credentialId: b64(id(1)), clientDataJSON: bytes(8), authenticatorData: bytes(37), signature: bytes(70), userHandle: b64(id(9)) }
     port.postMessage({ id: e.data.id, ok: true, result })
-  }
-}
-
-/** Runs `body` with the page on plain http. */
-async function insecure<T>(body: () => Promise<T>): Promise<T> {
-  Object.defineProperty(window, "isSecureContext", { value: false, configurable: true })
-  try {
-    return await body()
-  } finally {
-    Object.defineProperty(window, "isSecureContext", { value: true, configurable: true })
   }
 }
 
@@ -415,54 +388,306 @@ test("a call asking for an extension output Deadbolt doesn't make goes to the br
   expect(native.map((n) => n.kind)).toEqual(["create", "get", "create", "create", "get", "get"])
 })
 
-test("capability probes are the browser's until the channel is up on a secure page, then Deadbolt's", async () => {
-  const { PublicKeyCredential: PKC, probes, offer } = await hooked()
-  const browserCapabilities = { conditionalCreate: false, hybridTransport: true, userVerifyingPlatformAuthenticator: false }
-  const ask = async () => [await PKC.isUserVerifyingPlatformAuthenticatorAvailable(), await PKC.isConditionalMediationAvailable(), await PKC.getClientCapabilities()]
-  // Before the extension's port: the browser answers.
-  expect(await ask()).toEqual([false, false, browserCapabilities])
-  expect(probes.splice(0)).toEqual(["uvpa", "conditional", "capabilities"])
+test("credential methods are writable and every own property is non-enumerable", async () => {
+  const { credentials, offer } = await hooked()
   const port = offer()
-  // On plain http the browser still answers.
-  expect(await insecure(ask)).toEqual([false, false, browserCapabilities])
-  expect(probes.splice(0)).toEqual(["uvpa", "conditional", "capabilities"])
-  // The channel up on a secure page: Deadbolt is the platform authenticator, over the browser's own capabilities.
-  const [uvpa, conditional, capabilities] = await ask()
-  expect([uvpa, conditional]).toEqual([true, true])
-  expect(capabilities).toEqual({
-    conditionalCreate: false,
-    hybridTransport: true,
-    userVerifyingPlatformAuthenticator: true,
-    conditionalGet: true,
-    passkeyPlatformAuthenticator: true,
-    "extension:credProps": true,
-  })
-  expect(capabilities).not.toHaveProperty("extension:appid")
-  expect(probes.splice(0)).toEqual(["capabilities"])
+  port.onmessage = (e) => {
+    if (e.data.op === "ack") return
+    port.postMessage({ id: e.data.id, ok: true, result: {
+      credentialId: "Y3JlZA", clientDataJSON: "e30", authenticatorData: "YQ",
+      attestationObject: "YQ", publicKey: "YQ",
+    } })
+  }
+  const cred = await credentials.create({ publicKey: { challenge: CHALLENGE, user, pubKeyCredParams: [{ type: "public-key", alg: -7 }] } }) as any
+  expect(Object.keys(cred)).toEqual([])
+  expect(Object.keys(cred.response)).toEqual([])
+  expect(Object.getOwnPropertyDescriptor(cred, "rawId")?.writable).toBe(false)
+  expect(Object.getOwnPropertyDescriptor(cred, "toJSON")?.writable).toBe(true)
+  const original = cred.toJSON
+  cred.toJSON = () => ({ ...original(), patched: true })
+  expect(cred.toJSON().patched).toBe(true)
+  cred.response.getTransports = () => ["patched"]
+  expect(cred.response.getTransports()).toEqual(["patched"])
   port.close()
-  // Still static methods, as the browser defined them: writable, configurable, named.
-  for (const name of ["isUserVerifyingPlatformAuthenticatorAvailable", "isConditionalMediationAvailable", "getClientCapabilities"]) {
-    const descriptor = Object.getOwnPropertyDescriptor(PKC, name)!
-    expect([descriptor.writable, descriptor.configurable, descriptor.enumerable]).toEqual([true, true, false])
-    expect(descriptor.value.name).toBe(name)
-    expect(descriptor.value).not.toHaveProperty("prototype")
+})
+
+test("L3 static hooks merge native capabilities and forward a once-read signal", async () => {
+  const g = globalThis as any
+  const old = g.PublicKeyCredential
+  const nativeSignals: any[] = []
+  class PKC {
+    static async isUserVerifyingPlatformAuthenticatorAvailable() { return false }
+    static async isConditionalMediationAvailable() { return false }
+    static async getClientCapabilities() { return { hybridTransport: true, relatedOrigins: true } }
+    static async signalUnknownCredential(o: unknown) { nativeSignals.push(o) }
+  }
+  g.PublicKeyCredential = PKC
+  try {
+    const { offer } = await hooked()
+    const port = offer()
+    const asked: any[] = []
+    port.onmessage = (e) => {
+      if (e.data.op === "ack") return
+      asked.push(e.data)
+      port.postMessage({ id: e.data.id, ok: true, result: e.data.op === "capabilities" ? { ready: true } : {} })
+    }
+    expect(await PKC.isUserVerifyingPlatformAuthenticatorAvailable()).toBe(true)
+    expect(await PKC.isConditionalMediationAvailable()).toBe(true)
+    expect(await PKC.getClientCapabilities()).toMatchObject({
+      hybridTransport: true, relatedOrigins: false, conditionalGet: true, signalUnknownCredential: true,
+    })
+    let reads = 0
+    await PKC.signalUnknownCredential({ rpId: "example.com", get credentialId() { reads++; return "Y3JlZA" } })
+    expect(reads).toBe(1)
+    expect(asked.at(-1).payload).toEqual({ kind: "unknown", rpId: "example.com", credentialId: "Y3JlZA" })
+    expect(nativeSignals).toHaveLength(1)
+    port.close()
+  } finally {
+    g.PublicKeyCredential = old
+  }
+})
+test("Signal sequences reject primitives without asking either provider; fallback preserves the native dictionary", async () => {
+  const g = globalThis as any
+  const old = g.PublicKeyCredential
+  const native: unknown[] = []
+  class PKC {
+    static async signalAllAcceptedCredentials(o: unknown) { native.push(o) }
+  }
+  g.PublicKeyCredential = PKC
+  try {
+    const { offer } = await hooked()
+    const port = offer()
+    const asked: unknown[] = []
+    port.onmessage = (e) => {
+      if (e.data.op === "ack") return
+      asked.push(e.data.payload)
+      port.postMessage({ id: e.data.id, ok: true, result: { fallback: true } })
+    }
+    for (const ids of ["", "YQ", null, undefined, 0, false]) {
+      await expect(PKC.signalAllAcceptedCredentials({ rpId: "example.com", userId: "YQ", allAcceptedCredentialIds: ids })).rejects.toBeInstanceOf(TypeError)
+    }
+    expect(asked).toEqual([])
+    expect(native).toEqual([])
+    const options = { rpId: "example.com", userId: "YQ", allAcceptedCredentialIds: ["Yg"] }
+    await PKC.signalAllAcceptedCredentials(options)
+    expect(native).toEqual([{ kind: "accepted", ...options }])
+    // A missing native implementation cannot silently accept an invalid RP.
+    const error = await (PKC as any).signalUnknownCredential({ rpId: "other.com", credentialId: "YQ" }).catch((error: Error) => error)
+    expect(error.name).toBe("SecurityError")
+    port.close()
+  } finally {
+    g.PublicKeyCredential = old
   }
 })
 
-test("a probe the browser doesn't have, or won't let be replaced, stays as it is", async () => {
-  const fixed = async () => false
-  class Bare {
-    static async isConditionalMediationAvailable() {
-      return false
-    }
+test("Signals Deadbolt vouches for, or never answers, resolve without a native signal, and reach one that exists", async () => {
+  const g = globalThis as any
+  const old = g.PublicKeyCredential
+  const native: unknown[] = []
+  // An older browser: no native signalUnknownCredential, a native signalCurrentUserDetails.
+  class PKC {
+    static async signalCurrentUserDetails(o: unknown) { native.push(o) }
   }
-  Object.defineProperty(Bare, "isUserVerifyingPlatformAuthenticatorAvailable", { value: fixed, writable: false, configurable: false })
-  const { offer } = await hooked(Bare)
+  g.PublicKeyCredential = PKC
+  jest.useFakeTimers()
+  try {
+    const { offer } = await hooked()
+    const port = offer()
+    let answer: unknown = {}
+    port.onmessage = (e) => {
+      if (e.data.op === "ack" || answer === undefined) return
+      port.postMessage({ id: e.data.id, ok: true, result: answer })
+    }
+    const unknown = { rpId: "example.com", credentialId: "YQ" }
+    const details = { rpId: "example.com", userId: "YQ", name: "alex", displayName: "Alex" }
+    // Deadbolt vouched for the rpId (an incognito page's own, a signal past its limits).
+    expect(await (PKC as any).signalUnknownCredential(unknown)).toBeUndefined()
+    // The worker never wakes: no NotAllowedError, the browser's own signal instead.
+    answer = undefined
+    for (const call of [(PKC as any).signalUnknownCredential(unknown), (PKC as any).signalCurrentUserDetails(details)]) {
+      jest.advanceTimersByTime(2001)
+      expect(await call).toBeUndefined()
+    }
+    expect(native).toEqual([{ kind: "details", ...details }])
+    port.close()
+  } finally {
+    jest.useRealTimers()
+    g.PublicKeyCredential = old
+  }
+})
+
+test("an autofill sign-in the browser got while Deadbolt was locked is taken back at the unlock, and the page's promise never notices", async () => {
+  // The browser's conditional get: pending until its signal aborts or the test answers it.
+  const calls: Array<{ signal: AbortSignal; mediation: unknown; resolve: (v: unknown) => void }> = []
+  const { credentials, offer } = await hooked((o) => new Promise((resolve, reject) => {
+    calls.push({ signal: o.signal, mediation: o.mediation, resolve })
+    o.signal.addEventListener("abort", () => reject(o.signal.reason))
+  }))
   const port = offer()
-  expect(Object.getOwnPropertyNames(Bare)).not.toContain("getClientCapabilities")
-  expect((Bare as any).isUserVerifyingPlatformAuthenticatorAvailable).toBe(fixed)
-  expect(await (Bare as any).isConditionalMediationAvailable()).toBe(true)
+  const asked: string[] = []
+  let answer: unknown = { fallback: true, later: true }
+  port.onmessage = (e) => {
+    if (e.data.op === "ack") return
+    asked.push(e.data.op)
+    if (e.data.op === "get" && answer) port.postMessage({ id: e.data.id, ok: true, result: answer })
+  }
+  const page = new AbortController()
+  let settled: unknown = "pending"
+  credentials.get({ mediation: "conditional", publicKey: { challenge: CHALLENGE }, signal: page.signal }).then((v) => (settled = v), (e) => (settled = e))
+  await Bun.sleep(5)
+  // Locked: the browser has it, with the page's options, on a signal of the hook's own.
+  expect(calls.map((c) => c.mediation)).toEqual(["conditional"])
+  expect(calls[0].signal).not.toBe(page.signal)
+  // Still locked at a retry: the browser's call ends and the next one is the browser's again.
+  port.postMessage({ op: "retry" })
+  await Bun.sleep(5)
+  expect([calls[0].signal.aborted, calls.length, settled]).toEqual([true, 2, "pending"])
+  // Unlocked: Deadbolt holds the call (no answer), and the browser has none.
+  answer = undefined
+  port.postMessage({ op: "retry" })
+  await Bun.sleep(5)
+  expect(calls[1].signal.aborted).toBe(true)
+  expect(asked).toEqual(["get", "get", "get"])
+  expect([calls.length, settled]).toEqual([2, "pending"])
+  // The page's own abort still ends it, as any held call.
+  page.abort()
+  await Bun.sleep(5)
+  expect((settled as Error).name).toBe("AbortError")
+  expect(asked.at(-1)).toBe("cancel")
   port.close()
+})
+
+test("left locked, a lent autofill sign-in is the browser's to the end: its answer, or the page's abort with the page's reason", async () => {
+  const calls: Array<{ signal: AbortSignal; resolve: (v: unknown) => void }> = []
+  const { credentials, offer } = await hooked((o) => new Promise((resolve, reject) => {
+    calls.push({ signal: o.signal, resolve })
+    o.signal.addEventListener("abort", () => reject(o.signal.reason))
+  }))
+  const port = offer()
+  port.onmessage = (e) => {
+    if (e.data.op === "get") port.postMessage({ id: e.data.id, ok: true, result: { fallback: true, later: true } })
+  }
+  const answered = credentials.get({ mediation: "conditional", publicKey: { challenge: CHALLENGE } })
+  await Bun.sleep(5)
+  calls[0].resolve("apple-passwords")
+  expect(await answered).toBe("apple-passwords")
+  // Nothing is left to take back.
+  port.postMessage({ op: "retry" })
+  await Bun.sleep(5)
+  expect(calls).toHaveLength(1)
+  const page = new AbortController()
+  const aborted = credentials.get({ mediation: "conditional", publicKey: { challenge: CHALLENGE }, signal: page.signal }).catch((e: unknown) => e)
+  await Bun.sleep(5)
+  const why = new Error("the page moved on")
+  page.abort(why)
+  expect(await aborted).toBe(why)
+  expect(calls[1].signal.aborted).toBe(true)
+  port.close()
+})
+
+test("accept ignores untrusted synthetic MessageEvents and still takes the first trusted port", async () => {
+  const { offer } = await hooked()
+  const forged = offer(false)
+  const forgedAcks: unknown[] = []
+  forged.onmessage = (e) => forgedAcks.push(e.data)
+  await Bun.sleep(5)
+  expect(forgedAcks).toEqual([])
+
+  const real = offer(true)
+  const realAcks: unknown[] = []
+  real.onmessage = (e) => realAcks.push(e.data)
+  await Bun.sleep(5)
+  expect(realAcks).toEqual([{ op: "ack" }])
+  forged.close()
+  real.close()
+})
+
+test.each([false, true])("skips a non-configurable PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable (writable: %s) and installs remaining hooks", async (writable) => {
+  const g = globalThis as { PublicKeyCredential?: any }
+  const old = g.PublicKeyCredential
+  const frozen = async () => false
+  class FakePKC {
+    static isUserVerifyingPlatformAuthenticatorAvailable: () => Promise<boolean>
+    static async isConditionalMediationAvailable() { return false }
+    static async getClientCapabilities(): Promise<Record<string, unknown>> { return {} }
+    static async signalUnknownCredential() {}
+  }
+  Object.defineProperty(FakePKC, "isUserVerifyingPlatformAuthenticatorAvailable", {
+    value: frozen,
+    writable,
+    enumerable: true,
+    configurable: false,
+  })
+  g.PublicKeyCredential = FakePKC
+  try {
+    const { credentials, offer } = await hooked()
+    const port = offer()
+    const ops: string[] = []
+    port.onmessage = (e) => {
+      if (e.data.op === "ack") return
+      ops.push(e.data.op)
+      if (e.data.op === "capabilities") return port.postMessage({ id: e.data.id, ok: true, result: { ready: true } })
+      port.postMessage({ id: e.data.id, ok: true, result: { fallback: true } })
+    }
+    // The non-configurable method was left untouched without throwing.
+    expect(FakePKC.isUserVerifyingPlatformAuthenticatorAvailable).toBe(frozen)
+    expect(await FakePKC.isUserVerifyingPlatformAuthenticatorAvailable()).toBe(false)
+    // Remaining static hooks and CredentialsContainer.prototype hooks all installed.
+    expect(await FakePKC.isConditionalMediationAvailable()).toBe(true)
+    expect((await FakePKC.getClientCapabilities()).passkeyPlatformAuthenticator).toBe(true)
+    expect(await credentials.get({ publicKey: { challenge: CHALLENGE } })).toBe("native")
+    expect(await credentials.create({ publicKey: { challenge: CHALLENGE, user, pubKeyCredParams: [{ type: "public-key", alg: -7 }] } })).toBe("native")
+    expect(ops).toEqual(["capabilities", "capabilities", "get", "create"])
+    port.close()
+  } finally {
+    g.PublicKeyCredential = old
+  }
+})
+
+test("installMethod hooks read-only/configurable and getter-only CredentialsContainer.prototype.get, and tolerates non-extensible prototype", async () => {
+  const g = globalThis as { CredentialsContainer?: any }
+  const nativeGet = async () => "native-get"
+  const nativeCreate = async () => "native-create"
+
+  // Case 1: { writable: false, configurable: true } get + getter-only configurable create.
+  class ReadOnlyCC {}
+  Object.defineProperty(ReadOnlyCC.prototype, "get", { value: nativeGet, writable: false, enumerable: true, configurable: true })
+  Object.defineProperty(ReadOnlyCC.prototype, "create", { get: () => nativeCreate, enumerable: true, configurable: true })
+  g.CredentialsContainer = ReadOnlyCC
+  await import(`../src/passkey-hook.ts?copy=${++copies}`)
+  delete g.CredentialsContainer
+  const roChannel = new MessageChannel()
+  const roEv = new MessageEvent("message", { data: { deadbolt: "passkey-port" }, source: window, ports: [roChannel.port2] })
+  Object.defineProperty(roEv, "isTrusted", { value: true })
+  window.dispatchEvent(roEv)
+  const ops: string[] = []
+  roChannel.port1.onmessage = (e) => {
+    if (e.data.op === "ack") return
+    ops.push(e.data.op)
+    roChannel.port1.postMessage({ id: e.data.id, ok: true, result: { fallback: true } })
+  }
+  const ro = new ReadOnlyCC() as any
+  expect(await ro.get({ publicKey: { challenge: CHALLENGE } })).toBe("native-get")
+  expect(await ro.create({ publicKey: { challenge: CHALLENGE, user, pubKeyCredParams: [{ type: "public-key", alg: -7 }] } })).toBe("native-create")
+  expect(ops).toEqual(["get", "create"])
+  expect(Object.getOwnPropertyDescriptor(ReadOnlyCC.prototype, "get")?.enumerable).toBe(true)
+  roChannel.port1.close()
+
+  // Case 2: Non-extensible CredentialsContainer.prototype does not throw on marker installation.
+  class SealedCC {
+    async get() { return "sealed-get" }
+    async create() { return "sealed-create" }
+  }
+  Object.preventExtensions(SealedCC.prototype)
+  g.CredentialsContainer = SealedCC
+  await import(`../src/passkey-hook.ts?copy=${++copies}`)
+  delete g.CredentialsContainer
+  const sChannel = new MessageChannel()
+  const sEv = new MessageEvent("message", { data: { deadbolt: "passkey-port" }, source: window, ports: [sChannel.port2] })
+  Object.defineProperty(sEv, "isTrusted", { value: true })
+  window.dispatchEvent(sEv)
+  sChannel.port1.close()
+  expect(typeof (new SealedCC() as any).get).toBe("function")
 })
 
 test("the page's extensions are read once per call, so a getter can't tell the extension one thing and the credential another", async () => {
@@ -496,48 +721,4 @@ test("the page's extensions are read once per call, so a getter can't tell the e
   expect(asked[0].payload.hasUnsupportedExtensions).toBe(false)
   expect(made.getClientExtensionResults()).toEqual({ credProps: { rk: true } })
   expect(reads).toEqual({ extensions: 1, enforce: 1 })
-})
-
-test("a browser's getClientCapabilities that fails still gets Deadbolt's, while the channel is up", async () => {
-  class Failing {
-    static async getClientCapabilities() {
-      throw new DOMException("no", "NotSupportedError")
-    }
-  }
-  const { offer } = await hooked(Failing)
-  expect(await (Failing as any).getClientCapabilities().catch((e: Error) => e.name)).toBe("NotSupportedError")
-  const port = offer()
-  expect(await (Failing as any).getClientCapabilities()).toEqual({
-    conditionalGet: true,
-    userVerifyingPlatformAuthenticator: true,
-    passkeyPlatformAuthenticator: true,
-    "extension:credProps": true,
-  })
-  port.close()
-})
-
-test("a second copy of the hook over the same PublicKeyCredential wraps nothing again, and an unmarkable one is left alone", async () => {
-  const calls: string[] = []
-  class Shared {
-    static async isUserVerifyingPlatformAuthenticatorAvailable() {
-      calls.push("uvpa")
-      return false
-    }
-  }
-  await hooked(Shared)
-  const wrapped = (Shared as any).isUserVerifyingPlatformAuthenticatorAvailable
-  await hooked(Shared)
-  expect((Shared as any).isUserVerifyingPlatformAuthenticatorAvailable).toBe(wrapped)
-  // Neither copy has a port yet: one call reaches the browser's once.
-  expect(await (Shared as any).isUserVerifyingPlatformAuthenticatorAvailable()).toBe(false)
-  expect(calls).toEqual(["uvpa"])
-  const browsers = async () => false
-  class Sealed {
-    static isUserVerifyingPlatformAuthenticatorAvailable = browsers
-  }
-  Object.preventExtensions(Sealed)
-  const { offer } = await hooked(Sealed)
-  const port = offer()
-  expect(Sealed.isUserVerifyingPlatformAuthenticatorAvailable).toBe(browsers)
-  port.close()
 })

@@ -18,11 +18,8 @@ use std::rc::Rc;
 use deadbolt_proto::daemon::{ItemInfo, noun};
 use rune::{El, GrowthSpec, Transition, col, el, icon, row, text};
 use rune_kit::shell::{SplitView, Toolbar};
-use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Keybind, Kit, TextInput,
-};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, TextInput};
 
-use crate::keys::Bind;
 use crate::model::{App, VaultPane};
 use crate::view::theme::{SLIDERS, STAR_FILL, TRASH, kind_icon};
 use crate::view::{LIST_EDGE, device_name, instant, scroll_col, tnum, vault_name};
@@ -42,27 +39,40 @@ pub(crate) fn fact(item: &ItemInfo) -> String {
 }
 
 /// The vault: the sidebar and the page, with ⌘K's actions and the ? sheet
-/// over it in `layer`.
+/// over it in `layer`. `palette` is the window's height while ⌘K is open,
+/// which places its card (`palette::top`).
 pub fn view(
     s: &App,
     k: &Kit,
     inset: f32,
-    pane_w: f32,
     reduced_motion: bool,
+    palette: Option<f32>,
     layer: &mut Vec<El>,
 ) -> El {
     let main = match s.pane {
         VaultPane::Settings => crate::settings::page(s, k, layer),
         VaultPane::Trash => crate::trash::page(s, k),
         VaultPane::Security => crate::health::view::page(s, k),
-        VaultPane::Item | VaultPane::Import | VaultPane::Install => page::pane(s, k, pane_w, layer),
+        VaultPane::Item | VaultPane::Import | VaultPane::Install => page::pane(s, k, layer),
     }
     .transition(instant());
     let mut toolbar = Toolbar::new();
+    // Settings is titled in the toolbar, as a Mac's settings are, centred
+    // over its centred cards.
+    if s.settings_open() {
+        toolbar = toolbar.title("Settings");
+    }
     if !s.pane.replaces_item() {
         toolbar = toolbar.trailing(page::toolbar(s, k).transition(instant()));
     }
-    layer.extend(crate::palette::view(s, k).map(|card| over("palette-over", card, 72.0)));
+    if let Some(height) = palette
+        && let Some(card) = crate::palette::view(s, k, Some(height))
+    {
+        let top = crate::palette::top(s, height);
+        layer.push(over(k, "palette-over", card, top));
+    }
+    layer.extend(crate::sheet::view(s, k).map(|card| over(k, "sheet-over", card, 96.0)));
+    layer.extend(crate::pair::view(s, k));
     let view = SplitView::new(main)
         .sidebar(&s.sidebar, |s: &mut App| &mut s.sidebar, sidebar(s, k))
         .toolbar(toolbar)
@@ -84,23 +94,34 @@ pub fn view(
     }
 }
 
-/// A card over the whole window, `top` from its top; appears and leaves at
-/// once, and a press beside it closes it, as Esc does.
-pub(crate) fn over(key: &str, card: El, top: f32) -> El {
+/// A card centred across the whole window (sidebar and page alike), `top`
+/// from its top, over a scrim that sets it apart from what's behind (dark
+/// windows need more of one: a shadow barely shows there); appears and
+/// leaves at once, and a press beside it closes it, as Esc does. A window
+/// too short for it scrolls the card's rows rather than clipping the card.
+fn over(k: &Kit, key: &str, card: El, top: f32) -> El {
     col()
         .key(key)
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .items_center()
         .pt(top)
         .pb(24.0)
+        .fill(scrim(k))
         .transition(instant())
         .instant_changes()
         .on_press_tx(|s: &mut App, tx| {
             tx.instant();
-            s.close_palette();
+            if s.nav.palette.is_some() {
+                s.dismiss_palette(tx);
+            }
             s.nav.sheet = false;
         })
         .child(card.on_press(|_: &mut App| {}))
+}
+
+/// The dimming under a card over the window, or over the quick panel.
+pub(crate) fn scrim(k: &Kit) -> rune::Color {
+    k.dark_a(if k.dark { 0.5 } else { 0.16 })
 }
 
 fn sidebar(s: &App, k: &Kit) -> El {
@@ -166,7 +187,7 @@ fn search(s: &App, k: &Kit) -> El {
         .on_key(|s: &mut App, ev, tx| s.search_key(ev, tx))
         .on_change(|s: &mut App, _| s.search_changed());
     if s.search.text.is_empty() && !s.search.focused {
-        input = input.trailing(Keybind::new(&Bind::Search.keycaps()).build(k));
+        input = input.trailing(crate::view::keycap::keys(k, &["⌘", "F"]));
     }
     let mut box_el = el()
         .key("search-box")
@@ -244,6 +265,9 @@ fn rows_of(s: &App, k: &Kit, visible: &[usize]) -> El {
         );
     }
     // The keys change only when the visible ids do (a search, a sync, a sort).
+    // Each row's look is memoised on what it draws (`rune::memo` below), so
+    // a lit row, a new item's form or a page landing in the cache redraws
+    // only the rows it touches.
     let version = Ids(visible.iter().map(|&at| s.items[at].id.as_str()));
     let keys: Rc<[usize]> = visible.into();
     let items = keys.clone();
@@ -262,9 +286,15 @@ fn rows_of(s: &App, k: &Kit, visible: &[usize]) -> El {
             let Some(item) = items.get(i).and_then(|&at| s.items.get(at)) else {
                 return el();
             };
-            let on = !s.pane.replaces_item() && s.selected.as_deref() == Some(item.id.as_str());
+            // A new item's form isn't the selected item: no row is lit
+            // while it's open, and Cancel lights the selection again.
+            let creating = s.edit.form.as_ref().is_some_and(crate::edit::Form::is_new);
+            let on = !s.pane.replaces_item()
+                && !creating
+                && s.selected.as_deref() == Some(item.id.as_str());
             let jump = if i < 9 && on { i + 1 } else { 0 };
             let risk = s.health.risk_for(&item.id);
+            let url = row_url(s, item);
             rune::memo(
                 format!("item-{}", item.id),
                 (
@@ -275,10 +305,9 @@ fn rows_of(s: &App, k: &Kit, visible: &[usize]) -> El {
                     on,
                     jump,
                     risk,
-                    s.theme,
-                    k.dark,
+                    url,
                 ),
-                || list_row(&k, item, i, on, risk),
+                || list_row(&k, item, i, on, risk, url),
             )
         },
     )
@@ -315,7 +344,32 @@ fn empty(k: &Kit, key: &str, title: &str, body: &str) -> El {
         )
 }
 
-/// Row `i`: the kind's glyph, the label over the detail, and ⌘1–⌘9 on the
+/// The item's URL, once its values are here: the selected item's own, else
+/// its page in the cache (as `App::page` picks them). Listed rows carry no
+/// fields, so until then only the name can name its site.
+fn row_url<'a>(s: &'a App, item: &ItemInfo) -> Option<&'a str> {
+    s.detail
+        .as_ref()
+        .filter(|d| d.id == item.id)
+        .or_else(|| s.cache.get(&item.id))
+        .and_then(|page| crate::view::brand::url(&page.fields))
+}
+
+/// A row's 16 pt icon: the mark of its site, by its URL when known (an
+/// item named "Work" at github.com) or else its name (`github.com`,
+/// `GitHub`), and otherwise its kind's glyph.
+fn row_icon(k: &Kit, item: &ItemInfo, on: bool, url: Option<&str>) -> El {
+    let ink = if on { k.c.icon_base } else { k.c.icon_muted };
+    match crate::view::brand::for_item(&item.label, url) {
+        Some(brand) => icon(brand.icon, 16.0)
+            .key("icon")
+            .test_id(brand.icon.name)
+            .color(crate::view::brand::ink(brand, k.c.bg_base, ink)),
+        None => icon(kind_icon(&item.kind), 16.0).key("icon").color(ink),
+    }
+}
+
+/// Row `i`: the kind's glyph (or its site's mark), the label over the detail, and ⌘1–⌘9 on the
 /// selected one of the first nine. Rows take no focus: the keys stay with
 /// the search, and a press selects while the search keeps focus.
 fn list_row(
@@ -324,6 +378,7 @@ fn list_row(
     i: usize,
     on: bool,
     risk: Option<deadbolt_proto::daemon::RiskLevel>,
+    url: Option<&str>,
 ) -> El {
     let id = item.id.clone();
     let label = text(item.label.clone())
@@ -383,15 +438,11 @@ fn list_row(
                 .fill(k.c.pressed)
                 .transition(instant())
         }))
-        .child(icon(kind_icon(&item.kind), 16.0).key("icon").color(if on {
-            k.c.icon_base
-        } else {
-            k.c.icon_muted
-        }))
+        .child(row_icon(k, item, on, url))
         .child(lines)
         .children(crate::health::view::row_dot(k, risk))
         .children((i < 9 && on).then(|| {
-            text(Bind::Jump((i + 1) as u8).label())
+            text(format!("⌘{}", i + 1))
                 .key("jump")
                 .font(k.ty.small)
                 .color(k.c.text_faint)
@@ -453,7 +504,7 @@ fn foot(s: &App, k: &Kit) -> El {
         .variant(IconButtonVariant::GhostMuted)
         .label("Settings")
         .help("Settings")
-        .shortcut(Bind::Settings.label())
+        .shortcut("⌘,")
         .on_press_tx(|s: &mut App, tx| {
             tx.instant();
             if s.settings_open() {
@@ -481,7 +532,7 @@ fn foot(s: &App, k: &Kit) -> El {
         .variant(IconButtonVariant::GhostMuted)
         .label("Recently Deleted")
         .help("Recently Deleted")
-        .shortcut(Bind::Trash.label())
+        .shortcut("⇧⌘⌫")
         .on_press_tx(|s: &mut App, tx| {
             tx.instant();
             s.toggle_trash();
@@ -534,7 +585,7 @@ fn foot(s: &App, k: &Kit) -> El {
                 .variant(IconButtonVariant::GhostMuted)
                 .label("Lock")
                 .help("Lock")
-                .shortcut(Bind::Lock.label())
+                .shortcut("⌘L")
                 .on_press(|s: &mut App| s.lock())
                 .build(k)
                 .key("lock"),

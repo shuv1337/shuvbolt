@@ -7,6 +7,8 @@ use deadbolt_proto::browser::{Account, Change as HostChange};
 use std::sync::atomic::Ordering;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod lifecycle;
+
 pub(super) fn json(envelope: &Envelope) -> Value {
     let frame = encode(envelope).unwrap();
     let len = u32::from_ne_bytes(frame[..4].try_into().unwrap()) as usize;
@@ -248,6 +250,8 @@ async fn pushes_with(
         announce.clone(),
         Duration::from_millis(10),
         versions,
+        watch::Binary::current(),
+        InFlight::default(),
     ));
     tokio::time::sleep(run).await;
     watcher.abort();
@@ -267,22 +271,6 @@ async fn next_frame(outbox: &mut mpsc::Receiver<Zeroizing<Vec<u8>>>) -> Value {
         .expect("the watch stopped");
     let body: Value = serde_json::from_slice(&frame[4..]).unwrap();
     body["change"].clone()
-}
-
-/// A daemon that won't be watched (another protocol) or hangs up
-/// before watching isn't one that stopped.
-#[tokio::test]
-async fn a_refused_watch_is_no_change() {
-    let dir = tempfile::tempdir().unwrap();
-    let paths = test_paths(dir.path());
-    let refused = Message::Error {
-        code: ErrorCode::Version,
-        message: "the daemon speaks protocol 6".into(),
-    };
-    fake_daemon(&paths, vec![vec![refused], vec![]], true);
-    let (pushed, announce) = pushes(paths, false, Duration::from_millis(300)).await;
-    assert_eq!(pushed, Vec::<Value>::new());
-    assert!(!announce);
 }
 
 #[tokio::test]
@@ -360,6 +348,8 @@ async fn a_replaced_extensions_manifest_is_announced() {
         announce.clone(),
         Duration::from_millis(10),
         Duration::from_millis(20),
+        watch::Binary::current(),
+        InFlight::default(),
     ));
     assert_eq!(next_frame(&mut outbox).await, Value::from("started"));
     // Replaced while the daemon stays up, then half-written while a poll looks.
@@ -953,6 +943,7 @@ fn locked(paths: &Paths, touch_id_ready: bool) -> Message {
             unlock_timeout_secs: None,
             passkey_verify_grace_secs: 0,
             lock_on_sleep: true,
+            lock_on_screen_lock: true,
             breach_checks_enabled: false,
             clipboard_clear_secs: 30,
             auto_approve_vaults: vec![],
@@ -993,7 +984,7 @@ async fn hello_says_touch_id_is_ready() {
     let dir = tempfile::tempdir().unwrap();
     let paths = test_paths(dir.path());
     fake_daemon(&paths, vec![vec![locked(&paths, true)]], false);
-    let (body, reached) = hello(&paths).await;
+    let (body, reached) = hello(&paths, true).await;
     assert!(reached);
     let hello = json(&Envelope { id: None, body });
     assert_eq!(hello["status"], "locked");
@@ -1018,7 +1009,7 @@ async fn hello_names_the_registered_extensions_version() {
         vec![vec![locked(&paths, false)], vec![locked(&paths, false)]],
         false,
     );
-    let (body, _) = hello(&paths).await;
+    let (body, _) = hello(&paths, true).await;
     assert_eq!(
         json(&Envelope { id: None, body })["extensionVersion"],
         Value::Null
@@ -1037,7 +1028,7 @@ async fn hello_names_the_registered_extensions_version() {
         format!("[[extensions]]\ndir = {:?}\n", ext.display().to_string()),
     )
     .unwrap();
-    let (body, _) = hello(&paths).await;
+    let (body, _) = hello(&paths, true).await;
     assert_eq!(
         json(&Envelope { id: None, body })["extensionVersion"],
         "0.0.0.253"
@@ -1137,5 +1128,136 @@ async fn unlock_prompt_asks_touch_id_else_opens_the_app() {
             serde_json::to_vec(&serde_json::json!({"id": 1, "type": "unlock-prompt"})).unwrap();
         assert_eq!(json(&host.answer(&body, &frames).await.unwrap()), want);
         assert_eq!(APP_OPENED.load(Ordering::SeqCst) - before, opened, "{want}");
+    }
+}
+
+/// Signals must not write unchanged metadata, and one deleted credential must
+/// not prevent the remaining account credentials from being reconciled.
+#[tokio::test]
+async fn passkey_signals_skip_noops_and_concurrent_deletes() {
+    use crate::protocol::{ErrorCode, FieldInfo, ItemInfo, LoginRef, SitePasskey};
+    use deadbolt_proto::browser::CredentialSignal;
+    use tokio::io::AsyncBufReadExt;
+    let vault = "a".repeat(64);
+    let reference = |n: u8| LoginRef {
+        vault: vault.clone(),
+        item: format!("{n:032x}"),
+    };
+    let listing = |count| Message::Ok {
+        reply: Reply::Passkeys {
+            rp_id: "example.com".into(),
+            can_verify: false,
+            can_verify_passphrase: false,
+            verified: false,
+            passkeys: (1..=count)
+                .map(|n| SitePasskey {
+                    passkey: reference(n),
+                    vault: "Personal".into(),
+                    credential_id: format!("YQ{n}"),
+                    username: None,
+                    created: None,
+                    verified: false,
+                })
+                .collect(),
+        },
+    };
+    let item = |n: u8, display: bool| {
+        let mut fields = vec![
+            ("rp-id", "example.com".to_string()),
+            ("credential-id", format!("YQ{n}")),
+            ("user-handle", "dXNlcg".to_string()),
+            ("username", "Alex".to_string()),
+        ];
+        if display {
+            fields.push(("display-name", "Old".to_string()));
+        }
+        Message::Ok {
+            reply: Reply::Item {
+                item: ItemInfo {
+                    id: reference(n).item,
+                    short: "0001".into(),
+                    kind: "passkey".into(),
+                    label: "Example".into(),
+                    detail: None,
+                    favorite: false,
+                    tags: vec![],
+                    deleted_at: None,
+                    fields: fields
+                        .into_iter()
+                        .map(|(name, value)| FieldInfo {
+                            name: name.into(),
+                            kind: "text".into(),
+                            value,
+                        })
+                        .collect(),
+                },
+            },
+        }
+    };
+    let missing = || Message::Error {
+        code: ErrorCode::NotFound,
+        message: "item not found".into(),
+    };
+    let done = || Message::Ok { reply: Reply::Done };
+    for script in [
+        vec![("passkey-list", listing(1)), ("item-get", item(1, false))],
+        vec![
+            ("passkey-list", listing(1)),
+            ("item-get", item(1, true)),
+            ("item-set", done()),
+        ],
+        vec![
+            ("passkey-list", listing(2)),
+            ("item-get", missing()),
+            ("item-get", item(2, true)),
+            ("item-set", done()),
+        ],
+        vec![
+            ("passkey-list", listing(2)),
+            ("item-get", item(1, true)),
+            ("item-set", missing()),
+            ("item-get", item(2, true)),
+            ("item-set", done()),
+        ],
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = test_paths(dir.path());
+        let listener = tokio::net::UnixListener::bind(&paths.socket).unwrap();
+        let server = tokio::spawn(async move {
+            for (expected, reply) in script {
+                let (conn, _) = listener.accept().await.unwrap();
+                let (read, mut write) = conn.into_split();
+                let mut line = String::new();
+                tokio::io::BufReader::new(read)
+                    .read_line(&mut line)
+                    .await
+                    .unwrap();
+                let command: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(command["cmd"], expected);
+                if expected == "item-set" {
+                    assert_eq!(command["fields"], serde_json::json!([]));
+                    assert_eq!(command["unset"], serde_json::json!(["display-name"]));
+                }
+                let bytes = deadbolt_client::encode_json(b"", &reply, b"\n").unwrap();
+                write.write_all(&bytes).await.unwrap();
+            }
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            passkeys::signal(
+                &paths,
+                "https://example.com",
+                CredentialSignal::Details {
+                    rp_id: "example.com".into(),
+                    user_id: "dXNlcg".into(),
+                    name: "Alex".into(),
+                    display_name: "".into(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Ok(Body::PasskeySignal)));
+        server.await.unwrap();
     }
 }

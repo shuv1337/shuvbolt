@@ -407,7 +407,7 @@ impl App {
 
 /// ⇧⌘I, Import Passwords…'s key.
 pub fn is_shortcut(ev: &KeyEvent) -> bool {
-    crate::keys::Bind::Import.matches(ev)
+    ev.is_command('i') && ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl
 }
 
 /// Whether the window takes this file from a drag.
@@ -518,7 +518,7 @@ pub fn details(report: &ImportReport) -> Vec<String> {
 }
 
 /// The preview's line when nothing in the export is new: it's all here
-/// already, or there's nothing Shuvbolt takes in it (the details say why).
+/// already, or there's nothing Deadbolt takes in it (the details say why).
 pub fn nothing_new(p: &Preview, vault: &str) -> String {
     if p.all_here() {
         format!("Everything in this export is already in {vault}")

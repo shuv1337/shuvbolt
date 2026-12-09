@@ -248,7 +248,6 @@ pub struct Session {
     pub node: Node,
     pub(super) sync_task: Option<super::AbortOnDrop>,
     pub(super) health_task: Option<super::AbortOnDrop>,
-    pub(super) mobile_cache_task: Option<super::AbortOnDrop>,
     /// Passwords made for web forms, until saved; locking drops them.
     pub generated: deadbolt_engine::generate::Pending,
     /// The last real user verification and its grace duration per vault.
@@ -278,7 +277,6 @@ impl Session {
             node,
             sync_task: None,
             health_task: None,
-            mobile_cache_task: None,
             generated: Default::default(),
             passkey_verified_at: BTreeMap::new(),
             started: Instant::now(),

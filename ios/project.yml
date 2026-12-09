@@ -1,160 +1,175 @@
-# The iOS app's Xcode project: `ios/scripts/build.sh` generates
-# Shuvbolt.xcodeproj from this with xcodegen (never edit the project itself).
-name: Shuvbolt
+# XcodeGen spec for Deadbolt on iOS. ios/scripts/build.sh builds the Rust
+# XCFrameworks and Swift bindings into Generated/ first, then runs xcodegen.
+#
+# Deadbolt.app links only DeadboltMobile.xcframework; DeadboltAutoFill.appex
+# links only DeadboltViewer.xcframework (zero KDF, no network, no K_e).
+name: Deadbolt
 options:
   bundleIdPrefix: dev.shuv.shuvbolt
   deploymentTarget:
     iOS: "17.0"
   createIntermediateGroups: true
-  generateEmptyDirectories: false
+  developmentLanguage: en
+  xcodeVersion: "16.0"
+
 settings:
   base:
     SWIFT_VERSION: "6.0"
-    SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
-    GCC_TREAT_WARNINGS_AS_ERRORS: YES
-    MARKETING_VERSION: "0.2.0"
-    CURRENT_PROJECT_VERSION: "2"
-    # Set DEVELOPMENT_TEAM (and drop the ad hoc identity) to run on a phone.
-    DEVELOPMENT_TEAM: ""
+    SWIFT_STRICT_CONCURRENCY: complete
+    DEVELOPMENT_TEAM: ${DEADBOLT_IOS_TEAM}
     CODE_SIGN_STYLE: Automatic
+    MARKETING_VERSION: "0.3.0"
+    CURRENT_PROJECT_VERSION: "3"
+    TARGETED_DEVICE_FAMILY: "1"
+    # The Rust XCFrameworks carry arm64 slices only (Apple silicon Simulator, devices).
+    EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
+    SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
+    SUPPORTS_MACCATALYST: NO
+    SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
     ENABLE_USER_SCRIPT_SANDBOXING: YES
     DEAD_CODE_STRIPPING: YES
-    # The Rust static library has no bitcode and its own Swift-free C ABI.
-    OTHER_LDFLAGS: "-ObjC"
-    # Every identifier derives from this, so a personal build can register
-    # its own (ios/scripts/build.sh --device sets it from
-    # DEADBOLT_IOS_BUNDLE_ID) without claiming dev.shuv.shuvbolt.ios.
-    DEADBOLT_BUNDLE_ID: dev.shuv.shuvbolt.ios
-    DEADBOLT_APP_GROUP: "group.$(DEADBOLT_BUNDLE_ID)"
-    DEADBOLT_KEYCHAIN_GROUP: "$(AppIdentifierPrefix)$(DEADBOLT_BUNDLE_ID).shared"
+    GENERATE_INFOPLIST_FILE: NO
 
 targets:
-  Shuvbolt:
+  Deadbolt:
     type: application
     platform: iOS
     sources:
       - path: Deadbolt
       - path: Shared
-      - path: Generated/deadbolt_viewer.swift
+      - path: Generated/Mobile
+        createIntermediateGroups: false
     dependencies:
-      - framework: Generated/DeadboltViewer.xcframework
+      - framework: Generated/DeadboltMobile.xcframework
         embed: false
       - target: DeadboltAutoFill
-        embed: true
-        codeSign: true
       - sdk: LocalAuthentication.framework
       - sdk: AuthenticationServices.framework
-    entitlements:
-      path: Deadbolt/Deadbolt.entitlements
-      properties:
-        com.apple.developer.authentication-services.autofill-credential-provider: true
-        com.apple.security.application-groups:
-          - "$(DEADBOLT_APP_GROUP)"
-        keychain-access-groups:
-          - "$(DEADBOLT_KEYCHAIN_GROUP)"
+      - sdk: AVFoundation.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.shuv.shuvbolt.ios
+        PRODUCT_NAME: Shuvbolt
+        PRODUCT_MODULE_NAME: Deadbolt
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
     info:
       path: Deadbolt/Info.plist
       properties:
         CFBundleDisplayName: Shuvbolt
-        CFBundleShortVersionString: "$(MARKETING_VERSION)"
-        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
-        DeadboltKeychainGroup: "$(DEADBOLT_KEYCHAIN_GROUP)"
-        DeadboltAppGroup: "$(DEADBOLT_APP_GROUP)"
-        NSFaceIDUsageDescription: Shuvbolt uses Face ID to unlock your vaults.
-        NSCameraUsageDescription: Shuvbolt uses the camera to scan a sync pairing QR code from your computer.
-        UILaunchScreen: {}
-        UISupportedInterfaceOrientations:
-          - UIInterfaceOrientationPortrait
-        UISupportedInterfaceOrientations~ipad:
-          - UIInterfaceOrientationPortrait
-          - UIInterfaceOrientationPortraitUpsideDown
-          - UIInterfaceOrientationLandscapeLeft
-          - UIInterfaceOrientationLandscapeRight
-        # Files → On My iPhone → Shuvbolt, where an export can wait.
-        UIFileSharingEnabled: true
-        LSSupportsOpeningDocumentsInPlace: false
-        UTExportedTypeDeclarations:
-          - UTTypeIdentifier: dev.shuv.shuvbolt.mobile-export
-            UTTypeDescription: Shuvbolt vault for iPhone
-            UTTypeConformsTo: [public.data]
-            UTTypeTagSpecification:
-              public.filename-extension: [dbmobile]
-        CFBundleDocumentTypes:
-          - CFBundleTypeName: Shuvbolt vault for iPhone
-            CFBundleTypeRole: Viewer
-            LSHandlerRank: Owner
-            LSItemContentTypes: [dev.shuv.shuvbolt.mobile-export]
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: "$(DEADBOLT_BUNDLE_ID)"
-        PRODUCT_NAME: Shuvbolt
-        TARGETED_DEVICE_FAMILY: "1"
-        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSRequiresIPhoneOS: true
+        UILaunchScreen:
+          UIColorName: LaunchBackground
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UIRequiredDeviceCapabilities: [arm64]
+        NSFaceIDUsageDescription: Shuvbolt uses Face ID to unlock your vaults and to approve requests from your other devices.
+        NSCameraUsageDescription: Shuvbolt uses the camera only to scan the pairing code your Mac shows.
+        NSLocalNetworkUsageDescription: Shuvbolt pairs with your Mac over your local network when the pairing code says so.
+        # LAN pairing fetches http://<private IPv4>:<port>/ from the Mac; what it
+        # carries is sealed under the QR code's 256-bit key. Remote stores stay HTTPS.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        # The Camera app opens a scanned dbjoin1: code in Shuvbolt, which only
+        # previews it: joining always waits for the user to check the code.
+        CFBundleURLTypes:
+          - CFBundleURLName: dev.shuv.shuvbolt.ios.pair
+            CFBundleURLSchemes: [dbjoin1]
+        AppGroupIdentifier: group.dev.shuv.shuvbolt.ios
+        KeychainAccessGroupSuffix: dev.shuv.shuvbolt.ios.shared
+        PrivateKeychainAccessGroupSuffix: dev.shuv.shuvbolt.ios
+        AppIdentifierPrefix: $(AppIdentifierPrefix)
+    entitlements:
+      path: Deadbolt/Deadbolt.entitlements
+      properties:
+        com.apple.security.application-groups: [group.dev.shuv.shuvbolt.ios]
+        keychain-access-groups:
+          - $(AppIdentifierPrefix)dev.shuv.shuvbolt.ios
+          - $(AppIdentifierPrefix)dev.shuv.shuvbolt.ios.shared
+        com.apple.developer.authentication-services.autofill-credential-provider: true
+        com.apple.developer.default-data-protection: NSFileProtectionComplete
 
   DeadboltAutoFill:
     type: app-extension
     platform: iOS
     sources:
-      - path: AutoFill
+      - path: DeadboltAutoFill
       - path: Shared
-      - path: Generated/deadbolt_viewer.swift
+      - path: Generated/Viewer
+        createIntermediateGroups: false
     dependencies:
       - framework: Generated/DeadboltViewer.xcframework
         embed: false
       - sdk: LocalAuthentication.framework
       - sdk: AuthenticationServices.framework
-    entitlements:
-      path: AutoFill/AutoFill.entitlements
-      properties:
-        com.apple.developer.authentication-services.autofill-credential-provider: true
-        com.apple.security.application-groups:
-          - "$(DEADBOLT_APP_GROUP)"
-        keychain-access-groups:
-          - "$(DEADBOLT_KEYCHAIN_GROUP)"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.shuv.shuvbolt.ios.autofill
+        PRODUCT_NAME: DeadboltAutoFill
+        APPLICATION_EXTENSION_API_ONLY: YES
     info:
-      path: AutoFill/Info.plist
+      path: DeadboltAutoFill/Info.plist
       properties:
         CFBundleDisplayName: Shuvbolt
-        CFBundleShortVersionString: "$(MARKETING_VERSION)"
-        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
-        DeadboltKeychainGroup: "$(DEADBOLT_KEYCHAIN_GROUP)"
-        DeadboltAppGroup: "$(DEADBOLT_APP_GROUP)"
-        NSFaceIDUsageDescription: Shuvbolt uses Face ID before it fills a password or passkey.
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSFaceIDUsageDescription: Shuvbolt uses Face ID before it fills a password, passkey or code.
+        AppGroupIdentifier: group.dev.shuv.shuvbolt.ios
+        KeychainAccessGroupSuffix: dev.shuv.shuvbolt.ios.shared
+        AppIdentifierPrefix: $(AppIdentifierPrefix)
         NSExtension:
           NSExtensionPointIdentifier: com.apple.authentication-services-credential-provider-ui
-          NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).CredentialProviderViewController"
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).CredentialProviderViewController
           NSExtensionAttributes:
-            ASCredentialProviderExtensionShowsConfigurationUI: true
+            ASCredentialProviderExtensionShowsConfigurationUI: false
             ASCredentialProviderExtensionCapabilities:
               ProvidesPasswords: true
               ProvidesPasskeys: true
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: "$(DEADBOLT_BUNDLE_ID).autofill"
-        PRODUCT_NAME: DeadboltAutoFill
-        TARGETED_DEVICE_FAMILY: "1"
-        APPLICATION_EXTENSION_API_ONLY: YES
+              ProvidesOneTimeCodes: true
+    entitlements:
+      path: DeadboltAutoFill/DeadboltAutoFill.entitlements
+      properties:
+        com.apple.security.application-groups: [group.dev.shuv.shuvbolt.ios]
+        keychain-access-groups: [$(AppIdentifierPrefix)dev.shuv.shuvbolt.ios.shared]
+        com.apple.developer.authentication-services.autofill-credential-provider: true
+        com.apple.developer.default-data-protection: NSFileProtectionComplete
 
-  ShuvboltTests:
+  DeadboltTests:
     type: bundle.unit-test
     platform: iOS
     sources:
       - path: Tests
+      # The extension's bindings: the test bundle is its own Mach-O image, so
+      # its libdeadbolt_viewer.a never shares a binary with the host app's
+      # libdeadbolt_mobile.a.
+      - path: Generated/Viewer
+        createIntermediateGroups: false
     dependencies:
-      - target: Shuvbolt
+      - target: Deadbolt
+      - framework: Generated/DeadboltViewer.xcframework
+        embed: false
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: "$(DEADBOLT_BUNDLE_ID).tests"
-        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Shuvbolt.app/Shuvbolt"
-        BUNDLE_LOADER: "$(TEST_HOST)"
-        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: dev.shuv.shuvbolt.ios.tests
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/Shuvbolt.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Shuvbolt
+        BUNDLE_LOADER: $(TEST_HOST)
+    info:
+      path: Tests/Info.plist
+      properties:
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
 
 schemes:
-  Shuvbolt:
+  Deadbolt:
     build:
       targets:
-        Shuvbolt: all
-        ShuvboltTests: [test]
+        Deadbolt: all
+        DeadboltAutoFill: all
+        DeadboltTests: [test]
     test:
-      targets:
-        - ShuvboltTests
+      config: Debug
+      gatherCoverageData: false
+      targets: [DeadboltTests]

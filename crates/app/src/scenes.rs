@@ -18,9 +18,9 @@ use fixtures::{
     FIXTURE_PRIVATE_KEY, FIXTURE_PUBLIC_KEY, created, detail_for_selection, empty_vault,
     fixture_pairing_code, form, generated, import_preview, import_report, inviter, join_notice,
     kind_scene, locked, locked_error, locked_touch_id, locked_touch_id_reset, new_of,
-    other_shortcut, panel_vault, recovery, settings_touch_id, show_preview, status, trash,
-    trash_item, typed, vault, vault_243, vault_info, vault_with_health,
-    vault_with_offered_installer, welcome, working,
+    other_shortcut, panel_ask_remote_exact, panel_ask_remote_fuzzy, panel_vault, recovery,
+    settings_touch_id, show_preview, status, trash, trash_item, typed, vault, vault_243,
+    vault_info, vault_with_health, vault_with_offered_installer, welcome, working,
 };
 
 pub(crate) type Scene = (&'static str, fn(&mut App));
@@ -81,6 +81,18 @@ pub(crate) const SCENES: &[Scene] = &[
             .replace_text("correct horse battery staple");
         s.onboarding.passphrase.focused = false;
         s.onboarding.repeat.focused = true;
+    }),
+    ("create-shown", |s| {
+        form(s, Flow::Create);
+        s.onboarding
+            .passphrase
+            .replace_text("correct horse battery staple");
+        s.onboarding
+            .repeat
+            .replace_text("correct horse battery staple");
+        s.onboarding.passphrase.focused = false;
+        s.onboarding.repeat.focused = true;
+        s.onboarding.passphrase_shown = true;
     }),
     ("create-invalid", |s| {
         form(s, Flow::Create);
@@ -174,10 +186,6 @@ pub(crate) const SCENES: &[Scene] = &[
     ("locked-touch-id", locked_touch_id),
     ("locked-touch-id-reset", locked_touch_id_reset),
     ("vault", vault),
-    ("vault-opencode", |s| {
-        vault(s);
-        s.theme = crate::appearance::Theme::OpenCode;
-    }),
     ("note", |s| kind_scene(s, "note")),
     ("note-revealed", |s| {
         kind_scene(s, "note");
@@ -311,25 +319,31 @@ pub(crate) const SCENES: &[Scene] = &[
         vault(s);
         s.show_import();
     }),
-    // ⌘N: a new login, with a password from the generator (its type list
-    // closed).
+    // ⌘N: a new login, its password empty and the generator folded away
+    // (its type list closed).
     ("new-login", |s| {
         vault(s);
         s.new_item();
         s.close_types();
+    }),
+    // Generate pressed: a password from the generator, shown, with its
+    // length and symbols under it.
+    ("new-login-generated", |s| {
+        vault(s);
+        s.new_item();
+        s.close_types();
+        s.generate();
         generated(s);
     }),
     // ⌘N as it opens: the type list, unfiltered, its filter focused.
     ("picker-open", |s| {
         vault(s);
         s.new_item();
-        generated(s);
     }),
     // The type list filtered by "key": SSH key, then API credential.
     ("picker-key", |s| {
         vault(s);
         s.new_item();
-        generated(s);
         s.edit.types.filter.replace_text("key");
         s.types_filtered();
     }),
@@ -470,15 +484,45 @@ pub(crate) const SCENES: &[Scene] = &[
     }),
     // Settings on a Mac with Touch ID enabled.
     ("settings-touch-id", settings_touch_id),
-    ("settings-appearance", |s| {
+    ("pair-iphone-choose", |s| {
         vault(s);
         s.open_settings();
-        if let Some(index) = crate::settings::rows(s)
-            .iter()
-            .position(|row| *row == crate::settings::Row::Theme)
-        {
-            s.nav.row = index;
+        s.open_pair_iphone(&mut Tx::default());
+    }),
+    ("pair-iphone-qr", |s| {
+        vault(s);
+        s.open_settings();
+        if let Ok(qr) = crate::view::qr::QrMatrix::encode("dbjoin1:synthetic-scene-invite") {
+            s.pair_iphone.step = Some(crate::pair::Step::Qr {
+                qr,
+                fingerprint: "a1b2c3d4".into(),
+                transport_label: "Local Wi-Fi".into(),
+                listen_hint: "Same Wi-Fi · 192.168.1.42:51234".into(),
+                vaults: vec!["personal".into(), "work".into()],
+                left: 298,
+                until: None,
+            });
         }
+    }),
+    ("pair-iphone-confirm", |s| {
+        vault(s);
+        s.open_settings();
+        s.pair_iphone.step = Some(crate::pair::Step::Confirm {
+            device_id: "0123456789abcdef0123456789abcdef".into(),
+            device_name: "Sam's iPhone".into(),
+            fingerprint: "a1b2c3d4".into(),
+            vaults: vec!["personal".into(), "work".into()],
+            approving: false,
+            decide: None,
+        });
+    }),
+    ("pair-iphone-done", |s| {
+        vault(s);
+        s.open_settings();
+        s.pair_iphone.step = Some(crate::pair::Step::Done {
+            device_name: "Sam's iPhone".into(),
+            vaults: vec!["personal".into(), "work".into()],
+        });
     }),
     // The card, selected.
     ("card", |s| {
@@ -500,6 +544,20 @@ pub(crate) const SCENES: &[Scene] = &[
     ("actions", |s| {
         vault(s);
         s.open_palette();
+    }),
+    // ⌘K with "co" typed: every Copy, best first.
+    ("actions-filtered", |s| {
+        vault(s);
+        s.open_palette();
+        s.palette_query = rune::TextEdit::new("co");
+        s.palette_query.focused = true;
+    }),
+    // ⌘K with nothing matching what's typed.
+    ("actions-none", |s| {
+        vault(s);
+        s.open_palette();
+        s.palette_query = rune::TextEdit::new("zebra");
+        s.palette_query.focused = true;
     }),
     // ⌘K › Filter by tag….
     ("palette-tags", |s| {
@@ -570,7 +628,7 @@ fn activity(now: u64) -> Vec<deadbolt_proto::daemon::ActivityEntry> {
         entry(
             3,
             130,
-            "Ghostty › zsh › shuvbolt",
+            "Ghostty › zsh › deadbolt",
             "item-get",
             "fly.io",
             "password",
@@ -609,6 +667,17 @@ pub(crate) const PANEL_SCENES: &[Scene] = &[
         s.keep_selection_visible();
         detail_for_selection(s);
     }),
+    // ⌘K on github.com: the panel's compact actions.
+    ("actions", |s| {
+        panel_vault(s);
+        s.selected = s
+            .items
+            .iter()
+            .find(|i| i.label == "github.com")
+            .map(|i| i.id.clone());
+        detail_for_selection(s);
+        s.open_palette();
+    }),
     ("no-match", |s| {
         panel_vault(s);
         s.search = rune::TextEdit::new("bitbucket");
@@ -645,6 +714,8 @@ pub(crate) const PANEL_SCENES: &[Scene] = &[
         s.search.focused = false;
         s.ask = Some(Ask::fixture_broker());
     }),
+    ("ask-remote-exact", panel_ask_remote_exact),
+    ("ask-remote-fuzzy", panel_ask_remote_fuzzy),
     // The broker ask arrives while Deadbolt is locked, on a Mac with quick
     // unlock (With this Mac) ready: it waits above the unlock prompt.
     ("ask-locked", |s| {

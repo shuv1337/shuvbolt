@@ -5,6 +5,7 @@
 // popup, or a pick in the menu the top page opened for it) only when every
 // frame above it says yes.
 
+import { scoped } from "./lifetime"
 import type { Approved, Box, FrameBoxes, ToContent } from "../messages"
 import { visibleNow } from "../ui/dom"
 import type { FormControl } from "./detect"
@@ -12,6 +13,9 @@ import { fillable, throughFrame, visibleBox } from "./fill"
 import { approvals } from "./approvals"
 import { menuHost, type PageState } from "./inline"
 import { deepQueryAll } from "./shadow"
+import { clearOfTopLayer } from "./toplayer"
+import { holdKeyhole, restKeyhole } from "./inline/keyhole"
+import { holdSweeps } from "./sweep"
 
 const ANNOUNCE_WAIT_MS = 1500
 const KEEP_MS = 10_000
@@ -65,14 +69,24 @@ export async function ownBoxes(fields: Array<{ el: Element & FormControl }>, obs
   const boxes = fields.map((f) => visibleBox(f.el))
   if (boxes.some((b) => !b)) return null
   if (!observe) return boxes as Box[]
-  const seen = await Promise.all(fields.map((f) => visibleNow(1000, f.el)))
-  return seen.every(Boolean) ? (boxes as Box[]) : null
+  // Deadbolt's keyhole and sweep overlays pause across IOv2 checks so our own chrome never trips occlusion.
+  const releaseSweeps = holdSweeps()
+  const release = holdKeyhole()
+  try {
+    const seen = await Promise.all(fields.map((f) => visibleNow(1000, f.el)))
+    return seen.every(Boolean) ? (boxes as Box[]) : null
+  } finally {
+    release()
+    releaseSweeps()
+  }
 }
 
 const reply = (boxes: Box[] | null): FrameBoxes | null => (boxes ? { boxes } : null)
 
 /** The form's fields that may be filled now; with `measure`, only if they all show. */
 async function approve(state: PageState, form: number, measure: boolean, sameSite: boolean): Promise<Approved | null> {
+  // A pick is on its way: its pill rests where the keyhole is.
+  restKeyhole()
   state.rescan()
   if (state.form() !== form) return null
   // The menu the user picked from isn't closed until the fill arrives.
@@ -93,7 +107,7 @@ function approved(state: PageState, id: string, sameSite: boolean): Promise<Box[
   return ownBoxes(fields, !sameSite)
 }
 
-export function initFrameChecks(state: PageState) {
+export function initFrameChecks(state: PageState, onUnready?: () => void) {
   const announcements = new Announcements()
   window.addEventListener(
     "message",
@@ -102,12 +116,21 @@ export function initFrameChecks(state: PageState) {
       e.stopImmediatePropagation()
       announcements.hear(e.data.nonce, e.source, Date.now())
     },
-    true,
+    scoped(true),
   )
   chrome.runtime.onMessage.addListener((message: ToContent, _sender, respond) => {
     switch (message?.type) {
       case "db:approve":
-        approve(state, message.form, message.measure === true, message.sameSite === true).then(respond, () => respond(null))
+        approve(state, message.form, message.measure === true, message.sameSite === true).then(
+          (a) => {
+            if (state.form() === message.form) {
+              const roles = new Set(state.targets().map((f) => f.role))
+              if (roles.size > 0 && (!a || a.roles.length < roles.size)) onUnready?.()
+            }
+            respond(a)
+          },
+          () => respond(null),
+        )
         return true
       case "db:approved":
         approved(state, String(message.approval), message.sameSite === true).then((b) => respond(reply(b)), () => respond(null))
@@ -123,8 +146,21 @@ export function initFrameChecks(state: PageState) {
           // Only placing a surface (`place`, never a fill's check): Deadbolt's own surface here isn't a cover.
           const ours = message.place === true && message.track !== true ? menuHost() : null
           const boxes = el ? throughFrame(el, message.boxes, message.unsandboxed === true, ours) : null
+          if (!boxes || !el || message.track !== true) return void respond(reply(boxes))
           // The frame element may be taller than the viewport: unobscured and on screen is enough (the fields' boxes are cut to what shows).
-          respond(reply(boxes && el && message.track === true && !(await visibleNow(1000, el, true)) ? null : boxes))
+          // A reading that fails only because something else is in the top layer, nowhere over the fields, stands for login frames (see toplayer.ts).
+          // Re-measure throughFrame synchronously after visibleNow resolves to close any TOCTOU window during the async wait.
+          const releaseSweeps = holdSweeps()
+          let visible = false
+          try {
+            visible = await visibleNow(1000, el, true)
+          } finally {
+            releaseSweeps()
+          }
+          if (visible) return void respond(reply(throughFrame(el, message.boxes, message.unsandboxed === true, ours)))
+          if (message.allowTopLayer !== true) return void respond(null)
+          const fresh = throughFrame(el, message.boxes, message.unsandboxed === true, ours)
+          respond(reply(fresh && clearOfTopLayer(el, fresh) ? fresh : null))
         }, () => respond(null))
         return true
       case "db:frame-announce":

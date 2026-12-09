@@ -16,7 +16,7 @@ fn locked_daemon(dir: &std::path::Path) -> Arc<Daemon> {
     Daemon::new(test_paths(dir), true, crate::disk::KdfParams::DEFAULT)
 }
 
-pub(super) fn test_paths(dir: &std::path::Path) -> Paths {
+pub(crate) fn test_paths(dir: &std::path::Path) -> Paths {
     Paths {
         data: dir.into(),
         config: dir.join("config"),
@@ -43,6 +43,7 @@ async fn stop_reply_precedes_shutdown_even_with_backpressure() {
     let mut request = serde_json::to_vec(&Request {
         v: PROTOCOL_VERSION,
         trace: None,
+        profile: None,
         command: Command::Stop,
     })
     .unwrap();
@@ -79,6 +80,7 @@ async fn a_locked_daemon_generates_passwords() {
             let mut request = serde_json::to_vec(&Request {
                 v: PROTOCOL_VERSION,
                 trace: None,
+                profile: None,
                 command: Command::Generate {
                     length,
                     symbols,
@@ -165,6 +167,7 @@ async fn stop_notifies_shutdown_when_the_client_cannot_receive_its_reply() {
     let mut request = serde_json::to_vec(&Request {
         v: PROTOCOL_VERSION,
         trace: None,
+        profile: None,
         command: Command::Stop,
     })
     .unwrap();
@@ -707,6 +710,7 @@ async fn a_failed_kit_reply_relocks_and_keeps_the_kits_for_the_next_unlock() {
     let mut request = serde_json::to_vec(&Request {
         v: PROTOCOL_VERSION,
         trace: None,
+        profile: None,
         command: Command::Unlock {
             passphrase: "test".to_string().into(),
             timeout_secs: None,
@@ -754,6 +758,7 @@ async fn a_reply_the_client_read_is_delivered_even_if_it_hangs_up_first() {
     let mut request = serde_json::to_vec(&Request {
         v: PROTOCOL_VERSION,
         trace: None,
+        profile: None,
         command: Command::Unlock {
             passphrase: deadbolt_proto::daemon::Secret::new("test"),
             timeout_secs: None,
@@ -898,6 +903,7 @@ async fn touch_id_watch_enable_requires_an_unlocked_vault() {
     let mut request = serde_json::to_vec(&Request {
         v: PROTOCOL_VERSION,
         trace: None,
+        profile: None,
         command: Command::TouchIdWatchEnable,
     })
     .unwrap();
@@ -937,6 +943,7 @@ async fn settings_set_writes_config_and_applies_the_timeout() {
         .set_settings(crate::config::SettingsPatch {
             unlock_timeout_secs: Some(3600),
             lock_on_sleep: Some(false),
+            lock_on_screen_lock: Some(false),
             clipboard_clear_secs: Some(90),
             ..Default::default()
         })
@@ -948,10 +955,12 @@ async fn settings_set_writes_config_and_applies_the_timeout() {
         Some(Duration::from_secs(3600))
     );
     assert!(!cfg.lock_on_sleep());
+    assert!(!cfg.lock_on_screen_lock());
     assert_eq!(cfg.clipboard_clear_secs(), 90);
     let st = daemon.status();
     assert_eq!(st.unlock_timeout_secs, Some(3600));
     assert!(!st.lock_on_sleep);
+    assert!(!st.lock_on_screen_lock);
     assert_eq!(st.clipboard_clear_secs, 90);
     let locks = st.locks_in_secs.unwrap();
     assert!(locks <= 3600 && locks > 3500, "{locks}");
@@ -1005,6 +1014,38 @@ async fn settings_set_writes_config_and_applies_the_timeout() {
             .clipboard_clear_secs(),
         90
     );
+
+    // Pre-validation rejects DeviceSession + lock_on_screen_lock = false before
+    // touching any biometric slot or config.
+    let err = daemon
+        .set_settings(crate::config::SettingsPatch {
+            unlock_method: Some(crate::protocol::UnlockMethod::DeviceSession),
+            lock_on_screen_lock: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("lock on screen lock"),
+        "unexpected error: {err:#}"
+    );
+    assert!(!daemon.status().quick_unlock_ready);
+
+    // Re-enabling lock_on_screen_lock while the screen is already locked locks immediately.
+    daemon
+        .screen_locked
+        .store(true, std::sync::atomic::Ordering::Release);
+    daemon
+        .set_settings(crate::config::SettingsPatch {
+            lock_on_screen_lock: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        !daemon.status().unlocked,
+        "enabling lock_on_screen_lock while screen is locked must lock at once"
+    );
 }
 
 /// A locked or quarantined vault can't have its own lock weakened from
@@ -1025,6 +1066,7 @@ async fn locked_settings_changes_are_refused_without_writing_config() {
         crate::config::SettingsPatch {
             unlock_timeout_secs: Some(8 * 3600),
             lock_on_sleep: Some(true),
+            lock_on_screen_lock: Some(true),
             ..Default::default()
         },
     )
@@ -1034,6 +1076,7 @@ async fn locked_settings_changes_are_refused_without_writing_config() {
         .set_settings(crate::config::SettingsPatch {
             unlock_timeout_secs: Some(0),
             lock_on_sleep: Some(false),
+            lock_on_screen_lock: Some(false),
             ..Default::default()
         })
         .await
@@ -1047,6 +1090,7 @@ async fn locked_settings_changes_are_refused_without_writing_config() {
         "the file keeps the timeout the lock was taken under"
     );
     assert!(cfg.lock_on_sleep(), "and lock-on-sleep");
+    assert!(cfg.lock_on_screen_lock(), "and lock-on-screen-lock");
 }
 
 /// Turning Touch ID off wipes the enrolled slot before it touches
@@ -1510,6 +1554,7 @@ async fn device_session_enforces_lock_on_sleep_and_never_claims_passkey_uv() {
         crate::protocol::UnlockMethod::DeviceSession
     );
     assert!(st.lock_on_sleep);
+    assert!(st.lock_on_screen_lock);
     assert_eq!(
         st.passphrase_after_secs,
         Some(crate::protocol::DEFAULT_SESSION_PASSPHRASE_AFTER_SECS)
@@ -1521,7 +1566,7 @@ async fn device_session_enforces_lock_on_sleep_and_never_claims_passkey_uv() {
         "With this Mac must never claim WebAuthn UV"
     );
 
-    // Cannot disable lock_on_sleep while DeviceSession is active.
+    // Cannot disable lock_on_sleep or lock_on_screen_lock while DeviceSession is active.
     assert!(
         daemon
             .set_settings(crate::config::SettingsPatch {
@@ -1531,4 +1576,92 @@ async fn device_session_enforces_lock_on_sleep_and_never_claims_passkey_uv() {
             .await
             .is_err()
     );
+    assert!(
+        daemon
+            .set_settings(crate::config::SettingsPatch {
+                lock_on_screen_lock: Some(false),
+                ..Default::default()
+            })
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn run_biometric_leader_does_not_claim_uv_for_device_session_when_already_unlocked() {
+    let dir = tempfile::tempdir().unwrap();
+    let fast = crate::disk::KdfParams {
+        m_cost_kib: 64,
+        t_cost: 1,
+        p_cost: 1,
+    };
+    let loaded = Loaded::setup(dir.path(), b"test", "device", fast).unwrap();
+    let bio_key = crate::disk::generate_biometric_key().unwrap();
+    drop(loaded);
+
+    let daemon = Daemon::new(test_paths(dir.path()), true, fast);
+    crate::config::set_touch_id(&daemon.paths.config, true, false).unwrap();
+    daemon.mock_touch_id_available();
+    let key_copy = *bio_key;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_hook = calls.clone();
+    *daemon.biometric_hook.lock().unwrap() = Some(Arc::new(move |_| {
+        calls_hook.fetch_add(1, Ordering::SeqCst);
+        Ok(Zeroizing::new(key_copy))
+    }));
+
+    // Start unlocked with a short timeout so requesting a longer timeout enters
+    // the unseal hook and hits the already-unlocked validation branch.
+    daemon
+        .unlock(Zeroizing::new("test".into()), Some(10))
+        .await
+        .unwrap();
+
+    let boot_uuid = daemon.biometric_status().boot_uuid.unwrap_or([0x5a; 16]);
+    let mut session_token = Vec::new();
+    session_token.extend_from_slice(b"DBSE");
+    session_token.push(1); // version
+    session_token.push(2); // FLAG_DEVICE_SESSION
+    session_token.extend_from_slice(&session::now().to_le_bytes());
+    session_token.push(16);
+    session_token.extend_from_slice(&boot_uuid);
+    session_token.extend_from_slice(b"payload");
+    daemon
+        .with(|s| Ok(s.store.set_biometric(&bio_key, &session_token)?))
+        .unwrap();
+
+    let device_session_uv = daemon
+        .run_biometric_leader(
+            biometric::SlotMode::DeviceSession,
+            Some(biometric::MAX_AGE_SECS),
+            Some(60),
+            "test",
+            biometric::CancelHandle::new(),
+            *daemon.interrupts.borrow(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(!device_session_uv, "DeviceSession unlock must not claim UV");
+
+    let bio_token = make_valid_biometric_token(session::now());
+    daemon
+        .with(|s| Ok(s.store.set_biometric(&bio_key, &bio_token)?))
+        .unwrap();
+    let biometry_uv = daemon
+        .run_biometric_leader(
+            biometric::SlotMode::Biometry,
+            Some(biometric::MAX_AGE_SECS),
+            Some(120),
+            "test",
+            biometric::CancelHandle::new(),
+            *daemon.interrupts.borrow(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(biometry_uv, "Biometry unlock should claim UV");
+    daemon.lock().await;
 }

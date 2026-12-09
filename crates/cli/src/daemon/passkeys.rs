@@ -17,7 +17,9 @@ use super::session::{self, Session, unhex};
 use super::{Conversation, Daemon, biometric, fail};
 use crate::config::Config;
 use crate::lock;
-use crate::protocol::{CallerClass, CallerInfo, Check, Command, ErrorCode, Reply, Secret, Verify};
+#[cfg(test)]
+use crate::protocol::CallerInfo;
+use crate::protocol::{CallerClass, Check, Command, ErrorCode, Reply, Secret, Verify};
 use crate::webauthn;
 
 /// Owns `passkey_prompt` for one ceremony: however the task ends, aborted
@@ -57,6 +59,28 @@ impl Drop for PasskeyPromptGuard<'_> {
     }
 }
 
+/// An assertion proves the credential was usable. Clearing metadata never
+/// removes key material; an RP's advisory rejection is recoverable too.
+pub(super) fn confirm(
+    s: &mut super::Loaded,
+    passkey: &crate::protocol::LoginRef,
+    rp: &str,
+) -> Result<bool> {
+    let (_, item) = find(s, passkey, rp)?;
+    if !item.fields.contains_key("unconfirmed") && !item.fields.contains_key("rp-unknown") {
+        return Ok(false);
+    }
+    deadbolt_engine::items::set(
+        s,
+        Some(&passkey.vault),
+        std::slice::from_ref(&passkey.item),
+        Vec::new(),
+        None,
+        &["unconfirmed".into(), "rp-unknown".into()],
+    )?;
+    Ok(true)
+}
+
 impl Session {
     fn recently_verified(&self, vault: VaultId, grace: Duration, now: Instant) -> bool {
         self.passkey_verified_at
@@ -82,9 +106,11 @@ impl Session {
     }
 }
 
-fn can_reuse_passkey_verification(caller: &CallerInfo) -> bool {
-    caller.class == CallerClass::BrowserHost
-        || (cfg!(target_os = "linux") && matches!(caller.check, Check::Unverified | Check::None))
+fn can_reuse_passkey_verification(ctx: &ReqCtx<'_>) -> bool {
+    ctx.caller.class == CallerClass::BrowserHost
+        || (cfg!(target_os = "linux")
+            && matches!(ctx.caller.check, Check::Unverified | Check::None)
+            && ctx.profile.is_some())
 }
 
 impl Daemon {
@@ -97,7 +123,7 @@ impl Daemon {
             Command::PasskeyList { origin, rp_id } => {
                 let (rp_id, passkeys, verified) = self.with(|s| {
                     let (rp_id, mut passkeys) = list(s, &origin, rp_id.as_deref())?;
-                    let grace = if can_reuse_passkey_verification(ctx.caller) {
+                    let grace = if can_reuse_passkey_verification(ctx) {
                         self.passkey_verify_grace()
                     } else {
                         Duration::ZERO
@@ -197,11 +223,16 @@ impl Daemon {
                 let mut span = telemetry::child("daemon.passkey.sign");
                 let signed = self.with(|s| {
                     s.check_passkey_epoch(target.0)?;
-                    sign(s, &origin, &rp, &passkey, &challenge, verified)
+                    let signed = sign(s, &origin, &rp, &passkey, &challenge, verified)?;
+                    let confirmed = confirm(s, &passkey, &rp)?;
+                    Ok((signed, confirmed))
                 });
                 finish(&mut span, &signed);
                 span.end();
-                let signed = signed?;
+                let (signed, confirmed) = signed?;
+                if confirmed {
+                    self.sync_now.notify_one();
+                }
                 Ok(Reply::PasskeyAssertion {
                     credential_id: signed.credential_id,
                     client_data_json: signed.client_data_json,
@@ -240,7 +271,7 @@ impl Daemon {
         }
         if !fresh_verification
             && passphrase.is_none()
-            && can_reuse_passkey_verification(ctx.caller)
+            && can_reuse_passkey_verification(ctx)
             && self.with(|s| {
                 s.check_passkey_epoch(epoch)?;
                 Ok(s.recently_verified(vault, self.passkey_verify_grace(), Instant::now()))
@@ -443,6 +474,49 @@ pub(super) mod tests {
             .map(|e| e.code)
     }
 
+    #[test]
+    fn passkey_confirmation_clears_only_advisory_metadata_for_the_same_rp() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = loaded(dir.path());
+        let made = register(&mut s, "https://example.com", None, "alex");
+        assert!(
+            find(&s, &made.passkey, "example.com")
+                .unwrap()
+                .1
+                .fields
+                .contains_key("unconfirmed")
+        );
+        assert!(confirm(&mut s, &made.passkey, "other.com").is_err());
+        deadbolt_engine::items::set(
+            &mut s,
+            Some(&made.passkey.vault),
+            std::slice::from_ref(&made.passkey.item),
+            vec![crate::protocol::FieldInput {
+                name: "rp-unknown".into(),
+                kind: Some("text".into()),
+                value: "1".into(),
+            }],
+            None,
+            &[],
+        )
+        .unwrap();
+        assert!(confirm(&mut s, &made.passkey, "example.com").unwrap());
+        let (_, item) = find(&s, &made.passkey, "example.com").unwrap();
+        assert!(!item.fields.contains_key("unconfirmed"));
+        assert!(!item.fields.contains_key("rp-unknown"));
+        assert!(
+            sign(
+                &s,
+                "https://example.com",
+                "example.com",
+                &made.passkey,
+                &challenge(),
+                false
+            )
+            .is_ok()
+        );
+        assert!(!confirm(&mut s, &made.passkey, "example.com").unwrap());
+    }
     #[test]
     fn a_registered_passkey_signs_for_its_relying_party_only() {
         let dir = tempfile::tempdir().unwrap();
@@ -1030,23 +1104,33 @@ pub(super) mod tests {
                 .await
                 .unwrap();
 
-            for (class, check, allowed) in [
-                (CallerClass::BrowserHost, Check::Signature, true),
-                (CallerClass::Caller, Check::Signature, false),
-                (CallerClass::App, Check::Signature, false),
-                (CallerClass::AutoFill, Check::Signature, false),
+            let profile = crate::protocol::Secret::new("11".repeat(32));
+            for (class, check, with_profile, allowed) in [
+                (CallerClass::BrowserHost, Check::Signature, false, true),
+                (CallerClass::Caller, Check::Signature, false, false),
+                (CallerClass::App, Check::Signature, false, false),
+                (CallerClass::AutoFill, Check::Signature, false, false),
                 (
                     CallerClass::Caller,
                     Check::Unverified,
+                    true,
                     cfg!(target_os = "linux"),
                 ),
-                (CallerClass::Caller, Check::None, cfg!(target_os = "linux")),
+                (
+                    CallerClass::Caller,
+                    Check::None,
+                    true,
+                    cfg!(target_os = "linux"),
+                ),
+                (CallerClass::Caller, Check::Unverified, false, false),
+                (CallerClass::Caller, Check::None, false, false),
             ] {
                 let mut caller = CallerInfo::unverified("test");
                 caller.class = class;
                 caller.check = check;
                 let ctx = ReqCtx {
                     caller: &caller,
+                    profile: with_profile.then_some(&profile),
                     ..ReqCtx::for_tests(&conv)
                 };
                 let listed = daemon

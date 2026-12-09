@@ -30,7 +30,6 @@ blake3 = { workspace = true, features = ["zeroize"] }
 thiserror = { workspace = true }
 clap = { version = "4.6.7", features = ["derive"] }
 data-encoding = { workspace = true }
-ed25519-dalek = { workspace = true }
 getrandom = { workspace = true }
 indexmap = "2.14"
 deadbolt-client = { path = "../client" }
@@ -44,6 +43,7 @@ deadbolt-pack = { path = "../pack" }
 # remote` syncs a vault through S3/R2 or WebDAV.
 deadbolt-remote = { path = "../remote" }
 deadbolt-send = { path = "../send" }
+deadbolt-mobile = { path = "../mobile", default-features = false }
 # Lays checkpoint packs out as the viewer reads them; no UniFFI.
 deadbolt-viewer = { path = "../viewer", default-features = false }
 # `deadbolt broker`'s HTTP/1 server; all three are already in the tree through reqwest.
@@ -85,3 +85,5 @@ deadbolt-core = { path = "../core", features = ["sim"] }
 deadbolt-net = { path = "../net", features = ["sim"] }
 tokio = { workspace = true, features = ["test-util"] }
 memchr = "2.8"
+# DELETABLE(v1-migrate): signs the v1 entries of the store.redb test fixture.
+ed25519-dalek = { workspace = true }

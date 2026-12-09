@@ -1,26 +1,24 @@
 //! The UniFFI surface the iOS Credential Provider extension calls.
 //!
 //! Swift reads the bundle from the Keychain, opens a [`ViewerHandle`] on the
-//! App Group's vault directory, and asks it for hits and fills. Secrets cross
-//! to Swift only through [`ViewerSecret`]'s getters, one value per call, so
-//! nothing is copied out that the fill doesn't use.
+//! App Group's vault directory, and asks it for hits, fills and passkey
+//! assertions/registrations. Passkey private keys NEVER cross into Swift.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use deadbolt_core::ItemId;
-use deadbolt_core::v2::KemSecret;
+use deadbolt_pack::FsBlocks;
 use deadbolt_pack::blocks::FsReader;
-use deadbolt_pack::names::{self, hex};
-use deadbolt_pack::{Blocks, FsBlocks, MemBlocks, PackReader};
 use zeroize::Zeroizing;
 
 use crate::bundle::ViewerKeyBundle;
-use crate::error::{Result, ViewerError};
-use crate::item::{ViewerHit, ViewerSecret};
+use crate::error::Result;
+use crate::item::{
+    ViewerHit, ViewerPasskeyAssertion, ViewerPasskeyCreated, ViewerSecret, ViewerTotp,
+};
 use crate::outbox::{OutboxMutation, queue_save};
-use crate::reader::{PackViewer, parse_pack_name};
-use crate::transfer::{open_export, phone_key_fingerprint, phone_key_text};
+use crate::reader::{NewViewerPasskey, PackViewer};
 
 /// A login the user chose to save from the extension. Swift's copy of the
 /// password is its own; the viewer moves it into wiped memory at once.
@@ -41,6 +39,22 @@ impl std::fmt::Debug for OutboxLogin {
             .field("title", &self.title)
             .finish_non_exhaustive()
     }
+}
+
+/// Parameters from `ASPasskeyCredentialRequest` for registering a new ES256
+/// passkey inside the extension and sealing it into `outbox/`.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct OutboxPasskeyRequest {
+    pub rp_id: String,
+    pub username: String,
+    pub user_handle: Vec<u8>,
+    pub client_data_hash: Vec<u8>,
+    #[uniffi(default = None)]
+    pub display_name: Option<String>,
+    #[uniffi(default = None)]
+    pub title: Option<String>,
+    #[uniffi(default = [])]
+    pub exclude_credentials: Vec<Vec<u8>>,
 }
 
 /// One pack generation, open in the extension.
@@ -66,15 +80,16 @@ impl ViewerHandle {
         self.viewer.generation()
     }
 
-    pub fn item_count(&self) -> u64 {
-        self.viewer.item_count() as u64
-    }
-
     pub fn expires_unix(&self) -> u64 {
         self.viewer.expires_unix()
     }
 
-    /// Every login and passkey, by title: the app's list.
+    pub fn item_count(&self) -> u64 {
+        self.viewer.item_count() as u64
+    }
+
+    /// All live logins and passkeys in this pack, sorted cleanly for
+    /// `ASCredentialIdentityStore` registration or manual search.
     pub fn list(&self) -> Result<Vec<ViewerHit>> {
         self.viewer.list()
     }
@@ -98,6 +113,60 @@ impl ViewerHandle {
     /// One item's secrets, after checking its Head is live and autofillable.
     pub fn fill_secret(&self, item_id: String) -> Result<Arc<ViewerSecret>> {
         self.viewer.fill_secret(&item_id).map(Arc::new)
+    }
+
+    /// Computes the TOTP code, period, and remaining validity seconds at `now_unix`.
+    pub fn totp_code(&self, item_id: String, now_unix: u64) -> Result<Option<ViewerTotp>> {
+        self.viewer.totp_code(&item_id, now_unix)
+    }
+
+    /// Signs a 32-byte `client_data_hash` inside Rust `Zeroizing` memory,
+    /// queues a best-effort `TouchUsed` entry into `outbox/`, and returns the
+    /// WebAuthn assertion without ever exposing the P-256 private key to Swift.
+    pub fn sign_passkey(
+        &self,
+        item_id: String,
+        rp_id: String,
+        client_data_hash: Vec<u8>,
+        verified: bool,
+        now_ms: u64,
+    ) -> Result<ViewerPasskeyAssertion> {
+        let assertion = self
+            .viewer
+            .sign_passkey(&item_id, &rp_id, &client_data_hash, verified)?;
+        if now_ms < (1 << 48) {
+            drop(self.queue(
+                &OutboxMutation::TouchUsed {
+                    item_id: item_id.to_ascii_lowercase(),
+                    used_unix: now_ms / 1000,
+                },
+                now_ms,
+            ));
+        }
+        Ok(assertion)
+    }
+
+    /// Generates a fresh P-256 passkey and `none` attestation inside Rust
+    /// `Zeroizing` memory, seals `SavePasskey` into `outbox/<id>.wrap` before
+    /// returning, and never exposes the private key to Swift.
+    pub fn create_passkey(
+        &self,
+        req: OutboxPasskeyRequest,
+        verified: bool,
+        now_ms: u64,
+    ) -> Result<ViewerPasskeyCreated> {
+        let (mutation, created) = self.viewer.prepare_passkey(NewViewerPasskey {
+            rp_id: &req.rp_id,
+            username: &req.username,
+            display_name: req.display_name.as_deref(),
+            user_handle: &req.user_handle,
+            client_data_hash: &req.client_data_hash,
+            exclude_credentials: &req.exclude_credentials,
+            title: req.title,
+            verified,
+        })?;
+        self.queue(&mutation, now_ms)?;
+        Ok(created)
     }
 
     /// Queues a login at Unix milliseconds `now_ms`. Returns the entry's name.
@@ -135,6 +204,7 @@ impl ViewerHandle {
 
 impl ViewerHandle {
     fn queue(&self, mutation: &OutboxMutation, now_ms: u64) -> Result<String> {
+        self.viewer.ensure_live()?;
         let blocks = FsBlocks::open(&self.dir)?;
         let kem = deadbolt_core::v2::KemPublic::from_bytes(*self.viewer.device_kem());
         queue_save(&blocks, self.viewer.vault(), &kem, mutation, now_ms)
@@ -150,190 +220,6 @@ impl ViewerSecret {
     pub fn password(&self) -> Option<String> {
         self.password.as_ref().map(|p| p.to_string())
     }
-
-    pub fn has_passkey(&self) -> bool {
-        self.passkey.is_some()
-    }
-
-    pub fn passkey_credential_id(&self) -> Option<String> {
-        self.passkey.as_ref().map(|p| p.credential_id.clone())
-    }
-
-    pub fn passkey_user_handle(&self) -> Option<String> {
-        self.passkey.as_ref().map(|p| p.user_handle.clone())
-    }
-
-    /// Base64url PKCS#8 of the passkey's P-256 key.
-    pub fn passkey_private_key(&self) -> Option<String> {
-        self.passkey.as_ref().map(|p| p.private_key.to_string())
-    }
-}
-
-/// The phone's own X25519 key, which desktop exports are sealed to. The
-/// secret goes straight into the Keychain; the text is what the desktop's
-/// `deadbolt mobile export --to` takes.
-#[derive(Clone, PartialEq, Eq, uniffi::Record)]
-pub struct PhoneKey {
-    pub secret: Vec<u8>,
-    pub text: String,
-    pub fingerprint: String,
-}
-
-impl std::fmt::Debug for PhoneKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PhoneKey")
-            .field("fingerprint", &self.fingerprint)
-            .finish_non_exhaustive()
-    }
-}
-
-fn phone_key_of(secret: &KemSecret) -> PhoneKey {
-    let public = secret.public_key();
-    PhoneKey {
-        secret: secret.to_bytes().to_vec(),
-        text: phone_key_text(&public),
-        fingerprint: phone_key_fingerprint(&public),
-    }
-}
-
-fn phone_secret(bytes: &[u8]) -> Result<KemSecret> {
-    let bytes: Zeroizing<[u8; 32]> = Zeroizing::new(
-        bytes
-            .try_into()
-            .map_err(|_| ViewerError::invalid("a phone key secret is 32 bytes"))?,
-    );
-    Ok(KemSecret::from_bytes(&bytes))
-}
-
-/// A fresh phone key.
-#[uniffi::export]
-pub fn phone_key_new() -> Result<PhoneKey> {
-    Ok(phone_key_of(&KemSecret::generate()?))
-}
-
-/// The phone key whose secret the Keychain holds.
-#[uniffi::export]
-pub fn phone_key_restore(secret: Vec<u8>) -> Result<PhoneKey> {
-    let secret = Zeroizing::new(secret);
-    Ok(phone_key_of(&phone_secret(&secret)?))
-}
-
-/// A desktop export, opened and installed.
-#[derive(Clone, PartialEq, Eq, uniffi::Record)]
-pub struct ImportedVault {
-    /// 64 hex digits: the directory under the vaults directory.
-    pub vault_id: String,
-    /// The pack file written under `<vaults_dir>/<vault_id>/`.
-    pub pack_file: String,
-    pub generation: u64,
-    pub item_count: u64,
-    pub expires_unix: u64,
-    /// The key bundle, for the Keychain.
-    pub bundle: Vec<u8>,
-}
-
-impl std::fmt::Debug for ImportedVault {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ImportedVault")
-            .field("vault_id", &self.vault_id)
-            .field("pack_file", &self.pack_file)
-            .field("generation", &self.generation)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Opens a desktop export with the phone key's secret, validates the pack and
-/// its bundle in memory, and writes the pack to
-/// `<vaults_dir>/<vault id>/gen-<n>-<8hex>.pack` without removing or modifying
-/// any existing packs. Call [`prune_vault_packs`] only after the Keychain
-/// bundle and vault record are committed.
-#[uniffi::export]
-pub fn import_export(
-    vaults_dir: String,
-    export: Vec<u8>,
-    phone_secret_bytes: Vec<u8>,
-    now_unix: u64,
-) -> Result<ImportedVault> {
-    let secret = phone_secret(&Zeroizing::new(phone_secret_bytes))?;
-    let opened = open_export(&secret, &export)?;
-    if opened.bundle.is_expired(now_unix) {
-        return Err(ViewerError::Expired {
-            expires_unix: opened.bundle.expires_unix,
-        });
-    }
-    let pack_hash = blake3::hash(opened.pack);
-    let tag = hex(&pack_hash.as_bytes()[..4]);
-    let name = format!(
-        "{}{}-{tag}{}",
-        names::GEN_PREFIX,
-        opened.header.generation,
-        names::GEN_SUFFIX
-    );
-    // Validate the pack's trailer, index, and keys in memory before touching
-    // disk, so a corrupt or mismatched export never alters an existing vault.
-    let mem = MemBlocks::new();
-    mem.create_new(&name, opened.pack)?;
-    PackReader::open(&mem, &name)?.verify_trailer()?;
-    let viewer = PackViewer::open(&mem, &opened.bundle, now_unix)?;
-    let vault_id = hex(&opened.bundle.vault);
-    let dir = PathBuf::from(vaults_dir).join(&vault_id);
-    let blocks = FsBlocks::open(&dir)?;
-    match blocks.read_all(&name) {
-        Ok(bytes) if bytes == opened.pack => {}
-        Ok(_) => {
-            return Err(ViewerError::corrupt(
-                "a different pack already exists at this name",
-            ));
-        }
-        Err(err) if err.is_not_found() => blocks.create_new(&name, opened.pack)?,
-        Err(err) => return Err(err.into()),
-    }
-    Ok(ImportedVault {
-        vault_id,
-        pack_file: name,
-        generation: viewer.generation(),
-        item_count: viewer.item_count() as u64,
-        expires_unix: opened.bundle.expires_unix,
-        bundle: opened.bundle.encode().to_vec(),
-    })
-}
-
-/// Removes every pack file in `<vaults_dir>/<vault_id>/` other than
-/// `keep_pack_file`, after verifying `keep_pack_file` is present there.
-#[uniffi::export]
-pub fn prune_vault_packs(
-    vaults_dir: String,
-    vault_id: String,
-    keep_pack_file: String,
-) -> Result<()> {
-    if vault_id.len() != 64
-        || !vault_id
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return Err(ViewerError::invalid(
-            "a vault id is 64 lowercase hex digits",
-        ));
-    }
-    if keep_pack_file.contains('/')
-        || keep_pack_file.contains('\\')
-        || keep_pack_file.contains("..")
-        || parse_pack_name(&keep_pack_file).is_none()
-    {
-        return Err(ViewerError::invalid("not a pack file name"));
-    }
-    let dir = PathBuf::from(vaults_dir).join(&vault_id);
-    let blocks = FsBlocks::open(&dir)?;
-    let existing = blocks.list_prefix(names::GEN_PREFIX)?;
-    if !existing.iter().any(|name| name == &keep_pack_file) {
-        return Err(ViewerError::PackNotFound);
-    }
-    for old in existing {
-        if parse_pack_name(&old).is_some() && old != keep_pack_file {
-            blocks.delete(&old)?;
-        }
-    }
-    Ok(())
 }
 
 /// Whether the Keychain bundle's bytes are malformed or past their expiry,
@@ -342,4 +228,50 @@ pub fn prune_vault_packs(
 pub fn viewer_bundle_usable(bundle: Vec<u8>, now_unix: u64) -> bool {
     let bundle = Zeroizing::new(bundle);
     ViewerKeyBundle::decode(&bundle).is_ok_and(|bundle| !bundle.is_expired(now_unix))
+}
+
+#[cfg(test)]
+mod tests {
+    use deadbolt_pack::FsBlocks;
+    use deadbolt_pack::objects::list_outbox;
+
+    use super::*;
+    use crate::error::ViewerError;
+    use crate::tests::{EXPIRES, NOW, bundle_for, item_id, write_pack};
+
+    #[test]
+    fn expired_viewer_handle_refuses_queue_login_and_touch_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocks = FsBlocks::open(dir.path()).unwrap();
+        let bundle = bundle_for(&write_pack(&blocks, 2, 1));
+        let viewer = PackViewer::open_dir(dir.path(), &bundle, NOW)
+            .unwrap()
+            .with_clock(|| EXPIRES);
+        let handle = ViewerHandle {
+            viewer,
+            dir: dir.path().to_path_buf(),
+        };
+        let expired = ViewerError::Expired {
+            expires_unix: EXPIRES,
+        };
+        assert_eq!(
+            handle
+                .queue_login(
+                    OutboxLogin {
+                        url: "https://example.com".into(),
+                        username: "alex".into(),
+                        password: "pw".into(),
+                        title: None,
+                    },
+                    NOW * 1000,
+                )
+                .unwrap_err(),
+            expired
+        );
+        assert_eq!(
+            handle.touch_used(item_id(0), NOW, NOW * 1000).unwrap_err(),
+            expired
+        );
+        assert!(list_outbox(&blocks).unwrap().is_empty());
+    }
 }

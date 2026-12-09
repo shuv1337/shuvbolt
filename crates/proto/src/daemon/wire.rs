@@ -166,6 +166,12 @@ pub enum ErrorCode {
     Denied,
     /// Another `ask` confirmation prompt is already open.
     Busy,
+    /// The `ask` being answered is no longer pending: settled elsewhere,
+    /// withdrawn by its origin, or expired.
+    Withdrawn,
+    /// A browser host asked for vault data for a browser profile the person
+    /// hasn't enrolled (`browser-enroll`), or for none.
+    NotEnrolled,
     /// Anything else, and any code this build doesn't know (a newer
     /// daemon's): take it as the daemon's word that the request failed,
     /// never as success.
@@ -191,9 +197,41 @@ impl ErrorCode {
             Self::Cancelled => "cancelled",
             Self::Denied => "denied",
             Self::Busy => "busy",
+            Self::Withdrawn => "withdrawn",
+            Self::NotEnrolled => "not-enrolled",
             Self::Failed => "failed",
         }
     }
+}
+
+/// Transport selection for `Command::QrPair`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "kebab-case")]
+pub enum QrPairMode {
+    Auto,
+    Lan,
+    Local { addr: String },
+}
+
+/// Payload of [`Event::QrReady`]. `uri` uses [`Secret`] so `Debug` redacts it.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct QrReadyEvent {
+    pub uri: Secret,
+    pub fingerprint: String,
+    pub transport_label: String,
+    pub listen_hint: String,
+    pub vaults: Vec<String>,
+    pub total_member_vaults: usize,
+    pub expires_unix: u64,
+}
+
+/// Payload of [`Event::QrConfirm`].
+#[derive(Debug, Serialize, Deserialize)]
+pub struct QrConfirmEvent {
+    pub device_id: String,
+    pub device_name: String,
+    pub fingerprint: String,
+    pub vaults: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -207,6 +245,16 @@ pub enum Event {
         vault: String,
         inviter: DeviceInfo,
         passphrase: bool,
+    },
+    /// `qr-pair`: the `dbjoin1:` QR URI is published and waiting for a scan.
+    QrReady(Box<QrReadyEvent>),
+    /// `qr-pair`: an iPhone submitted a verified join request; blocks awaiting
+    /// human `Answer` (`true` = Approve, `false` = Cancel).
+    QrConfirm(Box<QrConfirmEvent>),
+    /// `qr-pair`: confirmed vaults were admitted, welcomed, and cleaned up.
+    QrDone {
+        device_name: String,
+        vaults: Vec<String>,
     },
 }
 
@@ -250,27 +298,23 @@ pub struct MigratedVault {
     pub recovery_kit: Secret,
 }
 
+/// A browser profile enrolled on this device (`browser-profiles`): never
+/// its secret, only the hash's hex id the daemon keeps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserProfileInfo {
+    /// The hex of the hash of its install secret.
+    pub id: String,
+    /// The browser and the browser and the profile's short id, as the daemon named it, as approved.
+    pub label: String,
+    /// When it was approved, Unix seconds.
+    pub enrolled_unix: u64,
+}
+
 /// A vault an import created (`by_vault`), and its recovery kit, shown once.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreatedVault {
     pub vault: VaultInfo,
     pub recovery_kit: Secret,
-}
-
-/// A paired phone authorized to pull pre-sealed `DBMX` exports over loopback
-/// mobile sync. Contains only public keys and non-secret metadata.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MobilePhoneInfo {
-    pub fingerprint: String,
-    pub name: String,
-    pub phone_key: String,
-    pub auth_key: String,
-    pub vaults: Vec<String>,
-    pub paired_unix: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cached_generation: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cached_expires_unix: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -311,36 +355,6 @@ pub enum Reply {
         vault: VaultInfo,
         recovery_kit: Secret,
     },
-    /// `mobile-export`: the export file, base64, for the phone whose key's
-    /// fingerprint it names.
-    MobileExport {
-        vault: VaultInfo,
-        export: String,
-        generation: u64,
-        expires_unix: u64,
-        fingerprint: String,
-    },
-    /// `mobile-pair`: the paired phone, the vault it was paired to, and the
-    /// configured `mobile_sync_url`, if any.
-    MobilePaired {
-        phone: MobilePhoneInfo,
-        vault: VaultInfo,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sync_url: Option<String>,
-    },
-    /// `mobile-list`: paired phones and the daemon's configured sync endpoint.
-    MobilePhones {
-        phones: Vec<MobilePhoneInfo>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        bind: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sync_url: Option<String>,
-    },
-    /// `mobile-revoke`: the phone that was revoked (or removed from a vault).
-    MobileRevoked {
-        fingerprint: String,
-        name: String,
-    },
     /// A vault's remote, redacted; `None` once removed or never set.
     Remote {
         remote: Option<RemoteInfo>,
@@ -352,6 +366,11 @@ pub enum Reply {
     Device {
         vault: VaultInfo,
         device: DeviceInfo,
+    },
+    /// One or more vaults paired with a mobile device via `qr-pair`.
+    QrPaired {
+        device: DeviceInfo,
+        vaults: Vec<VaultInfo>,
     },
     Devices {
         devices: Vec<DeviceInfo>,
@@ -369,15 +388,10 @@ pub enum Reply {
         tags: Vec<TagCount>,
     },
     Import {
-        /// The plan when the import stopped early, otherwise the result.
         report: ImportReport,
-        /// Recovery kits to save, even if the import stopped early.
+        /// The vaults it created, each with its recovery kit.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         created: Vec<CreatedVault>,
-        /// The import stopped early. Returned with any kits instead of
-        /// sending an error reply that would discard them.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        error: Option<String>,
     },
     Code {
         code: Code,
@@ -433,7 +447,8 @@ pub enum Reply {
         /// can still get it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         can_verify_passphrase: bool,
-        /// Whether registration in the default vault can reuse recent verification.
+        /// Whether a fresh verification in the default vault is still inside
+        /// the passkey grace window (for passkey creation).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         verified: bool,
     },
@@ -539,6 +554,15 @@ pub enum Reply {
         secrets: Vec<ResolvedSecret>,
         #[serde(default)]
         auto_approved: bool,
+    },
+    /// `browser-enroll` and `browser-profile`: whether the request's
+    /// browser profile is enrolled now.
+    BrowserProfile {
+        enrolled: bool,
+    },
+    /// `browser-profiles`.
+    BrowserProfiles {
+        profiles: Vec<BrowserProfileInfo>,
     },
 }
 

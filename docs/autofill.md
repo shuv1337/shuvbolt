@@ -3,7 +3,7 @@
 Shuvbolt fills and saves logins, passkeys, identities, and payment cards in
 Chromium browsers (`extension/`) via `shuvbolt browser-host` and on macOS via
 `DeadboltAutoFill.appex` (`crates/app/autofill/`). For the native messaging wire
-schema (`BROWSER_PROTOCOL_VERSION = 4`, `DAEMON_PROTOCOL_VERSION = 42`), see
+schema (`BROWSER_PROTOCOL_VERSION = 6`, `DAEMON_PROTOCOL_VERSION = 43`), see
 [`docs/autofill-protocol.md`](autofill-protocol.md).
 
 ```text
@@ -38,6 +38,50 @@ extension ID `jhocodkhpifjndffenppfmdkmiolngal`, enforced in both
 `cd extension && bun install && bun run build` and load `extension/dist`
 unpacked in `chrome://extensions`.
 
+## Enrolled profiles
+
+A browser profile gets nothing from the vault until you connect it once.
+The extension makes a 32-byte install secret the first time it runs and keeps
+it in that profile's `chrome.storage.local` (`extension/src/bg/profile.ts`);
+`hello` sends it, and the host carries it on every daemon request it makes
+for that connection (`Request.profile`). The daemon keeps only a keyed BLAKE3
+hash of each approved secret in this device's sealed local state
+(`cli/browser-profiles`, at most 64, newest first) and refuses
+`not-enrolled` to a browser host whose profile isn't on that list
+(`crates/cli/src/daemon/browser.rs`). Status, Touch ID unlock, watching,
+opening the app, and enrolling stay open, so the menu still works.
+
+- **Connecting:** unlocked, an unenrolled profile's `hello` answers `locked`
+  with `enroll: true`, and the menu and popup show "Connect this browser".
+  Picking it sends `unlock-prompt`, which asks the daemon to enroll: Touch ID
+  when it's on for this store, otherwise an approval card in the Deadbolt app
+  (any refusal blocks enrolling any profile for a minute, so a script can't
+  re-ask with a fresh secret). An existing install connects with one click:
+  one prompt if the vault is unlocked, or a Touch ID unlock followed by the
+  connect prompt if it's locked. The card says what connecting does and
+  offers only Connect or Deny, never a 15-minute lease.
+- **Before hello:** the host refuses (`not_enrolled`) every request that
+  reaches the vault until the extension's hello names its profile, so a
+  modified extension that names none gets nothing, whichever browser runs
+  it.
+- **What it stops:** a script that starts a browser on a fresh profile with
+  the extension loaded (`--load-extension`) can't list or fill your logins,
+  because its profile has a new secret that you never approved. It doesn't
+  stop a process running as you that reads the profile's own files (`docs/design.md`,
+  "Callers").
+- **Managing:** `deadbolt browser profiles [--json]` lists the connected
+  profiles by id (the hash, never the secret) and label; `deadbolt browser
+  forget <id-prefix>` disconnects one.
+- **Who is held to it:** a caller that presents a profile is always held to
+  it, and on macOS a browser host the daemon verifies by its code signature
+  is held to one even if it presents none. Any caller may ask to enroll (the
+  daemon can't verify browsers it doesn't list, such as Chrome Canary); the
+  card names who asks.
+- **Known limits:** with `unlock_method = "device-session"`, an unenrolled
+  browser's `unlock-prompt` can unlock a locked vault with no prompt, as any
+  process running as you can; enrollment can't be checked until the sealed
+  state is open.
+
 ## Which logins a page gets
 
 - **Eligible origins:** `https://` origins, plus `http://` on `localhost`,
@@ -52,6 +96,10 @@ unpacked in `chrome://extensions`.
   addressed as `<vault_id>:<item_id>`. Matches rank by URL closeness (exact
   origin, host, subdomain/sibling, site), then `favorite`, device recency,
   title, and username.
+- **Shared accounts:** Apple's bundled credential groups also match for listing
+  and filling, supplemented by `apple.com` ↔ `icloud.com`. Password health uses
+  the same groups. Shared matches never grant cross-site saves or updates,
+  passkey access, or permission to embed a login frame.
 
 ## Inline menu, universal sign-in, and provider accounts
 
@@ -69,10 +117,26 @@ unpacked in `chrome://extensions`.
   latches, and per-field hit-test and CSS filter/clip checks right before write.
   `⏎` picks only after the user explicitly entered the menu with `↓` or a
   verified press.
-- **Frames (`extension/src/bg/frames.ts`).** Login and identity fields inside an
-  iframe are eligible only when every ancestor up to the top document shares the
-  top page's site and none is sandboxed (`sameSiteTop`). The menu always renders
-  in the top document.
+- **Frames (`extension/src/bg/frames.ts`).** Login fields require every ancestor
+  to share their site, with one directional exception: `https://idmsa.apple.com`
+  inside `https://icloud.com` or `https://www.icloud.com`, all on the default
+  HTTPS port (`loginFrameTop`). Every ancestor is checked; third-party or
+  sandboxed intermediates still block filling. Identity fields keep their
+  same-site restriction and passkey ceremonies their same-origin restriction.
+  The menu renders in the top document, while the credential request and fill
+  use the login frame's origin and exact document. Visibility is checked through
+  every iframe before requesting values and again before delivery. Verified
+  same-site and trusted-auth login frames (`framedSignInTop`) may auto-submit
+  when `signInAllowed` matches (pinned to the exact frame and origin, with
+  non-provider cross-origin same-site embeds requiring saved URLs for both
+  frame and top origins); otherwise the flow stays fills-only and follows the
+  user's Continue.
+  Submitted credentials keep the widget's credential site and origin for
+  checks, saves, username narrowing and learned flows, separately from the
+  verified top-page site for navigation, Never, save offers and rate limiting.
+  Thus an Apple widget can settle and offer a save on iCloud without granting
+  it permission to update an iCloud-only login: the engine's `find_owned`
+  check still requires ownership by the credential site.
 - **Taught forms (`save-recipe`).** Invoking `⌘⇧L` (`Ctrl+Shift+L`) or the
   context menu's "Fill with Shuvbolt" and picking a login saves a value-free
   `autofill-recipe` (`<= 512` bytes) on that login for its exact origin and path
@@ -84,7 +148,13 @@ unpacked in `chrome://extensions`.
   the top-right corner offer, inline menu, or popup fills and submits verified
   sign-in steps (`extension/src/content/signin-submit.ts`: at most 4 submits,
   20 s step window, blocked on re-auth/destructive headings, CAPTCHAs, errors,
-  or non-same-origin targets).
+  or non-same-origin targets). The corner offer lists every login up front:
+  one row, or two rows' room for two or more, scrolling inside past the
+  second (`LISTED_HEIGHT` in `extension/src/menu/corner.ts`), so a page that
+  measures the frame learns only whether there is more than one login, never
+  how many. While the vault is locked it offers "Unlock Deadbolt" instead, once
+  per site, on a signed-out sign-in page, including one whose only sign-in is a
+  verified login frame (App Store Connect's).
 
 ### Your provider accounts
 
@@ -124,20 +194,23 @@ with `signIn`.
   order: (1) cached same-origin SVG read `only-if-cached` after a fill or
   sign-in and rebuilt through an allowlist SVG sanitizer into a `blob:` `<img>`,
   (2) a bundled 511-domain Simple Icons subset, (3) Chrome's local `_favicon/`
-  cache, or (4) a letter tile.
+  cache, or (4) a letter tile. With "Site icons in the fill menu" off (the
+  default), the menu still shows (2), the bundled mark of a known brand, and
+  never (1) or (3).
 
 ## Passkeys
 
 Passkeys sync as `passkey` items (`rp-id`, `credential-id`, `user-handle`,
 `private-key`, `username`, `display-name`, `created`). Private P-256 keys never
-leave the daemon (`crates/core/src/webauthn.rs`, `crates/engine/src/passkeys.rs`).
+cross into browser JavaScript or Swift (`crates/core/src/webauthn.rs`, `crates/engine/src/passkeys.rs`).
 
 - **Ceremony rules:** ES256 (COSE `-7`), `none` attestation, fixed AAGUID, sign
   counter `0` with `BE` and `BS` set, and daemon-built `clientDataJSON` from
   `sender.origin`. Requires every ancestor frame to share the frame's exact
-  origin and `Permissions-Policy` allowance. Unsupported algorithms or
+  origin and `Permissions-Policy` allowance. Unsupported algorithms,
   extensions requiring output or enforcement (for example `prf`, `largeBlob`,
-  or enforced `credProtect`) fall back to the browser's native WebAuthn UI.
+  or enforced `credProtect`), and requests for `direct` or `enterprise`
+  attestation fall back to the browser's native WebAuthn UI.
 - **Sizes:** a WebAuthn challenge can be up to **64 KiB** raw (**87,382**
   unpadded base64url characters). The native host accepts requests up to
   **256 KiB**, and the extension accepts `clientDataJSON` up to **128 KiB**.
@@ -163,7 +236,62 @@ leave the daemon (`crates/core/src/webauthn.rs`, `crates/engine/src/passkeys.rs`
   and `toJSON()` returns fresh results.
 - **Conditional mediation:** where Shuvbolt has logins or passkeys for a site,
   it holds `mediation: "conditional"` requests so passkeys appear alongside
-  logins in Shuvbolt's inline menu without browser dropdown overlap.
+  logins in Shuvbolt's inline menu without browser dropdown overlap. The
+  browser draws its dropdown (other providers' passkeys) in its own window,
+  above anything a page or extension can show, so holding the request is the
+  only way to keep it off the menu. A login frame on another origin (same
+  site, or Apple's sign-in embed in iCloud) and a request asking for
+  extension outputs Shuvbolt doesn't make are held for the logins alone, with
+  no Shuvbolt passkey offered.
+- **Locked, then unlocked:** while Deadbolt is locked or not running it has no
+  menu, so a conditional request goes to the browser and its dropdown works
+  as if Deadbolt weren't installed. The page hook keeps that browser request
+  on an `AbortSignal` of its own (following the page's). At the unlock the
+  background tells the documents it lent from (remembered in session storage,
+  past a worker restart); each hook ends the browser's request and asks the
+  extension again, which now holds it or hands it straight back. The page's
+  promise never settles in between. Nothing is taken back while Deadbolt
+  stays locked, and a held request whose worker stopped is asked again rather
+  than dropped to the browser.
+
+### Browser prompts and WebAuthn Level 3
+
+Modal ceremonies first open a top-centre extension frame inside the existing
+closed-shadow, top-layer surface. It retains the menu's 500 ms visibility/position
+dwell, fresh visibility confirmation, painted-scale check, token/document
+binding, and trusted input gate. Pressing ↓ on the page enters the prompt;
+programmatic focus alone never authorizes a keyboard choice. Escape cancels.
+Hidden tabs, fullscreen, page dialogs, undersized viewports, lost surfaces, and
+loading failures use the toolbar popup. Both surfaces answer one ceremony;
+choosing in either retires the other. Passphrase checks retain the five-minute
+native ceremony deadline.
+
+The static availability queries combine native support with an unlocked
+Deadbolt provider. `getClientCapabilities()` preserves native capabilities,
+advertises conditional get and the three Signal APIs, and does not claim
+related-origin support. These queries have a bounded extension wait.
+Credential data properties are non-enumerable and read-only; methods,
+including `toJSON`, are writable for sites that wrap them.
+
+Browser protocol 4 carries `signalUnknownCredential`,
+`signalAllAcceptedCredentials`, and `signalCurrentUserDetails`. The extension
+validates the browser-reported origin, RP ID, canonical base64url and input
+bounds before replying; it never waits for credential lookup or mutation.
+Signals therefore disclose no credential presence through their result.
+The native host rechecks the RP and uses existing daemon commands (protocol 38).
+
+New credentials are stored atomically with `unconfirmed=1`. Resolving
+`create()` proves delivery, not acceptance by the RP, so it does not clear
+that marker. The first successful assertion or an accepted-credentials signal
+clears it. Unknown credentials get `rp-unknown=1`, including previously
+confirmed credentials; signals never delete a private key. Accepted lists and
+user-detail updates match both RP ID and user handle. These are advisory
+metadata fields; a dedicated vault-list badge is not implemented here.
+
+Bitwarden JSON imports map valid ES256/P-256 `fido2Credentials` into separate
+passkey items, retaining the login. UUID and `b64.` credential IDs normalize to
+base64url; reimports deduplicate by RP ID and credential ID. Unsupported key
+types and malformed key material are counted in the import report.
 
 ## Forms
 
@@ -227,6 +355,16 @@ metadata into `ASCredentialIdentityStore` and serving system AutoFill and
 passkey requests without opening vault files in the extension process. Not yet
 bundled in public releases.
 
+On macOS 14+, the extension lists and completes passkey assertions and
+registrations using the system-provided client-data hash, allowed/excluded
+credential IDs and UV preference. The daemon performs key generation, signing,
+RP checks and verification; Swift receives only public credential responses.
+Silent requests that require unlock or verification return
+`userInteractionRequired`. On macOS 15+, OTP identities and requests are also
+supported. The identity store contains password lookup metadata, public passkey
+IDs/user handles and OTP labels, never passwords, private keys or OTP seeds.
+The identity-cache version changes so existing installations repopulate it.
+
 ## iOS AutoFill
 
 `ios/AutoFill` fills passwords and signs passkey assertions from each
@@ -238,7 +376,8 @@ vault's pack after Face ID, with pack-scoped keys only. See
 - **Same-user local processes** have the same access while unlocked as CLI
   callers (`docs/design.md`, "Callers"); lock the vault when away. While locked,
   every host request except `hello`, `generate-check`, `learn*`,
-  `unlock-prompt`, and `open-app` fails with `locked`.
+  `unlock-prompt`, and `open-app` fails with `locked`. A profile you haven't
+  connected gets `not_enrolled` for the same requests ("Enrolled profiles").
 - **Untrusted web pages** cannot reach `browser-host`, forge `sender.origin`, or
   read closed shadow-root iframes. Visibility sampling (`<= 100 ms` cadence),
   same-site frame restrictions, and the 1-per-10-minute corner-offer budget cap

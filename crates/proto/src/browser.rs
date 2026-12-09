@@ -67,12 +67,45 @@ pub const CAPABILITIES: [&str; 14] = [
     "card-copy",
 ];
 
+/// Advisory WebAuthn L3 credential reconciliation. No response reveals matches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(
+    tag = "kind",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
+pub enum CredentialSignal {
+    Unknown {
+        rp_id: String,
+        credential_id: String,
+    },
+    Accepted {
+        rp_id: String,
+        user_id: String,
+        all_accepted_credential_ids: Vec<String>,
+    },
+    Details {
+        rp_id: String,
+        user_id: String,
+        name: String,
+        display_name: String,
+    },
+}
 /// A message from the extension, after its `id`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 #[ts(rename = "RequestBody")]
 pub enum Request {
-    Hello,
+    /// The first message on every connection. `profile` is this browser
+    /// profile's install secret (64 lowercase hex digits), which the
+    /// extension makes once and keeps in `chrome.storage.local`: the host
+    /// sends it with every daemon request it makes from then on, and the
+    /// daemon serves vault data only to a profile the person enrolled.
+    Hello {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        profile: Option<Secret>,
+    },
     /// The logins saved for the page's site, without values.
     List {
         origin: String,
@@ -160,6 +193,10 @@ pub enum Request {
     PasskeyCreate(PasskeyCreate),
     PasskeyGet(PasskeyGet),
     PasskeyCancel(PasskeyCancel),
+    PasskeySignal {
+        origin: String,
+        signal: CredentialSignal,
+    },
     /// One line for the log of a recording (Record). The extension sends
     /// form shapes only, never values; the host just appends it.
     Learn {
@@ -181,7 +218,9 @@ pub enum Request {
     },
     /// The user clicked "Unlock Deadbolt" in the locked menu: Touch ID when
     /// it's ready, else Deadbolt's own window, where the passphrase is
-    /// typed. The browser never asks for the passphrase.
+    /// typed. The browser never asks for the passphrase. Unlocked but not
+    /// enrolled (hello's `enroll`), it asks the person to connect this
+    /// profile instead, and answers once they have.
     UnlockPrompt,
     /// The user clicked "Open Deadbolt" (the popup's, or a state's): bring
     /// the app's window forward, starting it when it isn't running. Answered
@@ -198,6 +237,14 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         recipe: Option<String>,
+    },
+    /// Records a local on-device use of `ref` on `origin` so frecency ranking
+    /// stays accurate for provider sign-ins and chooser tile picks that finish
+    /// via existing cookies without requesting secrets through `fill`.
+    NoteUsed {
+        origin: String,
+        #[serde(rename = "ref")]
+        login: String,
     },
 }
 
@@ -275,6 +322,7 @@ pub struct Envelope {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Body {
+    PasskeySignal,
     #[serde(rename_all = "camelCase")]
     Hello {
         protocol: u32,
@@ -290,6 +338,13 @@ pub enum Body {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[ts(as = "Option<bool>", optional)]
         touch_id_ready: bool,
+        /// With `locked`: Deadbolt is unlocked, but this browser profile
+        /// isn't enrolled yet, so it gets no vault data. `unlock-prompt`
+        /// asks the person to connect it (Touch ID when `touchIdReady`,
+        /// else Deadbolt's approval card).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        enroll: bool,
         /// The version of the unpacked extension `deadbolt update` keeps
         /// current, from the manifest of a directory registered with
         /// `deadbolt browser install --extension-dir`. Left out when none is
@@ -393,6 +448,7 @@ pub enum Body {
     /// The answer to `open-app`: Deadbolt's window is up.
     OpenApp,
     SaveRecipe,
+    NoteUsed,
 }
 
 /// Whether the host can serve requests now, in `hello`.
@@ -461,6 +517,9 @@ pub enum ErrorCode {
     Weak,
     /// A passkey ceremony's passphrase was wrong: ask for it again.
     WrongPassphrase,
+    /// This browser profile isn't enrolled: say hello again, which tells
+    /// the menu to offer connecting it.
+    NotEnrolled,
     Failed,
 }
 

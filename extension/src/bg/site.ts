@@ -4,10 +4,11 @@
 //
 // The daemon makes the real decision: it works out the page's site from the
 // origin and refuses another site's login. The extension's job is to pass the
-// right origin, and to give a frame nothing unless it is on the same site as
-// the page around it.
+// right origin, and to give a frame nothing unless the page around it passes
+// the login-frame policy (same-site or an explicit first-party auth embed).
 
 import { getDomain } from "tldts"
+import { providerHosts, providerOrigins, type Provider } from "../signin"
 
 /**
  * The sender's real origin. Sandboxed frames report the site's URL but have an
@@ -76,6 +77,35 @@ export function sameSite(frame: URL, top: URL): boolean {
 }
 
 /**
+ * A login frame's relationship to the page around it. Cross-site permission
+ * is directional and exact-origin: only Apple's auth widget in iCloud, on
+ * HTTPS's default port. Credential sharing (including moved domains) never
+ * grants embedding permission. Identity/card forms don't use it, and no
+ * passkey is offered through it (an autofill sign-in there is held for its
+ * logins alone, see Passkeys.conditional).
+ */
+export function loginFrame(frame: URL, top: URL): boolean {
+  return sameSite(frame, top) || trustedAuthEmbed(frame, top)
+}
+
+/** Every ancestor must be trusted; an allowed outer page cannot bless an intervening third party. */
+export function loginFrameChain(chain: URL[]): boolean {
+  if (sameSiteChain(chain)) return true
+  if (chain.length < 2 || !trustedAuthEmbed(chain[0], chain[chain.length - 1])) return false
+  // In the cross-site exception, every frame is one of the exact HTTPS
+  // origins, even an intermediate frame on apple.com or icloud.com.
+  // Going outward, an iCloud ancestor can never return to the auth origin.
+  const firstParent = chain.findIndex((url) => url.origin !== chain[0].origin)
+  return firstParent >= 1 && chain.slice(0, firstParent).every((url) => url.protocol === "https:") &&
+    chain.slice(firstParent).every((url) => trustedAuthEmbed(chain[0], url))
+}
+
+export function trustedAuthEmbed(frame: URL, top: URL): boolean {
+  return frame.protocol === "https:" && top.protocol === "https:" && frame.origin === "https://idmsa.apple.com" &&
+    (top.origin === "https://www.icloud.com" || top.origin === "https://icloud.com")
+}
+
+/**
  * Whether a login field in a frame may open the inline menu: `chain` is the
  * frame, then each frame above it, ending with the top page. Every one has
  * to be on the frame's site and https (http only on local development hosts,
@@ -93,6 +123,13 @@ export function siteOfUrl(url: string | undefined): string | null {
     return null
   }
 }
+
+/** The registrable site of a saved URL, read as https when stored without a scheme. */
+export const siteOfSaved = (url: string): string | null => siteOfUrl(url.includes("://") ? url : `https://${url}`)
+
+/** Whether registrable domain `site` belongs to one of `p`'s own sign-in or saved hosts. */
+export const ownsProviderSite = (p: Provider, site: string | null): boolean =>
+  !!site && (providerHosts(p).some((h) => siteOf(h) === site) || providerOrigins(p).some((o) => siteOfUrl(o) === site))
 
 export function sameSiteChain(chain: URL[]): boolean {
   if (chain.length < 2) return false

@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     AppAction, AskBroker, AskDecision, AutofillService, ExportFile, FieldInput, Fill, FindingKind,
-    FormKind, LoginRef, PagePassword, Purpose, RemoteInput, Secret, SiteField, SshKeyKind,
-    UnlockMethod, Verify,
+    FormKind, LoginRef, PagePassword, Purpose, QrPairMode, RemoteInput, Secret, SiteField,
+    SshKeyKind, UnlockMethod, Verify,
 };
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -16,6 +16,14 @@ pub struct Request {
     /// Additive: a request from or to a build without it drops the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trace: Option<TraceParent>,
+    /// The browser profile the request is made for: its extension's install
+    /// secret (64 hex digits), which `deadbolt browser-host` sends with
+    /// every request once the extension has said hello. The daemon serves a
+    /// browser host's vault commands only for a profile the person enrolled
+    /// (`browser-enroll`), and keeps only a hash of the secret. Additive: a
+    /// request from or to a build without it drops the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<Secret>,
     #[serde(flatten)]
     pub command: Command,
 }
@@ -135,35 +143,6 @@ pub enum Command {
         vault: Option<String>,
         words: Secret,
     },
-    /// Checkpoints the vault and seals its new pack's viewer keys to a
-    /// phone's key (`deadbolt-viewer`'s mobile export). Replies
-    /// `mobile-export`.
-    MobileExport {
-        vault: Option<String>,
-        /// The phone key the iOS app shows (`dbphone1…`).
-        phone_key: String,
-    },
-    /// Pairs an iPhone for authenticated E2EE sync, checkpointing the vault and
-    /// seeding its pre-sealed `DBMX` cache. Replies `mobile-paired`.
-    MobilePair {
-        vault: Option<String>,
-        name: String,
-        /// The phone encryption key (`dbphone1…`).
-        phone_key: String,
-        /// The phone Ed25519 request-signing key (`dbauth1…`).
-        auth_key: String,
-    },
-    /// Lists phones paired for mobile sync (optionally filtered to `vault`).
-    /// Replies `mobile-phones`.
-    MobileList {
-        vault: Option<String>,
-    },
-    /// Revokes a paired phone (or removes `vault` from its access list) and
-    /// deletes its cached `DBMX` blobs. Replies `mobile-revoked`.
-    MobileRevoke {
-        vault: Option<String>,
-        phone: String,
-    },
     /// Sets the vault's blind remote. Replies `remote`.
     RemoteSet {
         vault: Option<String>,
@@ -206,6 +185,15 @@ pub enum Command {
     Pair {
         code: String,
         vault: Option<String>,
+    },
+    /// Starts an interactive `dbjoin1:` QR pairing session for 1..=64 vaults;
+    /// emits `qr-ready`, asks `qr-confirm`, emits `qr-done`, and replies `qr-paired`.
+    QrPair {
+        #[serde(default)]
+        vaults: Vec<String>,
+        #[serde(default)]
+        all: bool,
+        mode: QrPairMode,
     },
     /// Creates an item; replies `item`.
     ItemNew {
@@ -419,13 +407,19 @@ pub enum Command {
         login: LoginRef,
         recipe: Option<String>,
     },
+    /// Browser autofill: records a local on-device use of `login` for `origin`
+    /// (for example, a provider sign-in or chooser tile pick that completes via
+    /// cookies without calling `site-fill`). Replies `done`.
+    SiteUsed {
+        origin: String,
+        login: LoginRef,
+    },
     /// Passkeys: those in every vault for the relying party `rp_id` (the
     /// host of the page at `origin` when `None`), refused unless it is that
     /// host or a parent of it on the same site. Says whether a sign-in or
     /// registration now can verify the user with Touch ID (`can_verify`),
     /// or, when it can't, with the vault passphrase
-    /// (`can_verify_passphrase`). Also advertises any verification in the
-    /// grace window. Replies `passkeys`. Doesn't count as use
+    /// (`can_verify_passphrase`). Replies `passkeys`. Doesn't count as use
     /// for the idle lock.
     PasskeyList {
         origin: String,
@@ -649,6 +643,8 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lock_on_sleep: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        lock_on_screen_lock: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         clipboard_clear_secs: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         unlock_method: Option<UnlockMethod>,
@@ -693,6 +689,26 @@ pub enum Command {
     AskDecide {
         id: String,
         decision: AskDecision,
+        chosen: Vec<super::ChosenTarget>,
+    },
+    /// Browser profiles: lets the profile this request carries
+    /// ([`Request::profile`]) use Deadbolt once the person approves it:
+    /// with Touch ID when it's on, else on Deadbolt's approval card, which
+    /// name the browser and the profile's short id. Only the browser host
+    /// asks. An enrolled profile is kept, as a hash of its secret, in this
+    /// device's sealed local state. Replies `browser-profile`.
+    BrowserEnroll,
+    /// Browser profiles: whether the profile this request carries is
+    /// enrolled. Doesn't count as use for the idle lock. Replies
+    /// `browser-profile`.
+    BrowserProfile,
+    /// Browser profiles: every enrolled one on this device, newest first.
+    /// Replies `browser-profiles`.
+    BrowserProfiles,
+    /// Browser profiles: forgets the enrolled profile `id` (or a unique
+    /// prefix of it), which then has to be approved again. Replies `done`.
+    BrowserForget {
+        id: String,
     },
 }
 
@@ -772,7 +788,8 @@ impl Command {
             | Self::SendList
             | Self::SendShow { .. }
             | Self::SendRevoke { .. }
-            | Self::SshGenerate { .. } => P::QUIET,
+            | Self::SshGenerate { .. }
+            | Self::BrowserProfile => P::QUIET,
             // A passkey ceremony carries a secret of the client's only when
             // it carries the passphrase: Touch ID asks for none.
             Self::PasskeyCreate { passphrase, .. } | Self::PasskeyGet { passphrase, .. } => {
@@ -800,15 +817,12 @@ impl Command {
             | Self::DeviceRemoveStolen { .. }
             | Self::VaultConfirmReinstated { .. }
             | Self::VaultStatus { .. }
-            | Self::MobileExport { .. }
-            | Self::MobilePair { .. }
-            | Self::MobileList { .. }
-            | Self::MobileRevoke { .. }
             | Self::RemoteShow { .. }
             | Self::RemoteSync { .. }
             | Self::RemoteRemove { .. }
             | Self::Sync { .. }
             | Self::Pair { .. }
+            | Self::QrPair { .. }
             | Self::ItemGet { .. }
             | Self::ItemList { .. }
             | Self::TagList { .. }
@@ -821,6 +835,7 @@ impl Command {
             | Self::SiteGenerateKeep { .. }
             | Self::SiteLink { .. }
             | Self::SiteRecipe { .. }
+            | Self::SiteUsed { .. }
             | Self::FormFill { .. }
             | Self::ActivityList { .. }
             | Self::ActivityReport { .. }
@@ -834,7 +849,10 @@ impl Command {
             | Self::SettingsSet { .. }
             | Self::RunTaint
             | Self::Ask { .. }
-            | Self::AskDecide { .. } => P::USE,
+            | Self::AskDecide { .. }
+            | Self::BrowserEnroll
+            | Self::BrowserProfiles
+            | Self::BrowserForget { .. } => P::USE,
             // Writes the client's own secrets into the vault.
             Self::ItemNew { .. }
             | Self::ItemSet { .. }
@@ -873,10 +891,6 @@ impl Command {
             Self::VaultConfirmReinstated { .. } => "vault-confirm-reinstated",
             Self::VaultStatus { .. } => "vault-status",
             Self::RecoveryRotate { .. } => "recovery-rotate",
-            Self::MobileExport { .. } => "mobile-export",
-            Self::MobilePair { .. } => "mobile-pair",
-            Self::MobileList { .. } => "mobile-list",
-            Self::MobileRevoke { .. } => "mobile-revoke",
             Self::RemoteSet { .. } => "remote-set",
             Self::RemoteShow { .. } => "remote-show",
             Self::RemoteSync { .. } => "remote-sync",
@@ -885,6 +899,7 @@ impl Command {
             Self::Sync { .. } => "sync",
             Self::Join { .. } => "join",
             Self::Pair { .. } => "pair",
+            Self::QrPair { .. } => "qr-pair",
             Self::ItemNew { .. } => "item-new",
             Self::ItemGet { .. } => "item-get",
             Self::ItemCode { .. } => "item-code",
@@ -906,6 +921,7 @@ impl Command {
             Self::SiteSave { .. } => "site-save",
             Self::SiteLink { .. } => "site-link",
             Self::SiteRecipe { .. } => "site-recipe",
+            Self::SiteUsed { .. } => "site-used",
             Self::PasskeyList { .. } => "passkey-list",
             Self::PasskeyCreate { .. } => "passkey-create",
             Self::PasskeyGet { .. } => "passkey-get",
@@ -935,6 +951,10 @@ impl Command {
             Self::RunUntaint { .. } => "run-untaint",
             Self::Ask { .. } => "ask",
             Self::AskDecide { .. } => "ask-decide",
+            Self::BrowserEnroll => "browser-enroll",
+            Self::BrowserProfile => "browser-profile",
+            Self::BrowserProfiles => "browser-profiles",
+            Self::BrowserForget { .. } => "browser-forget",
         }
     }
 }

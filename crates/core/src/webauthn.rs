@@ -163,11 +163,6 @@ fn signing_key(private_key: &[u8]) -> Result<SigningKey> {
         .map_err(|_| Error::Invalid("the stored passkey key is unreadable"))
 }
 
-/// Checks that this PKCS#8 DER key can be used to sign ES256 assertions.
-pub fn validate_private_key(private_key: &[u8]) -> Result<()> {
-    signing_key(private_key).map(drop)
-}
-
 /// What a registration returns besides client data.
 pub struct Attestation {
     pub authenticator_data: Vec<u8>,

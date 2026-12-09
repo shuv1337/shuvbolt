@@ -62,6 +62,7 @@ impl Daemon {
             .unwrap_or_else(|_| caller::nobody());
         let draft = draft(&request.command, caller.class);
         let command = request.command;
+        let profile = request.profile;
         // Fixed labels only (the command's name, the caller's class, the
         // socket, the code): never a value the request carried.
         let name = command.name();
@@ -78,7 +79,8 @@ impl Daemon {
         let mut recorded = true;
         // DELETABLE(v1-migrate): the `and_then`.
         let access = super::macos_autofill::check_access(socket, &caller, &command)
-            .and_then(|()| self.refuse_autofill_upgrade(&caller, &command));
+            .and_then(|()| self.refuse_autofill_upgrade(&caller, &command))
+            .and_then(|()| self.check_profile(&caller, &command, profile.as_ref()));
         let screened = match access {
             Err(error) => Some(Err(error)),
             Ok(()) => self.screen(kernel.as_ref(), &command).inspect(|screened| {
@@ -89,24 +91,13 @@ impl Daemon {
             conv,
             caller: &caller,
             can_show_kits: caller.class != CallerClass::AutoFill,
+            profile: profile.as_ref(),
             trace,
             socket: socket.label(),
         };
         let mut result = match screened {
             Some(result) => result,
-            None => {
-                // Exporting an SSH private key asks the user each time.
-                let allowed = match &command {
-                    command @ Command::ItemGet { .. } => {
-                        self.verify_ssh_export(&caller, command, conv).await
-                    }
-                    _ => Ok(()),
-                };
-                match allowed {
-                    Ok(()) => self.clone().dispatch(command, &ctx).await,
-                    Err(error) => Err(error),
-                }
-            }
+            None => self.clone().dispatch(command, &ctx).await,
         };
         // One line per failed request, and only when it failed: the
         // command, its code, who asked, the socket, how long it took. An
@@ -256,41 +247,6 @@ impl Daemon {
         Ok(Reply::Done)
     }
 
-    /// Exporting an SSH private key asks Touch ID each time, when it is on,
-    /// for anyone but the app; anything else gets no further check here.
-    /// This is `ItemGet`'s door; `Resolve` names fields, so it asks from
-    /// the fields it found ([`Daemon::resolve`]).
-    async fn verify_ssh_export(
-        &self,
-        caller: &CallerInfo,
-        command: &Command,
-        conv: &Conversation,
-    ) -> Result<()> {
-        let Command::ItemGet {
-            vault,
-            query,
-            ssh_private,
-            deleted,
-            ..
-        } = command
-        else {
-            return Ok(());
-        };
-        if !ssh_private || !self.asks_before_ssh_export(caller) {
-            return Ok(());
-        }
-        let Some(title) = self.with(|s| {
-            let listing =
-                super::items::Listing::pick(s.vault(&s.resolve(vault.as_deref())?), *deleted);
-            let item = listing.find(query)?;
-            Ok((item.kind == "ssh").then(|| deadbolt_core::listing::label(item)))
-        })?
-        else {
-            return Ok(());
-        };
-        self.confirm_ssh_export(caller, conv, &title).await
-    }
-
     /// Whether `caller` is asked each time an SSH key's private half leaves
     /// for it: anyone but the app, while Touch ID is on (`docs/touch-id.md`).
     pub(super) fn asks_before_ssh_export(&self, caller: &CallerInfo) -> bool {
@@ -348,6 +304,7 @@ mod tests {
         let mut line = serde_json::to_vec(&Request {
             v: PROTOCOL_VERSION,
             trace: None,
+            profile: None,
             command,
         })
         .unwrap();
@@ -733,6 +690,7 @@ mod tests {
         let mut line = serde_json::to_vec(&Request {
             v: PROTOCOL_VERSION,
             trace: None,
+            profile: None,
             command: Command::ItemNew {
                 vault: None,
                 kind: "note".into(),
@@ -759,6 +717,7 @@ mod tests {
         let mut line = serde_json::to_vec(&Request {
             v: PROTOCOL_VERSION,
             trace: None,
+            profile: None,
             command: Command::ItemGet {
                 vault: None,
                 query: vec!["big".into()],

@@ -1,8 +1,7 @@
-//! Shuvbolt's desktop app: a thin Rune client of the running daemon, over
+//! Deadbolt's desktop app: a thin Rune client of the running daemon, over
 //! the same socket protocol as the CLI. See docs/app.md.
 
 pub mod activity;
-pub mod appearance;
 pub mod binary;
 pub mod cache;
 pub mod daemon;
@@ -14,6 +13,7 @@ pub mod install;
 pub mod keys;
 pub mod model;
 pub mod onboarding;
+pub mod pair;
 pub mod palette;
 pub mod panel;
 mod scenes;
@@ -38,7 +38,7 @@ use model::App;
 use onboarding::worker::Worker;
 
 /// The Wayland app id and X11 `WM_CLASS`, which the desktop matches to
-/// `shuvbolt desktop install`'s entry of the same name.
+/// `deadbolt desktop install`'s entry of the same name.
 pub const APP_ID: &str = "dev.shuv.shuvbolt";
 
 pub fn spec() -> AppSpec<App> {
@@ -99,16 +99,11 @@ pub fn run(argv: Vec<String>) {
     // A headless `--desktop` run drives every window, so they can reach each
     // other as in a live run (the menus' items act on the main window).
     let wired = live || argv.iter().any(|a| a == "--desktop");
-    // Started for the panel, Shuvbolt runs without a Dock icon so launching
+    // Started for the panel, Deadbolt runs without a Dock icon so launching
     // doesn't activate it and the app you were in keeps focus; opening the
     // main window brings the icon back (`Windows::open_main`).
     let accessory = live && (panel_first || ask_host);
     let shortcut_file = live.then(|| Paths::get().config.with_file_name("app-shortcut"));
-    let theme_file = live.then(|| Paths::get().config.with_file_name("app-theme"));
-    let theme = theme_file
-        .as_deref()
-        .map(appearance::load)
-        .unwrap_or_default();
     let chosen = shortcut_file
         .as_deref()
         .map_or_else(|| Some(shortcut::default()), shortcut::load);
@@ -140,7 +135,8 @@ pub fn run(argv: Vec<String>) {
                         launch.clone(),
                         daemon::Window::Main,
                     ));
-                    app.onboarding.worker = Worker::new(paths.clone(), launch);
+                    app.onboarding.worker = Worker::new(paths.clone(), launch.clone());
+                    app.pair_iphone.worker = pair::Worker::new(paths.clone(), launch);
                     app.installer = install::Installer::from_env(&paths);
                     if let Some(file) = shortcut_file {
                         app.hotkey = shortcut::Hotkey::live(quick_handle, file, chosen);
@@ -152,8 +148,6 @@ pub fn run(argv: Vec<String>) {
                 if wired {
                     app.windows = Some(main_windows);
                 }
-                app.theme = theme;
-                app.theme_file = theme_file;
                 app.reduced_motion = reduced_motion;
                 app
             })
@@ -198,7 +192,6 @@ pub fn run(argv: Vec<String>) {
                         panel.phase = panel::Phase::Hidden;
                     }
                 }
-                app.theme = theme;
                 app.reduced_motion = reduced_motion;
                 app
             })
@@ -230,6 +223,7 @@ pub fn is_live(args: &rune::tooling::Args) -> bool {
 
 fn setup(s: &mut App, waker: Waker) {
     s.onboarding.worker.set_waker(waker.clone());
+    s.pair_iphone.worker.set_waker(waker.clone());
     if let Some(installer) = &s.installer {
         installer.set_waker(waker.clone());
     }

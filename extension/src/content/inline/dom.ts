@@ -1,6 +1,8 @@
 // Stateless DOM, geometry, and messaging helpers for the inline menu host.
 
-import type { Box } from "../../messages"
+import type { Box, ToBackground } from "../../messages"
+import { send as sendToBackground } from "../../ui/dom"
+import { orphaned, retire } from "../lifetime"
 import { isAccountPage, pageAccountOf } from "../../signin"
 import type { FormControl } from "../detect"
 
@@ -19,10 +21,12 @@ export const MENU_GAP_MAX = 8
 export const SAVE_INSET = 12
 /** The offer's compact pill, before its frame says its size. */
 export const SAVE_GUESS = { width: 220, height: 36 }
-/** The corner sign-in offer at rest, before its frame says its size: the list's shell round one row (menu/corner.ts CORNER_WIDTH). */
-export const SIGNIN_GUESS = { width: 300, height: MENU_ROW + MENU_CHROME }
-/** The shell's corners (menu.css .surface): the account list's, and the corner sign-in offer's. */
+/** The corner sign-in offer at rest, before its frame says its size: its card round one row, a 6px inset round its 28px band and a 44px row (menu/corner.ts CORNER_WIDTH, CORNER_ROW). */
+export const SIGNIN_GUESS = { width: 300, height: 6 + 28 + 44 + 6 }
+/** The shell's corners (menu.css .surface): the account list's. */
 export const RADIUS = 12
+/** The corner sign-in offer's card (menu/corner.ts CORNER_RADIUS). */
+export const CORNER_RADIUS = 14
 const light = () => !matchMedia("(prefers-color-scheme: dark)").matches
 /** Rune's floating elevation (theme.json v2-elevation-floating), as the app's quick panel: a hairline and two soft layers. */
 export const SHADOW = () =>
@@ -55,6 +59,19 @@ export interface Rect {
   height: number
 }
 
+/** The top-centre passkey surface must fit without scrolling or clipped controls. */
+export function passkeyRect(wanted: { width: number; height: number }): Rect | null {
+  const width = Math.min(wanted.width || 400, innerWidth - 2 * MENU_MARGIN)
+  const height = wanted.height || 280
+  if (width < 320 || height + 80 > innerHeight) return null
+  return { left: (innerWidth - width) / 2, top: Math.max(MENU_MARGIN, Math.min(64, innerHeight / 10)), width, height }
+}
+
+export function canOpenPasskeySurface(): boolean {
+  return innerWidth >= 340 && innerHeight >= 360 && !document.hidden &&
+    !document.fullscreenElement && !document.querySelector("dialog:modal")
+}
+
 export interface AnchorBox {
   box: Box
   x: number
@@ -66,7 +83,18 @@ export const formOf = (el: FormControl): Node => el.form ?? el.closest("form") ?
 export const isControl = (el: unknown): el is FormControl =>
   el instanceof HTMLInputElement || el instanceof HTMLSelectElement || el instanceof HTMLTextAreaElement
 
-export { send } from "../../ui/dom"
+/**
+ * One message to the background, as ui/dom.ts sends it. A script whose
+ * extension has gone has no one to ask: it retires instead, and takes its
+ * listeners and its menu off the page (content/lifetime.ts).
+ */
+export function send<T>(message: ToBackground): Promise<T | null> {
+  if (orphaned()) {
+    retire()
+    return Promise.resolve(null)
+  }
+  return sendToBackground<T>(message)
+}
 
 /** Where a frame's field is in this page now (see anchorBox). */
 export function boxNow(anchorBox: AnchorBox | null): DOMRect | null {
@@ -168,6 +196,27 @@ export function labelTop(el: Element | null): number | null {
   return over ? r.top : null
 }
 
+/**
+ * Dismissed menu hosts, kept hidden briefly so an in-flight key event in their
+ * OOPIF finishes acking before detach (Linux). Each has its own 80 ms timer:
+ * dismissing a menu and opening another within that time leaves the first
+ * host where it is, still acking, instead of taking it away under the key.
+ */
+const retiring = new Set<HTMLElement>()
+const RETIRE_MS = 80
+
+export function retireHost(el: HTMLElement) {
+  retiring.add(el)
+  setTimeout(() => {
+    if (retiring.delete(el)) el.remove()
+  }, RETIRE_MS)
+}
+
+export function flushRetiring() {
+  for (const el of retiring) el.remove()
+  retiring.clear()
+}
+
 /** A random valid custom-element name, such as `kqzvt-hmwbe`. */
 export function hostTag(): string {
   const letters = () => Array.from(crypto.getRandomValues(new Uint8Array(5)), (b) => String.fromCharCode(97 + (b % 26))).join("")
@@ -220,7 +269,8 @@ export function covered(el: HTMLElement): boolean {
  * It grows from there, down and to the left, as it opens.
  */
 export function corner(width: number, height: number): Rect {
-  return { left: Math.max(4, innerWidth - width - SAVE_INSET), top: SAVE_INSET, width, height }
+  const fit = Math.min(width, Math.max(28, innerWidth - 8))
+  return { left: Math.max(4, innerWidth - fit - SAVE_INSET), top: SAVE_INSET, width: fit, height }
 }
 
 /**

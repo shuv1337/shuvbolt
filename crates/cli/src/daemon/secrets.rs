@@ -506,6 +506,74 @@ mod tests {
         assert!(error.to_string().contains("changed"), "{error:#}");
     }
 
+    #[tokio::test]
+    async fn item_get_refuses_ssh_export_if_item_changes_during_touch_id() {
+        use std::sync::Arc;
+
+        use zeroize::Zeroizing;
+
+        let f = super::super::passkeys::tests::daemon::unlocked().await;
+        let (conv, _closed) = super::super::passkeys::tests::daemon::conversation();
+        let generate = || {
+            deadbolt_engine::ssh_keys::generate(deadbolt_engine::ssh_keys::KeyKind::Ed25519, None)
+                .unwrap()
+        };
+        let (shown, other) = (generate(), generate());
+        let first = f
+            .daemon
+            .with(|s| {
+                Ok(new(
+                    s,
+                    "ssh",
+                    "Deploy",
+                    &[("private-key", shown.private_key.as_str())],
+                ))
+            })
+            .unwrap();
+        let (daemon, unseal) = (f.daemon.clone(), f.key);
+        let other_key = other.private_key.to_string();
+        *f.daemon.biometric_hook.lock().unwrap() = Some(Arc::new(move |_| {
+            daemon
+                .with(|s| {
+                    super::super::items::remove(s, None, std::slice::from_ref(&first))?;
+                    new(s, "ssh", "Deploy", &[("private-key", other_key.as_str())]);
+                    Ok(())
+                })
+                .unwrap();
+            Ok(Zeroizing::new(unseal))
+        }));
+        let caller = CallerInfo {
+            identified: true,
+            ..CallerInfo::unverified("zsh › deadbolt")
+        };
+        let ctx = super::super::commands::ReqCtx {
+            conv: &conv,
+            caller: &caller,
+            can_show_kits: true,
+            profile: None,
+            trace: None,
+            socket: "control",
+        };
+        let error = f
+            .daemon
+            .clone()
+            .dispatch(
+                Command::ItemGet {
+                    vault: None,
+                    query: vec!["Deploy".into()],
+                    otp: false,
+                    ssh_private: true,
+                    files: vec![],
+                    deleted: false,
+                },
+                &ctx,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(code(&error), Some(ErrorCode::Cancelled), "{error:#}");
+        assert!(error.to_string().contains("changed"), "{error:#}");
+    }
+
     /// The socket identifies the process that connected, not whoever later
     /// writes the request. A peer that exited before it was identified is a
     /// caller like any other, and gets what any caller gets.
@@ -556,6 +624,7 @@ mod tests {
                     Request {
                         v: PROTOCOL_VERSION,
                         trace: None,
+                        profile: None,
                         command,
                     },
                     &conv,
@@ -637,7 +706,15 @@ mod tests {
             assert!(info.identified);
             assert_eq!(info.class, class);
             f.daemon.callers.cache_for_test(peer, info);
-            answer(peer, command, socket).await.unwrap();
+            let answered = answer(peer, command, socket).await;
+            if class == CallerClass::BrowserHost {
+                // Identified, and held to an enrolled browser profile
+                // (daemon/browser.rs), which this request names none of.
+                let error = answered.unwrap_err();
+                assert_eq!(crate::client::code(&error), Some(ErrorCode::NotEnrolled));
+            } else {
+                answered.unwrap();
+            }
         }
     }
 }

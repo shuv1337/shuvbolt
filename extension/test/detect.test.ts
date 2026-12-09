@@ -703,4 +703,125 @@ describe("identity and payment forms", () => {
     page(`<h1>Checkout</h1><form><input type="email" autocomplete="email"><input autocomplete="given-name"><input autocomplete="address-line1"><button>Continue to shipping</button></form>`, "/checkout")
     expect(scanPage().kind).toBeNull()
   })
+
+  test("sign-up form promotes copy-pasted autocomplete=current-password to new-password unless paired with new-password", () => {
+    page(
+      `<h1>Create an account</h1>
+      <form action="/sign-up" method="post">
+        <label for="e">Email</label><input id="e" type="email" name="email" autocomplete="email">
+        <label for="p">Password</label><input id="p" type="password" name="password" autocomplete="current-password">
+        <label><input type="checkbox" name="terms">I agree to the Terms of Service</label>
+        <button type="submit">Sign up</button>
+      </form>
+      <p>Already registered? <a href="/sign-in">Sign in</a></p>`,
+      "/app/sign-up",
+    )
+    const single = scanPage()
+    expect(single.kind).toBe("signup")
+    expect(single.fields.map((f) => f.role)).toEqual(["email", "new-password"])
+
+    // Both password and confirm box mistakenly tagged current-password on a sign-up form.
+    page(
+      `<h1>Create an account</h1>
+      <form action="/register" method="post">
+        <label for="e">Email</label><input id="e" type="email" autocomplete="email">
+        <label for="p">Password</label><input id="p" type="password" autocomplete="current-password">
+        <label for="c">Confirm password</label><input id="c" type="password" autocomplete="current-password">
+        <button type="submit">Sign up</button>
+      </form>`,
+      "/register",
+    )
+    const pair = scanPage()
+    expect(pair.kind).toBe("signup")
+    expect(pair.fields.map((f) => f.role)).toEqual(["email", "new-password", "new-password"])
+
+    // When a separate new-password box exists beside current-password, keep current-password as password.
+    page(
+      `<h1>Create an account</h1>
+      <form action="/register" method="post">
+        <label for="cur">Current password</label><input id="cur" type="password" autocomplete="current-password">
+        <label for="np">New password</label><input id="np" type="password" autocomplete="new-password">
+        <button type="submit">Sign up</button>
+      </form>`,
+      "/register",
+    )
+    const mixed = scanPage()
+    expect(mixed.kind).toBe("signup")
+    expect(mixed.fields.map((f) => f.role)).toEqual(["password", "new-password"])
+
+    // Ordinary login page with a Sign up link still stays login / password.
+    page(
+      `<h1>Sign in</h1>
+      <form action="/login" method="post">
+        <label for="e">Email</label><input id="e" type="email" autocomplete="email">
+        <label for="p">Password</label><input id="p" type="password" autocomplete="current-password">
+        <button type="submit">Sign in</button>
+      </form>
+      <p>Don't have an account? <a href="/sign-up">Sign up</a></p>`,
+      "/login",
+    )
+    const login = scanPage()
+    expect(login.kind).toBe("login")
+    expect(login.fields.map((f) => f.role)).toEqual(["email", "password"])
+  })
+
+  test("bare two-field email + password form whose own primary button says Sign up classifies as signup without false positives", () => {
+    page(
+      `<form method="post">
+        <label for="e">Email</label><input id="e" type="email" autocomplete="email">
+        <label for="p">Password</label><input id="p" type="password">
+        <button type="submit">Sign up</button>
+      </form>`,
+      "/",
+    )
+    const bare = scanPage()
+    expect(bare.kind).toBe("signup")
+    expect(bare.fields.map((f) => f.role)).toEqual(["email", "new-password"])
+
+    // Even when copy-pasting current-password onto a bare form whose own primary button says Create account.
+    page(
+      `<form method="post">
+        <label for="e">Email</label><input id="e" type="email" autocomplete="email">
+        <label for="p">Password</label><input id="p" type="password" autocomplete="current-password">
+        <button type="submit">Create account</button>
+      </form>`,
+      "/",
+    )
+    const create = scanPage()
+    expect(create.kind).toBe("signup")
+    expect(create.fields.map((f) => f.role)).toEqual(["email", "new-password"])
+
+    // Secondary Create account button beside a Continue submit stays login on /login.
+    page(
+      `<form method="post">
+        <input type="email" autocomplete="email">
+        <input type="password" autocomplete="current-password">
+        <button type="submit">Continue</button>
+        <button type="button">Create account</button>
+      </form>`,
+      "/login",
+    )
+    expect(scanPage().kind).toBe("login")
+
+    // Password-only confirmation prompt with no identifier field stays login, not signup.
+    page(
+      `<form method="post">
+        <input type="password" autocomplete="current-password">
+        <button type="submit">Register</button>
+      </form>`,
+      "/confirm",
+    )
+    expect(scanPage().kind).toBe("login")
+
+    // A login form whose own button says Sign in stays login even next to a Sign up link.
+    page(
+      `<form method="post">
+        <input type="email" autocomplete="email">
+        <input type="password" autocomplete="current-password">
+        <button type="submit">Sign in</button>
+      </form><a href="/signup">Sign up</a>`,
+      "/",
+    )
+    expect(scanPage().kind).toBe("login")
+  })
 })

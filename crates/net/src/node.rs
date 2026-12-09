@@ -26,7 +26,7 @@ use tracing::{debug, warn};
 use zeroize::Zeroizing;
 
 use crate::{
-    Membership, PAIR_ALPN, PeerId, Rendezvous, SYNC_ALPN,
+    APPROVE_ALPN, Membership, PAIR_ALPN, PeerId, Rendezvous, SYNC_ALPN,
     error::{Error, PAIRING_USED_REASON, Refusal, Result, close, refuse},
     fmt_id,
     sync::{
@@ -48,6 +48,9 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Separate from authenticated sync slots: an unidentified peer cannot consume those.
 const MAX_INBOUND_HANDSHAKES: usize = 256;
+/// Concurrent inbound approval exchanges. Their own budget, so a burst of
+/// approval messages never takes a sync slot from a member.
+const MAX_INBOUND_APPROVALS: usize = 8;
 
 /// Address validation (QUIC Retry) starts once this many handshake slots are
 /// in use. It can't be the default: iroh races one Initial over every path it
@@ -220,6 +223,7 @@ pub(crate) struct Inner {
     pub(crate) max_frame_len: usize,
     pub(crate) relays_enabled: bool,
     pub(crate) rendezvous: Rendezvous,
+    pub(crate) approvals: Arc<crate::approve::Inbox>,
     accept_task: AbortOnDrop,
 }
 
@@ -266,7 +270,11 @@ impl Node {
         };
         let mut builder = Endpoint::builder(presets::Minimal)
             .secret_key(SecretKey::from_bytes(&config.secret_key))
-            .alpns(vec![SYNC_ALPN.to_vec(), PAIR_ALPN.to_vec()])
+            .alpns(vec![
+                SYNC_ALPN.to_vec(),
+                PAIR_ALPN.to_vec(),
+                APPROVE_ALPN.to_vec(),
+            ])
             .relay_mode(relay_mode)
             .hooks(GateHook(gate.clone()));
         #[cfg(all(
@@ -315,10 +323,12 @@ impl Node {
             .map_err(|e| Error::Bind(e.to_string()))?;
 
         let handler: Arc<dyn DynSyncHandler> = Arc::new(handler);
+        let approvals = Arc::new(crate::approve::Inbox::default());
         let accept_task = AbortOnDrop(n0_future::task::spawn(accept_loop(
             endpoint.clone(),
             gate.clone(),
             handler.clone(),
+            approvals.clone(),
             Limits {
                 max_frame_len: config.max_frame_len,
                 session_timeout: config.inbound_sync_timeout,
@@ -334,6 +344,7 @@ impl Node {
                 max_frame_len: config.max_frame_len,
                 relays_enabled,
                 rendezvous: config.rendezvous,
+                approvals,
                 accept_task,
             }),
         })
@@ -454,6 +465,7 @@ async fn accept_loop(
     endpoint: Endpoint,
     gate: Arc<Gate>,
     handler: Arc<dyn DynSyncHandler>,
+    approvals: Arc<crate::approve::Inbox>,
     limits: Limits,
 ) {
     let Limits {
@@ -466,6 +478,7 @@ async fn accept_loop(
     // handshakes. Pairing has its own bounds after handoff.
     let handshakes = Arc::new(Semaphore::new(MAX_INBOUND_HANDSHAKES));
     let syncs = Arc::new(Semaphore::new(total));
+    let approves = Arc::new(Semaphore::new(MAX_INBOUND_APPROVALS));
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
@@ -488,7 +501,9 @@ async fn accept_loop(
                 };
                 let gate = gate.clone();
                 let handler = handler.clone();
+                let approvals = approvals.clone();
                 let syncs = syncs.clone();
+                let approves = approves.clone();
                 tasks.spawn(async move {
                     // The gate hook runs inside this await; a rejected peer never gets here.
                     let conn = match n0_future::time::timeout(HANDSHAKE_TIMEOUT, incoming).await {
@@ -516,6 +531,13 @@ async fn accept_loop(
                                 return;
                             };
                             serve_sync(conn, handler, max_frame_len, session_timeout).await;
+                        }
+                        APPROVE_ALPN => {
+                            let Ok(_permit) = approves.try_acquire_owned() else {
+                                refuse(&conn, Refusal::Busy);
+                                return;
+                            };
+                            crate::approve::serve(conn, approvals).await;
                         }
                         PAIR_ALPN => match gate.route_pairing() {
                             Ok(tx) => {
@@ -558,7 +580,7 @@ impl Drop for InboundSlot {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ConnKind {
     Sync,
-    Pair,
+    Approve,
 }
 
 struct Tracked {
@@ -642,9 +664,18 @@ impl Gate {
         Ok(())
     }
 
+    /// Checks active approval membership before opening or completing an approval stream.
+    pub fn check_approve_dial(&self, peer: &PeerId) -> Result<()> {
+        if !self.membership.can_approve(peer) {
+            return Err(Error::NotAMember(*peer));
+        }
+        Ok(())
+    }
+
     fn allow_dial(&self, peer: &PeerId, alpn: &[u8]) -> bool {
         match alpn {
             SYNC_ALPN => self.check_dial(peer).is_ok(),
+            APPROVE_ALPN => self.check_approve_dial(peer).is_ok(),
             PAIR_ALPN => true,
             _ => false,
         }
@@ -666,11 +697,17 @@ impl Gate {
                 }
                 ConnKind::Sync
             }
+            APPROVE_ALPN => {
+                if !self.membership.can_approve(&peer) {
+                    return Err((close::NOT_MEMBER, b"not a member"));
+                }
+                ConnKind::Approve
+            }
             PAIR_ALPN => {
                 if conn.side() == Side::Server {
                     st.pairing()?;
                 }
-                ConnKind::Pair
+                return Ok(());
             }
             _ => return Err((close::PROTOCOL, b"unknown alpn")),
         };
@@ -683,17 +720,20 @@ impl Gate {
         Ok(())
     }
 
-    /// Closes every tracked sync connection to a peer that [`Membership::is_member`] no
-    /// longer accepts.
+    /// Closes every tracked sync or approval connection whose peer no longer
+    /// satisfies that protocol's membership gate.
     pub fn enforce_membership(&self) -> usize {
         let mut st = self.lock();
         let mut closed = 0;
         for (peer, list) in st.conns.iter_mut() {
-            if self.membership.is_member(peer) {
-                continue;
-            }
+            let sync_ok = self.membership.is_member(peer);
+            let approve_ok = self.membership.can_approve(peer);
             list.retain(|t| {
-                if t.kind != ConnKind::Sync {
+                let allowed = match t.kind {
+                    ConnKind::Sync => sync_ok,
+                    ConnKind::Approve => approve_ok,
+                };
+                if allowed {
                     return true;
                 }
                 if let Some(conn) = t.live() {

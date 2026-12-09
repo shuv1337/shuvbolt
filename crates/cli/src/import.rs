@@ -36,20 +36,13 @@ pub struct Imported {
     pub tags: BTreeSet<String>,
     /// Where it came from, for an export that says (1Password's).
     pub source: Option<Source>,
-    /// The export's vault it was in, for an export that has
+    /// The name of the export's vault it was in, for an export that has
     /// vaults (a 1Password `.1pux`).
-    pub source_vault: Option<SourceVault>,
+    pub source_vault: Option<String>,
     pub sign_in_link: Option<(String, String)>,
     /// UTC date (`YYYY-MM-DD`) the password was last changed in the export, if
     /// known.
     pub password_changed: Option<String>,
-}
-
-pub struct SourceVault {
-    pub name: String,
-    pub id: Option<String>,
-    /// Account and vault indices in this export, used when the UUID is absent.
-    pub position: (usize, usize),
 }
 
 impl Imported {
@@ -93,7 +86,7 @@ pub struct MirrorVersion {
     /// which are the item's own.
     pub fields: BTreeSet<String>,
     /// For an item taken over, the case-folded tags 1Password last wrote:
-    /// a later sync removes those 1Password deleted and leaves Shuvbolt-only
+    /// a later sync removes those 1Password deleted and leaves Deadbolt-only
     /// tags untouched.
     pub tags: BTreeSet<String>,
 }
@@ -303,14 +296,6 @@ const BAD_VALUE: Reason = (
     "values that don't fit their fields kept as extra fields",
 );
 const PASSWORD_HISTORY: Reason = ("item's password history", "items' password history");
-const BAD_PASSKEY: Reason = (
-    "passkey without a usable relying party, key, id or user handle",
-    "passkeys without a usable relying party, key, id or user handle",
-);
-const PASSKEY_COUNTER: Reason = (
-    "passkey whose sign count restarts at 0, which its site may refuse",
-    "passkeys whose sign count restarts at 0, which their sites may refuse",
-);
 const LINKED_FIELD: Reason = ("linked field", "linked fields");
 const COLUMN: Reason = ("unrecognized column", "unrecognized columns");
 const TRASHED: Reason = ("trashed item", "trashed items");

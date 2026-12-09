@@ -10,10 +10,15 @@
 //! # Default "0" (off), maximum "1h"; same units as unlock_timeout.
 //! passkey_verify_grace = "0"
 //!
-//! # Lock when this computer sleeps or its screen locks (default true; always
-//! # true when `unlock_method = "device-session"`).
-//! # macOS sees both as they happen; Linux sees sleep on wake.
+//! # Lock when this computer sleeps (default true; always true when
+//! # `unlock_method = "device-session"`). macOS sees sleep as it happens;
+//! # Linux sees it on wake.
 //! lock_on_sleep = true
+//!
+//! # Lock when this computer's screen locks (default true; always true when
+//! # `unlock_method = "device-session"`). While false and the screen is locked,
+//! # `auto_approve_vaults` and cached ask leases are paused.
+//! lock_on_screen_lock = true
 //!
 //! # Quick unlock on macOS: "passphrase" (default), "touch-id", or
 //! # "device-session" (With this Mac, resets on restart).
@@ -40,6 +45,11 @@
 //! # off this computer (default false). `shuvbolt debug telemetry on` sets it.
 //! telemetry = true
 //!
+//! # iroh relays for pairing and sync in place of n0's public ones (default:
+//! # n0's). https:// URLs only. `DEADBOLT_RELAYS` (comma-separated) overrides
+//! # this for the daemon it's set for.
+//! relays = ["https://relay.example.com"]
+//!
 //! # Unpacked extension directories for debug updater fixtures only.
 //! # `shuvbolt browser uninstall --extension-dir <dir>` removes a registration.
 //! [[extensions]]
@@ -51,12 +61,14 @@
 //! the one source of truth for the CLI, the app's windows and the daemon: no
 //! client keeps its own copy.
 
+use std::env::VarError;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use deadbolt_client::telemetry;
+use deadbolt_net::Relays;
 use deadbolt_proto::daemon::{
     DEFAULT_SESSION_PASSPHRASE_AFTER_SECS, DEFAULT_TOUCH_ID_PASSPHRASE_AFTER_SECS,
     DEFAULT_UNLOCK_TIMEOUT_SECS, MAX_PASSKEY_VERIFY_GRACE_SECS, MAX_SESSION_PASSPHRASE_AFTER_SECS,
@@ -168,6 +180,8 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock_on_sleep: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_on_screen_lock: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unlock_method: Option<UnlockMethod>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passphrase_after: Option<String>,
@@ -192,19 +206,9 @@ pub struct Config {
     /// values; still logged in Activity). Example: `["Agent"]`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub auto_approve_vaults: Vec<String>,
-    /// Loopback socket address for the authenticated mobile sync HTTP server
-    /// (for example `127.0.0.1:7847`, fronted by Tailscale Serve). Must be loopback.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mobile_sync_bind: Option<SocketAddr>,
-    /// Optional HTTPS sync URL (for example `https://host.tail1234.ts.net`)
-    /// used as the default `--url` in `shuvbolt mobile pair`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mobile_sync_url: Option<String>,
-    /// Whether to write pre-sealed `DBMX` ciphertext blobs on checkpoint/sync
-    /// so paired phones can sync while the daemon is locked. Defaults to `true`
-    /// when `mobile_sync_bind` is set.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mobile_sync_cache: Option<bool>,
+    /// iroh relays to use in place of n0's public ones: `https://` URLs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relays: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extensions: Vec<ExtensionDir>,
 }
@@ -266,18 +270,23 @@ impl Config {
         }
         let _ = self.passkey_verify_grace()?;
         let _ = self.passphrase_after()?;
-        if let Some(addr) = self.mobile_sync_bind
-            && !addr.ip().is_loopback()
-        {
-            bail!(
-                "mobile_sync_bind ({addr}) must be a loopback address \
-                 (for example 127.0.0.1:7847 or [::1]:7847)"
-            );
-        }
-        if let Some(url) = self.mobile_sync_url.as_deref() {
-            validate_mobile_sync_url(url).context("invalid mobile_sync_url")?;
-        }
+        check_relays("relays", &self.relays)?;
         Ok(())
+    }
+
+    /// The relays the daemon's nodes use: `DEADBOLT_RELAYS` over `relays`, and n0's
+    /// public ones when neither names any.
+    pub fn relays(&self) -> Result<Relays> {
+        self.relays_with(env(RELAYS_ENV))
+    }
+
+    fn relays_with(&self, var: Result<String, VarError>) -> Result<Relays> {
+        let var = match var {
+            Ok(v) => Some(v),
+            Err(VarError::NotPresent) => None,
+            Err(VarError::NotUnicode(_)) => bail!("{RELAYS_ENV} is not valid UTF-8"),
+        };
+        relays_from(var.as_deref(), &self.relays)
     }
 
     /// The registered extension directory `dir` (absolute, as registered).
@@ -311,6 +320,15 @@ impl Config {
             return true;
         }
         self.lock_on_sleep.unwrap_or(true)
+    }
+
+    /// Whether the daemon locks when the OS screen locks. Defaults to `true`
+    /// and stays `true` while `With this Mac` (`device-session`) is active.
+    pub fn lock_on_screen_lock(&self) -> bool {
+        if self.unlock_method() == UnlockMethod::DeviceSession {
+            return true;
+        }
+        self.lock_on_screen_lock.unwrap_or(true)
     }
 
     /// The active quick-unlock method on this device.
@@ -364,44 +382,6 @@ impl Config {
                 && (entry.eq_ignore_ascii_case(vault_name) || entry.eq_ignore_ascii_case(vault_id))
         })
     }
-
-    /// Whether pre-sealed `DBMX` ciphertext caching is enabled. Defaults to
-    /// `true` whenever `mobile_sync_bind` is configured.
-    pub fn mobile_sync_cache_enabled(&self) -> bool {
-        self.mobile_sync_cache
-            .unwrap_or_else(|| self.mobile_sync_bind.is_some())
-    }
-
-    /// The normalized `mobile_sync_url`, if configured and valid.
-    pub fn mobile_sync_url(&self) -> Option<String> {
-        self.mobile_sync_url
-            .as_deref()
-            .and_then(|raw| validate_mobile_sync_url(raw).ok())
-    }
-}
-
-/// Validates and normalizes an HTTPS mobile sync URL (no userinfo, query, or
-/// fragment; trailing slash stripped).
-pub fn validate_mobile_sync_url(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    let parsed =
-        url::Url::parse(trimmed).with_context(|| format!("not a valid URL: {trimmed:?}"))?;
-    if parsed.scheme() != "https" {
-        bail!(
-            "mobile sync URL must use https:// (got {}://)",
-            parsed.scheme()
-        );
-    }
-    if parsed.host_str().is_none_or(str::is_empty) {
-        bail!("mobile sync URL must have a host");
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        bail!("mobile sync URL must not include credentials");
-    }
-    if parsed.query().is_some() || parsed.fragment().is_some() {
-        bail!("mobile sync URL must not include a query string or fragment");
-    }
-    Ok(parsed.as_str().trim_end_matches('/').to_owned())
 }
 
 /// Where this process posts OTLP traces. `setting` is
@@ -484,7 +464,6 @@ pub fn validate_passphrase_after_secs(method: UnlockMethod, secs: u64) -> Result
         }
     }
 }
-
 /// Updates Touch ID unlock in `path` (`config.toml`), preserving other settings.
 pub fn set_touch_id(path: &Path, enabled: bool, watch: bool) -> Result<()> {
     let method = if enabled {
@@ -520,6 +499,7 @@ pub struct SettingsPatch {
     pub unlock_timeout_secs: Option<u64>,
     pub passkey_verify_grace_secs: Option<u64>,
     pub lock_on_sleep: Option<bool>,
+    pub lock_on_screen_lock: Option<bool>,
     pub clipboard_clear_secs: Option<u64>,
     pub unlock_method: Option<UnlockMethod>,
     pub passphrase_after_secs: Option<u64>,
@@ -530,6 +510,7 @@ impl SettingsPatch {
         self.unlock_timeout_secs.is_none()
             && self.passkey_verify_grace_secs.is_none()
             && self.lock_on_sleep.is_none()
+            && self.lock_on_screen_lock.is_none()
             && self.clipboard_clear_secs.is_none()
             && self.unlock_method.is_none()
             && self.passphrase_after_secs.is_none()
@@ -559,6 +540,9 @@ pub fn set_settings(path: &Path, patch: SettingsPatch) -> Result<()> {
     if target_method == UnlockMethod::DeviceSession && patch.lock_on_sleep == Some(false) {
         bail!("lock on sleep must stay on while With this Mac is enabled");
     }
+    if target_method == UnlockMethod::DeviceSession && patch.lock_on_screen_lock == Some(false) {
+        bail!("lock on screen lock must stay on while With this Mac is enabled");
+    }
     if let Some(secs) = patch.passphrase_after_secs {
         validate_passphrase_after_secs(target_method, secs)?;
     }
@@ -584,10 +568,14 @@ pub fn set_settings(path: &Path, patch: SettingsPatch) -> Result<()> {
             }
             if method == UnlockMethod::DeviceSession {
                 cfg.lock_on_sleep = Some(true);
+                cfg.lock_on_screen_lock = Some(true);
             }
         }
         if let Some(on) = patch.lock_on_sleep {
             cfg.lock_on_sleep = Some(on);
+        }
+        if let Some(on) = patch.lock_on_screen_lock {
+            cfg.lock_on_screen_lock = Some(on);
         }
         if let Some(secs) = patch.passphrase_after_secs {
             cfg.passphrase_after = Some(format_passphrase_after(target_method, secs));
@@ -734,6 +722,65 @@ pub fn parse_timeout(text: &str) -> Result<Option<Duration>> {
     Ok(Some(Duration::from_secs(secs)))
 }
 
+/// Overrides `relays` in `config.toml` for the daemon it's set for: comma-separated
+/// `https://` URLs.
+pub const RELAYS_ENV: &str = "DEADBOLT_RELAYS";
+
+/// [`Config::relays`] given `DEADBOLT_RELAYS`'s value, if set.
+fn relays_from(var: Option<&str>, configured: &[String]) -> Result<Relays> {
+    let (source, urls): (&str, Vec<String>) = match var.map(str::trim) {
+        Some("") => (RELAYS_ENV, Vec::new()),
+        Some(var) => (
+            RELAYS_ENV,
+            var.split(',').map(|url| url.trim().to_string()).collect(),
+        ),
+        None => (
+            "relays",
+            configured
+                .iter()
+                .map(|url| url.trim().to_string())
+                .collect(),
+        ),
+    };
+    check_relays(source, &urls)?;
+    Ok(if urls.is_empty() {
+        Relays::N0
+    } else {
+        Relays::Custom(urls)
+    })
+}
+
+/// Refuses a relay that isn't a plain `https://` URL. Errors name the entry by
+/// position, never echo it: a mistyped URL may hold a password.
+fn check_relays(source: &str, urls: &[String]) -> Result<()> {
+    for (index, text) in urls.iter().enumerate() {
+        let entry = index + 1;
+        let text = text.trim();
+        if text.is_empty() {
+            bail!("{source}: relay {entry} is empty");
+        }
+        if text.chars().any(char::is_whitespace) {
+            bail!("{source}: relay {entry} isn't a URL");
+        }
+        let Ok(url) = url::Url::parse(text) else {
+            bail!("{source}: relay {entry} isn't a URL");
+        };
+        if url.scheme() != "https" {
+            bail!("{source}: relay {entry} must be an https:// URL");
+        }
+        if url.host_str().is_none_or(str::is_empty) {
+            bail!("{source}: relay {entry} has no host");
+        }
+        if !url.username().is_empty() || url.password().is_some() {
+            bail!("{source}: relay {entry} must not carry a user name or password");
+        }
+        if url.query().is_some() || url.fragment().is_some() {
+            bail!("{source}: relay {entry} must not carry a query or fragment");
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -853,12 +900,94 @@ mod tests {
         assert!(!Config::load(&path).unwrap().telemetry());
     }
 
+    /// `relays` takes https URLs only, and `DEADBOLT_RELAYS` overrides it; with
+    /// neither, the node uses n0's relays.
+    #[test]
+    fn relays_come_from_the_environment_over_the_file() {
+        let custom = |urls: &[&str]| Relays::Custom(urls.iter().map(|u| u.to_string()).collect());
+        let file = Config::parse("relays = [\"https://relay.example.com\"]").unwrap();
+        assert_eq!(
+            relays_from(None, &file.relays).unwrap(),
+            custom(&["https://relay.example.com"])
+        );
+        assert_eq!(relays_from(None, &[]).unwrap(), Relays::N0);
+        assert_eq!(relays_from(Some(""), &file.relays).unwrap(), Relays::N0);
+        assert_eq!(relays_from(Some("  "), &file.relays).unwrap(), Relays::N0);
+        assert_eq!(
+            relays_from(None, &[" https://relay.example.com ".to_string()]).unwrap(),
+            custom(&["https://relay.example.com"])
+        );
+        assert_eq!(
+            relays_from(
+                Some("https://a.example.com, https://b.example.com:8443/"),
+                &file.relays
+            )
+            .unwrap(),
+            custom(&["https://a.example.com", "https://b.example.com:8443/"])
+        );
+        assert!(Config::parse("relays = []").unwrap().relays.is_empty());
+    }
+
+    #[test]
+    fn a_relay_that_isnt_a_plain_https_url_is_refused() {
+        for bad in [
+            "http://relay.example.com",
+            "relay.example.com",
+            "not a url",
+            "",
+            "https://user:secret@relay.example.com",
+            "https://relay.example.com/?token=secret",
+            "https://a.example.com/ https://user:secret@b.example.com",
+            "ftp://relay.example.com",
+        ] {
+            let error = Config::parse(&format!("relays = [{bad:?}]")).unwrap_err();
+            assert!(!format!("{error:#}").contains("secret"), "{error:#}");
+            let error = relays_from(Some(&format!("https://ok.example.com,{bad}")), &[]);
+            let error = format!("{:#}", error.unwrap_err());
+            assert!(error.contains("relay 2"), "{bad:?}: {error}");
+            assert!(!error.contains("secret"), "{error}");
+        }
+        // An empty entry between commas, or a trailing comma.
+        assert!(relays_from(Some("https://a.example.com,,https://b.example.com"), &[]).is_err());
+        assert!(relays_from(Some("https://a.example.com,"), &[]).is_err());
+    }
+
+    #[test]
+    fn non_utf8_relays_env_is_refused_without_echoing_it() {
+        let file = Config::parse("relays = [\"https://relay.example.com\"]").unwrap();
+        assert_eq!(
+            file.relays_with(Err(VarError::NotPresent)).unwrap(),
+            Relays::Custom(vec!["https://relay.example.com".to_owned()])
+        );
+        assert_eq!(file.relays_with(Ok(String::new())).unwrap(), Relays::N0);
+        let bad = std::ffi::OsString::from("https://user:secret@relay.example.com");
+        let error = format!(
+            "{:#}",
+            file.relays_with(Err(VarError::NotUnicode(bad)))
+                .unwrap_err()
+        );
+        assert_eq!(error, "DEADBOLT_RELAYS is not valid UTF-8");
+        assert!(!error.contains("secret"), "{error}");
+    }
+
     #[test]
     fn lock_on_sleep_is_on_unless_turned_off() {
         let parse = |text: &str| toml::from_str::<Config>(text).unwrap().lock_on_sleep();
         assert!(parse(""));
         assert!(parse("lock_on_sleep = true"));
         assert!(!parse("lock_on_sleep = false\nunlock_timeout = \"8h\""));
+
+        let parse_screen = |text: &str| {
+            toml::from_str::<Config>(text)
+                .unwrap()
+                .lock_on_screen_lock()
+        };
+        assert!(parse_screen(""));
+        assert!(parse_screen("lock_on_sleep = false"));
+        assert!(parse_screen("lock_on_screen_lock = true"));
+        assert!(!parse_screen(
+            "lock_on_screen_lock = false\nunlock_timeout = \"1d\""
+        ));
     }
 
     #[test]
@@ -1059,13 +1188,15 @@ mod tests {
             &path,
             SettingsPatch {
                 lock_on_sleep: Some(false),
+                lock_on_screen_lock: Some(false),
                 ..SettingsPatch::default()
             },
         )
         .unwrap();
         assert!(!Config::load(&path).unwrap().lock_on_sleep());
+        assert!(!Config::load(&path).unwrap().lock_on_screen_lock());
 
-        // Refuses enabling DeviceSession with lock_on_sleep = false.
+        // Refuses enabling DeviceSession with lock_on_sleep or lock_on_screen_lock = false.
         assert!(
             set_settings(
                 &path,
@@ -1077,8 +1208,19 @@ mod tests {
             )
             .is_err()
         );
+        assert!(
+            set_settings(
+                &path,
+                SettingsPatch {
+                    unlock_method: Some(UnlockMethod::DeviceSession),
+                    lock_on_screen_lock: Some(false),
+                    ..SettingsPatch::default()
+                },
+            )
+            .is_err()
+        );
 
-        // Enabling DeviceSession flips lock_on_sleep on and defaults passphrase_after to 8h.
+        // Enabling DeviceSession flips both lock toggles on and defaults passphrase_after to 8h.
         set_settings(
             &path,
             SettingsPatch {
@@ -1090,6 +1232,7 @@ mod tests {
         let cfg = Config::load(&path).unwrap();
         assert_eq!(cfg.unlock_method(), UnlockMethod::DeviceSession);
         assert!(cfg.lock_on_sleep());
+        assert!(cfg.lock_on_screen_lock());
         assert_eq!(
             cfg.passphrase_after().unwrap(),
             Some(Duration::from_secs(DEFAULT_SESSION_PASSPHRASE_AFTER_SECS))
@@ -1149,48 +1292,5 @@ mod tests {
         let cfg = Config::load(&path).unwrap();
         assert_eq!(cfg.passphrase_after.as_deref(), Some("never"));
         assert_eq!(cfg.passphrase_after().unwrap(), None);
-    }
-
-    #[test]
-    fn mobile_sync_config_requires_loopback_and_https_url() {
-        let cfg = Config::parse(
-            "mobile_sync_bind = \"127.0.0.1:7847\"\n\
-             mobile_sync_url = \"https://shuvdev.tail1234.ts.net/\"\n",
-        )
-        .unwrap();
-        assert_eq!(
-            cfg.mobile_sync_bind,
-            Some("127.0.0.1:7847".parse().unwrap())
-        );
-        assert_eq!(
-            cfg.mobile_sync_url().as_deref(),
-            Some("https://shuvdev.tail1234.ts.net")
-        );
-        assert!(cfg.mobile_sync_cache_enabled());
-
-        let v6 = Config::parse("mobile_sync_bind = \"[::1]:7847\"\nmobile_sync_cache = false\n")
-            .unwrap();
-        assert!(!v6.mobile_sync_cache_enabled());
-        assert!(!Config::default().mobile_sync_cache_enabled());
-
-        for bad_bind in ["0.0.0.0:7847", "192.168.1.5:7847", "[::]:7847"] {
-            let err = Config::parse(&format!("mobile_sync_bind = \"{bad_bind}\"\n"))
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("loopback"), "{bad_bind}: {err}");
-        }
-
-        for bad_url in [
-            "http://shuvdev.tail1234.ts.net",
-            "https://user:pass@shuvdev.tail1234.ts.net",
-            "https://shuvdev.tail1234.ts.net?foo=1",
-            "https://shuvdev.tail1234.ts.net#frag",
-            "not-a-url",
-        ] {
-            assert!(
-                Config::parse(&format!("mobile_sync_url = \"{bad_url}\"\n")).is_err(),
-                "should reject {bad_url}"
-            );
-        }
     }
 }

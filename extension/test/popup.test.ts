@@ -1,12 +1,13 @@
 // The toolbar popup's own page: what it shows for the tab in front, and what
 // a repaint is owed to.
-import { describe, expect, test } from "bun:test"
+import { afterAll, beforeAll, describe, expect, test } from "bun:test"
 import type { PopupForms, PopupReply } from "../src/messages"
 import { ACCOUNTS, CARDS, IDENTITIES, VISA_REF, installChrome, settle, type FakeChrome } from "./chrome"
 
 // happy-dom's own animations reject their `finished` promise when the next
 // paint cancels them, which a browser's popup ignores: land them at once.
-Element.prototype.animate = (() => ({ finished: Promise.resolve(), cancel() {}, commitStyles() {}, play() {}, pause() {} })) as unknown as Element["animate"]
+const animate = Element.prototype.animate
+const instantAnimate = (() => ({ finished: Promise.resolve(), cancel() {}, commitStyles() {}, play() {}, pause() {} })) as unknown as Element["animate"]
 
 const root = document.createElement("div")
 root.id = "app"
@@ -33,8 +34,19 @@ fake.runtimeAnswer = (message) => {
 const clipboard: string[] = []
 Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => void clipboard.push(text) } })
 // The popup reads #app and paints as it loads.
-await import("../src/popup")
-await settle()
+Element.prototype.animate = instantAnimate
+try {
+  await import("../src/popup")
+  await settle()
+} finally {
+  Element.prototype.animate = animate
+}
+beforeAll(() => {
+  Element.prototype.animate = instantAnimate
+})
+afterAll(() => {
+  Element.prototype.animate = animate
+})
 
 /** The background's status push, which repaints the popup. */
 async function push() {
@@ -122,7 +134,7 @@ describe("the popup's chrome", () => {
     // Settings is the header's one control; nothing unexplained beside it.
     expect([...root.querySelectorAll(".top button")].map((b) => b.getAttribute("aria-label"))).toEqual(["Settings"])
     expect(root.textContent).not.toContain("never copies passwords")
-    expect(texts(".bottom .mono")).toEqual(["0.4.0"])
+    expect(texts(".bottom .mono")).toEqual(["1.0.0 · host 0.4.0"])
     for (const [status, said] of [[{ state: "locked", detail: "Unlock Deadbolt" }, "Locked"], [{ state: "not-installed" }, "Not connected"], [{ state: "not-set-up" }, "Not set up"]] as const) {
       reply = loaded({ status })
       await push()
@@ -181,14 +193,17 @@ describe("cards and addresses", () => {
   const forms = (over: Partial<PopupForms> = {}): PopupForms => ({ cards: CARDS, identities: IDENTITIES, canVerify: true, ...over })
   const heads = () => texts(".site .section-head .label")
 
-  test("cards list under the logins on any page, to copy from; addresses only where the page has fields for one", async () => {
+  test("cards and addresses list under the logins on any page; each gets Fill only where the page has fields for it", async () => {
     answers = { "db:popup-record": { state: "off" } }
     reply = loaded({ site: "example.com", accounts: ACCOUNTS, forms: forms() })
     await push()
-    expect(heads()).toEqual(["Logins", "Cards"])
+    expect(heads()).toEqual(["Logins", "Cards", "Addresses"])
+    // What the vault has is always there to see; with no address form, no Fill for it.
+    expect(texts(".identity-row .form-sub")).toEqual(["Alex Mercer · 123 Main St, Brooklyn"])
+    expect(root.querySelector(".identity-row .btn")).toBeNull()
     // A login's classes stay a login's.
     expect(texts(".account-title")).toEqual(ACCOUNTS.map((a) => a.title))
-    expect(texts(".form-title")).toEqual(["Visa •••• 4242"])
+    expect(texts(".form-title")).toEqual(["Visa •••• 4242", "Home"])
     expect(texts(".card-row .form-sub")).toEqual(["08/28"])
     expect(texts(".copy-pill")).toEqual(["Number", "Expiry", "CVV"])
     // The card has no security code: nothing to copy there.
@@ -207,6 +222,11 @@ describe("cards and addresses", () => {
     expect(document.getElementById("cards-aside")?.textContent).toBe("Into Stripe")
     expect(texts(".identity-row .form-sub")).toEqual(["Alex Mercer · 123 Main St, Brooklyn"])
     expect([...root.querySelectorAll(".btn.primary")].map((b) => b.getAttribute("aria-label"))).toEqual(["Fill Visa •••• 4242"])
+    // A card-only checkout: the addresses it has no fields for go under the logins.
+    reply = loaded({ site: "example.com", accounts: ACCOUNTS, forms: forms({ cardFill: {} }) })
+    await push()
+    expect(heads()).toEqual(["Cards", "Logins", "Addresses"])
+    expect(root.querySelector(".identity-row .btn")).toBeNull()
     // With a login form showing too, the logins keep their place.
     reply = loaded({ site: "example.com", accounts: ACCOUNTS, forms: forms({ cardFill: {}, identityFill: true, loginForm: true }) })
     await push()
@@ -218,12 +238,12 @@ describe("cards and addresses", () => {
   test("a guest checkout shows its cards at once, with no box about logins", async () => {
     reply = loaded({ site: "shop.example", accounts: [], forms: forms({ cardFill: {} }) })
     await push()
-    expect(heads()).toEqual(["Cards"])
+    expect(heads()).toEqual(["Cards", "Addresses"])
     expect(root.querySelector(".empty")).toBeNull()
     // Without a checkout, a site with no logins still says so, above the cards.
     reply = loaded({ site: "shop.example", accounts: [], forms: forms() })
     await push()
-    expect(heads()).toEqual(["Logins", "Cards"])
+    expect(heads()).toEqual(["Logins", "Cards", "Addresses"])
     expect(root.querySelector(".empty")?.textContent).toContain("No logins saved for shop.example")
   })
 
@@ -284,5 +304,97 @@ describe("cards and addresses", () => {
     await changed(1)
     expect(sentOf("db:popup-load").length).toBe(loads + 1)
     expect(root.querySelector(".card-row .btn.primary")?.getAttribute("aria-label")).toBe("Fill Visa •••• 4242")
+  })
+})
+
+test("a passwordless provider row offers Sign in through its dedicated message", async () => {
+  fake.tabs = { 1: { active: true, windowId: 7 } }
+  reply = loaded({ site: "app.test", accounts: [{ ...ACCOUNTS[0], hasPassword: false, signIn: { provider: "google", account: "alex@gmail.com" } }] })
+  answers["db:popup-signin"] = { ok: false, message: "Open the provider." }
+  await push()
+  const buttons = [...root.querySelectorAll<HTMLButtonElement>(".account button")]
+  expect(buttons.some((b) => b.textContent === "Fill")).toBe(false)
+  const signIn = buttons.find((b) => b.textContent === "Sign in")!
+  expect(!!signIn).toBe(true)
+  await click(signIn)
+  expect(fake.sent.some((m) => (m as { type: string }).type === "db:popup-signin")).toBe(true)
+})
+
+describe("a tab or a daemon the popup can't reach", () => {
+  const forms = (over: Partial<PopupForms> = {}): PopupForms => ({ cards: CARDS, identities: IDENTITIES, canVerify: true, ...over })
+
+  test("Deadbolt not running is said as that, with one button, and nothing to unlock", async () => {
+    answers = { "db:popup-record": { state: "off" } }
+    reply = loaded({ status: { state: "stopped" } })
+    await push()
+    expect(root.querySelector(".state")?.textContent).toContain("Shuvbolt isn't running")
+    expect(root.textContent).not.toMatch(/unlock/i)
+    expect(texts(".state .btn")).toEqual(["Open Shuvbolt"])
+    expect(openLink()).toBeNull()
+    expect(root.textContent).toContain("Not running")
+  })
+
+  test("why an unlock failed stays through the status push that follows it, and goes when Deadbolt moves on", async () => {
+    const locked = { state: "locked", detail: "Unlock Deadbolt" } as const
+    reply = loaded({ status: locked })
+    answers = { "db:popup-record": { state: "off" }, "db:popup-unlock": { ok: false, app: false, message: "Another build of Deadbolt is running. Quit it, then try again." } }
+    await push()
+    expect(root.querySelector("#open-help")).toBeNull()
+    await click(root.querySelector(".state .btn"))
+    const note = () => root.querySelector(".body #open-help")?.textContent ?? ""
+    expect(note()).toContain("Another build of Deadbolt is running.")
+    // The background asked the host how Deadbolt stands; its answer repaints the popup. Still locked: still said.
+    reply = loaded({ status: { ...locked, touchId: true } })
+    await push()
+    expect(note()).toContain("Another build of Deadbolt is running.")
+    expect(root.querySelectorAll("#open-help")).toHaveLength(1)
+    // The next ask takes it down before it answers; a cancel says nothing new.
+    answers["db:popup-unlock"] = { ok: false, app: false, cancelled: true }
+    await click(root.querySelector(".state .btn"))
+    expect(root.querySelector("#open-help")).toBeNull()
+    // Said again, then Deadbolt stops: the note was about a locked vault.
+    answers["db:popup-unlock"] = { ok: false, app: false, message: "Couldn't open Deadbolt. Open it yourself, then unlock it there." }
+    await click(root.querySelector(".state .btn"))
+    expect(note()).toContain("Couldn't open Deadbolt.")
+    reply = loaded({ status: { state: "stopped" } })
+    await push()
+    expect(root.querySelector("#open-help")).toBeNull()
+    reply = loaded({ status: locked })
+    await push()
+    expect(root.querySelector("#open-help")).toBeNull()
+  })
+
+  test("a page with an address form and no address saved says so, with the way to add one", async () => {
+    reply = loaded({ site: "claims.example", accounts: [], forms: forms({ identities: [], identityFill: true }) })
+    await push()
+    expect(texts(".site .section-head .label")).toContain("Addresses")
+    expect(root.querySelector(".empty-row")?.textContent).toContain("No addresses saved yet.")
+    expect(root.querySelector(".identity-row")).toBeNull()
+    await click(root.querySelector(".empty-row .link"))
+    expect(sentOf("db:open-app").length).toBeGreaterThan(0)
+    // No address form and none saved: nothing about addresses at all.
+    reply = loaded({ site: "claims.example", accounts: [], forms: forms({ identities: [] }) })
+    await push()
+    expect(texts(".site .section-head .label")).not.toContain("Addresses")
+    expect(root.querySelector(".empty-row")).toBeNull()
+  })
+
+  test("a tab with no content script offers to refresh it, and does", async () => {
+    reply = loaded({ site: "claims.example", accounts: ACCOUNTS })
+    await push()
+    expect(root.querySelector(".tab-bar")).toBeNull()
+    reply = loaded({ site: "claims.example", accounts: ACCOUNTS, unreachable: true })
+    await push()
+    expect(root.querySelector(".tab-bar .tab-text")?.textContent).toBe("Refresh this tab so Deadbolt can fill here.")
+    const close = window.close
+    let closed = 0
+    window.close = () => void closed++
+    try {
+      await click(root.querySelector(".tab-bar .btn"))
+    } finally {
+      window.close = close
+    }
+    expect(fake.reloadedTabs).toEqual([1])
+    expect(closed).toBe(1)
   })
 })

@@ -23,6 +23,8 @@ pub(super) struct ReqCtx<'a> {
     pub caller: &'a CallerInfo,
     /// Whether this caller may be shown recovery kits.
     pub can_show_kits: bool,
+    /// The browser profile the request carries (`Request::profile`).
+    pub profile: Option<&'a crate::protocol::Secret>,
     /// Where the client's span sits, when the request carried one: the
     /// command's span is its child, so one trace spans both processes.
     pub trace: Option<Ctx>,
@@ -39,6 +41,7 @@ impl<'a> ReqCtx<'a> {
             conv,
             caller: CALLER.get_or_init(|| CallerInfo::unverified("test")),
             can_show_kits: true,
+            profile: None,
             trace: None,
             socket: "control",
         }
@@ -193,6 +196,7 @@ impl Daemon {
                 unlock_timeout_secs,
                 passkey_verify_grace_secs,
                 lock_on_sleep,
+                lock_on_screen_lock,
                 clipboard_clear_secs,
                 unlock_method,
                 passphrase_after_secs,
@@ -201,6 +205,7 @@ impl Daemon {
                     unlock_timeout_secs,
                     passkey_verify_grace_secs,
                     lock_on_sleep,
+                    lock_on_screen_lock,
                     clipboard_clear_secs,
                     unlock_method,
                     passphrase_after_secs,
@@ -297,10 +302,6 @@ impl Daemon {
             | Command::VaultConfirmReinstated { .. }
             | Command::VaultStatus { .. }
             | Command::RecoveryRotate { .. }) => self.recovery_command(command),
-            command @ (Command::MobileExport { .. }
-            | Command::MobilePair { .. }
-            | Command::MobileList { .. }
-            | Command::MobileRevoke { .. }) => self.mobile_command(command),
             command @ (Command::RemoteSet { .. }
             | Command::RemoteShow { .. }
             | Command::RemoteSync { .. }
@@ -319,6 +320,9 @@ impl Daemon {
                 passphrase,
             } => pairing::join(&self, ctx.conv, device_name, passphrase).await,
             Command::Pair { code, vault } => pairing::pair(&self, ctx.conv, code, vault).await,
+            Command::QrPair { vaults, all, mode } => {
+                crate::mobile_pair::daemon_qr_pair(&self, ctx.conv, vaults, all, mode).await
+            }
             Command::ItemGet {
                 vault,
                 query,
@@ -326,19 +330,49 @@ impl Daemon {
                 ssh_private,
                 files,
                 deleted,
-            } => Ok(Reply::Item {
-                item: self.with(|s| {
-                    items::get(
+            } => {
+                // Pin the resolved (vault, item) in one lock acquisition so a
+                // non-SSH lookup returns directly without re-resolving and an
+                // SSH export refuses any identity drift while Touch ID is up.
+                let needs_confirm = ssh_private && self.asks_before_ssh_export(ctx.caller);
+                let (vault_id, initial) = self.with(|s| {
+                    let vault_id = s.resolve(vault.as_deref())?;
+                    let item = items::get(
                         s,
                         vault.as_deref(),
                         &query,
                         otp,
-                        ssh_private,
+                        ssh_private && !needs_confirm,
                         &files,
                         deleted,
-                    )
-                })?,
-            }),
+                    )?;
+                    Ok((vault_id, item))
+                })?;
+                if !needs_confirm || initial.kind != "ssh" {
+                    return Ok(Reply::Item { item: initial });
+                }
+                self.confirm_ssh_export(ctx.caller, ctx.conv, &initial.label)
+                    .await?;
+                let item = self.with(|s| {
+                    let fresh_vault = s.resolve(vault.as_deref())?;
+                    if fresh_vault != vault_id {
+                        return Err(super::fail(
+                            ErrorCode::Cancelled,
+                            "an item changed while waiting for Touch ID; try again",
+                        ));
+                    }
+                    let fresh =
+                        items::get(s, vault.as_deref(), &query, otp, true, &files, deleted)?;
+                    if fresh.id != initial.id {
+                        return Err(super::fail(
+                            ErrorCode::Cancelled,
+                            "an item changed while waiting for Touch ID; try again",
+                        ));
+                    }
+                    Ok(fresh)
+                })?;
+                Ok(Reply::Item { item })
+            }
             Command::ItemCode { vault, query } => Ok(Reply::Code {
                 code: self.with(|s| {
                     items::code(s, vault.as_deref(), &query, crate::config::wall_clock())
@@ -434,43 +468,24 @@ impl Daemon {
                 by_vault,
             } => {
                 // Mapping needs no session: it runs before taking the lock.
-                let (items, mut report) = crate::import::parse_with(export.expose(), &files)?;
+                let parsed = crate::import::parse_with(export.expose(), &files)?;
                 drop((export, files));
-                // Keep the kits outside `with`, which may itself return an
-                // error if an uncertain append quarantined the session.
-                let mut created = Vec::new();
-                let result = self.with(|s| {
-                    super::import::import(
-                        s,
-                        vault.as_deref(),
-                        (items, &mut report),
-                        apply,
-                        by_vault,
-                        &mut created,
-                    )
-                });
-                let error = match result {
-                    Ok(()) => None,
-                    Err(err) if !created.is_empty() => {
-                        // Older clients already display warnings and kits.
-                        let warning = format!("import stopped early; counts are planned: {err:#}");
-                        report.warnings.push(crate::protocol::Tally {
-                            count: 1,
-                            one: warning.clone(),
-                            many: warning,
-                        });
-                        Some(format!("{err:#}"))
-                    }
-                    Err(err) => return Err(err),
-                };
+                let (report, created) = self.with(|s| {
+                    let (report, created) =
+                        super::import::import(s, vault.as_deref(), parsed, apply, by_vault)?;
+                    let created = created
+                        .into_iter()
+                        .map(|(id, words)| crate::protocol::CreatedVault {
+                            vault: s.vault_info(&id),
+                            recovery_kit: crate::protocol::Secret::new(words.as_str()),
+                        })
+                        .collect();
+                    Ok((report, created))
+                })?;
                 if apply {
                     self.sync_now.notify_one();
                 }
-                Ok(Reply::Import {
-                    report,
-                    created,
-                    error,
-                })
+                Ok(Reply::Import { report, created })
             }
             Command::SendCreate {
                 secret,
@@ -611,6 +626,12 @@ impl Daemon {
                 }
                 Ok(Reply::Done)
             }
+            Command::SiteUsed { origin, login } => {
+                self.with(|s| {
+                    autofill::note_used(s, &origin, &login, crate::config::wall_clock())
+                })?;
+                Ok(Reply::Done)
+            }
             Command::FormItems { origin, kinds } => self.form_items(&origin, &kinds),
             Command::FormFill {
                 origin,
@@ -629,7 +650,18 @@ impl Daemon {
             Command::Ask { broker, purpose } => {
                 self.ask(ctx.caller, ctx.conv, broker, purpose).await
             }
-            Command::AskDecide { id, decision } => self.ask_decide(ctx.caller, &id, decision),
+            Command::AskDecide {
+                id,
+                decision,
+                chosen,
+            } => {
+                self.ask_decide(ctx.caller, ctx.conv, &id, decision, chosen)
+                    .await
+            }
+            Command::BrowserEnroll => self.browser_enroll(ctx.caller, ctx.conv, ctx.profile).await,
+            Command::BrowserProfile => self.browser_profile(ctx.caller, ctx.profile),
+            Command::BrowserProfiles => self.browser_profiles(),
+            Command::BrowserForget { id } => self.browser_forget(&id),
             command @ (Command::Health { .. }
             | Command::HealthIgnore { .. }
             | Command::BreachChecksSet { .. }) => self.health_command(command).await,

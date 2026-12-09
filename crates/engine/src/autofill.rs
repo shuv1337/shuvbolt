@@ -6,15 +6,18 @@
 //! filled there too, but a page only ever saves, links or updates logins of
 //! its own site ([`Site::owns_url`]).
 //!
-//! A site's logins are listed closest first (see [`autofill::rank`]), then the
-//! most recently filled on this device, then by title.
+//! A site's logins are listed closest first (see [`autofill::rank`]), then by
+//! local decayed frecency and most recently filled on this device, then by title.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use deadbolt_core::autofill::{self, Status, item_name};
 pub use deadbolt_core::autofill::{otp, urls, value};
-use deadbolt_core::listing::{SIGN_IN_HOSTS, saved_at_provider, sign_in_name, sign_in_provider};
+use deadbolt_core::listing::{
+    SIGN_IN_SAVED_HOSTS, saved_at_provider, sign_in_name, sign_in_provider,
+};
 use deadbolt_core::site::recipe::{RECIPE_FIELD, SiteRecipe, canonical_origin};
 use deadbolt_core::site::{Site, page_url};
 use deadbolt_core::totp::Totp;
@@ -24,6 +27,7 @@ use deadbolt_proto::daemon::{
 };
 
 use crate::items::{create, label};
+use crate::store::{get_json, set_json};
 use crate::{Engine, fail, hex};
 
 pub fn site(origin: &str) -> Result<Site> {
@@ -132,7 +136,8 @@ fn recipe(site: &Site, origin: Option<&str>, item: &Item) -> Option<String> {
 pub fn list(s: &Engine, origin: &str) -> Result<(String, Vec<SiteLogin>)> {
     let site = site(origin)?;
     let page = canonical_origin(origin);
-    let filled = s.filled();
+    let now = s.now();
+    let usage = s.usage();
     let mut found: Vec<_> = logins(s, &site)
         .map(|(vault, item)| {
             let login = SiteLogin {
@@ -149,8 +154,11 @@ pub fn list(s: &Engine, origin: &str) -> Result<(String, Vec<SiteLogin>)> {
                 sign_in: sign_in(s, &item),
                 recipe: recipe(&site, page.as_deref(), &item),
             };
-            let used = filled.get(&login.login.to_string()).copied().unwrap_or(0);
-            (autofill::rank(origin, &item, used), login)
+            let used = usage
+                .get(&login.login.to_string())
+                .copied()
+                .unwrap_or_default();
+            (autofill::rank(origin, &item, used, now), login)
         })
         .collect();
     found.sort_by(|(ra, a), (rb, b)| {
@@ -193,6 +201,15 @@ pub fn fill(
     Ok(values)
 }
 
+/// Records a local on-device use of `login` for `origin` so frecency ranking
+/// updates on provider sign-in and account-chooser picks that finish via
+/// existing cookies without calling [`fill`].
+pub fn note_used(s: &Engine, origin: &str, login: &LoginRef, now: Duration) -> Result<()> {
+    let site = site(origin)?;
+    let _ = find(s, login, &site)?;
+    s.set_filled(login, now.as_secs())
+}
+
 /// Without a username, a login with any username and the same password is
 /// `same`, and nothing is `update`. Only the site's own logins are
 /// matches, closest first: a login of a site sharing its credentials is
@@ -205,7 +222,8 @@ pub fn check(
     password: &Secret,
 ) -> Result<(SiteStatus, Vec<LoginRef>)> {
     let site = site(origin)?;
-    let filled = s.filled();
+    let now = s.now();
+    let usage = s.usage();
     let mut status = Status::New;
     let mut matches = Vec::new();
     let mut shared_same = false;
@@ -221,8 +239,8 @@ pub fn check(
         if checked == status {
             for item in own.iter().filter(|item| ids.contains(&item.id)) {
                 let login = login_ref(vault, &item.id);
-                let used = filled.get(&login.to_string()).copied().unwrap_or(0);
-                matches.push((autofill::rank(origin, item, used), login));
+                let used = usage.get(&login.to_string()).copied().unwrap_or_default();
+                matches.push((autofill::rank(origin, item, used, now), login));
             }
         }
         shared_same |= autofill::check(shared, username, password.expose()).0 == Status::Same;
@@ -365,7 +383,7 @@ pub fn link(s: &mut Engine, link: Link) -> Result<(LoginRef, bool)> {
     }
     // Only a provider whose sign-in hosts are known, by its id.
     let provider = sign_in_provider(link.provider)
-        .filter(|p| SIGN_IN_HOSTS.iter().any(|(id, _)| id == p))
+        .filter(|p| SIGN_IN_SAVED_HOSTS.iter().any(|(id, _)| id == p))
         .ok_or_else(|| anyhow!("{} isn't a provider Shuvbolt links", link.provider.trim()))?;
     let (_, account) = resolve(s, link.account, &["login"], "no such login")?;
     // The account must be the provider's own login, saved at its sign-in host.
@@ -414,3 +432,103 @@ pub fn link(s: &mut Engine, link: Link) -> Result<(LoginRef, bool)> {
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) const META_FILLED: &str = "cli/autofill-filled";
+/// The most logins whose fill usage is remembered; the longest unused go first.
+const MAX_FILLED: usize = 1000;
+
+/// On-disk per-login fill usage; decodes both legacy bare Unix timestamps and
+/// `{ score, last_at }` frecency entries seamlessly.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum StoredUsage {
+    Entry { score: u64, last_at: u64 },
+    Timestamp(u64),
+}
+
+impl From<StoredUsage> for autofill::Usage {
+    fn from(raw: StoredUsage) -> Self {
+        match raw {
+            StoredUsage::Entry { score, last_at } => Self { score, last_at },
+            StoredUsage::Timestamp(at) => Self::single(at),
+        }
+    }
+}
+
+impl From<autofill::Usage> for StoredUsage {
+    fn from(u: autofill::Usage) -> Self {
+        Self::Entry {
+            score: u.score,
+            last_at: u.last_at,
+        }
+    }
+}
+
+impl Engine {
+    /// Per-device decayed fill usage for each login, keyed by [`LoginRef`]'s
+    /// `vault:item` text. Kept on this device only, to rank a site's logins.
+    pub fn usage(&self) -> BTreeMap<String, autofill::Usage> {
+        let raw: BTreeMap<String, StoredUsage> = get_json(self.store(), META_FILLED)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        raw.into_iter().map(|(k, v)| (k, v.into())).collect()
+    }
+
+    /// When each login was last filled into a web page, in Unix seconds, by
+    /// its ref's text ([`LoginRef`]'s `vault:item`).
+    pub fn filled(&self) -> BTreeMap<String, u64> {
+        self.usage()
+            .into_iter()
+            .map(|(k, u)| (k, u.last_at))
+            .collect()
+    }
+
+    fn write_filled_trimmed(&self, mut filled: BTreeMap<String, StoredUsage>) -> Result<()> {
+        while filled.len() > MAX_FILLED {
+            let Some(oldest) = filled
+                .iter()
+                .min_by_key(|(_, raw)| autofill::Usage::from(**raw).last_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            filled.remove(&oldest);
+        }
+        set_json(self.store(), META_FILLED, &filled)
+    }
+
+    pub fn set_filled(&self, login: &LoginRef, at: u64) -> Result<()> {
+        let mut filled: BTreeMap<String, StoredUsage> =
+            get_json(self.store(), META_FILLED)?.unwrap_or_default();
+        let key = login.to_string();
+        let prev = filled
+            .get(&key)
+            .copied()
+            .map(autofill::Usage::from)
+            .unwrap_or_default();
+        filled.insert(key, prev.record(at).into());
+        self.write_filled_trimmed(filled)
+    }
+
+    /// Monotonically advances `login`'s last-filled timestamp (`max(existing, at)`),
+    /// incrementing its decayed frecency score when it advances, and propagating
+    /// metadata read/decode or write errors instead of defaulting to an empty map.
+    /// Returns `Ok(true)` when the stored timestamp advanced.
+    pub fn bump_filled(&self, login: &LoginRef, at: u64) -> Result<bool> {
+        let mut filled: BTreeMap<String, StoredUsage> =
+            get_json(self.store(), META_FILLED)?.unwrap_or_default();
+        let key = login.to_string();
+        let prev = filled
+            .get(&key)
+            .copied()
+            .map(autofill::Usage::from)
+            .unwrap_or_default();
+        if filled.contains_key(&key) && at <= prev.last_at {
+            return Ok(false);
+        }
+        filled.insert(key, prev.record(at).into());
+        self.write_filled_trimmed(filled)?;
+        Ok(true)
+    }
+}

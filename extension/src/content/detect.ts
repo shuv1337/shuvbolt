@@ -19,7 +19,7 @@ export { ignored, isVisible, labelText, type FormControl } from "./graph"
 /** A password box that asks for a new password by autocomplete, whatever the detector made of its form: a sign-up, never a sign-in step to submit. */
 export const asksNewPassword = (fields: Field[]) => fields.some((f) => f.el.type === "password" && /\bnew-password\b/.test(f.el.autocomplete))
 
-export const LOGIN_URL = /log-?in|log_in|logon|sign-?in|sign_in|signon|auth|sso|saml|oauth|\bidp\b|session|identifier|challenge|mfa|2fa|two-factor|two-step|2-step|totp|\botp\b|verify|webauthn|passkey/i
+export const LOGIN_URL = /log-?in|log_in|logon|sign-?in|sign_in|signon|auth|sso|saml|oidc|accountchooser|oauth|\bidp\b|session|identifier|challenge|mfa|2fa|two-factor|two-step|2-step|totp|\botp\b|verify|webauthn|passkey/i
 const SIGNUP_URL = /sign-?up|sign_up|register|registration|join|create-account|onboard/i
 const RESET_URL = /forgot|reset|recover/i
 const CHANGE_PASSWORD_URL = /change-?password|password-?change|update-?password|settings\/security/i
@@ -32,7 +32,7 @@ const PROVIDER_ATTR = /\b(google|apple|microsoft|github|facebook|twitter|linkedi
  * a button, never a script holder or a container around it (see
  * findProviderButton).
  */
-const WIDGETS: Record<string, string> = {
+export const WIDGETS: Record<string, string> = {
   google: '.g_id_signin, #g_id_signin, iframe[src*="accounts.google.com/gsi/button"], div[id^="gsi_"][role=button]',
   apple: "#appleid-signin, [data-type=sign-in][data-color]",
 }
@@ -399,7 +399,29 @@ function collectControls(cluster: FormCluster | undefined, graph: FormGraph, fie
     near ||= nearWidgets > 0
     signinNear += nearWidgets
   }
-  return { submit: submit ?? fallback, buttonText, provider, near, nearSignup: near && signinNear === 0 && signupNear > 0 }
+  // Some multi-step sign-ins (e.g. Material v3 cards) wrap the input in <form> while placing
+  // the sole script-handled <button type="button">Next</button> right outside it in the same region.
+  // Resolved only when the form has no internal submit button, never altering buttonText / decideKind.
+  let external: Element | undefined
+  if (!submit && !fallback && fields && form) {
+    const q = (el: Element, sel: string) => Array.from(Element.prototype.querySelectorAll.call(el, sel))
+    const region = Element.prototype.closest.call(form, "dialog, [role=dialog], main, [role=main]")
+    if (region) {
+      const otherForms = q(region, "form").filter((f) => f !== form && q(f, "input:not([type=hidden]), select, textarea").length > 0)
+      if (!otherForms.length) {
+        const all = q(region, "button, input[type=submit], input[type=button], input[type=image], [role=button]").filter((el) => {
+          if (!graph.visible(el)) return false
+          const label = controlText(el)
+          return SUBMIT_TEXT.test(label) && !providerForControl(el, label)
+        })
+        const only = all.length === 1 ? all[0] : undefined
+        if (only instanceof HTMLButtonElement && !only.form && !Element.prototype.hasAttribute.call(only, "form") && only.type === "button") external = only
+      }
+    }
+  }
+  const ownPrimary = root ? (submit ?? fallback) : undefined
+  const primaryText = ownPrimary ? controlText(ownPrimary) : root && buttonText.length === 1 ? buttonText[0] : ""
+  return { submit: submit ?? fallback ?? external, primaryText, buttonText, provider, near, nearSignup: near && signinNear === 0 && signupNear > 0 }
 }
 
 /**
@@ -454,6 +476,13 @@ function decideKind(fields: ScannedField[], otpBoxes: number, text: string, cont
   const url = location.pathname
 
   const score = scoreFormText(text + words(buttonText.join(" ")))
+  const primaryScore = controls.primaryText ? scoreFormText(words(controls.primaryText)) : null
+  // A bare form whose own primary submit button says "Sign up" / "Create account" / "Register"
+  // (with an identifier, no login/change-password wording, and not on a login URL) is creating an account.
+  if (pw === 1 && npw === 0 && ident > 0 && !LOGIN_URL.test(url) && primaryScore && primaryScore.signup >= FORM_THRESHOLD && primaryScore.login <= 0 && score.login <= 0 && score["change-password"] <= 0) {
+    score.signup += 6
+    if (ac.has("current-password")) score.signup += 3
+  }
   // A box whose own words ask for a new password ("Create a password", "Confirm password").
   const created = fields.some((f) => f.role === "new-password" && namesRole(f.facts, ["new-password"]))
   // The form's words say sign in and nothing of signing up: two masked boxes are a password and a PIN, not a confirmation.
@@ -541,7 +570,10 @@ function decideKind(fields: ScannedField[], otpBoxes: number, text: string, cont
 function adjustRoles(fields: ScannedField[], kind: FormKind) {
   const passwords = fields.filter((f) => f.facts.type === "password" && (f.role === "password" || f.role === "new-password"))
   if (kind === "signup") {
-    for (const f of passwords) if (!f.facts.autocomplete.includes("current-password")) f.role = "new-password"
+    // Sites sometimes copy autocomplete=current-password from their login component onto a sign-up
+    // password box. Keep current-password only when a separate new-password box sits beside it.
+    const mixed = passwords.some((f) => f.facts.autocomplete.includes("new-password"))
+    for (const f of passwords) if (!mixed || !f.facts.autocomplete.includes("current-password")) f.role = "new-password"
   } else if (kind === "change-password") {
     passwords.forEach((f, i) => {
       if (f.facts.autocomplete.includes("new-password")) f.role = "new-password"
@@ -710,87 +742,4 @@ export function signInWithText(text: string, p: { words: string[] }): boolean {
   return rest.length <= 1
 }
 
-const BUTTONS = 'button, a[href], [role=button], [role=link], input[type=submit], input[type=button]'
-
-/**
- * The site's own button for signing in with the provider, if one shows: a
- * provider widget, or a control whose text, label or data attributes say
- * "sign in with <provider>" and little else (see signInWithText). Deadbolt
- * points at it for the user to click. With `unique`, the one such control
- * (innermost, so a wrapper and its button are one), or null when there are
- * several: something Deadbolt clicks itself must not be a guess.
- */
-export function findProviderButton(p: { id: string; words: string[] }, unique = false): Element | null {
-  const roots = openRoots()
-  const widget = WIDGETS[p.id]
-  const found: Element[] = []
-  if (widget) for (const el of deepQueryAll(widget, roots)) if (isVisible(el)) { if (!unique) return el; found.push(el) }
-  const candidates = deepQueryAll(BUTTONS, roots).slice(0, 600)
-  let best: Element | null = null
-  for (const el of candidates) {
-    if (!isVisible(el)) continue
-    const img = el.querySelector("img[alt]")?.getAttribute("alt") ?? ""
-    const data = [el.getAttribute("data-provider"), el.getAttribute("data-testid"), el.getAttribute("data-test")].filter(Boolean).join(" ").toLowerCase()
-    const named = signInWithText(controlText(el), p) || signInWithText(img, p)
-    const tagged = !!data && p.words.some((w) => data.split(/[\s_-]+/).includes(w)) && /(sign|log)\s?in|login|signin|sso|oauth|social|continue/.test(data)
-    const providerOnly = el.getAttribute("data-provider")?.toLowerCase() === p.id
-    if (!named && !tagged && !providerOnly) continue
-    found.push(el)
-    // The innermost match: the button itself, not a wrapper around it.
-    if (!best || best.contains(el)) best = el
-  }
-  return unique ? sole(found) : best
-}
-
-/** The one element left once wrappers of another candidate are dropped, or null for none or several. */
-export function sole(found: Element[]): Element | null {
-  const inner = [...new Set(found)].filter((el, _, all) => !all.some((other) => other !== el && el.contains(other)))
-  return inner.length === 1 ? inner[0] : null
-}
-
-/**
- * On the provider's account chooser, the tile for `account` (an email or
- * username), by the attribute Google's tiles carry it in. Never by text: a
- * page's own text could name anyone. With `unique`, null unless exactly one
- * tile carries it.
- */
-export function findAccountTile(account: string, unique = false): Element | null {
-  const want = account.trim().toLowerCase()
-  if (!want) return null
-  const roots = openRoots()
-  const found: Element[] = []
-  for (const el of deepQueryAll("[data-identifier], [data-email]", roots)) {
-    const id = (el.getAttribute("data-identifier") ?? el.getAttribute("data-email") ?? "").trim().toLowerCase()
-    if (id !== want || !isVisible(el)) continue
-    const tile = el.closest('[role=link], [role=button], li, a, button') ?? el
-    if (!unique) return tile
-    found.push(tile)
-  }
-  const tiles = [...new Set(found)]
-  return tiles.length === 1 ? tiles[0] : null
-}
-
-/**
- * Whether a code step's prompt describes a code delivered by SMS, email,
- * a call or a push approval, or is too long to judge: a remembered or
- * automatic code step never sends an authenticator code into such a prompt.
- * Each specific hint is checked before the surrounding copy; oversized
- * context is unknown, not permission to truncate away a delivery warning.
- */
-export function deliveredCode(fields: Field[], within: Element | null | undefined, chipAccount?: string): boolean {
-  if (!fields.some((f) => f.role === "otp")) return false
-  // The step's form or region, read out to the dialog or main region around it.
-  const context = within?.closest<HTMLElement>("dialog, [role=dialog], main, [role=main]") ?? document.body
-  // `chipAccount`: on a provider's own account page whose account chip shows
-  // exactly the linked account (see provider-chain.ts chipAccount), a line of
-  // the surrounding copy that is that account and nothing else is its chip,
-  // not a delivery address. Labels, the title and headings stay strict.
-  const chip = chipAccount?.trim().toLowerCase()
-  const copy = (context?.innerText ?? "").split("\n").filter((line) => !chip || line.trim().toLowerCase() !== chip).join("\n")
-  const prompts = [
-    ...fields.flatMap((f) => [f.el.getAttribute("aria-label") ?? "", f.el.placeholder, ...Array.from(f.el.labels ?? []).map((label) => label.innerText)]),
-    document.title, ...Array.from(document.querySelectorAll<HTMLElement>("h1, h2, h3, [role=heading]")).map((el) => el.innerText),
-    copy,
-  ]
-  return prompts.some((text) => text.length > 12000 || /\b(?:sms|text(?:ed| message)?|e-?mail|phone|mobile|inbox|sent|messages?|deliver(?:ed|y)?|call|voice|whatsapp|push|notifications?|approve)\b|@|[•*]{2,}|\+\d/i.test(text))
-}
+export { findProviderButton, sole, findAccountTile, deliveredCode } from "./chooser"

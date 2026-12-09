@@ -316,6 +316,7 @@ public final class AutoFillRootView: NSView, NSSearchFieldDelegate, NSTextFieldD
     }
 
     override public func cancelOperation(_ sender: Any?) {
+        clearSecrets()
         model.cancelByUser()
     }
 
@@ -478,6 +479,7 @@ public final class AutoFillRootView: NSView, NSSearchFieldDelegate, NSTextFieldD
     }
 
     private func clearBody() {
+        clearSecrets()
         for subview in bodyContainer.subviews {
             subview.removeFromSuperview()
         }
@@ -756,7 +758,7 @@ public final class AutoFillRootView: NSView, NSSearchFieldDelegate, NSTextFieldD
         }
 
         if let primary = pickerPrimaryButton {
-            primary.title = model.filling ? "Filling…" : "Fill Password"
+            primary.title = model.filling ? "Filling…" : model.forOTP ? "Fill code" : model.selectedIsPasskey ? "Use passkey" : "Fill password"
             primary.isEnabled = !model.filling && model.selectedLogin != nil
             // makeFooter starts hidden for status screens; the picker's
             // "Fill Password" action and its Return key equivalent must show.
@@ -921,6 +923,7 @@ public final class AutoFillRootView: NSView, NSSearchFieldDelegate, NSTextFieldD
         doCommandBy commandSelector: Selector
     ) -> Bool {
         if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
+            clearSecrets()
             model.cancelByUser()
             return true
         }

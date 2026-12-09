@@ -149,11 +149,11 @@ const amount = (arg: string, empty = 1) => {
  * 0.2 to 5 and contrast() from 0.2 to 5. Anything else, an SVG url() filter
  * or a function it doesn't know counts; fails closed.
  */
-export function obscuringFilter(filter: string): boolean {
+export function obscuringFilter(filter: string, acc = { blur: 0, brightness: 1, contrast: 1 }): boolean {
   if (!filter || filter === "none") return false
   const fns = filterFunctions(filter)
   if (!fns) return true
-  return !fns.every(({ name, arg }) => {
+  for (const { name, arg } of fns) {
     const n = amount(arg)
     switch (name) {
       case "opacity":
@@ -162,29 +162,44 @@ export function obscuringFilter(filter: string): boolean {
       case "saturate":
       case "sepia":
       case "grayscale":
-        return true
+        break
       case "blur": {
         const m = /^([\d.]+)px$/.exec(arg || "0px")
-        return !!m && Number(m[1]) <= MAX_BLUR_PX
+        if (!m) return true
+        acc.blur += Number(m[1])
+        if (!Number.isFinite(acc.blur) || acc.blur > MAX_BLUR_PX) return true
+        break
       }
       case "invert":
-        return n <= 0.35 || n >= 0.65
+        if (!(n <= 0.35 || n >= 0.65)) return true
+        // invert(p) scales linear contrast by |1 - 2 * min(1, p)|, so stacked partial inverts flatten to grey.
+        acc.contrast *= Math.abs(1 - 2 * Math.min(1, n))
+        if (!(acc.contrast >= 0.2 && acc.contrast <= 5)) return true
+        break
       case "brightness":
+        if (!(n >= 0.2 && n <= 5)) return true
+        acc.brightness *= n
+        if (!(acc.brightness >= 0.2 && acc.brightness <= 5)) return true
+        break
       case "contrast":
-        return n >= 0.2 && n <= 5
+        if (!(n >= 0.2 && n <= 5)) return true
+        acc.contrast *= n
+        if (!(acc.contrast >= 0.2 && acc.contrast <= 5)) return true
+        break
       default:
-        return false
+        return true
     }
-  })
+  }
+  return false
 }
 
 /** Whether a box with this style is painted through a mask: any mask image or mask border, which can make it transparent. */
-function masked(style: CSSStyleDeclaration): boolean {
+export function masked(style: CSSStyleDeclaration): boolean {
   return ["mask-image", "-webkit-mask-image", "mask-border-source", "-webkit-mask-box-image-source"].some((p) => (style.getPropertyValue(p) || "none") !== "none")
 }
 
 /** Whether a box with this style is drawn transformed: its client rect is then only a bounding box. */
-function transformed(style: CSSStyleDeclaration): boolean {
+export function transformed(style: CSSStyleDeclaration): boolean {
   return ["transform", "translate", "rotate", "scale", "offset-path"].some((p) => (style.getPropertyValue(p) || "none") !== "none")
 }
 
@@ -235,12 +250,13 @@ export function hiddenByStyle(el: Element): boolean {
   if (own.visibility === "hidden" || own.visibility === "collapse") return true
   let opacity = 1
   let bent = false
+  const filters = { blur: 0, brightness: 1, contrast: 1 }
   for (let node: Element | null | undefined = el; node; ) {
     const style = getComputedStyle(node)
     if (style.display === "none" || style.getPropertyValue("content-visibility") === "hidden") return true
     opacity *= cssNumber(style.opacity) * filterOpacity(style.getPropertyValue("filter"))
     if (opacity < 0.1) return true
-    if (masked(style) || obscuringFilter(style.getPropertyValue("filter")) || (style.getPropertyValue("mix-blend-mode") || "normal") !== "normal") return true
+    if (masked(style) || obscuringFilter(style.getPropertyValue("filter"), filters) || (style.getPropertyValue("mix-blend-mode") || "normal") !== "normal") return true
     bent ||= transformed(style)
     const clipPath = style.getPropertyValue("clip-path")
     const clip = style.getPropertyValue("clip")
@@ -362,12 +378,13 @@ const PROBE_CSS = `@layer deadbolt-probe {
 let probeSheet: CSSStyleSheet | null = null
 
 /** The alpha of a computed colour; 1 (fails closed) for one it can't read. */
-function alpha(color: string): number {
+export function alpha(color: string): number {
   if (!color || color === "transparent") return 0
-  const legacy = /^rgba\([^,]+,[^,]+,[^,]+,\s*([\d.]+)\s*\)$/.exec(color)
-  if (legacy) return Number(legacy[1])
-  const slash = /\/\s*([\d.]+)(%?)\s*\)$/.exec(color)
-  if (slash) return Number(slash[1]) / (slash[2] ? 100 : 1)
+  const clamp = (n: number) => (Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : 1)
+  const legacy = /^rgba\([^,]+,[^,]+,[^,]+,\s*((?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(%?)\s*\)$/i.exec(color)
+  if (legacy) return clamp(Number(legacy[1]) / (legacy[2] ? 100 : 1))
+  const slash = /\/\s*((?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(%?)\s*\)$/i.exec(color)
+  if (slash) return clamp(Number(slash[1]) / (slash[2] ? 100 : 1))
   return 1
 }
 
@@ -513,16 +530,33 @@ function textAt(h: Element, x: number, y: number, style: CSSStyleDeclaration): b
   return false
 }
 
-/** Whether the element's computed opacity, up the rendered tree, leaves it (nearly) invisible, or it's hidden. */
-function faded(h: Element, own: CSSStyleDeclaration): boolean {
-  if (own.visibility === "hidden" || own.visibility === "collapse") return true
+/** Effective computed opacity up the rendered tree (0 when hidden). */
+function effectiveOpacity(h: Element, own: CSSStyleDeclaration): number {
+  if (own.visibility === "hidden" || own.visibility === "collapse") return 0
   let opacity = 1
   for (let node: Element | null | undefined = h; node; node = renderedParent(node)) {
     const style = node === h ? own : getComputedStyle(node)
     opacity *= cssNumber(style.opacity) * filterOpacity(style.getPropertyValue("filter"))
-    if (opacity < 0.1) return true
+    if (opacity <= 0) return 0
   }
-  return false
+  return Math.max(0, Math.min(1, opacity))
+}
+
+/** Whether the element's computed opacity, up the rendered tree, leaves it (nearly) invisible, or it's hidden. */
+function faded(h: Element, own: CSSStyleDeclaration): boolean {
+  return effectiveOpacity(h, own) < 0.1
+}
+
+/** Subtle alpha contributed by a single sub-threshold overlay layer at (x, y), to catch stacked low-alpha veils. */
+function veilAlpha(h: Element, x: number, y: number): number {
+  const own = getComputedStyle(h)
+  const op = effectiveOpacity(h, own)
+  if (op <= 0) return 0
+  if (GRAPHIC.has(h.tagName) || h instanceof SVGElement || (own.backgroundImage || "none") !== "none") return op
+  const bg = alpha(own.backgroundColor)
+  if (bg > 0) return op * bg
+  if (textAt(h, x, y, own)) return op * alpha(own.color)
+  return 0
 }
 
 /**
@@ -536,14 +570,15 @@ function paints(h: Element, x: number, y: number): boolean {
   if (faded(h, own)) return false
   if (h instanceof HTMLCanvasElement) {
     const r = h.getBoundingClientRect()
-    return opaqueStyle(own, { el: h, r, x, y }) || pseudoPaints(h) || canvasPaintsAt(h, own, r, x, y)
+    return opaqueStyle(own, { el: h, r, x, y }) || shadowPaintAt(own, r, x, y) || pseudoPaints(h) || canvasPaintsAt(h, own, r, x, y)
   }
   if (GRAPHIC.has(h.tagName) || h instanceof SVGElement) return true
-  return opaqueStyle(own, { el: h, r: h.getBoundingClientRect(), x, y }) || textAt(h, x, y, own) || pseudoPaints(h)
+  const r = h.getBoundingClientRect()
+  return opaqueStyle(own, { el: h, r, x, y }) || textAt(h, x, y, own) || shadowPaintAt(own, r, x, y) || pseudoPaints(h)
 }
 
 /** Whether a ::before or ::after style draws anything: an image, text that shows, or opaque style. Its box is unknown, so anywhere counts. */
-function pseudoDraws(s: CSSStyleDeclaration): boolean {
+export function pseudoDraws(s: CSSStyleDeclaration): boolean {
   const content = s.getPropertyValue("content")
   if (!content || content === "none" || content === "normal" || s.display === "none") return false
   return /url\(|image\(|gradient\(/.test(content) || (/"[^"]+"|counter|attr\(/.test(content) && inkShown(s)) || opaqueStyle(s)
@@ -555,7 +590,7 @@ function pseudoPaints(h: Element): boolean {
 }
 
 /** A computed shadow list (box-shadow, text-shadow) split into shadows: its colour's alpha, its lengths in px, and whether it's inset. */
-function shadows(list: string): Array<{ alpha: number; lengths: number[]; inset: boolean }> {
+export function shadows(list: string): Array<{ alpha: number; lengths: number[]; inset: boolean }> {
   if (!list || list === "none") return []
   const parts: string[] = []
   let depth = 0
@@ -586,6 +621,19 @@ function shadows(list: string): Array<{ alpha: number; lengths: number[]; inset:
  * not (nearly) transparent counts; where shadows of text or content fall
  * is taken as anywhere within their reach.
  */
+/** Whether an element's text-shadow or filter: drop-shadow() reaches (x, y) with visible alpha. */
+function shadowPaintAt(style: CSSStyleDeclaration, r: DOMRect, x: number, y: number): boolean {
+  const reach: Array<{ alpha: number; lengths: number[] }> = shadows(style.getPropertyValue("text-shadow"))
+  const filter = style.getPropertyValue("filter")
+  if (filter && filter !== "none") for (const f of filterFunctions(filter) ?? []) if (f.name === "drop-shadow") reach.push(...shadows(f.arg))
+  for (const s of reach) {
+    if (s.alpha < 0.1) continue
+    const [ox = 0, oy = 0, blur = 0] = s.lengths
+    if (within({ left: r.left + ox, right: r.right + ox, top: r.top + oy, bottom: r.bottom + oy }, x, y, blur)) return true
+  }
+  return false
+}
+
 function overflowPaintAt(e: Element, style: CSSStyleDeclaration, r: DOMRect, x: number, y: number, ancestor: boolean): boolean {
   const outline = style.getPropertyValue("outline-style")
   if (outline && !/none|hidden/.test(outline) && alpha(style.getPropertyValue("outline-color")) >= 0.1) {
@@ -600,20 +648,14 @@ function overflowPaintAt(e: Element, style: CSSStyleDeclaration, r: DOMRect, x: 
   if (/url\(/.test(style.getPropertyValue("filter")) && r.width > 0 && r.height > 0 && !clippedAwayFrom(e, x, y)) return true
   const reflect = reflection(style.getPropertyValue("-webkit-box-reflect"), r)
   if (reflect && within(reflect, x, y)) return true
+  // Points inside `r` are hit-tested in z-order by `paints()` (including shadowPaintAt), so background elements never false-positive here.
   if (within(r, x, y)) return false
   for (const s of shadows(style.boxShadow)) {
     if (s.inset || s.alpha < 0.1) continue
-    const [ox = 0, oy = 0, , spread = 0] = s.lengths
-    if (within({ left: r.left + ox, right: r.right + ox, top: r.top + oy, bottom: r.bottom + oy }, x, y, spread)) return true
+    const [ox = 0, oy = 0, blur = 0, spread = 0] = s.lengths
+    if (within({ left: r.left + ox, right: r.right + ox, top: r.top + oy, bottom: r.bottom + oy }, x, y, spread + Math.max(0, blur) * 2)) return true
   }
-  const reach: Array<{ alpha: number; lengths: number[] }> = shadows(style.getPropertyValue("text-shadow"))
-  const filter = style.getPropertyValue("filter")
-  if (filter && filter !== "none") for (const f of filterFunctions(filter) ?? []) if (f.name === "drop-shadow") reach.push(...shadows(f.arg))
-  for (const s of reach) {
-    if (s.alpha < 0.1) continue
-    const [ox = 0, oy = 0, blur = 0] = s.lengths
-    if (within({ left: r.left + ox, right: r.right + ox, top: r.top + oy, bottom: r.bottom + oy }, x, y, blur)) return true
-  }
+  if (shadowPaintAt(style, r, x, y)) return true
   if ((style.getPropertyValue("border-image-source") || "none") !== "none") {
     const widths = ["top", "right", "bottom", "left"].map((s) => parseFloat(style.getPropertyValue(`border-${s}-width`)) || 0)
     const outset = Math.max(0, ...(style.getPropertyValue("border-image-outset") || "0").split(/\s+/).map((v) => (/px$/.test(v) ? parseFloat(v) : (parseFloat(v) || 0) * Math.max(...widths))))
@@ -750,7 +792,7 @@ function probeRoot(r: Document | ShadowRoot, sheet: CSSStyleSheet, undo: Array<(
  * element over the point that still can't be hit and draws, or a field the
  * test doesn't find all mean covered.
  */
-function paintedOver(el: Element, root: Document | ShadowRoot, x: number, y: number, ours: Element | null | undefined): boolean {
+export function paintedOver(el: Element, root: Document | ShadowRoot, x: number, y: number, ours: Element | null | undefined): boolean {
   if (typeof root.elementsFromPoint !== "function") return true
   const roots = openRoots(document, PROBE_ROOTS)
   if (roots.length >= PROBE_ROOTS) return true
@@ -824,6 +866,8 @@ function paintedOver(el: Element, root: Document | ShadowRoot, x: number, y: num
     // `stop` is the field, in the list of what's at the point in its own
     // root; null for the list inside a shadow host above it, of which only
     // that root's elements count (the rest are in the outer list).
+    // Cumulative transparency across sub-threshold translucent layers stacked over the point.
+    let transmitted = 1
     const above = (list: Element[], stop: Element | null, scope: Document | ShadowRoot): boolean => {
       for (const h of list) {
         if (h === stop) return false
@@ -843,6 +887,11 @@ function paintedOver(el: Element, root: Document | ShadowRoot, x: number, y: num
         const inner = shadowRootOf(h)
         if (inner && above(inner.elementsFromPoint(x, y), null, inner)) return true
         if (paints(h, x, y)) return true
+        const va = veilAlpha(h, x, y)
+        if (va > 0) {
+          transmitted *= 1 - va
+          if (1 - transmitted >= 0.1) return true
+        }
       }
       // The field itself never came up: fail closed.
       return stop !== null
@@ -870,11 +919,11 @@ function paintedOver(el: Element, root: Document | ShadowRoot, x: number, y: num
  * `allowDisabled`: a disabled field passes, for approving one a fill waits
  * on the page to enable (see approveForms); nothing is written while it is.
  */
-export function fillable(el: FormControl, ours?: Element | null, paint = true, allowDisabled = false): boolean {
+export function fillable(el: FormControl, ours?: Element | null, paint = true, allowDisabled = false, scroll = true): boolean {
   if (!el.isConnected || (el.disabled && !allowDisabled) || ("readOnly" in el && el.readOnly)) return false
   const r = el.getBoundingClientRect()
   if (r.width < MIN_SIDE || r.height < MIN_SIDE || hiddenByStyle(el)) return false
-  el.scrollIntoView?.({ block: "nearest", inline: "nearest" })
+  if (scroll) el.scrollIntoView?.({ block: "nearest", inline: "nearest" })
   const box = visibleBox(el)
   return !!box && onTop(el, box, ours, paint)
 }
@@ -974,7 +1023,7 @@ export function fits(el: HTMLInputElement, role: FieldRole, value: string): bool
  * as many boxes as digits, all in the same form and all fillable, and none
  * moved before each digit goes in.
  */
-export async function fillFields(fields: Field[], values: FillValues, check: (el: HTMLInputElement) => boolean = fillable): Promise<{ filled: FieldRole[]; last?: HTMLInputElement; written: HTMLInputElement[] }> {
+export async function fillFields(fields: Field[], values: FillValues, check: (el: HTMLInputElement) => boolean = fillable, intoPassword = false): Promise<{ filled: FieldRole[]; last?: HTMLInputElement; written: HTMLInputElement[] }> {
   const filled: FieldRole[] = []
   let last: HTMLInputElement | undefined
   const written: HTMLInputElement[] = []
@@ -984,7 +1033,7 @@ export async function fillFields(fields: Field[], values: FillValues, check: (el
   // now. Pages re-render after the write returns (a microtask, a batched
   // update), so it's the last write's start that's compared, at the field's
   // turn. Its successor has to sit where the field was when the fill began.
-  const single = (f: Field) => !f.split && f.role !== "new-password"
+  const single = (f: Field) => !f.split && f.role !== "new-password" && !(intoPassword && f.role === "password")
   const was = new Map(fields.filter((f) => f.el.isConnected && single(f)).map((f) => [f.el, f.el.getBoundingClientRect()]))
   let liveAtLastWrite = new Set<HTMLInputElement>()
   const now = (f: Field): Field => {
@@ -1030,12 +1079,13 @@ export async function fillFields(fields: Field[], values: FillValues, check: (el
   // its confirmation, and only when every one can take it.
   if (values.newPassword) {
     await pause()
-    const boxes = fields.filter((t) => t.role === "new-password")
-    if (boxes.length && boxes.every((b) => check(b.el))) {
+    const targetRole: FieldRole = intoPassword ? "password" : "new-password"
+    const boxes = fields.filter((t) => t.role === targetRole)
+    if (boxes.length && (!intoPassword || boxes.length === 1) && boxes.every((b) => check(b.el))) {
       let i = 0
       while (i < boxes.length && write(boxes[i], values.newPassword, boxes)) i++
       if (i === boxes.length) {
-        filled.push("new-password")
+        filled.push(targetRole)
         last = boxes[i - 1].el
       }
     }

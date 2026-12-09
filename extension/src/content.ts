@@ -1,3 +1,5 @@
+import { emailTileId, chooserHit } from "./content/chooser"
+import { isChooserPage, isSignInPage, providerForPage } from "./signin"
 // Content script, in every frame of http(s) pages: finds login forms, opens
 // the inline menu on their fields, applies fills, and hands what the user
 // submitted to the background so it can offer to save it. Scheduling and
@@ -13,25 +15,28 @@ import { scanGraph, type FormGraph } from "./content/graph"
 import { applySiteRecipes, buildSiteRecipe, RecipeAsks, recipeSubmit } from "./content/recipe"
 import { readSubmitted } from "./content/formfill"
 import { manualFields, withManual } from "./content/manual"
-import { ownValue, rendered, trackUserInput } from "./content/fill"
+import { fillable, ownValue, rendered, trackUserInput } from "./content/fill"
 import { generatedId } from "./content/generate"
 import { closeMenu, initMenu, markSubmitted, menuHost, noteSubmitGesture, ownPill, refreshMenu, send, stepped } from "./content/inline"
+import { arrive, arrivedLate, atEnd, ended, scoped } from "./content/lifetime"
 import { initLearn, learnScanned } from "./content/learn"
 import { formFailed, noteSubmitShell, pageFacts } from "./content/outcome"
 import { initPasskeyChannel } from "./content/passkeys"
 import { chainActive, initProviderChain } from "./content/provider-chain"
 import { deepActiveElement, eventTarget, openRoots } from "./content/shadow"
 import { settleDue, settleStep, type Settle } from "./content/settled"
-import { noteStop, settledPlan, submitPlan, type SubmitPlan } from "./content/signin-submit"
+import { noteStop, readyPlan, settledPlan, submitPlan, type SubmitPlan, type SubmitStep } from "./content/signin-submit"
+import { tapEcho } from "./content/sweep"
 import { IDENTIFIER_ROLES, type SurfaceKind, type ToContent } from "./messages"
 import { paymentProvider } from "./payments"
 
 const isTop = window === window.top
 let offerSignIn = false
-if (isTop) {
+/** The top page follows "Offer to sign in" (see the start of this script, at the end of the file). */
+function followSignInSetting() {
   void chrome.storage.local.get(SIGNIN_SETTING).then((s) => { offerSignIn = signInOn(s[SIGNIN_SETTING]); if (offerSignIn) scheduleScan() })
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area === "local" && SIGNIN_SETTING in changes) { offerSignIn = signInOn(changes[SIGNIN_SETTING].newValue); signalSent = ""; scheduleScan() }
+    if (area === "local" && SIGNIN_SETTING in changes) { offerSignIn = signInOn(changes[SIGNIN_SETTING].newValue); signalSent = ""; retriedSignal = ""; scheduleScan() }
   })
 }
 const SCAN_INTERVAL_MS = 750
@@ -138,24 +143,40 @@ let scannedRoots: Array<Document | ShadowRoot> = [document]
 /** The sign-in signal the background last heard of here, and when it may hear the same one again (it asked to). */
 let signalSent = ""
 let signalRetryAt = Infinity
+let retriedSignal = ""
+let retryTimer: ReturnType<typeof setTimeout> | undefined
 
 /**
  * Asks the background about a corner offer and a provider chain's next step
  * only when the page shows something of a sign-in (see signInSignal), and
  * only when that changes: a busy page that shows none keeps the service
- * worker asleep. A chain serving this document is asked each scan. The
- * background answers "retry" when it couldn't decide yet (locked, busy).
+ * worker asleep. A chain serving this document is asked each scan. A
+ * transient busy "retry" schedules at most one timer retry per signal; locked
+ * and disconnected tabs wake via db:signin-retry push instead.
  */
 function askAboutSignIn() {
+  if (!isTop || !offerSignIn || document.hidden || !document.body) return
   const chain = chainActive()
   if (chain) void send({ type: "db:provider-check" })
   const signal = signInSignal(state, provider, scannedRoots)
-  if (!signal) return void (signalSent = "")
+  if (!signal) {
+    signalSent = ""
+    retriedSignal = ""
+    return
+  }
   if (signal === signalSent && Date.now() < signalRetryAt) return
+  if (signal !== signalSent) retriedSignal = ""
   signalSent = signal
   signalRetryAt = Infinity
   void send<string>({ type: "db:signin-check", signal, ...(provider ? { provider: true } : {}) }).then((reply) => {
-    if (reply === "retry" && signalSent === signal) signalRetryAt = Date.now() + RETRY_SIGNAL_MS
+    if (reply === "retry" && signalSent === signal) {
+      signalRetryAt = Date.now() + RETRY_SIGNAL_MS
+      if (retriedSignal !== signal) {
+        retriedSignal = signal
+        clearTimeout(retryTimer)
+        retryTimer = setTimeout(askAboutSignIn, RETRY_SIGNAL_MS)
+      }
+    }
   })
   if (!chain) void send({ type: "db:provider-check" })
 }
@@ -186,7 +207,7 @@ function reportForms() {
 }
 
 function scan() {
-  if (document.hidden || !document.body) return
+  if (ended() || document.hidden || !document.body) return
   if (location.href !== lastUrl) {
     lastUrl = location.href
     lastSignature = ""
@@ -257,29 +278,44 @@ async function report(always: boolean) {
   // (a "Use a different account" step ends a sign-in session).
   const identifier = fields.find((f) => IDENTIFIER_ROLES.includes(f.role))
   const idEmpty = !!identifier && !identifier.el.value
-  // Which of them are drawn, wherever the page is scrolled: a password box a step uncollapses in place (Apple's) is news.
+  // Which of them are drawn AND currently fillable without running the costly paint walk:
+  // a sliding/fading password step (e.g. Google v3) may read rendered() before landing on-screen/on-top.
   const shown = fields.map((f) => rendered(f.el))
+  const ready = fields.map((f, i) => shown[i] && fillable(f.el, ownPill(), false, false, false))
   // A password box that says it wants a new password (autocomplete), whatever
   // the detector made of the form: a sign-in session doesn't fill it (see Autofill.page).
   const asksNew = asksNewPassword(fields)
-  const signature = JSON.stringify([location.href, kind, roles, formId, moved, idEmpty, shown, asksNew])
+  const signature = JSON.stringify([location.href, kind, roles, formId, moved, idEmpty, shown, ready, asksNew])
   const tell = always || (kind ? signature !== lastSignature : reported)
   lastSignature = kind ? signature : ""
   reported = !!kind
   if (tell) await send({ type: "db:page", kind, roles, form: formId, stepped: moved, idEmpty, asksNew })
 }
 
-chrome.runtime.onMessage.addListener((message: ToContent, _sender, respond) => {
+/** The background's messages to this frame's page scan (the menu, the frame checks and the rest hear their own). */
+const onMessage = (message: ToContent, _sender: chrome.runtime.MessageSender, respond: (reply?: unknown) => void): true | void => {
   if ((message?.type === "db:fill" && message.automatic) || message?.type === "db:provider-act") submittedForm = undefined
   if (message?.type === "db:auth-probe") {
     if (!isTop || !offerSignIn) return void respond(null)
     return void respond(authReport(state, message.fresh === true))
   }
+  if (message?.type === "db:signin-retry") {
+    clearTimeout(retryTimer)
+    signalRetryAt = 0
+    askAboutSignIn()
+    return void respond(true)
+  }
   if (message?.type === "db:signin-go") {
-    const action = isTop && offerSignIn ? takeSignInAction(message.action, state) : null
-    respond(!!action)
+    const action = isTop && offerSignIn ? takeSignInAction(message.action, state, message.account) : null
+    respond(action ? action.kind : false)
     // Answer before a navigation unloads the asking document.
-    if (action) setTimeout(() => "element" in action ? action.element.click() : void report(true), 0)
+    if (action) setTimeout(() => {
+      if (action.kind === "form") void report(true)
+      else {
+        if (action.kind === "tile") markSubmitted(true)
+        action.element.click()
+      }
+    }, 0)
     return
   }
   if (message?.type === "db:signin-submit") {
@@ -324,17 +360,18 @@ chrome.runtime.onMessage.addListener((message: ToContent, _sender, respond) => {
   askRecipes()
   report(true).then(() => respond(true), () => respond(false))
   return true
-})
+}
 
 // ---- Scheduling -------------------------------------------------------------
 
 let scheduled = false
 let lastScanAt = 0
+let scanTimer: number | undefined
 function scheduleScan() {
-  if (scheduled) return
+  if (scheduled || ended()) return
   scheduled = true
   const wait = Math.max(0, SCAN_INTERVAL_MS - (Date.now() - lastScanAt))
-  window.setTimeout(() => {
+  scanTimer = window.setTimeout(() => {
     scheduled = false
     lastScanAt = Date.now()
     scan()
@@ -354,28 +391,40 @@ function start() {
   observer = new MutationObserver(scheduleScan)
   observer.observe(document.documentElement, OBSERVE)
   // SPA navigations that don't touch the DOM much.
-  window.setInterval(() => {
+  const moves = window.setInterval(() => {
     if (location.href !== lastUrl) scheduleScan()
   }, 1000)
-  document.addEventListener("visibilitychange", scheduleScan)
+  // A script whose extension has gone watches nothing and waits on nothing (content/lifetime.ts).
+  // The scan already on its way too: it would watch new shadow roots again.
+  atEnd(() => {
+    observer?.disconnect()
+    observer = null
+    window.clearTimeout(scanTimer)
+    window.clearInterval(moves)
+    for (const timer of [quietTimer, afterSubmitTimer, failureTimer]) window.clearTimeout(timer)
+    clearTimeout(retryTimer)
+  })
+  window.addEventListener("pagehide", () => clearTimeout(retryTimer), scoped())
+  document.addEventListener("visibilitychange", scheduleScan, scoped())
   // A frame can be scanned before the page above has given it its size: its
   // fields aren't drawn yet, and nothing in it changes when they are.
-  window.addEventListener("resize", scheduleScan)
+  window.addEventListener("resize", scheduleScan, scoped())
   // A box that slides open (Apple's password box) is drawn in full only once
   // its transition ends, which no mutation says: scan again then.
   const moved = (e: Event) => {
     if (e.target instanceof HTMLInputElement || (e.target instanceof Element && e.target.querySelector("input"))) scheduleScan()
   }
-  document.addEventListener("transitionend", moved, true)
-  document.addEventListener("animationend", moved, true)
+  document.addEventListener("transitionend", moved, scoped(true))
+  document.addEventListener("animationend", moved, scoped(true))
   // Back from the back/forward cache: the background forgot this document's form.
   window.addEventListener("pageshow", (event) => {
     if (!event.persisted) return
     lastSignature = ""
     formsReported = ""
     signalSent = ""
+    retriedSignal = ""
     scheduleScan()
-  })
+  }, scoped())
 }
 
 // Shadow roots need their own observer, and their own submit listener:
@@ -386,7 +435,7 @@ function watchShadowRoots(roots: Array<Document | ShadowRoot>) {
     if (!(root instanceof ShadowRoot) || watchedRoots.has(root)) continue
     watchedRoots.add(root)
     observer?.observe(root, OBSERVE)
-    root.addEventListener("submit", onSubmit, true)
+    root.addEventListener("submit", onSubmit, scoped(true))
   }
 }
 
@@ -417,14 +466,16 @@ async function submitted() {
   // before the password, and no check runs without one.
   if (!username && !password && !newPassword) return
   const roles = [...new Set(fields.map((f) => f.role))]
-  // A generated password stays with the daemon: name it instead.
-  const generated = generatedId(newPassword)
+  // A generated password stays with the daemon: name it instead (including when filled into a lone password box).
+  const generatedNew = generatedId(newPassword)
+  const generatedPw = !newPassword ? generatedId(password) : undefined
+  const generated = generatedNew ?? generatedPw
   const effectiveKind = kind ?? (manual.length ? "login" : null)
   const attempt = ++submission
   // This submit's sign-in is its own: whatever the page settles as next is
   // news, even on a URL a sign-in here settled for already.
   settledFor = null
-  send({ type: "db:capture", username, password, newPassword: generated ? undefined : newPassword, generated, title: document.title, kind: effectiveKind, roles, submission: attempt })
+  send({ type: "db:capture", username, password: generatedPw ? undefined : password, newPassword: generatedNew ? undefined : newPassword, generated, title: document.title, kind: effectiveKind, roles, submission: attempt })
   watchForFailure(effectiveKind, roles, attempt)
 }
 
@@ -496,7 +547,7 @@ function watchFormOutcome(attempt: number, fields: FormField[], form: HTMLFormEl
   if (!els.length) return
   const started = Date.now()
   const look = () => {
-    if (attempt !== formsSubmission || document.hidden) return
+    if (ended() || attempt !== formsSubmission || document.hidden) return
     if (!els.some((el) => el.isConnected && rendered(el))) return void send({ type: "db:form-outcome", submission: attempt, ok: true })
     if (Date.now() - started >= FAILED_AFTER_MS && formFailed(els, form)) return void send({ type: "db:form-outcome", submission: attempt, ok: false })
     if (Date.now() - started < FORM_WATCH_MS) window.setTimeout(look, QUIET_AFTER_MS)
@@ -582,29 +633,43 @@ let sessionSubmitting = -1
  */
 async function sessionSubmit(message: Extract<ToContent, { type: "db:signin-submit" }>): Promise<boolean> {
   if (sessionSubmitting === message.form) return false
-  const plan = (): SubmitPlan | null => {
+  const currentStep = (): SubmitStep | null => {
     refresh()
-    if (!isTop || !offerSignIn || document.hidden || formId !== message.form || sessionSubmitted === formId) return null
-    const p = submitPlan({ kind, fields, submit: submitControl, first: message.first === true, account: message.account, ours: ownPill() })
-    return typeof p === "string" ? null : p
+    if (!offerSignIn || document.hidden || formId !== message.form || sessionSubmitted === formId) return null
+    return { kind, fields, submit: submitControl, first: message.first === true, account: message.account, ours: ownPill() }
   }
-  const before = plan()
-  if (!before) return false
-  // The page submitted the form itself as the last value went in: that's the step's submit.
-  if (before.form && submittedForm === before.form) {
-    sessionSubmitted = formId
-    stepSubmitted()
-    return true
+  const plan = (): SubmitPlan | null => {
+    const s = currentStep()
+    if (!s) return null
+    const p = submitPlan(s)
+    if (typeof p === "string") {
+      console.info(`Deadbolt: sign-in submit skipped (${p})`)
+      return null
+    }
+    return p
   }
   sessionSubmitting = message.form
   try {
+    const first = await readyPlan(currentStep)
+    if (!first || typeof first === "string") {
+      if (typeof first === "string") console.info(`Deadbolt: sign-in submit skipped (${first})`)
+      return false
+    }
+    // The page submitted the form itself as the last value went in: that's the step's submit.
+    if (first.form && submittedForm === first.form) {
+      sessionSubmitted = formId
+      stepSubmitted()
+      tapEcho(first.button)
+      return true
+    }
     // Esc during the settle, or the step changing, stops it (see settledPlan).
-    const after = await settledPlan(before, plan)
+    const after = await settledPlan(first, plan)
     if (!after) return false
     sessionSubmitted = formId
     captured()
     stepSubmitted()
     if (!after.form || submittedForm !== after.form) after.button.click()
+    tapEcho(after.button)
     return true
   } finally {
     if (sessionSubmitting === message.form) sessionSubmitting = -1
@@ -622,6 +687,12 @@ const SUBMITS = 'button:not([type]), button[type="submit"], input[type="submit"]
 function onClick(event: MouseEvent) {
   if (!event.isTrusted) return
   let node = realTarget(event) as Element | null
+  const p = isTop && providerForPage(location.href)
+  if (p && isChooserPage(p, location.href) && isSignInPage(p, location.href)) {
+    const tile = node?.closest('[data-identifier], [data-email], [data-test-id*="@"]')
+    const account = tile && emailTileId(tile)
+    if (tile && account && chooserHit(tile)) void send({ type: "db:sso-account", account })
+  }
   if (formFields.length || (isTop && cardFrames)) {
     const click = formsSubmitClick(node)
     if (click) formsSubmitted(click.form, click.control)
@@ -660,7 +731,7 @@ function onSubmit(event: Event) {
 
 function onKeydown(event: KeyboardEvent) {
   if (event.isTrusted && event.key === "Escape") noteStop()
-  if (event.isTrusted && event.key === "Escape" && isTop && offerSignIn) void send({ type: "db:signin-stop" })
+  if (event.isTrusted && event.key === "Escape" && (isTop || fields.length > 0) && offerSignIn) void send({ type: "db:signin-stop" })
   if (!event.isTrusted || event.key !== "Enter") return
   const target = realTarget(event)
   const own = formFields.find((f) => f.el === target && !(f.el instanceof HTMLTextAreaElement))
@@ -671,8 +742,6 @@ function onKeydown(event: KeyboardEvent) {
   stepSubmitted()
 }
 
-// First, while it's still document_start: the hook is waiting for its port.
-initPasskeyChannel(send)
 /** The user asked to fill `el` (see content/manual.ts): whether it's a login field now. */
 function adopt(el: HTMLInputElement): boolean {
   refresh()
@@ -704,23 +773,59 @@ function teach() {
 let teachable = false
 
 const state = { targets: () => fields, form: () => formId, kind: () => kind, rescan: refresh, formFields: () => formFields, formsForm: () => formsId, manual: adopt, teaching: () => teachable && manual.length > 0 && fields === manual }
-initMenu(state)
-initFrameChecks(state)
-// A provider sign-in chain's submit: what db:signin-submit does after its checks.
-initProviderChain(state, {
-  enabled: () => isTop && offerSignIn,
-  submit(form, button) {
-    captured()
-    stepSubmitted()
-    if (!form || submittedForm !== form) button.click()
-  },
-})
-initLearn()
-// On window, in the capture phase, from document_start: these run before any
-// listener a page script can add, so a page can't swap a value in first.
-window.addEventListener("input", trackUserInput, true)
-window.addEventListener("click", onClick, true)
-window.addEventListener("submit", onSubmit, true)
-window.addEventListener("keydown", onKeydown, true)
-if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start, { once: true })
-else start()
+
+// One script a document. A second copy in a page that has a live one (the
+// background injecting into tabs open before it started, bg/reinject.ts)
+// does nothing; an orphan of an earlier build has retired by now, or does
+// the moment it's told (content/lifetime.ts).
+if (arrive()) {
+  // First, while it's still document_start: the hook is waiting for its
+  // port. Never for a script injected after the page's own ran: the page
+  // could take the port (content/passkeys.ts), so its passkeys stay the
+  // browser's until it reloads.
+  if (!arrivedLate()) initPasskeyChannel(send)
+  followSignInSetting()
+  chrome.runtime.onMessage.addListener(onMessage)
+  initMenu(state)
+  let unreadyKey = ""
+  let unreadyTries = 0
+  let unreadyTimer: ReturnType<typeof setTimeout> | undefined
+  atEnd(() => clearTimeout(unreadyTimer))
+  window.addEventListener("pagehide", () => clearTimeout(unreadyTimer), scoped())
+  window.addEventListener("pageshow", (event) => { if (event.persisted) { unreadyKey = ""; unreadyTries = 0 } }, scoped())
+  initFrameChecks(state, () => {
+    // Re-report once a sliding/fading step finishes transitioning into view (bounded per form).
+    const key = `${location.href}#${formId}`
+    if (key !== unreadyKey) {
+      unreadyKey = key
+      unreadyTries = 0
+    }
+    if (unreadyTries >= 8) return
+    unreadyTries++
+    lastSignature = ""
+    clearTimeout(unreadyTimer)
+    unreadyTimer = setTimeout(() => {
+      if (!ended()) scheduleScan()
+    }, 250)
+  })
+  // A provider sign-in chain's submit: what db:signin-submit does after its checks.
+  initProviderChain(state, {
+    enabled: () => isTop && offerSignIn,
+    submit(form, button) {
+      captured()
+      stepSubmitted()
+      if (!form || submittedForm !== form) button.click()
+      tapEcho(button)
+    },
+    submitControl: () => submitControl,
+  })
+  initLearn()
+  // On window, in the capture phase, from document_start: these run before any
+  // listener a page script can add, so a page can't swap a value in first.
+  window.addEventListener("input", trackUserInput, scoped(true))
+  window.addEventListener("click", onClick, scoped(true))
+  window.addEventListener("submit", onSubmit, scoped(true))
+  window.addEventListener("keydown", onKeydown, scoped(true))
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start, { once: true, signal: scoped().signal })
+  else start()
+}

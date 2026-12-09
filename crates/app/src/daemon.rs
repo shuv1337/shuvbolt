@@ -118,6 +118,7 @@ pub enum Job {
     /// (`ItemGet` with `files`), written readable only by the owner.
     SaveFile {
         id: String,
+        title: String,
         field: String,
         path: PathBuf,
     },
@@ -153,6 +154,7 @@ pub enum Job {
         unlock_timeout_secs: Option<u64>,
         passkey_verify_grace_secs: Option<u64>,
         lock_on_sleep: Option<bool>,
+        lock_on_screen_lock: Option<bool>,
         clipboard_clear_secs: Option<u64>,
         unlock_method: Option<deadbolt_proto::daemon::UnlockMethod>,
         passphrase_after_secs: Option<u64>,
@@ -195,6 +197,7 @@ pub enum Job {
     AskDecide {
         id: String,
         decision: AskDecision,
+        chosen: Vec<deadbolt_proto::daemon::ChosenTarget>,
     },
 }
 
@@ -260,7 +263,12 @@ pub enum Done {
         result: Result<crate::ssh::SshGeneratedKey, Failure>,
     },
     /// A file saved (its name), or why not.
-    FileSaved(Result<String, Failure>),
+    FileSaved {
+        id: String,
+        title: String,
+        field: String,
+        result: Result<String, Failure>,
+    },
     Activity {
         seq: u64,
         result: Result<Vec<ActivityEntry>, Failure>,
@@ -295,6 +303,12 @@ pub enum Done {
     },
     /// A report went, or didn't: nothing waits on it.
     Reported,
+    /// Outcome of answering an `Ask` prompt (`AskDecide`).
+    AskDecided {
+        id: String,
+        decision: AskDecision,
+        result: Result<(), Failure>,
+    },
     /// From the watch stream.
     Changed(Change),
     /// The watch stream broke without the daemon saying it was stopping.

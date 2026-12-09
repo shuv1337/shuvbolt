@@ -22,25 +22,29 @@ type Reply = { id: number; ok: boolean; result?: any; error?: { name?: string; m
 
 const marker = Symbol.for("deadbolt.passkeys")
 const proto = (globalThis as any).CredentialsContainer?.prototype
-const ERRORS = new Set(["NotAllowedError", "SecurityError", "InvalidStateError", "AbortError", "NotSupportedError"])
+const ERRORS = new Set(["NotAllowedError", "SecurityError", "InvalidStateError", "AbortError", "NotSupportedError", "TypeError"])
 
 let port: MessagePort | null = null
 let seq = 0
 const waiting = new Map<number, { resolve: (v: any) => void; reject: (e: unknown) => void }>()
+/** Takes back each autofill sign-in lent to the browser while Deadbolt was locked (see lend). */
+const lent = new Set<() => void>()
 
 window.addEventListener(
   "message",
   function accept(event) {
-    if (port || event.source !== window || event.data?.deadbolt !== "passkey-port" || !event.ports?.[0]) return
+    if (!event.isTrusted || port || event.source !== window || event.data?.deadbolt !== "passkey-port" || !event.ports?.[0]) return
     event.stopImmediatePropagation()
     window.removeEventListener("message", accept, true)
     port = event.ports[0]
-    port.onmessage = (m: MessageEvent<Reply>) => {
+    port.onmessage = (m: MessageEvent<Reply & { op?: string }>) => {
+      if (m.data?.op === "retry") return [...lent].forEach((take) => take())
       const w = waiting.get(m.data?.id)
       if (!w) return
       waiting.delete(m.data.id)
       if (m.data.ok) return w.resolve(m.data.result)
       const name = m.data.error?.name && ERRORS.has(m.data.error.name) ? m.data.error.name : "NotAllowedError"
+      if (name === "TypeError") return w.reject(new TypeError(m.data.error?.message))
       w.reject(new DOMException(m.data.error?.message || "The operation either timed out or was not allowed.", name))
     }
     port.postMessage({ op: "ack" })
@@ -48,22 +52,32 @@ window.addEventListener(
   true,
 )
 
-function ask(op: "get" | "create", payload: unknown, signal?: AbortSignal): Promise<any> {
+function ask(op: "get" | "create" | "capabilities" | "signal", payload: unknown, signal?: AbortSignal): Promise<any> {
   const id = ++seq
   return new Promise((resolve, reject) => {
     // The page's signal is heard only while the call runs: a listener left on
     // it after the answer would pile up on a page that reuses one signal.
+    let timer: ReturnType<typeof setTimeout> | undefined
     const abort = () => {
+      clearTimeout(timer)
       signal?.removeEventListener("abort", abort)
       if (!waiting.delete(id)) return
       port?.postMessage({ id, op: "cancel" })
       reject(signal?.reason ?? new DOMException("The operation was aborted.", "AbortError"))
     }
     const settled = <T>(settle: (v: T) => void) => (v: T) => {
+      clearTimeout(timer)
       signal?.removeEventListener("abort", abort)
       settle(v)
     }
     waiting.set(id, { resolve: settled(resolve), reject: settled(reject) })
+    // A worker that doesn't wake in time leaves these to the browser: no
+    // capabilities of Deadbolt's, and a signal the browser's own.
+    if (op === "capabilities" || op === "signal") timer = setTimeout(() => {
+      const pending = waiting.get(id)
+      waiting.delete(id)
+      pending?.resolve({ unanswered: true })
+    }, 2000)
     port!.postMessage({ id, op, payload })
     signal?.addEventListener("abort", abort)
   })
@@ -86,8 +100,25 @@ function fromB64url(s: string): ArrayBuffer {
 // Its fields (`id`, `rawId`, `response`, ...) are getter-only accessors, which
 // an assignment can't change, so they stay read-only.
 const define = (target: object, props: Record<string, unknown>) => {
-  for (const [key, value] of Object.entries(props)) Object.defineProperty(target, key, { value, enumerable: true, configurable: true, writable: typeof value === "function" })
+  for (const [key, value] of Object.entries(props)) Object.defineProperty(target, key, { value, writable: typeof value === "function", enumerable: false, configurable: true })
   return target
+}
+
+/** Installs a hook on a shared global/constructor, skipping non-configurable properties instead of aborting later hooks. */
+const tryDefine = (target: object, key: PropertyKey, value: unknown): boolean => {
+  try {
+    const desc = Object.getOwnPropertyDescriptor(target, key)
+    if (desc && desc.configurable === false) return false
+    Object.defineProperty(target, key, {
+      value,
+      writable: typeof value === "function",
+      enumerable: desc ? desc.enumerable : false,
+      configurable: true,
+    })
+    return true
+  } catch {
+    return false
+  }
 }
 
 const TRANSPORTS = ["internal"]
@@ -156,10 +187,63 @@ function credential(kind: "create" | "get", r: any, extensions: Record<string, u
   return cred
 }
 
+// ---- Capability probes --------------------------------------------------------------
+
+// A site asks these before it offers a passkey. Without Touch ID or Windows
+// Hello (a Linux desktop, say) the browser says no platform authenticator, and
+// sites hide their passkey sign-in or go straight to a phone's QR code. Once
+// the extension's channel is up, Deadbolt is that authenticator. It claims no
+// `extension:appid`: it answers `appid` only with `false`, never as a U2F key.
+
 // ---- Hooks -------------------------------------------------------------------------
 
 if (proto && !proto[marker]) {
-  proto[marker] = true
+  tryDefine(proto, marker, true)
+  const PKC = (globalThis as any).PublicKeyCredential
+  if (PKC) {
+    const ready = async () => {
+      if (!port || !window.isSecureContext) return false
+      return await ask("capabilities", null).then(value => value?.ready === true, () => false)
+    }
+    for (const name of ["isUserVerifyingPlatformAuthenticatorAvailable", "isConditionalMediationAvailable"]) {
+      const native = PKC[name]
+      tryDefine(PKC, name, async () => await ready() || (typeof native === "function" ? await native.call(PKC) : false))
+    }
+    const capabilities = PKC.getClientCapabilities
+    tryDefine(PKC, "getClientCapabilities", async () => {
+      const native = typeof capabilities === "function" ? await capabilities.call(PKC) : {}
+      if (!await ready()) return native
+      return { ...native, conditionalGet: true, passkeyPlatformAuthenticator: true,
+        userVerifyingPlatformAuthenticator: true, signalUnknownCredential: true,
+        signalAllAcceptedCredentials: true, signalCurrentUserDetails: true,
+        relatedOrigins: false }
+    })
+    for (const [name, kind] of [["signalUnknownCredential", "unknown"], ["signalAllAcceptedCredentials", "accepted"], ["signalCurrentUserDetails", "details"]]) {
+      const native = PKC[name!]
+      tryDefine(PKC, name!, async (options: any) => {
+        if (!port || !window.isSecureContext) {
+          if (typeof native === "function") return native.call(PKC, options)
+          throw new DOMException("No passkey provider is available.", "NotSupportedError")
+        }
+        // Materialize only the dictionary's own members, once, before IPC.
+        let accepted: unknown[] | undefined
+        if (kind === "accepted") {
+          const ids = options.allAcceptedCredentialIds
+          if ((typeof ids !== "object" && typeof ids !== "function") || ids === null)
+            throw new TypeError("allAcceptedCredentialIds must be a sequence.")
+          accepted = Array.from(ids)
+        }
+        const payload = { kind, rpId: options.rpId,
+          ...(kind === "unknown" ? { credentialId: options.credentialId } :
+            kind === "accepted" ? { userId: options.userId, allAcceptedCredentialIds: accepted } :
+              { userId: options.userId, name: options.name, displayName: options.displayName }) }
+        const r = await ask("signal", payload)
+        // Only the browser can judge an rpId Deadbolt didn't vouch for.
+        if (r?.fallback && typeof native !== "function") throw new DOMException("This relying party ID isn't this site's.", "SecurityError")
+        if (typeof native === "function") await native.call(PKC, payload)
+      })
+    }
+  }
   const originalGet = proto.get
   const originalCreate = proto.create
 
@@ -188,63 +272,57 @@ if (proto && !proto[marker]) {
     }
     if (options.signal?.aborted) return Promise.reject(options.signal.reason ?? new DOMException("The operation was aborted.", "AbortError"))
     return (async () => {
-      const r = await ask(kind, payload, options.signal)
-      if (r?.fallback) return native()
-      return credential(kind, r, extensions.results)
+      for (;;) {
+        const r = await ask(kind, payload, options.signal)
+        if (!r?.fallback) return credential(kind, r, extensions.results)
+        if (!r.later) return native()
+        const back = await lend(original, self, options)
+        if ("result" in back) return back.result
+      }
     })()
   }
 
-  proto.get = function (this: CredentialsContainer, options?: any) {
-    return hook("get", originalGet, this, options)
-  }
-
-  proto.create = function (this: CredentialsContainer, options?: any) {
-    return hook("create", originalCreate, this, options)
-  }
-}
-
-// ---- Capability probes --------------------------------------------------------------
-
-// A site asks these before it offers a passkey. Without Touch ID or Windows
-// Hello (a Linux desktop, say) the browser says no platform authenticator, and
-// sites hide their passkey sign-in or go straight to a phone's QR code. Once
-// the extension's channel is up, Deadbolt is that authenticator. It claims no
-// `extension:appid`: it answers `appid` only with `false`, never as a U2F key.
-const PKC = (globalThis as any).PublicKeyCredential
-const answers = () => !!port && window.isSecureContext
-
-type Probe = (original: (...args: unknown[]) => Promise<unknown>, self: unknown, args: unknown[]) => Promise<unknown>
-
-/** Replaces static method `name` of PublicKeyCredential, keeping the browser's descriptor. */
-function probe(name: string, answer: Probe) {
-  const descriptor = Object.getOwnPropertyDescriptor(PKC, name)
-  if (typeof descriptor?.value !== "function" || !(descriptor.configurable || descriptor.writable)) return
-  const original = descriptor.value
-  // A method, so it keeps the browser's name and has no `prototype`, as the original.
-  const method = { [name](this: unknown, ...args: unknown[]) { return answer(original, this, args) } }[name]
-  Object.defineProperty(PKC, name, { ...descriptor, value: method })
-}
-
-const available: Probe = (original, self, args) => (answers() ? Promise.resolve(true) : original.apply(self, args))
-
-// Unmarkable, a second copy would wrap the probes again: left as they are.
-if (typeof PKC === "function" && !PKC[marker] && Object.isExtensible(PKC)) {
-  PKC[marker] = true
-  probe("isUserVerifyingPlatformAuthenticatorAvailable", available)
-  probe("isConditionalMediationAvailable", available)
-  probe("getClientCapabilities", async (original, self, args) => {
-    if (!answers()) return original.apply(self, args)
-    // The browser's own failing mustn't fail this one while the others answer true.
-    let base: unknown = {}
-    try {
-      base = await original.apply(self, args)
-    } catch {}
-    return {
-      ...(typeof base === "object" && base !== null ? base : {}),
-      conditionalGet: true,
-      userVerifyingPlatformAuthenticator: true,
-      passkeyPlatformAuthenticator: true,
-      "extension:credProps": true,
+  /**
+   * An autofill sign-in made while Deadbolt is locked: the browser's, as if
+   * Deadbolt weren't here, but on a signal of this script's own that follows
+   * the page's. When Deadbolt unlocks, the browser's call is ended (its
+   * dropdown, drawn above any page, would cover Deadbolt's menu) and the
+   * extension is asked again; the page's promise stays as it was. Left
+   * locked, the browser's call runs to its own end.
+   */
+  const lend = async (original: (options?: any) => Promise<unknown>, self: CredentialsContainer, options: any): Promise<{ result: unknown } | { taken: true }> => {
+    const page: AbortSignal | undefined = options.signal
+    const own = new AbortController()
+    const follow = () => own.abort(page?.reason)
+    let taken = false
+    const take = () => {
+      taken = true
+      own.abort()
     }
-  })
+    page?.addEventListener("abort", follow)
+    if (page?.aborted) follow()
+    lent.add(take)
+    try {
+      return { result: await original.call(self, Object.create(options, { signal: { value: own.signal, enumerable: true } })) }
+    } catch (err) {
+      if (!taken || page?.aborted) throw err
+      return { taken: true }
+    } finally {
+      lent.delete(take)
+      page?.removeEventListener("abort", follow)
+    }
+  }
+
+  const installMethod = (name: "get" | "create", original: (options?: any) => Promise<unknown>) => {
+    if (typeof original !== "function") return
+    const fn = function (this: CredentialsContainer, options?: any) {
+      return hook(name, original, this, options)
+    }
+    if (!tryDefine(proto, name, fn)) {
+      try { proto[name] = fn } catch {}
+    }
+  }
+
+  installMethod("get", originalGet)
+  installMethod("create", originalCreate)
 }

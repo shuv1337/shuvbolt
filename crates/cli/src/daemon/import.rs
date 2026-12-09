@@ -10,15 +10,16 @@ mod update;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use deadbolt_core::{Author, DataOp, Field, FieldType, Item, ItemId, Source, VaultId, VaultWrite};
+use zeroize::Zeroizing;
 
 use super::session::{Loaded, hex};
+use crate::import::Imported;
 use crate::import::onepassword::source_key;
-use crate::import::{Imported, SourceVault};
-use crate::protocol::{CreatedVault, ImportReport, ImportSource, ImportVaultReport, Tally};
+use crate::protocol::{ImportReport, ImportSource, ImportVaultReport, Tally};
 use key::{Key, key};
 use update::{Pending, Plan, Reason, SIGN_IN_ACCOUNT};
 
@@ -44,6 +45,9 @@ const UNLINKED: Reason = (
 
 /// Item ops written per entry.
 const BATCH: usize = 256;
+
+/// A vault the import created, and its recovery kit.
+pub type Created = (VaultId, Zeroizing<String>);
 
 /// Where a share of the export goes: a vault here, or one to create.
 struct Dest {
@@ -74,8 +78,8 @@ struct Group {
 /// repeats, are left out, and a 1Password item imported before is updated
 /// in place when only 1Password changed it ([`update::plan`]), so importing
 /// the same export again changes nothing. With `apply`, a vault's new items
-/// are created and its updates written all or none. `by_vault` records each
-/// new vault's kit in `created`, including when a subsequent write fails.
+/// are created and its updates written all or none; `by_vault` creates the
+/// vaults it needs first, returning each with its recovery kit.
 ///
 /// A login that signs in with another ([`Imported::sign_in_link`]) is then
 /// linked to it by `sign-in-account`: to the item created from that
@@ -85,11 +89,10 @@ struct Group {
 pub fn import(
     s: &mut Loaded,
     vault: Option<&str>,
-    (items, report): (Vec<Imported>, &mut ImportReport),
+    (items, mut report): (Vec<Imported>, ImportReport),
     apply: bool,
     by_vault: bool,
-    created: &mut Vec<CreatedVault>,
-) -> Result<()> {
+) -> Result<(ImportReport, Vec<Created>)> {
     let dests = if by_vault {
         if vault.is_some() {
             bail!("--by-vault picks each item's vault; leave out --vault");
@@ -120,12 +123,12 @@ pub fn import(
             copies: &copies,
             targets: &mut targets,
             planned: &mut planned,
-            report,
+            report: &mut report,
             warnings: &mut warnings,
         };
         groups.push(plan.group(s, dest));
     }
-    resolve(&mut groups, &targets, report, &mut warnings);
+    resolve(&mut groups, &targets, &mut report, &mut warnings);
     report.duplicates = groups.iter().map(|g| g.duplicates).sum();
     if by_vault {
         report.vaults = groups
@@ -146,10 +149,8 @@ pub fn import(
             one: one.into(),
             many: many.into(),
         }));
-    if apply {
-        write(s, groups, created)?;
-    }
-    Ok(())
+    let created = if apply { write(s, groups)? } else { Vec::new() };
+    Ok((report, created))
 }
 
 /// What --by-vault is for.
@@ -158,44 +159,23 @@ const BY_VAULT_ONLY: &str = "--by-vault needs a 1Password .1pux export, which na
 /// Each 1Password vault's items, in export order, with the vault here they
 /// go to (see [`find_vault`]), or the name of the one to create.
 fn destinations(s: &Loaded, items: Vec<Imported>, source: ImportSource) -> Result<Vec<Dest>> {
-    if source != ImportSource::OnePassword {
+    if source != ImportSource::OnePassword || items.iter().any(|i| i.source_vault.is_none()) {
         bail!(BY_VAULT_ONLY);
     }
     let mut dests: Vec<Dest> = Vec::new();
-    let mut sources: BTreeMap<String, (SourceVault, usize)> = BTreeMap::new();
-    for mut item in items {
-        let Some(theirs) = item.source_vault.take() else {
-            bail!(BY_VAULT_ONLY);
-        };
-        let (vault, name) = match find_vault(s, &theirs.name) {
+    for item in items {
+        let theirs = item.source_vault.as_deref().unwrap_or_default();
+        let (vault, name) = match find_vault(s, theirs) {
             Some(id) => (Some(id), s.vault(&id).name().to_string()),
-            None => (None, vault_name(&theirs.name)),
+            None => (None, vault_name(theirs)),
         };
-        match sources.entry(name.clone()) {
-            Entry::Occupied(entry) => {
-                let (first, at) = entry.get();
-                let same_source = match (&first.id, &theirs.id) {
-                    (Some(a), Some(b)) => a == b,
-                    (None, None) => first.position == theirs.position,
-                    _ => false,
-                };
-                if !same_source {
-                    bail!(
-                        "--by-vault: distinct 1Password vaults {:?} and {:?} map to {name:?}; rename one in 1Password before exporting again",
-                        first.name,
-                        theirs.name
-                    );
-                }
-                dests[*at].items.push(item);
-            }
-            Entry::Vacant(entry) => {
-                entry.insert((theirs, dests.len()));
-                dests.push(Dest {
-                    vault,
-                    name,
-                    items: vec![item],
-                });
-            }
+        match dests.iter_mut().find(|d| d.name == name) {
+            Some(dest) => dest.items.push(item),
+            None => dests.push(Dest {
+                vault,
+                name,
+                items: vec![item],
+            }),
         }
     }
     Ok(dests)
@@ -426,7 +406,8 @@ fn resolve(
 /// its new items; then their links and password dates and the updates;
 /// then the sources of the items those changed, recording them as written.
 /// A link to an item a later vault creates waits for it.
-fn write(s: &mut Loaded, groups: Vec<Group>, created: &mut Vec<CreatedVault>) -> Result<()> {
+fn write(s: &mut Loaded, groups: Vec<Group>) -> Result<Vec<Created>> {
+    let mut created = Vec::new();
     let mut ids: Vec<Vec<ItemId>> = Vec::new();
     let mut later: Vec<(VaultId, ItemId, Target)> = Vec::new();
     for group in groups {
@@ -437,56 +418,44 @@ fn write(s: &mut Loaded, groups: Vec<Group>, created: &mut Vec<CreatedVault>) ->
         let vault = match group.vault {
             Some(vault) => vault,
             None => {
-                let mut record = |vault, words: zeroize::Zeroizing<String>| {
-                    created.push(CreatedVault {
-                        vault,
-                        recovery_kit: words.into(),
-                    });
-                };
-                let (id, words) = s
-                    .create_vault_with_kit_on_uncertain(&group.name, &mut record)
-                    .with_context(|| format!("creating vault {:?}", group.name))?;
-                record(s.vault_info(&id), words);
+                let (id, kit) = s.create_vault_with_kit(&group.name)?;
+                created.push((id, kit));
                 id
             }
         };
         let g = ids.len();
-        let new = s
-            .update(vault, |v, secret| {
-                let (new, _) = v.create_items(secret, group.creates)?;
-                let id_of = |to: Target| match to {
-                    Target::Here(id) => Some(id),
-                    Target::New { group: h, at } if h == g => Some(new[at]),
-                    Target::New { group: h, at } => ids.get(h).map(|ids| ids[at]),
-                };
-                let mut ops = Vec::new();
-                let mut touched: Vec<(ItemId, Option<Source>)> = Vec::new();
-                for (at, date) in group.dates {
-                    ops.push(DataOp::password_changed(new[at], Some(date)));
+        let new = s.update(vault, |v, secret| {
+            let (new, _) = v.create_items(secret, group.creates)?;
+            let id_of = |to: Target| match to {
+                Target::Here(id) => Some(id),
+                Target::New { group: h, at } if h == g => Some(new[at]),
+                Target::New { group: h, at } => ids.get(h).map(|ids| ids[at]),
+            };
+            let mut ops = Vec::new();
+            let mut touched: Vec<(ItemId, Option<Source>)> = Vec::new();
+            for (at, date) in group.dates {
+                ops.push(DataOp::password_changed(new[at], Some(date)));
+            }
+            let mut link = |ops: &mut Vec<DataOp>, id: ItemId, to: Target| match id_of(to) {
+                Some(account) => ops.push(DataOp::set(id, SIGN_IN_ACCOUNT, account_field(account))),
+                None => later.push((vault, id, to)),
+            };
+            for (at, to) in group.linked {
+                link(&mut ops, new[at], to);
+                touched.push((new[at], None));
+            }
+            for (pending, to) in group.updates {
+                ops.extend(pending.edits);
+                if let Some(to) = to {
+                    link(&mut ops, pending.id, to);
                 }
-                let mut link = |ops: &mut Vec<DataOp>, id: ItemId, to: Target| match id_of(to) {
-                    Some(account) => {
-                        ops.push(DataOp::set(id, SIGN_IN_ACCOUNT, account_field(account)))
-                    }
-                    None => later.push((vault, id, to)),
-                };
-                for (at, to) in group.linked {
-                    link(&mut ops, new[at], to);
-                    touched.push((new[at], None));
-                }
-                for (pending, to) in group.updates {
-                    ops.extend(pending.edits);
-                    if let Some(to) = to {
-                        link(&mut ops, pending.id, to);
-                    }
-                    touched.push((pending.id, Some(pending.source)));
-                }
-                write_ops(v, secret, ops)?;
-                let sources = sources(v, touched);
-                write_ops(v, secret, sources)?;
-                Ok(new)
-            })
-            .with_context(|| format!("writing items to vault {:?}", group.name))?;
+                touched.push((pending.id, Some(pending.source)));
+            }
+            write_ops(v, secret, ops)?;
+            let sources = sources(v, touched);
+            write_ops(v, secret, sources)?;
+            Ok(new)
+        })?;
         ids.push(new);
     }
     let mut waiting: BTreeMap<VaultId, Vec<(ItemId, Target)>> = BTreeMap::new();
@@ -506,10 +475,9 @@ fn write(s: &mut Loaded, groups: Vec<Group>, created: &mut Vec<CreatedVault>) ->
             write_ops(v, secret, ops)?;
             let sources = sources(v, links.iter().map(|(id, _)| (*id, None)).collect());
             write_ops(v, secret, sources)
-        })
-        .with_context(|| format!("writing sign-in links in vault {vault}"))?;
+        })?;
     }
-    Ok(())
+    Ok(created)
 }
 
 /// A sign-in method's link to the login it signs in with.

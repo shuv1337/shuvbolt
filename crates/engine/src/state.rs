@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use deadbolt_core::v2::{DeviceKeys, Frame, NetPublic, RecoverySecret};
 use deadbolt_core::{Author, DeviceId, Vault, VaultId, VaultWrite, recovery, valid_name};
-use deadbolt_proto::daemon::{DeviceInfo, ErrorCode, LoginRef, VaultInfo};
+use deadbolt_proto::daemon::{DeviceInfo, ErrorCode, VaultInfo};
 use deadbolt_proto::peer::{Addr, Hint, clean_name};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -22,13 +22,10 @@ use crate::store::{VaultStore, get_json, set_json};
 const META_DEVICE_NAME: &str = "cli/device-name";
 const META_DEFAULT_VAULT: &str = "cli/default-vault";
 const META_PEERS: &str = "cli/peers";
-const META_FILLED: &str = "cli/autofill-filled";
 /// Per vault: devices this device has seen removed (the parking rule's memory).
 fn meta_removed(vault: &VaultId) -> String {
     format!("vault/{vault}/removed")
 }
-/// The most logins whose last fill is remembered; the longest unused go first.
-const MAX_FILLED: usize = 1000;
 
 /// A device counts as online if it synced this recently.
 pub const ONLINE_WINDOW_SECS: u64 = 90;
@@ -315,6 +312,18 @@ impl Engine {
         id: VaultId,
         change: impl FnOnce(&mut VaultWrite<'_>, &Author) -> Result<T>,
     ) -> Result<T> {
+        self.commit_tx(id, true, change)
+    }
+
+    /// Commits a transaction to `id`, optionally running automatic local
+    /// checkpoint compaction afterward (`false` for passive/rolled-back pulls
+    /// that must never sign new local frames).
+    pub(crate) fn commit_tx<T>(
+        &mut self,
+        id: VaultId,
+        checkpoint_after: bool,
+        change: impl FnOnce(&mut VaultWrite<'_>, &Author) -> Result<T>,
+    ) -> Result<T> {
         self.available(id)?;
         let author = self.author();
         let store = &self.store;
@@ -337,7 +346,9 @@ impl Engine {
         {
             self.save_removed(&id)?;
         }
-        self.maybe_checkpoint(id);
+        if checkpoint_after {
+            self.maybe_checkpoint(id);
+        }
         Ok(result)
     }
 
@@ -360,32 +371,6 @@ impl Engine {
 
     pub fn save_peers(&self) -> Result<()> {
         set_json(self.store(), META_PEERS, &self.meta.peers)
-    }
-
-    /// When each login was last filled into a web page, in Unix seconds, by
-    /// its ref's text ([`LoginRef`]'s `vault:item`). Kept on this device only,
-    /// to rank a site's logins.
-    pub fn filled(&self) -> BTreeMap<String, u64> {
-        get_json(self.store(), META_FILLED)
-            .ok()
-            .flatten()
-            .unwrap_or_default()
-    }
-
-    pub fn set_filled(&self, login: &LoginRef, at: u64) -> Result<()> {
-        let mut filled = self.filled();
-        filled.insert(login.to_string(), at);
-        while filled.len() > MAX_FILLED {
-            let Some(oldest) = filled
-                .iter()
-                .min_by_key(|(_, at)| **at)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            filled.remove(&oldest);
-        }
-        set_json(self.store(), META_FILLED, &filled)
     }
 
     /// Every other device that is a member of a vault this device holds.
@@ -429,6 +414,20 @@ impl Engine {
             .collect()
     }
 
+    /// Transport keys of active co-members in vaults where this device is itself
+    /// an active member (never removed sync-repair devices).
+    pub fn active_approval_nets(&self) -> HashSet<NetPublic> {
+        self.vaults
+            .values()
+            .filter(|v| v.is_member(&self.id))
+            .flat_map(|v| {
+                v.members()
+                    .filter(|d| *d != self.id)
+                    .filter_map(|d| v.device_net(&d))
+            })
+            .collect()
+    }
+
     /// Who the membership gate admits: every other member, and every device
     /// a held vault removed, which may still push membership frames only
     /// (`deadbolt_net::application::receive`), so a removal that lost to its
@@ -451,11 +450,12 @@ impl Engine {
         self.meta.peers.entry(id.to_string()).or_default()
     }
 
-    /// Hints about the members of the vaults `peer` shares with this device.
+    /// Hints about the members of the vaults `peer` shares with this device
+    /// (only vaults where both this device and `peer` are active members).
     pub fn hints_for(&self, peer: &DeviceId) -> BTreeMap<String, Hint> {
         self.vaults
             .values()
-            .filter(|vault| vault.is_member(peer))
+            .filter(|vault| vault.is_member(&self.id) && vault.is_member(peer))
             .flat_map(|vault| vault.members())
             .filter(|id| id != peer && *id != self.id)
             .filter_map(|id| {
@@ -474,10 +474,16 @@ impl Engine {
         addr: Option<Addr>,
         hints: BTreeMap<String, Hint>,
     ) {
-        let allowed = self.peer_set();
-        if !allowed.contains(from) {
+        if !self.peer_set().contains(from) {
             return;
         }
+        let shared: HashSet<DeviceId> = self
+            .vaults
+            .values()
+            .filter(|vault| vault.is_member(&self.id) && vault.is_member(from))
+            .flat_map(|vault| vault.members())
+            .filter(|id| *id != self.id)
+            .collect();
         let bounded = |mut addr: Addr| {
             addr.relay = addr.relay.filter(|url| {
                 url.len() <= 512
@@ -499,7 +505,7 @@ impl Engine {
         }
         let from = from.to_string();
         for (id, hint) in hints.into_iter().take(256) {
-            if id == from || !DeviceId::from_hex(&id).is_some_and(|id| allowed.contains(&id)) {
+            if id == from || !DeviceId::from_hex(&id).is_some_and(|id| shared.contains(&id)) {
                 continue;
             }
             let peer = self.meta.peers.entry(id).or_default();
@@ -644,11 +650,7 @@ impl Engine {
         record_uncertain: impl FnOnce(VaultInfo, Zeroizing<String>),
     ) -> Result<(VaultId, Zeroizing<String>)> {
         self.ensure_usable()?;
-        if !valid_name(name) {
-            bail!(
-                "invalid vault name {name:?}: use 1-64 lowercase letters, digits, - or _, starting with a letter"
-            );
-        }
+        check_vault_name(name)?;
         if self.name_taken(name, None) {
             bail!("a vault named {name} already exists");
         }
@@ -738,10 +740,10 @@ impl Engine {
             .filter(|l| !l.is_empty())
     }
 
-    /// Finds a member of `vault` by name or id prefix.
+    /// Finds a removable device of `vault` (active or data-fork-ejected) by name or id prefix.
     pub fn resolve_device(&self, vault: &VaultId, query: &str) -> Result<DeviceId> {
         let matches = resolve_by_name_or_id(
-            self.vaults[vault].members().map(|id| {
+            self.vaults[vault].removable_devices().map(|id| {
                 let name = if id == self.id {
                     Some(self.meta.device_name.as_str())
                 } else {
@@ -759,6 +761,17 @@ impl Engine {
             _ => bail!("{query} matches several devices; use the device id"),
         }
     }
+}
+
+/// Refuses a name a new vault can't take. Hosts check it before work a bad name
+/// would leave half done, like setting up the device for a first vault.
+pub fn check_vault_name(name: &str) -> Result<()> {
+    if !valid_name(name) {
+        bail!(
+            "invalid vault name {name:?}: use 1-64 lowercase letters, digits, - or _, starting with a letter"
+        );
+    }
+    Ok(())
 }
 
 fn save_meta(store: &dyn VaultStore, meta: &Meta) -> Result<()> {

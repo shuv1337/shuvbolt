@@ -202,6 +202,7 @@ impl AutofillDaemonHarness {
         let mut payload = serde_json::to_string(&Request {
             v: PROTOCOL_VERSION,
             trace: None,
+            profile: None,
             command,
         })
         .unwrap();
@@ -233,6 +234,7 @@ impl Drop for AutofillDaemonHarness {
             let mut payload = serde_json::to_string(&Request {
                 v: PROTOCOL_VERSION,
                 trace: None,
+                profile: None,
                 command: DaemonCommand::Stop,
             })
             .unwrap();

@@ -24,14 +24,17 @@ use deadbolt_core::{DeviceId, PackSite, VaultId};
 use deadbolt_proto::daemon::RemoteReport;
 use deadbolt_remote::path::area_prefix;
 use deadbolt_remote::{
-    Area, ObjStore, Outbox, RemoteAnomaly, RemotePath, SyncAnchor, check_fetched_as,
-    check_self_rollback, plan_pull, plan_push, push, withheld,
+    Area, ObjStore, Outbox, OwnAhead, RemoteAnomaly, RemotePath, SyncAnchor, check_self_rollback,
+    own_frames_ahead, plan_pull, plan_push, push, withheld,
 };
 
 use deadbolt_client::telemetry::Stage;
 use tracing::{info, warn};
 
-use super::{Daemon, Remote, load, load_anchor, save, save_anchor};
+use super::{
+    Daemon, Remote, TargetKey, ensure_remote_unchanged, load, load_anchor, save, save_anchor,
+    target,
+};
 use crate::config::now;
 use crate::daemon::short_id;
 
@@ -74,16 +77,22 @@ pub(super) fn describe(anomaly: &RemoteAnomaly) -> String {
 impl Daemon {
     /// Pulls from and pushes to `vault`'s remote, then collects behind its
     /// base checkpoint, and persists the anchor.
-    pub(in crate::daemon) async fn remote_sync(&self, vault: VaultId) -> Result<RemoteReport> {
-        let (saved, mut anchor, me) = self.with(|s| {
+    pub(crate) async fn remote_sync(&self, vault: VaultId) -> Result<RemoteReport> {
+        let lock = self.remote_lock(vault);
+        let _guard = lock.lock().await;
+        let (saved, mut anchor, me, epoch, expected) = self.with(|s| {
             let saved = load(s, &vault)?.ok_or_else(|| {
                 anyhow::anyhow!("no remote for this vault: run `shuvbolt remote set`")
             })?;
-            Ok((saved, load_anchor(s, &vault)?, s.id))
+            let expected = target(&vault, &saved);
+            Ok((saved, load_anchor(s, &vault)?, s.id, s.epoch, expected))
         })?;
         let store = Remote::open(&saved.remote)?;
-        let report = self.sync_with(&store, vault, me, &mut anchor).await;
+        let report = self
+            .sync_with_guard(&store, vault, me, &mut anchor, Some((epoch, &expected)))
+            .await;
         self.with(|s| {
+            ensure_remote_unchanged(s, &vault, epoch, &expected)?;
             // Whatever was accepted stays accepted, even when a step failed.
             save_anchor(s, &vault, &anchor)?;
             if report.is_ok()
@@ -97,6 +106,7 @@ impl Daemon {
         report
     }
 
+    #[cfg(test)]
     pub(in crate::daemon) async fn sync_with<S: ObjStore + Sync>(
         &self,
         store: &S,
@@ -104,17 +114,43 @@ impl Daemon {
         me: DeviceId,
         anchor: &mut SyncAnchor,
     ) -> Result<RemoteReport> {
+        self.sync_with_guard(store, vault, me, anchor, None).await
+    }
+
+    fn with_remote_guard<T>(
+        &self,
+        vault: &VaultId,
+        guard: Option<(u64, &TargetKey)>,
+        f: impl FnOnce(&mut super::Session) -> Result<T>,
+    ) -> Result<T> {
+        self.with(|s| {
+            if let Some((epoch, expected)) = guard {
+                ensure_remote_unchanged(s, vault, epoch, expected)?;
+            }
+            f(s)
+        })
+    }
+
+    pub(super) async fn sync_with_guard<S: ObjStore + Sync>(
+        &self,
+        store: &S,
+        vault: VaultId,
+        me: DeviceId,
+        anchor: &mut SyncAnchor,
+        guard: Option<(u64, &TargetKey)>,
+    ) -> Result<RemoteReport> {
         let mut report = RemoteReport {
             vault: vault.to_string(),
             ..RemoteReport::default()
         };
-        let own: BTreeMap<(LogKind, u64), FrameId> = self.with(|s| {
-            let v = s.held_vault(&vault)?;
-            Ok(v.frames()
-                .filter(|f| f.header().author == me)
-                .map(|f| ((f.header().kind.log_kind(), f.header().seq), f.id()))
-                .collect())
-        })?;
+        let own: BTreeMap<(LogKind, u64), FrameId> =
+            self.with_remote_guard(&vault, guard, |s| {
+                let v = s.held_vault(&vault)?;
+                Ok(v.frames()
+                    .filter(|f| f.header().author == me)
+                    .map(|f| ((f.header().kind.log_kind(), f.header().seq), f.id()))
+                    .collect())
+            })?;
         let mut anomalies = Vec::new();
         let mut rolled_back = false;
         // The pull: what the store had that this device lacked. Its span ends
@@ -184,10 +220,16 @@ impl Daemon {
             .map(|f| f.id())
             .collect();
         let before = frames.len();
-        let applied = self.with(|s| {
-            let n = s.apply_fetched(vault, frames.clone(), proofs.clone())?;
+        let applied = self.with_remote_guard(&vault, guard, |s| {
+            let n = if rolled_back {
+                s.ingest_fetched(vault, frames.clone(), proofs.clone())?
+            } else {
+                s.apply_fetched(vault, frames.clone(), proofs.clone())?
+            };
             s.save_proofs(&vault)?;
-            s.judge_checkpoints(vault)?;
+            if !rolled_back {
+                s.judge_checkpoints(vault)?;
+            }
             self.refresh(s);
             Ok(n)
         })?;
@@ -216,9 +258,10 @@ impl Daemon {
         }
 
         // Checkpoints: adopt each undisputed frontier, and the pack when the
-        // covered frames are gone from this device and the store.
-        for id in checkpoints {
-            let found = self.with(|s| {
+        // covered frames are gone from this device and the store. Skip while
+        // rolled back because `judge_checkpoints` was suppressed.
+        for id in if rolled_back { Vec::new() } else { checkpoints } {
+            let found = self.with_remote_guard(&vault, guard, |s| {
                 let v = s.held_vault(&vault)?;
                 let Some((f, payload)) = v.checkpoints().find(|(f, _)| f.id == id) else {
                     return Ok(None);
@@ -274,7 +317,7 @@ impl Daemon {
                     });
                     continue;
                 };
-                let adopted = self.with(|s| {
+                let adopted = self.with_remote_guard(&vault, guard, |s| {
                     let v = s.held_vault(&vault)?;
                     let pack =
                         crate::disk::open_pack(&sealed, vault, &|e| v.epoch_key(e).cloned())?;
@@ -299,7 +342,7 @@ impl Daemon {
         }
         // Only what the vault took: a frame it refused (its signer not yet
         // admitted, say) must be fetched again once it can be.
-        let held: BTreeSet<FrameId> = self.with(|s| {
+        let held: BTreeSet<FrameId> = self.with_remote_guard(&vault, guard, |s| {
             let v = s.held_vault(&vault)?;
             Ok(frames
                 .iter()
@@ -320,7 +363,7 @@ impl Daemon {
 
         if !rolled_back {
             let mut push = Stage::new("daemon.remote.push");
-            self.publish(store, vault, anchor, &mut report, &mut anomalies)
+            self.publish(store, vault, anchor, &mut report, &mut anomalies, guard)
                 .await?;
             push.set("pushed", report.pushed)
                 .set("checkpoints", report.checkpoints)
@@ -343,12 +386,21 @@ impl Daemon {
                 .filter(|name| !missing.contains(name))
                 .collect();
             let index = deadbolt_remote::RemoteIndex::from_names(&vault, &names);
-            anomalies.extend(self.with(|s| {
+            anomalies.extend(self.with_remote_guard(&vault, guard, |s| {
                 let clocks = s.held_vault(&vault)?.member_clocks();
                 Ok(withheld(clocks.values(), &index, &anchor.compacted))
             })?);
             let mut gc = Stage::new("daemon.remote.gc");
-            report.collected = self.collect(store, vault, anchor, &index).await?;
+            report.collected = self.collect(store, vault, anchor, &index, guard).await?;
+            drop(
+                deadbolt_remote::approve::gc_expired(
+                    store,
+                    vault,
+                    now().saturating_mul(1000),
+                    deadbolt_remote::approve::DEFAULT_GC_TTL_MS,
+                )
+                .await,
+            );
             gc.set("collected", report.collected)
                 .set("objects", names.len());
             gc.ok();
@@ -390,6 +442,7 @@ impl Daemon {
         anchor: &mut SyncAnchor,
         report: &mut deadbolt_proto::daemon::RemoteReport,
         anomalies: &mut Vec<RemoteAnomaly>,
+        guard: Option<(u64, &TargetKey)>,
     ) -> Result<()> {
         let listed: BTreeSet<String> = store
             .list(&area_prefix(&vault, Area::Pack), None)
@@ -402,7 +455,7 @@ impl Daemon {
         // vault whose pack this device re-sealed): the frames it covers are
         // gone from here, so cover them with a checkpoint of this device's
         // own, whose pack it holds byte for byte.
-        self.with(|s| {
+        self.with_remote_guard(&vault, guard, |s| {
             let v = s.held_vault(&vault)?;
             let Some(base) = base_pack_hash(v) else {
                 return Ok(());
@@ -416,7 +469,7 @@ impl Daemon {
             }
             Ok(())
         })?;
-        let outbox = self.with(|s| {
+        let outbox = self.with_remote_guard(&vault, guard, |s| {
             let v = s.held_vault(&vault)?;
             let local = s.store.load_pack(vault)?;
             let local_hash = local.as_ref().map(|b| PackCommitment::of(b).hash);
@@ -513,10 +566,11 @@ impl Daemon {
         vault: VaultId,
         anchor: &mut SyncAnchor,
         index: &deadbolt_remote::RemoteIndex,
+        guard: Option<(u64, &TargetKey)>,
     ) -> Result<usize> {
         let now_ms = now().saturating_mul(1000);
         let packs = store.list(&area_prefix(&vault, Area::Pack), None).await?;
-        let gc = self.with(|s| {
+        let gc = self.with_remote_guard(&vault, guard, |s| {
             let v = s.held_vault(&vault)?;
             let (Some(base), Some(base_id)) = (v.base(), v.base_checkpoint()) else {
                 return Ok(None);
@@ -588,7 +642,7 @@ impl Daemon {
         }
         // And persist it before the first delete: a crash mid-GC must never
         // leave an anchor that still calls the collected frames a rollback.
-        self.with(|s| save_anchor(s, &vault, anchor))?;
+        self.with_remote_guard(&vault, guard, |s| save_anchor(s, &vault, anchor))?;
         for name in &names {
             store.delete(name).await?;
         }
@@ -596,72 +650,7 @@ impl Daemon {
     }
 }
 
-/// Whether a pack may stand in for the data frames checkpoint `f` covers:
-/// the store shows some covered frame this device lacks is gone (collected),
-/// every frontier seq is evidenced by something the checkpoint's author
-/// doesn't control (the store's listing of another author's stream, the
-/// anchor, this device's frames, another member's clock), and every member
-/// that already existed when it was made, this device included once it has
-/// synced, has signed that it saw it (GC never collects before they all
-/// have). Membership heads that can't be the checkpoint's own refuse it. A full replica whose covered frames are
-/// all still listed never trades its history for a pack.
-pub(super) fn collected_behind(
-    v: &deadbolt_core::Vault,
-    index: &deadbolt_remote::RemoteIndex,
-    anchor: &SyncAnchor,
-    f: &deadbolt_core::v2::DataFrame,
-    payload: &deadbolt_core::v2::CheckpointPayload,
-    me: DeviceId,
-) -> bool {
-    let author = f.author;
-    let frontier = payload.frontier_map();
-    let held: BTreeSet<(DeviceId, u64)> = v
-        .frames()
-        .filter(|f| f.header().kind.log_kind() == LogKind::Data)
-        .map(|f| (f.header().author, f.header().seq))
-        .collect();
-    let listed = |a: &DeviceId, seq: u64| {
-        index
-            .streams
-            .get(&(LogKind::Data, *a))
-            .is_some_and(|s| s.contains_key(&seq))
-    };
-    let clocks = v.member_clocks();
-    let cited = |a: &DeviceId| {
-        clocks
-            .iter()
-            .filter(|(m, _)| **m != author)
-            .filter_map(|(_, c)| c.get(a).checked_sub(1))
-            .max()
-    };
-    let evidenced = frontier.iter().all(|(a, (seq, _))| {
-        [
-            // The author lists its own stream as it likes: no evidence.
-            index.tip(LogKind::Data, a).filter(|_| *a != author),
-            anchor.tip(LogKind::Data, a).map(|(s, _)| s),
-            anchor.compacted.get(a).copied(),
-            held.iter().filter(|(x, _)| x == a).map(|(_, s)| *s).max(),
-            cited(a),
-        ]
-        .into_iter()
-        .flatten()
-        .any(|bound| bound >= *seq)
-    });
-    let gone = frontier
-        .iter()
-        .any(|(a, (seq, _))| (0..=*seq).any(|s| !held.contains(&(*a, s)) && !listed(a, s)));
-    let Some(before) = v.members_before(f, payload) else {
-        return false;
-    };
-    let acked = before
-        .iter()
-        .filter(|m| **m != author)
-        .all(|m| v.acked(m, &author, f.seq));
-    // Once this device has synced with the store, GC can't collect behind
-    // the checkpoint until this device itself has acked it.
-    let mine = anchor.seen.is_empty() || !v.is_member(&me) || v.acked(&me, &author, f.seq);
-    evidenced && gone && acked && mine
-}
+pub(super) use deadbolt_remote::collected_behind;
 
 /// The pack hash of the checkpoint `v`'s base belongs to.
 fn base_pack_hash(v: &deadbolt_core::Vault) -> Option<[u8; 32]> {
@@ -669,48 +658,6 @@ fn base_pack_hash(v: &deadbolt_core::Vault) -> Option<[u8; 32]> {
     v.checkpoints()
         .find(|(f, _)| f.id == id)
         .map(|(_, p)| p.pack_hash)
-}
-
-/// What the own frames a store holds above the anchor look like.
-enum OwnAhead {
-    /// Each is this replica's own frame: a lost acknowledgement, or a peer
-    /// pushing them on its behalf.
-    Ours,
-    /// One isn't a valid signed frame at all: truncated or planted, so the
-    /// store's name is wrong rather than this replica's history.
-    Torn(RemoteAnomaly),
-    /// One is a valid frame this replica never wrote.
-    Foreign,
-}
-
-/// Whether every own frame the store holds above the anchor is this
-/// replica's own.
-async fn own_frames_ahead<S: ObjStore + Sync>(
-    store: &S,
-    anchor: &SyncAnchor,
-    me: &DeviceId,
-    own: &BTreeMap<(LogKind, u64), FrameId>,
-    ahead: &[RemotePath],
-) -> Result<OwnAhead> {
-    // Every frame, not only those before the first torn one: an earlier torn
-    // upload must not hide a valid frame this replica never wrote, which is
-    // the rollback the caller has to see.
-    let mut torn = None;
-    for path in ahead {
-        let Some(bytes) = store.get(&path.to_name(), None).await? else {
-            return Ok(OwnAhead::Foreign);
-        };
-        let local = |log, seq| own.get(&(log, seq)).copied();
-        match check_fetched_as(anchor, me, local, path, &bytes) {
-            Ok(_) => {}
-            Err(anomaly @ RemoteAnomaly::Mismatched { .. }) => torn = torn.or(Some(anomaly)),
-            Err(_) => return Ok(OwnAhead::Foreign),
-        }
-    }
-    Ok(match torn {
-        Some(anomaly) => OwnAhead::Torn(anomaly),
-        None => OwnAhead::Ours,
-    })
 }
 
 #[cfg(test)]
@@ -794,7 +741,7 @@ mod own_ahead_tests {
         use deadbolt_core::{Author, Vault};
         use deadbolt_remote::{FaultyObjStore, ObjStore, RemotePath};
 
-        use super::{OwnAhead, own_frames_ahead};
+        use deadbolt_remote::{OwnAhead, own_frames_ahead};
 
         let author = Author::new(DeviceKeys::from_seed(&[7; 32]), 1);
         let (mut vault, frames) = Vault::create(

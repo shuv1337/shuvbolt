@@ -33,7 +33,13 @@ fn requests() {
         allowed: Some(s("a-z0-9")),
     };
     let cases = [
-        (Request::Hello, json!({"type": "hello"})),
+        (Request::Hello { profile: None }, json!({"type": "hello"})),
+        (
+            Request::Hello {
+                profile: Some(Secret::new("ab".repeat(32))),
+            },
+            json!({"type": "hello", "profile": "ab".repeat(32)}),
+        ),
         (
             Request::List { origin: origin() },
             json!({"type": "list", "origin": "https://github.com"}),
@@ -250,6 +256,13 @@ fn requests() {
             },
             json!({"type": "save-recipe", "origin": "https://bank.example", "ref": REF}),
         ),
+        (
+            Request::NoteUsed {
+                origin: s("https://accounts.google.com"),
+                login: s(REF),
+            },
+            json!({"type": "note-used", "origin": "https://accounts.google.com", "ref": REF}),
+        ),
     ];
     for (request, wire) in cases {
         golden(request.clone(), wire.clone());
@@ -314,6 +327,7 @@ fn replies() {
                 detail: Some(s("Set up Deadbolt")),
                 capabilities: CAPABILITIES.map(String::from).to_vec(),
                 touch_id_ready: false,
+                enroll: false,
                 extension_version: None,
             },
             json!({"type": "hello", "protocol": PROTOCOL, "version": "1.2.3", "status": "not-set-up",
@@ -327,11 +341,26 @@ fn replies() {
                 detail: None,
                 capabilities: vec![s("unlock-prompt")],
                 touch_id_ready: true,
+                enroll: false,
                 extension_version: Some(s("0.0.0.253")),
             },
             json!({"type": "hello", "protocol": PROTOCOL, "version": "1.2.3", "status": "locked",
                    "capabilities": ["unlock-prompt"], "touchIdReady": true,
                    "extensionVersion": "0.0.0.253"}),
+        ),
+        (
+            Body::Hello {
+                protocol: PROTOCOL,
+                version: s("1.2.3"),
+                status: HostStatus::Locked,
+                detail: None,
+                capabilities: vec![s("unlock-prompt")],
+                touch_id_ready: false,
+                enroll: true,
+                extension_version: None,
+            },
+            json!({"type": "hello", "protocol": PROTOCOL, "version": "1.2.3", "status": "locked",
+                   "capabilities": ["unlock-prompt"], "enroll": true}),
         ),
         (
             Body::List {
@@ -551,6 +580,7 @@ fn replies() {
             json!({"type": "unlock-prompt", "app": true}),
         ),
         (Body::SaveRecipe, json!({"type": "save-recipe"})),
+        (Body::NoteUsed, json!({"type": "note-used"})),
     ];
     for (body, wire) in cases {
         golden(body, wire);

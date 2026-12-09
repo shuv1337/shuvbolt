@@ -4,6 +4,7 @@
 mod activity;
 mod ask;
 pub mod biometric;
+mod browser;
 mod caller;
 mod commands;
 mod connection;
@@ -17,39 +18,37 @@ mod macos_autofill;
 // DELETABLE(v1-migrate): remove once existing v1 users have migrated to v2.
 #[cfg(feature = "v1-migrate")]
 pub(crate) mod migrate_v1;
-mod mobile;
-pub(crate) use mobile::auth as mobile_auth;
 mod pairing;
 mod passkeys;
 mod recovery;
-mod remote;
+pub(crate) mod remote;
 mod secrets;
 mod send;
-mod session;
+pub(crate) mod session;
 #[cfg(test)]
 mod sim;
 mod ssh_cleanup;
 mod ssh_keys;
 mod status;
-mod sync;
+pub(crate) mod sync;
 mod system;
 pub(crate) mod taint;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod updates;
 mod upgrade;
 #[cfg(test)]
 mod watch_tests;
 mod watchers;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use deadbolt_client::telemetry;
-use deadbolt_core::DeviceId;
+use deadbolt_core::{DeviceId, VaultId};
 use deadbolt_engine::{autofill, fail, generate, items};
 use deadbolt_net::{Membership, Node, NodeConfig, PeerId};
 use tokio::sync::{Notify, mpsc, watch};
@@ -235,6 +234,26 @@ impl BiometricFailure {
     }
 }
 
+struct DaemonMembership {
+    sync: Arc<RwLock<HashSet<PeerId>>>,
+    approve: Arc<RwLock<HashSet<PeerId>>>,
+}
+
+impl Membership for DaemonMembership {
+    fn is_member(&self, id: &[u8; 32]) -> bool {
+        self.sync
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(id)
+    }
+    fn can_approve(&self, id: &[u8; 32]) -> bool {
+        self.approve
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(id)
+    }
+}
+
 #[cfg(test)]
 type BiometricUnsealHook = Arc<
     dyn Fn(&biometric::CancelHandle) -> Result<zeroize::Zeroizing<[u8; 32]>, biometric::UnlockError>
@@ -246,22 +265,30 @@ pub struct Daemon {
     paths: Paths,
     local_net: bool,
     kdf: crate::disk::KdfParams,
-    session: Mutex<Option<Session>>,
+    pub(crate) session: Mutex<Option<Session>>,
     /// Hands each opened session its own epoch, never reused, so an event
     /// captured for one session can't act on a later one.
     session_epochs: AtomicU64,
-    /// The membership gate: members of any vault this device holds.
+    /// Set while the OS screen is locked; suppresses `auto_approve_vaults` and
+    /// cached ask leases when `lock_on_screen_lock = false`.
+    pub(crate) screen_locked: AtomicBool,
+    /// Sync membership gate: active members plus removed sync-repair peers.
     members: Arc<RwLock<HashSet<PeerId>>>,
+    /// Approval membership gate: strictly active co-members only.
+    approve_members: Arc<RwLock<HashSet<PeerId>>>,
     /// Cleared on unlock until membership was synced with reachable peers.
-    ready: watch::Sender<bool>,
-    sync_now: Notify,
+    pub(crate) ready: watch::Sender<bool>,
+    pub(crate) sync_now: Notify,
     /// Serializes setup, unlock and lock.
     transition: tokio::sync::Mutex<()>,
     /// Held by the one join or pair running.
-    pairing: tokio::sync::Mutex<()>,
+    pub(crate) pairing: tokio::sync::Mutex<()>,
+    /// Serializes remote sync, set and remove per vault so `SyncAnchor`
+    /// updates cannot regress or cross-contaminate across stores.
+    remote_locks: Mutex<HashMap<VaultId, Arc<tokio::sync::Mutex<()>>>>,
     /// Bumped by a lock and at shutdown: background work running (a
     /// breach check) stops and writes nothing.
-    interrupts: watch::Sender<u64>,
+    pub(crate) interrupts: watch::Sender<u64>,
     /// In-memory metadata of `"biometric.token"`, loaded once at startup and
     /// updated on enrollment/clear/wipe so `status()` never opens the sealed store.
     biometric_slot: Mutex<Option<biometric::TokenMeta>>,
@@ -308,18 +335,10 @@ pub struct Daemon {
     stopping: watch::Sender<bool>,
     /// What the background update check last found (`updates`).
     update: Mutex<Option<crate::protocol::UpdateInfo>>,
-    /// Mobile sync phone registry (`phones.json`) and pre-sealed `DBMX` cache.
-    mobile_store: mobile::store::MobileSyncStore,
-    /// Vaults modified while unlocked whose mobile sync cache needs refreshing.
-    mobile_dirty: Mutex<std::collections::BTreeSet<deadbolt_core::VaultId>>,
-    /// Set when vault membership/existence changes and removed vaults should be pruned.
-    mobile_prune_pending: AtomicBool,
-    /// Wakes the session's mobile cache refresher task.
-    mobile_refresh: Notify,
 }
 
 impl Daemon {
-    fn new(paths: Paths, local_net: bool, kdf: crate::disk::KdfParams) -> Arc<Daemon> {
+    pub(crate) fn new(paths: Paths, local_net: bool, kdf: crate::disk::KdfParams) -> Arc<Daemon> {
         let initial_slot = biometric::read_token_meta(&paths.data);
         let reset = biometric::was_reset(&paths.touch_id_reset());
         if initial_slot.is_some() && reset {
@@ -327,18 +346,20 @@ impl Daemon {
             biometric::note_reset(&paths.touch_id_reset(), false);
         }
         biometric::spawn_background_refresh();
-        let mobile_store = mobile::store::MobileSyncStore::new(&paths.data);
         Arc::new(Daemon {
             paths,
             local_net,
             kdf,
             session: Mutex::default(),
             session_epochs: AtomicU64::new(0),
+            screen_locked: AtomicBool::new(false),
             members: Arc::default(),
+            approve_members: Arc::default(),
             ready: watch::channel(false).0,
             sync_now: Notify::new(),
             transition: tokio::sync::Mutex::new(()),
             pairing: tokio::sync::Mutex::new(()),
+            remote_locks: Mutex::default(),
             interrupts: watch::channel(0).0,
             biometric_was_enrolled: AtomicBool::new(initial_slot.is_some() || reset),
             biometric_slot: Mutex::new(initial_slot),
@@ -363,10 +384,6 @@ impl Daemon {
             send_server: tokio::sync::Mutex::default(),
             stopping: watch::channel(false).0,
             update: Mutex::default(),
-            mobile_store,
-            mobile_dirty: Mutex::default(),
-            mobile_prune_pending: AtomicBool::new(false),
-            mobile_refresh: Notify::new(),
         })
     }
 
@@ -379,6 +396,14 @@ impl Daemon {
 
     fn interrupt_op(&self) {
         self.interrupts.send_modify(|n| *n += 1);
+    }
+
+    pub(super) fn remote_lock(&self, vault: VaultId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut map = lock(&self.remote_locks);
+        map.retain(|_, entry| Arc::strong_count(entry) > 1);
+        map.entry(vault)
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     /// A wiped or expired Touch ID slot was found: say so now and after a
@@ -454,30 +479,48 @@ fn wrong_passphrase(error: &anyhow::Error) -> bool {
 }
 
 impl Daemon {
-    /// Locks on each sleep or screen-lock event unless `lock_on_sleep` is
-    /// off. With it off, these events still clear passkey verification grace,
-    /// and time asleep still counts against the idle timeout:
-    /// the monotonic clock the timeout runs on stops while the machine
-    /// sleeps, the wall clock doesn't, and the difference is the sleep.
+    /// Whether the OS screen is currently reported as locked.
+    pub(crate) fn is_screen_locked(&self) -> bool {
+        self.screen_locked.load(Ordering::Acquire)
+    }
+
+    /// Locks on sleep (`lock_on_sleep`) and screen lock (`lock_on_screen_lock`).
+    /// With either off, these events still clear passkey verification grace;
+    /// with `lock_on_sleep` off, time asleep still counts against the idle
+    /// timeout: the monotonic clock stops while asleep, the wall clock doesn't.
+    /// `WatcherLost` fails closed unless both settings are explicitly off.
     async fn follow_system(self: Arc<Self>, mut events: mpsc::Receiver<SystemEvent>) {
         while let Some(event) = events.recv().await {
             match event {
                 SystemEvent::ScreenUnlocked => {
+                    self.screen_locked.store(false, Ordering::Release);
                     self.watchers.screen_unlocked();
                     continue;
                 }
+                SystemEvent::ScreenState { locked } => {
+                    self.screen_locked.store(locked, Ordering::Release);
+                    continue;
+                }
+                SystemEvent::ScreenLocked => {
+                    self.screen_locked.store(true, Ordering::Release);
+                }
+                SystemEvent::WatcherLost => {
+                    // Fail closed while the screen-lock watcher is down; cleared
+                    // on reconnect when the watcher reports `state=unlocked`.
+                    self.screen_locked.store(true, Ordering::Release);
+                }
                 SystemEvent::HidIdle(idle) => {
-                    // Active Mac keyboard/mouse input resets the idle timer so
-                    // Deadbolt never locks while you are actively working.
-                    if idle < Duration::from_secs(5) && lock(&self.session).is_some() {
+                    // Active Mac keyboard/mouse input resets the idle timer only
+                    // while the screen is unlocked.
+                    if idle < Duration::from_secs(5)
+                        && !self.is_screen_locked()
+                        && lock(&self.session).is_some()
+                    {
                         self.touch();
                     }
                     continue;
                 }
-                SystemEvent::Sleep
-                | SystemEvent::Slept(_)
-                | SystemEvent::ScreenLocked
-                | SystemEvent::WatcherLost => {}
+                SystemEvent::Sleep | SystemEvent::Slept(_) => {}
             }
             // The session the event is about, read before anything waits:
             // `transition` can let a lock and a fresh unlock go by, and both
@@ -487,7 +530,16 @@ impl Daemon {
                 continue;
             };
             let enabled = match Config::load(&self.paths.config) {
-                Ok(config) => config.lock_on_sleep(),
+                Ok(config) => match event {
+                    SystemEvent::ScreenLocked => config.lock_on_screen_lock(),
+                    SystemEvent::Sleep | SystemEvent::Slept(_) => config.lock_on_sleep(),
+                    SystemEvent::WatcherLost => {
+                        config.lock_on_sleep() || config.lock_on_screen_lock()
+                    }
+                    SystemEvent::ScreenUnlocked
+                    | SystemEvent::ScreenState { .. }
+                    | SystemEvent::HidIdle(_) => false,
+                },
                 Err(error) => {
                     warn!("{error:#}; locking anyway");
                     true
@@ -1235,7 +1287,7 @@ impl Daemon {
         // or quarantined store can't have its idle timeout or lock-on-sleep
         // changed behind its back.
         self.cancel_biometric_prompt();
-        let _transition = self.transition.lock().await;
+        let transition = self.transition.lock().await;
         self.with(|_| Ok(()))?;
         let timeout = patch
             .unlock_timeout_secs
@@ -1258,6 +1310,11 @@ impl Daemon {
             && patch.lock_on_sleep == Some(false)
         {
             bail!("lock on sleep must stay on while With this Mac is enabled");
+        }
+        if target_method == crate::protocol::UnlockMethod::DeviceSession
+            && patch.lock_on_screen_lock == Some(false)
+        {
+            bail!("lock on screen lock must stay on while With this Mac is enabled");
         }
         if let Some(secs) = patch.passphrase_after_secs {
             crate::config::validate_passphrase_after_secs(target_method, secs)?;
@@ -1295,11 +1352,33 @@ impl Daemon {
             self.apply_timeout(timeout);
         }
         self.watchers.settings();
+        let enabled_screen_lock = patch.lock_on_screen_lock == Some(true)
+            || patch.unlock_method == Some(crate::protocol::UnlockMethod::DeviceSession);
+        if enabled_screen_lock && self.is_screen_locked() {
+            info!("locking: lock_on_screen_lock enabled while screen is locked");
+            self.interrupt_op();
+            self.close_session(&transition).await;
+            self.cancel_biometric_prompt();
+        }
         Ok(())
     }
 
+    /// How this daemon's nodes reach the network: loopback only under
+    /// `DEADBOLT_NET=local`, else through the configured relays.
+    fn node_config(&self, key: [u8; 32]) -> Result<NodeConfig> {
+        if self.local_net {
+            return Ok(NodeConfig::local_only(key));
+        }
+        let mut config = NodeConfig::new(key);
+        config.relays = Config::load(&self.paths.config)?.relays()?;
+        if let deadbolt_net::Relays::Custom(urls) = &config.relays {
+            info!(count = urls.len(), "using custom relays");
+        }
+        Ok(config)
+    }
+
     /// The next session's epoch, handed out once per opened session.
-    fn next_epoch(&self) -> u64 {
+    pub(crate) fn next_epoch(&self) -> u64 {
         self.session_epochs.fetch_add(1, Ordering::SeqCst)
     }
 
@@ -1316,18 +1395,10 @@ impl Daemon {
     ) -> Result<()> {
         loaded.ensure_usable()?;
         let timeout = self.requested_timeout(timeout_secs)?;
-        let secret = loaded.node_key();
-        let config = if self.local_net {
-            NodeConfig::local_only(secret)
-        } else {
-            NodeConfig::new(secret)
-        };
-        let members = self.members.clone();
-        let gate: Arc<dyn Membership> = Arc::new(move |id: &[u8; 32]| {
-            members
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(id)
+        let config = self.node_config(loaded.node_key())?;
+        let gate: Arc<dyn Membership> = Arc::new(DaemonMembership {
+            sync: self.members.clone(),
+            approve: self.approve_members.clone(),
         });
         self.ready.send_replace(false);
         let node = Node::spawn(config, gate, sync::Handler(self.clone())).await?;
@@ -1347,9 +1418,6 @@ impl Daemon {
             s.health_task = Some(AbortOnDrop(tokio::spawn(health::run_background(
                 self.clone(),
             ))));
-            s.mobile_cache_task = Some(AbortOnDrop(tokio::spawn(mobile::run_cache_refresher(
-                self.clone(),
-            ))));
             Ok(())
         });
         if let Err(error) = started {
@@ -1359,28 +1427,28 @@ impl Daemon {
             self.cancel_biometric_prompt();
             return Err(error);
         }
+        self.start_approvals();
         self.ask.on_unlocked();
         info!(device = %id, "unlocked");
         Ok(())
     }
 
-    async fn lock(self: &Arc<Self>) {
+    pub(crate) async fn lock(&self) {
         self.lock_at(None).await;
     }
 
     /// Locks unless the session `epoch` was captured for is gone: a lock and
     /// a fresh unlock after the event already ended it, and locking now
     /// would destroy the newer session.
-    async fn lock_if_epoch(self: &Arc<Self>, epoch: u64) {
+    async fn lock_if_epoch(&self, epoch: u64) {
         self.lock_at(Some(epoch)).await;
     }
 
-    async fn lock_at(self: &Arc<Self>, epoch: Option<u64>) {
+    async fn lock_at(&self, epoch: Option<u64>) {
         let transition = self.transition.lock().await;
         if epoch.is_some_and(|epoch| lock(&self.session).as_ref().map(|s| s.epoch) != Some(epoch)) {
             return;
         }
-        self.refresh_mobile_caches_before_lock().await;
         self.interrupt_op();
         self.close_session(&transition).await;
         self.cancel_biometric_prompt();
@@ -1403,21 +1471,20 @@ impl Daemon {
     async fn close_session(&self, _transition: &tokio::sync::MutexGuard<'_, ()>) {
         self.settle_activity(true);
         *lock(&self.biometric_cooldown_until) = None;
-        lock(&self.mobile_dirty).clear();
-        self.mobile_prune_pending.store(false, Ordering::SeqCst);
         let session = lock(&self.session).take();
+        self.ready.send_replace(false);
+        self.retire_asks_on_lock(session.as_ref()).await;
         self.members
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        self.ready.send_replace(false);
-        if let Some(id) = self.ask.on_locked() {
-            self.watchers.clear_ask(id);
-        }
+        self.approve_members
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         *lock(&self.idle) = Idle::default();
         if let Some(mut session) = session {
             self.watchers.locked();
-            session.mobile_cache_task.take();
             session.health_task.take();
             session.sync_task.take();
             session.node.shutdown().await;

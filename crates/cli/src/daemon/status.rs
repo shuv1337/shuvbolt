@@ -19,7 +19,7 @@ use crate::protocol::Status;
 
 impl Daemon {
     /// Waits within the startup budget; the background loop owns the fallback.
-    pub(super) async fn wait_ready(&self) -> Result<()> {
+    pub(crate) async fn wait_ready(&self) -> Result<()> {
         let mut ready = self.ready.subscribe();
         let deadline = Instant::now() + sync::STARTUP_TIMEOUT;
         loop {
@@ -41,7 +41,7 @@ impl Daemon {
     }
 
     /// Checks readiness before serving vault data to a pairing peer.
-    pub(super) fn with_data<T>(&self, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
+    pub(crate) fn with_data<T>(&self, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
         self.with(|s| {
             if !*self.ready.borrow() {
                 bail!("waiting for membership sync");
@@ -51,7 +51,7 @@ impl Daemon {
     }
 
     /// Runs `f` on the unlocked session.
-    pub(super) fn with<T>(&self, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
+    pub(crate) fn with<T>(&self, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
         let mut guard = lock(&self.session);
         let Some(session) = guard.as_mut() else {
             return Err(if crate::disk::is_initialized(&self.paths.data) {
@@ -78,7 +78,6 @@ impl Daemon {
             self.ready.send_replace(false);
             session.sync_task.take();
             session.health_task.take();
-            session.mobile_cache_task.take();
             self.cancel_biometric_prompt();
             self.interrupt_op();
             self.watchers.locked();
@@ -89,7 +88,6 @@ impl Daemon {
         // Publish even if `f` failed: it may have committed earlier changes.
         if !session.changes.is_empty() {
             let changes = std::mem::take(&mut session.changes);
-            self.notify_mobile_cache(&changes);
             self.watchers.changed(&changes);
         }
         result
@@ -98,9 +96,17 @@ impl Daemon {
     /// Updates the membership gate (by transport key: every other member,
     /// and removed devices, which may only push membership) and closes open
     /// sync connections to devices no held vault knows any more.
-    pub(super) fn refresh(&self, session: &Session) {
+    pub(crate) fn refresh(&self, session: &Session) {
         *self.members.write().unwrap_or_else(|e| e.into_inner()) = session
             .admitted_nets()
+            .iter()
+            .map(|net| *net.as_bytes())
+            .collect();
+        *self
+            .approve_members
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = session
+            .active_approval_nets()
             .iter()
             .map(|net| *net.as_bytes())
             .collect();
@@ -233,6 +239,7 @@ impl Daemon {
             unlock_timeout_secs,
             passkey_verify_grace_secs: config.passkey_verify_grace().unwrap_or_default().as_secs(),
             lock_on_sleep: config.lock_on_sleep(),
+            lock_on_screen_lock: config.lock_on_screen_lock(),
             breach_checks_enabled: config.breach_checks(),
             clipboard_clear_secs: config.clipboard_clear_secs(),
             auto_approve_vaults: config.auto_approve_vaults.clone(),
@@ -278,7 +285,7 @@ impl Daemon {
     /// Locks if the idle timeout ran out. Called from a task of its own, so
     /// waiting for an unlock or lock in progress never stalls the daemon's
     /// accept loop; the wait is re-checked once it holds the transition.
-    pub(super) async fn check_idle(self: &std::sync::Arc<Self>) {
+    pub(super) async fn check_idle(&self) {
         if !self.idle_expired() {
             return;
         }
@@ -286,12 +293,6 @@ impl Daemon {
         if !self.idle_expired() {
             // A request started (busy) or a touch moved the deadline while
             // this waited.
-            return;
-        }
-        self.refresh_mobile_caches_before_lock().await;
-        if !self.idle_expired() {
-            // A request arrived or a touch moved the deadline while refreshing
-            // mobile caches.
             return;
         }
         info!("idle timeout; locking");

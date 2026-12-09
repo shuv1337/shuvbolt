@@ -92,7 +92,7 @@ pub(super) fn progress(s: &App, k: &Kit, dark: bool, flow: Flow) -> Paged {
         .w(PANEL_W)
         .gap(24.0)
         .items_start()
-        .child(bolt(k, dark, s.theme, done, o.phase))
+        .child(bolt(k, dark, done, o.phase))
         .child(
             col()
                 .key("head")
@@ -235,9 +235,11 @@ mod geo {
 /// bolt is drawn back inside the body. When the vault is ready it throws
 /// across the gap into the strike, which flashes hot on contact and cools
 /// through red to rest.
-fn bolt(k: &Kit, dark: bool, theme: crate::appearance::Theme, done: bool, phase: usize) -> El {
-    let (accent, hot) = crate::view::s2::ceremony(dark, theme);
+fn bolt(k: &Kit, dark: bool, done: bool, phase: usize) -> El {
+    // The theme's ember: red, and its pale end for the flash.
+    let accent = rune_theme_opencode::brand(dark);
     let rest = k.c.layer_03;
+    let hot = rune_theme_opencode::ember(dark, if dark { 12 } else { 7 });
     // (strike fill, its colour spring, glow opacity, glow curve) per phase.
     let (strike, spring, glow, curve): (Color, Spring, f32, Curve) = match (done, phase) {
         (false, _) | (true, 0) => (rest, Spring::new(0.3, 0.0), 0.0, Curve::linear(0.1)),

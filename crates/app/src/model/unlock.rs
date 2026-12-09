@@ -201,11 +201,11 @@ impl App {
 
     pub fn submit_unlock(&mut self) {
         // DELETABLE(v1-migrate): the panel can't show an upgrade's kits.
-        if self.unlocking || (self.panel.is_some() && self.upgrade_waits()) {
+        if self.busy_unlocking() || (self.panel.is_some() && self.upgrade_waits()) {
             return;
         }
         if self.passphrase.text.is_empty() {
-            if self.quick_unlock_ready() && !self.touch_id_unlocking {
+            if self.quick_unlock_ready() {
                 self.unlock_touch_id();
             }
             return;
@@ -222,6 +222,7 @@ impl App {
     }
 
     pub fn lock(&mut self) {
+        self.pair_iphone.cancel();
         self.touch_id_prompted = true;
         self.daemon.send(Job::Lock);
     }
