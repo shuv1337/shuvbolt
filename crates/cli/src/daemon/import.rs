@@ -325,45 +325,55 @@ impl Planner<'_> {
                 {
                     match target {
                         Target::Here(id) => {
-                            if let Some(&(idx, max)) = backfilled.get(&id) {
-                                if incoming_count > max {
-                                    group.updates[idx].0.edits[0] = DataOp::set(
-                                        id,
-                                        "sign-count",
-                                        Field::new(FieldType::Text, incoming_count.to_string()),
-                                    );
-                                    backfilled.insert(id, (idx, incoming_count));
-                                }
-                                group.duplicates += 1;
-                                continue;
-                            }
-                            let current = existing
+                            let same_key = existing
                                 .get(&id)
-                                .and_then(deadbolt_core::passkeys::stored_sign_count)
-                                .unwrap_or(0);
-                            if incoming_count > current {
-                                let idx = group.updates.len();
-                                group.updates.push((
-                                    Pending {
-                                        id,
-                                        kind: item.kind.to_string(),
-                                        edits: vec![DataOp::set(
+                                .is_some_and(|e| same_passkey_key(&e.fields, &item.fields));
+                            if same_key {
+                                if let Some(&(idx, max)) = backfilled.get(&id) {
+                                    if incoming_count > max {
+                                        group.updates[idx].0.edits[0] = DataOp::set(
                                             id,
                                             "sign-count",
                                             Field::new(FieldType::Text, incoming_count.to_string()),
-                                        )],
-                                        source: None,
-                                        link: None,
-                                        linked: None,
-                                    },
-                                    None,
-                                ));
-                                backfilled.insert(id, (idx, incoming_count));
-                                continue;
+                                        );
+                                        backfilled.insert(id, (idx, incoming_count));
+                                    }
+                                    group.duplicates += 1;
+                                    continue;
+                                }
+                                let current = existing
+                                    .get(&id)
+                                    .and_then(deadbolt_core::passkeys::stored_sign_count)
+                                    .unwrap_or(0);
+                                if incoming_count > current {
+                                    let idx = group.updates.len();
+                                    group.updates.push((
+                                        Pending {
+                                            id,
+                                            kind: item.kind.to_string(),
+                                            edits: vec![DataOp::set(
+                                                id,
+                                                "sign-count",
+                                                Field::new(
+                                                    FieldType::Text,
+                                                    incoming_count.to_string(),
+                                                ),
+                                            )],
+                                            source: None,
+                                            link: None,
+                                            linked: None,
+                                        },
+                                        None,
+                                    ));
+                                    backfilled.insert(id, (idx, incoming_count));
+                                    continue;
+                                }
                             }
                         }
                         Target::New { group: g, at: idx } if g == self.group => {
-                            if let DataOp::Create { fields, .. } = &mut group.creates[idx] {
+                            if let DataOp::Create { fields, .. } = &mut group.creates[idx]
+                                && same_passkey_key(fields, &item.fields)
+                            {
                                 let current = deadbolt_core::passkeys::stored_sign_count_in(fields)
                                     .unwrap_or(0);
                                 if incoming_count > current {
@@ -537,6 +547,17 @@ fn write(s: &mut Loaded, groups: Vec<Group>) -> Result<Vec<Created>> {
         })?;
     }
     Ok(created)
+}
+
+/// Whether two passkey field maps carry the exact same private key bytes.
+fn same_passkey_key(a: &BTreeMap<String, Field>, b: &BTreeMap<String, Field>) -> bool {
+    let decode = |fields: &BTreeMap<String, Field>| {
+        fields
+            .get("private-key")
+            .and_then(|f| deadbolt_core::webauthn::unb64(&f.value).ok())
+            .map(Zeroizing::new)
+    };
+    matches!((decode(a), decode(b)), (Some(ka), Some(kb)) if *ka == *kb)
 }
 
 /// A sign-in method's link to the login it signs in with.

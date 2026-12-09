@@ -360,72 +360,72 @@ fn list_and_totp_code_report_sorted_hits_and_remaining_seconds() {
 
 #[test]
 fn sign_passkey_refuses_nonzero_sign_count_and_keeps_zero_otherwise() {
-    let blocks = MemBlocks::new();
-    let author = Author::new(DeviceKeys::from_seed(&[83; 32]), NOW * 1000);
-    let (mut vault, _) = Vault::create(
-        &RecoverySecret::from_bytes([84; 32]),
-        &author,
-        "viewer",
-        "iphone",
-    )
-    .unwrap();
-    let generated = webauthn::generate().unwrap();
-    let fields = vec![
-        (
-            "rp-id".into(),
-            Field::new(FieldType::Text, "dash.cloudflare.com".to_owned()),
-        ),
-        (
-            "credential-id".into(),
-            Field::new(FieldType::Text, webauthn::b64(&generated.credential_id)),
-        ),
-        (
-            "user-handle".into(),
-            Field::new(FieldType::Text, webauthn::b64(b"cf-user")),
-        ),
-        (
-            "private-key".into(),
-            Field::new(FieldType::Secret, webauthn::b64(&generated.private_key)),
-        ),
-        (
-            "sign-count".into(),
-            Field::new(FieldType::Text, "42".to_owned()),
-        ),
-    ];
-    let (id, _) = vault
-        .transact(
-            |w| w.create_item(&author, "passkey", Some("Cloudflare".into()), fields),
-            |_, _| Ok::<_, Error>(()),
-        )
-        .unwrap();
-    let mut bundle = None;
-    vault
-        .transact(
-            |w| {
-                w.checkpoint(&author, |core, site| {
-                    let input = pack_input(core, site, 1).map_err(|e| e.to_string())?;
-                    let summary = pack::write(&blocks, "gen-1.pack", &input, site.key.as_bytes())
-                        .map_err(|e| e.to_string())?;
-                    bundle = Some(ViewerKeyBundle::derive_for_pack(
-                        &site.key,
-                        &summary.header,
-                        &device_kem().public_key(),
-                        EXPIRES,
-                    ));
-                    Ok(Vec::new())
-                })
-            },
-            |_, _| Ok::<_, Error>(()),
-        )
-        .unwrap();
-    let viewer = PackViewer::open(&blocks, &bundle.unwrap(), NOW)
-        .unwrap()
-        .with_clock(|| NOW);
     let client_hash = [0x77u8; 32];
-    let err = viewer
-        .sign_passkey(&id.to_string(), "dash.cloudflare.com", &client_hash, true)
-        .unwrap_err();
-    assert!(matches!(err, ViewerError::InvalidInput { .. }), "{err:?}");
+    for kind in [FieldType::Text, FieldType::Secret] {
+        let blocks = MemBlocks::new();
+        let author = Author::new(DeviceKeys::from_seed(&[83; 32]), NOW * 1000);
+        let (mut vault, _) = Vault::create(
+            &RecoverySecret::from_bytes([84; 32]),
+            &author,
+            "viewer",
+            "iphone",
+        )
+        .unwrap();
+        let generated = webauthn::generate().unwrap();
+        let fields = vec![
+            (
+                "rp-id".into(),
+                Field::new(FieldType::Text, "dash.cloudflare.com".to_owned()),
+            ),
+            (
+                "credential-id".into(),
+                Field::new(FieldType::Text, webauthn::b64(&generated.credential_id)),
+            ),
+            (
+                "user-handle".into(),
+                Field::new(FieldType::Text, webauthn::b64(b"cf-user")),
+            ),
+            (
+                "private-key".into(),
+                Field::new(FieldType::Secret, webauthn::b64(&generated.private_key)),
+            ),
+            ("sign-count".into(), Field::new(kind, "42".to_owned())),
+        ];
+        let (id, _) = vault
+            .transact(
+                |w| w.create_item(&author, "passkey", Some("Cloudflare".into()), fields),
+                |_, _| Ok::<_, Error>(()),
+            )
+            .unwrap();
+        let mut bundle = None;
+        vault
+            .transact(
+                |w| {
+                    w.checkpoint(&author, |core, site| {
+                        let input = pack_input(core, site, 1).map_err(|e| e.to_string())?;
+                        let summary =
+                            pack::write(&blocks, "gen-1.pack", &input, site.key.as_bytes())
+                                .map_err(|e| e.to_string())?;
+                        bundle = Some(ViewerKeyBundle::derive_for_pack(
+                            &site.key,
+                            &summary.header,
+                            &device_kem().public_key(),
+                            EXPIRES,
+                        ));
+                        Ok(Vec::new())
+                    })
+                },
+                |_, _| Ok::<_, Error>(()),
+            )
+            .unwrap();
+        let viewer = PackViewer::open(&blocks, &bundle.unwrap(), NOW)
+            .unwrap()
+            .with_clock(|| NOW);
+        let err = viewer
+            .sign_passkey(&id.to_string(), "dash.cloudflare.com", &client_hash, true)
+            .unwrap_err();
+        assert!(matches!(err, ViewerError::InvalidInput { .. }), "{err:?}");
+    }
 
     // Without sign-count, sign_count stays 0.
     let zero_blocks = MemBlocks::new();

@@ -713,7 +713,7 @@ fn reimporting_bitwarden_passkey_backfills_sign_count_without_lowering() {
     );
     assert_eq!(item(&s).fields["sign-count"].value.as_str(), "12");
 
-    // Higher counter raises sign-count.
+    // Higher counter with the same key raises sign-count.
     let higher = import(&mut s, &export_with(Some("20")), true);
     assert_eq!(
         (
@@ -722,6 +722,31 @@ fn reimporting_bitwarden_passkey_backfills_sign_count_without_lowering() {
             higher.duplicates
         ),
         (0, 1, 0)
+    );
+    assert_eq!(item(&s).fields["sign-count"].value.as_str(), "20");
+
+    // Different private key with the same credential id must NOT alter sign-count.
+    let other_key = webauthn::generate().unwrap();
+    let mismatch = json!({"encrypted": false, "items": [{
+        "type": 1, "name": "Cloudflare", "login": { "fido2Credentials": [{
+            "keyType": "public-key", "keyAlgorithm": "ECDSA", "keyCurve": "P-256",
+            "credentialId": format!("b64.{cred}"),
+            "rpId": "dash.cloudflare.com",
+            "userHandle": webauthn::b64(b"cf-user"),
+            "userName": "cf-user",
+            "keyValue": webauthn::b64(&other_key.private_key),
+            "counter": u32::MAX.to_string(),
+        }] }
+    }]})
+    .to_string();
+    let ignored = import(&mut s, &mismatch, true);
+    assert_eq!(
+        (
+            ignored.count("passkey"),
+            ignored.updated_total(),
+            ignored.duplicates
+        ),
+        (0, 0, 1)
     );
     assert_eq!(item(&s).fields["sign-count"].value.as_str(), "20");
     assert_eq!(count(&s), 1);

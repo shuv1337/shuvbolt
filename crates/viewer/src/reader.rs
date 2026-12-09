@@ -295,6 +295,16 @@ impl<R: BlockReader> PackViewer<R> {
         if *record.id.as_bytes() != *id.as_bytes() {
             return Err(ViewerError::NotFound);
         }
+        if record
+            .fields
+            .get("sign-count")
+            .and_then(deadbolt_core::passkeys::max_sign_count)
+            .is_some()
+        {
+            return Err(ViewerError::invalid(
+                "this imported passkey requires a writable sign counter; sign in on desktop or re-register it",
+            ));
+        }
         let secret = ViewerSecret::from_record(&record);
         let passkey = secret
             .passkey

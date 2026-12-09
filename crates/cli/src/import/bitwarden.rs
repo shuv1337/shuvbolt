@@ -169,13 +169,7 @@ fn bitwarden_counter(key: &Value) -> std::result::Result<Option<u32>, ()> {
     let raw = match value {
         Value::Null => return Ok(None),
         Value::Number(n) => n.as_u64().ok_or(())?,
-        Value::String(s) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                return Ok(None);
-            }
-            trimmed.parse::<u64>().map_err(|_| ())?
-        }
+        Value::String(s) => s.trim().parse::<u64>().map_err(|_| ())?,
         _ => return Err(()),
     };
     if raw == 0 {
@@ -451,6 +445,7 @@ mod tests {
                     make(0.into()),
                     make(Value::Null),
                     make("".into()),
+                    make("   ".into()),
                     make("4294967296".into()),
                     make(4_294_967_296u64.into()),
                     make((-1).into()),
@@ -463,11 +458,11 @@ mod tests {
             .iter()
             .map(|i| i.fields.get("sign-count").map(|f| f.value.as_str()))
             .collect();
-        assert_eq!(counts, vec![Some("12"), Some("7"), None, None, None, None]);
+        assert_eq!(counts, vec![Some("12"), Some("7"), None, None, None]);
         assert!(
             lines(&report)
                 .join("\n")
-                .contains("4 invalid or incomplete passkeys")
+                .contains("6 invalid or incomplete passkeys")
         );
     }
 
