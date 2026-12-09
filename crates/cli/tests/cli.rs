@@ -47,6 +47,10 @@ impl Device {
             .env_remove("DEADBOLT_TEST_UI")
             .env("DEADBOLT_NET", "local")
             .env("DEADBOLT_KDF", "fast")
+            // A browser host serves a test's requests without a profile
+            // (`cli/enroll.rs` tests the one that needs it).
+            .env("DEADBOLT_TEST_UNPROFILED_HOST", "1")
+            .env("DEADBOLT_TEST_CONSOLE_UNLOCKED", "1")
             .env("DEADBOLT_PASSPHRASE", PASSPHRASE)
             // Never the real 1Password CLI: a test writes a fake one here.
             .env("DEADBOLT_OP", self.path("op"))
@@ -448,6 +452,18 @@ fn init_vaults_and_locking() {
         status.contains("locks in\t59m") || status.contains("locks in\t1h"),
         "{status}"
     );
+}
+
+/// A bad first vault name is refused before the device is set up, so the
+/// corrected `init` still sets it up, under the name given that time.
+#[test]
+fn a_bad_first_vault_name_leaves_the_device_unset() {
+    let a = Device::new();
+    let error = a.fail(&["init", "Bad Name", "--device-name", "first"]);
+    assert!(error.contains("invalid vault name"), "{error}");
+    assert_eq!(a.state(), "not set up");
+    a.run(&["init", "good", "--device-name", "second"]);
+    assert_eq!(a.devices(), ["second"]);
 }
 
 /// `init --json` prints the vault and its kit as one object and nothing else.
@@ -1929,8 +1945,24 @@ struct Host {
 
 impl Host {
     fn start(device: &Device) -> Self {
-        let mut child = device
-            .cmd(&[EXTENSION])
+        Self::start_of(device, BIN.as_ref())
+    }
+
+    /// `start` with another copy of deadbolt as the host.
+    fn start_of(device: &Device, program: &std::path::Path) -> Self {
+        Self::spawn(device.cmd_of(program, &[EXTENSION]))
+    }
+
+    /// `start`, as a browser runs it: it serves nothing from the vault
+    /// until the extension names its profile.
+    fn start_profiled(device: &Device) -> Self {
+        let mut cmd = device.cmd(&[EXTENSION]);
+        cmd.env_remove("DEADBOLT_TEST_UNPROFILED_HOST");
+        Self::spawn(cmd)
+    }
+
+    fn spawn(mut cmd: Command) -> Self {
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -2078,7 +2110,7 @@ fn browser_host_lists_and_fills_only_for_the_page_site() {
     let hello = host.ask(serde_json::json!({"type": "hello"}));
     assert_eq!(hello["type"], "hello", "{hello}");
     assert_eq!(hello["status"], "ready");
-    assert_eq!(hello["protocol"], 4);
+    assert_eq!(hello["protocol"], deadbolt_proto::BROWSER_PROTOCOL_VERSION);
     assert_eq!(
         hello["capabilities"],
         serde_json::json!([
@@ -4063,18 +4095,18 @@ fn ssh_key_items() {
 }
 #[path = "cli/broker.rs"]
 mod broker;
+#[path = "cli/enroll.rs"]
+mod enroll;
 #[path = "cli/health.rs"]
 mod health;
+#[path = "cli/lifecycle.rs"]
+mod lifecycle;
 #[path = "cli/mcp.rs"]
 mod mcp;
-#[path = "cli/passkey_import.rs"]
-mod passkey_import;
 // DELETABLE(v1-migrate): remove once existing v1 users have migrated to v2.
 #[cfg(feature = "v1-migrate")]
 #[path = "cli/migrate_v1.rs"]
 mod migrate_v1;
-#[path = "cli/mobile.rs"]
-mod mobile;
 #[path = "cli/recovery.rs"]
 mod recovery;
 #[path = "cli/shared_sites.rs"]

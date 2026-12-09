@@ -177,7 +177,6 @@ pub async fn serve(paths: Paths, old_name: bool) -> Result<()> {
     let _sources = system::spawn(system);
     let _follow = AbortOnDrop(tokio::spawn(daemon.clone().follow_system(events)));
     let _updates = AbortOnDrop(tokio::spawn(updates::run(daemon.clone())));
-    let _mobile_sync = start_mobile_sync_server(&daemon).await;
 
     let mut connections = JoinSet::new();
     let mut terminate = signal(SignalKind::terminate())?;
@@ -260,9 +259,7 @@ pub async fn serve(paths: Paths, old_name: bool) -> Result<()> {
         path
     });
     daemon.cancel_biometric_prompt();
-    if let Some(id) = daemon.ask.cancel_active() {
-        daemon.watchers.clear_ask(id);
-    }
+    daemon.retire_asks_for_shutdown().await;
     daemon.interrupt_op();
     daemon.watchers.stopping();
     daemon.stop_sends().await;
@@ -324,39 +321,6 @@ pub(super) async fn drain_connections(connections: &mut JoinSet<Result<()>>) {
     if tokio::time::timeout(DRAIN_TIMEOUT, drain).await.is_err() {
         warn!("control connections did not finish during shutdown; cancelling them");
         connections.shutdown().await;
-    }
-}
-
-/// Starts the loopback mobile sync HTTP server when both `mobile_sync_bind`
-/// and a valid `mobile_sync_url` are configured in `config.toml`.
-///
-/// Refuses to start (fail-closed) when `mobile_sync_bind` is set without a
-/// valid `mobile_sync_url`, so `X-Shuvbolt-Host` authority pinning is always
-/// enforced.
-pub(super) async fn start_mobile_sync_server(
-    daemon: &std::sync::Arc<Daemon>,
-) -> Option<AbortOnDrop> {
-    let cfg = crate::config::Config::load(&daemon.paths.config).unwrap_or_default();
-    let addr = cfg.mobile_sync_bind?;
-    let Some(expected_authority) = cfg
-        .mobile_sync_url()
-        .as_deref()
-        .and_then(super::mobile::auth::authority_from_https_url)
-    else {
-        warn!(
-            %addr,
-            "mobile_sync_bind is set without a valid mobile_sync_url; refusing to start mobile sync server"
-        );
-        return None;
-    };
-    match super::mobile::server::bind(addr).await {
-        Ok(listener) => Some(AbortOnDrop(tokio::spawn(
-            super::mobile::server::serve_listener(daemon.clone(), listener, expected_authority),
-        ))),
-        Err(error) => {
-            warn!(%addr, "mobile sync server disabled: {error:#}");
-            None
-        }
     }
 }
 
@@ -452,40 +416,6 @@ mod tests {
         assert!(
             error.contains(&format!("at most {SOCKET_PATH_MAX}")),
             "{error}"
-        );
-    }
-
-    #[tokio::test]
-    async fn mobile_sync_server_requires_mobile_sync_url() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = Paths {
-            data: dir.path().join("data"),
-            config: dir.path().join("config.toml"),
-            socket: dir.path().join("daemon.sock"),
-            lock: dir.path().join("daemon.lock"),
-            log: dir.path().join("daemon.log"),
-        };
-        std::fs::write(&paths.config, "mobile_sync_bind = \"127.0.0.1:0\"\n").unwrap();
-        let fast = crate::disk::KdfParams {
-            m_cost_kib: 64,
-            t_cost: 1,
-            p_cost: 1,
-        };
-        let daemon = Daemon::new(paths.clone(), true, fast);
-        assert!(
-            start_mobile_sync_server(&daemon).await.is_none(),
-            "must refuse to bind when mobile_sync_url is missing"
-        );
-
-        std::fs::write(
-            &paths.config,
-            "mobile_sync_bind = \"127.0.0.1:0\"\nmobile_sync_url = \"https://shuvdev.tail1234.ts.net\"\n",
-        )
-        .unwrap();
-        let started = start_mobile_sync_server(&daemon).await;
-        assert!(
-            started.is_some(),
-            "must bind when both mobile_sync_bind and valid mobile_sync_url are set"
         );
     }
 }

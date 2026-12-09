@@ -18,12 +18,10 @@ pub use otp::{CODE_BAR, CODE_SLACK, Otp, group_code, has_code};
 pub use pane::VaultPane;
 pub use selection::HOLD;
 
-use deadbolt_proto::daemon::{Change, FieldInfo, ItemInfo, Status, code_field};
+use deadbolt_proto::daemon::{AppAction, Change, FieldInfo, ItemInfo, Status, code_field};
 use rune::{TextEdit, Tx};
-use std::path::PathBuf;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::appearance::Theme;
 use crate::daemon::{Daemon, Done, Failure, Job};
 use crate::onboarding::Onboarding;
 use crate::onboarding::worker::Worker;
@@ -40,8 +38,6 @@ pub enum Screen {
 
 pub struct App {
     pub installer: Option<crate::install::Installer>,
-    pub theme: Theme,
-    pub(crate) theme_file: Option<PathBuf>,
     /// What shows in the item's place: the item, Settings, Recently
     /// Deleted, Security, the install page or the import view.
     pub pane: VaultPane,
@@ -67,6 +63,7 @@ pub struct App {
     pub status: Option<Status>,
     pub passphrase: TextEdit,
     pub onboarding: Onboarding,
+    pub pair_iphone: crate::pair::PairIphone,
     pub unlocking: bool,
     pub unlock_error: Option<String>,
     /// Whether the main window currently has focus.
@@ -80,6 +77,8 @@ pub struct App {
     /// The Watch choice to restore if Touch ID is turned back on in this app.
     pub(crate) resume_touch_id_watch: bool,
     pub search: TextEdit,
+    /// What's typed into `⌘K`'s search (`palette`).
+    pub palette_query: TextEdit,
     /// Filter inside `⌘K`'s tag picker (`palette::tags`).
     pub tag_filter: TextEdit,
     pub items: Vec<ItemInfo>,
@@ -140,8 +139,6 @@ impl App {
     pub fn new(daemon: Daemon) -> App {
         App {
             installer: None,
-            theme: Theme::default(),
-            theme_file: None,
             pane: VaultPane::Item,
             nav: crate::keys::Nav::default(),
             hotkey: crate::shortcut::Hotkey::default(),
@@ -154,6 +151,7 @@ impl App {
             status: None,
             passphrase: TextEdit::new("").secure(),
             onboarding: Onboarding::new(Worker::offline()),
+            pair_iphone: crate::pair::PairIphone::default(),
             unlocking: false,
             unlock_error: None,
             window_focused: false,
@@ -162,6 +160,7 @@ impl App {
             touch_id_busy: false,
             resume_touch_id_watch: false,
             search: TextEdit::new(""),
+            palette_query: TextEdit::new(""),
             tag_filter: TextEdit::new(""),
             items: Vec::new(),
             loaded: false,
@@ -212,6 +211,7 @@ impl App {
             changed = true;
         }
         changed |= self.poll_onboarding(now, tx);
+        changed |= self.poll_pair_iphone(now, tx);
         changed |= self.tick_copy(now, tx);
         self.tick_code(now, tx);
         changed |= self.tick_import(now, tx);
@@ -299,11 +299,19 @@ impl App {
             Done::Favorited { seq, result } => self.on_favorited(seq, result, tx),
             Done::Removed { seq, result } => self.on_removed(seq, result, tx),
             Done::Generated { seq, result } => self.on_generated(seq, result, tx),
-            Done::SshGenerated { seq, result } => self.on_ssh_generated(seq, result),
-            Done::FileSaved(result) => match result {
+            Done::SshGenerated { seq, result } => self.on_ssh_generated(seq, result, tx),
+            Done::FileSaved {
+                id,
+                title,
+                field,
+                result,
+            } => match result {
                 Err(failure) if failure.locked() => self.on_locked(tx),
                 _ if !self.accepts_vault_replies() => {}
-                Ok(name) => self.notice = Some(format!("Saved {name}")),
+                Ok(name) => {
+                    self.report_item(AppAction::Reveal, &id, &title, &field);
+                    self.notice = Some(format!("Saved {name}"));
+                }
                 Err(failure) => self.notice = Some(crate::onboarding::sentence(&failure.message)),
             },
             Done::Activity { seq, result } => self.on_activity(seq, result, tx),
@@ -321,6 +329,11 @@ impl App {
                 self.on_settings_set(key, result, tx);
             }
             Done::Reported => {}
+            Done::AskDecided {
+                id,
+                decision,
+                result,
+            } => self.on_ask_decided(id, decision, result, tx),
             Done::Changed(change) => self.on_change(change, tx),
             Done::WatchLost => self.on_daemon_gone(tx),
         }
@@ -593,6 +606,7 @@ impl App {
         // Nothing on this screen is waiting for a daemon thread that died.
         self.unlocking = false;
         self.touch_id_unlocking = false;
+        self.ask = None;
         self.forget_vault(tx);
         self.forget_onboarding();
         self.show(Screen::Failed(message));
@@ -626,6 +640,9 @@ impl App {
         self.unlocking = false;
         self.unlock_error = None;
         self.touch_id_unlocking = false;
+        if let Some(ask) = &mut self.ask {
+            ask.deciding = None;
+        }
         // A lock drops the replies these switches waited on: a busy switch
         // left set would never take another change.
         self.health.setting_busy = false;
@@ -643,6 +660,7 @@ impl App {
     /// and typed, and hang up a join.
     pub fn close(&mut self, tx: &mut Tx) {
         self.cancel_pending_ask();
+        self.pair_iphone.stop();
         self.forget_vault(tx);
         self.passphrase.clear();
         self.forget_onboarding();
@@ -672,12 +690,14 @@ impl App {
         self.loaded = false;
         self.selected = None;
         self.search = TextEdit::new("");
+        self.palette_query = TextEdit::new("");
         self.tag_filter = TextEdit::new("");
         self.nav = crate::keys::Nav::default();
         self.pending_copy = None;
         self.notice = None;
         self.forget_import();
         self.forget_edit();
+        self.pair_iphone.cancel();
         self.set_pane(VaultPane::Item);
         self.activity.forget();
         self.trash.forget();

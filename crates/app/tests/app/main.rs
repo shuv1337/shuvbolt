@@ -16,8 +16,6 @@ mod deadbolt;
 #[cfg(all(debug_assertions, target_os = "macos"))]
 mod autofill;
 mod budget;
-#[cfg(target_os = "linux")]
-mod chords;
 mod close;
 mod codes;
 mod daemon;
@@ -31,11 +29,12 @@ mod keys;
 mod labels;
 mod motion;
 mod onboarding;
+mod pair_iphone;
+mod palette;
 mod panel;
 mod place;
 mod shortcut;
 mod tags;
-mod theme;
 // DELETABLE(v1-migrate): remove once existing v1 users have migrated to v2.
 mod upgrade;
 // The probe it runs is in debug builds of the app only.

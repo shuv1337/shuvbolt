@@ -517,17 +517,140 @@ describe("a corner surface at rest", () => {
     writes.disconnect()
   })
 
-  test("the sign-in offer comes in as the list's shell, at its own size and the list's corners; the save offer as its compact pill", async () => {
+  test("the sign-in offer comes in as its card round one row, at its own size and corners; the save offer as its compact pill", async () => {
     expect(await toContent({ type: "db:signin-offer", token: "signin-2" })).toBe(true)
-    // Before its frame says anything: one row in the shell, 12 px in from the top right.
+    // Before its frame says anything: one row in the card, 12 px in from the top right.
     const shell = menuHost()!.style
-    expect([px(shell.width), px(shell.height), px(shell.top), innerWidth - px(shell.left) - px(shell.width)]).toEqual([300, 81, 12, 12])
-    expect(menuFrame().style.borderRadius).toBe("12px")
+    expect([px(shell.width), px(shell.height), px(shell.top), innerWidth - px(shell.left) - px(shell.width)]).toEqual([300, 84, 12, 12])
+    expect(menuFrame().style.borderRadius).toBe("14px")
     closeMenu()
     expect(await toContent({ type: "db:surface", token: "save-2" })).toBe(true)
     const pill = menuHost()!.style
     expect([px(pill.width), px(pill.height)]).toEqual([220, 36])
     expect(menuFrame().style.borderRadius).toBe("18px")
+  })
+
+  test("Esc on the sign-in offer ends its session and lets clicks through before it returns, fading in the box it had", async () => {
+    const host = await landed("db:signin-offer", "signin-esc")
+    const box = () => ["left", "top", "width", "height"].map((k) => host.style.getPropertyValue(k))
+    const was = box()
+    const animate = Element.prototype.animate
+    // A fade that never ends by itself: the surface stays, fading, for the test to see.
+    Element.prototype.animate = (() => ({ finished: new Promise(() => {}), cancel() {} })) as unknown as typeof animate
+    try {
+      fake.sent.length = 0
+      const esc = new KeyboardEvent("keydown", { key: "Escape", bubbles: true })
+      Object.defineProperty(esc, "isTrusted", { value: true })
+      document.body.dispatchEvent(esc)
+      // No frame has run since: it's all done by the time Esc's handler returns.
+      expect(host.style.getPropertyValue("pointer-events")).toBe("none")
+      expect(fake.sent).toContainEqual({ type: "db:menu-close", token: "signin-esc", dismissed: true })
+      expect(menuHost()).toBe(host)
+      step(3)
+      expect(box()).toEqual(was)
+      // Its token is gone: nothing more is said about it.
+      expect(await toContent({ type: "db:resize-menu", token: "signin-esc", height: 200, width: 300 })).toBe(true)
+      step()
+      expect(box()).toEqual(was)
+      // Asked whether anything of Deadbolt's shows, it takes the fading surface out of the top layer first.
+      expect(await toContent({ type: "db:hold", token: "other", hold: true })).toBe(true)
+      expect(menuHost()).toBeNull()
+    } finally {
+      Element.prototype.animate = animate
+    }
+  })
+
+  test("told to clear before a frame is measured, a menu or offer of Deadbolt's own goes, whatever worker opened it; a passkey prompt never, a save offer only for the popup", async () => {
+    /** As a worker that knows no token here asks: the popup's Fill, a step, or any worker after a restart. */
+    const hold = (clear?: "menus" | "all") => {
+      const answer = toContent({ type: "db:hold", token: "", hold: true, ...(clear ? { clear } : {}) })
+      // It answers two frames after the surface left the top layer.
+      step(2)
+      return answer
+    }
+    // The inline menu, open on a field.
+    box().focus()
+    expect(await toContent({ type: "db:manual-open" })).toBe(true)
+    await settle()
+    expect(menuHost()).not.toBeNull()
+    // Only asked whether anything shows, it touches nothing.
+    expect(await hold()).toBe(false)
+    expect(menuHost()).not.toBeNull()
+    fake.sent.length = 0
+    expect(await hold("menus")).toBe(true)
+    expect(menuHost()).toBeNull()
+    expect(fake.sent).toContainEqual({ type: "db:menu-close", token: "tok-1", dismissed: false })
+    // The corner sign-in offer.
+    await landed("db:signin-offer", "signin-clear")
+    expect(await hold("menus")).toBe(true)
+    expect(menuHost()).toBeNull()
+    // A save offer stays for a step, and goes for the popup's Fill.
+    await landed("db:surface", "save-clear")
+    expect(await hold("menus")).toBe(false)
+    expect(menuHost()).not.toBeNull()
+    expect(await hold("all")).toBe(true)
+    expect(menuHost()).toBeNull()
+    // A passkey prompt is never cleared: nothing is measured over it.
+    expect(await toContent({ type: "db:passkey-surface", token: "passkey-clear" })).toBe(true)
+    const prompt = menuHost()
+    expect(await hold("all")).toBe(false)
+    expect(menuHost()).toBe(prompt)
+  })
+
+  test("db:hold finishes closing and returns true when the held pill begins leaving during pillSettled", async () => {
+    const animate = Element.prototype.animate
+    let finish!: () => void
+    Element.prototype.animate = (() => ({ finished: new Promise<void>((r) => { finish = r }), cancel() {} })) as unknown as typeof Element.prototype.animate
+    try {
+      await landed("db:signin-offer", "pill-race")
+      // Start db:hold BEFORE mode flips to "pill" so it awaits pillSettled(900).
+      const holding = toContent({ type: "db:hold", token: "pill-race", hold: true })
+      // The offer starts leaving mid-wait (sets closing = true and clears token).
+      const esc = new KeyboardEvent("keydown", { key: "Escape", bubbles: true })
+      Object.defineProperty(esc, "isTrusted", { value: true })
+      document.body.dispatchEvent(esc)
+      step(1)
+      await settle()
+      step(2)
+      expect(await holding).toBe(true)
+      expect(menuHost()).toBeNull()
+      finish?.()
+    } finally {
+      Element.prototype.animate = animate
+    }
+  })
+  test("db:hold coalesces rapid unhold/rehold without flashing and rejects keep on stale or held hosts", async () => {
+    await toContent({ type: "db:open-at", token: "pill-coal", rows: 0, mode: "pill", box: { left: 40, top: 80, right: 240, bottom: 112 } })
+    const host = menuHost()!
+    expect(host).not.toBeNull()
+    step(2)
+    // Stale token with keep: true returns false without closing the open host.
+    expect(await toContent({ type: "db:hold", token: "wrong", hold: true, keep: true })).toBe(false)
+    expect(menuHost()).toBe(host)
+    // Match written rect so pillSettled() resolves via ownPill().
+    const r = { left: parseFloat(host.style.left) || 0, top: parseFloat(host.style.top) || 0, width: parseFloat(host.style.width) || 0, height: parseFloat(host.style.height) || 0 }
+    host.getBoundingClientRect = () => ({ ...r, x: r.left, y: r.top, right: r.left + r.width, bottom: r.top + r.height, toJSON() {} }) as DOMRect
+    let shows = 0
+    const origShow = host.showPopover?.bind(host)
+    host.showPopover = () => { shows++; origShow?.() }
+    const first = toContent({ type: "db:hold", token: "pill-coal", hold: true })
+    step(2)
+    await settle()
+    step(3)
+    expect(await first).toBe(true)
+    expect(host.style.getPropertyValue("display")).toBe("none")
+    // Unhold enters the 60ms coalescing window; keep: true must refuse while held.
+    expect(await toContent({ type: "db:hold", token: "pill-coal", hold: false })).toBe(true)
+    expect(await toContent({ type: "db:hold", token: "pill-coal", hold: true, keep: true })).toBe(false)
+    // Re-hold inside 60ms coalesces immediately with zero showPopover() flash.
+    expect(await toContent({ type: "db:hold", token: "pill-coal", hold: true })).toBe(true)
+    expect(shows).toBe(0)
+    expect(host.style.getPropertyValue("display")).toBe("none")
+    // Final unhold restores after the 120ms grace window.
+    expect(await toContent({ type: "db:hold", token: "pill-coal", hold: false })).toBe(true)
+    await new Promise((res) => setTimeout(res, 160))
+    expect(shows).toBe(1)
+    expect(host.style.getPropertyValue("display")).toBe("block")
   })
 
   test("the sign-in offer: a frame the page asks for while it rests runs after Deadbolt's", async () => {
@@ -582,5 +705,35 @@ describe("a corner surface at rest", () => {
     closeMenu()
     await Bun.sleep(100)
     expect(away).toEqual([10_000, 10_120, 10_200])
+  })
+})
+
+describe("passkey surface input ownership", () => {
+  test("focusin and another frame's open request cannot replace an active ceremony", async () => {
+    document.body.innerHTML = `<form><input id="email" autocomplete="username"><input id="pw" type="password"></form>`
+    state.rescan()
+    const email = document.getElementById("email")!
+    email.dispatchEvent(trusted(new PointerEvent("pointerdown", { bubbles: true, button: 0 })))
+    expect(await toContent({ type: "db:passkey-surface", token: "passkey-focus" })).toBe(true)
+    const host = menuHost()
+    email.dispatchEvent(trusted(new FocusEvent("focusin", { bubbles: true })))
+    await settle()
+    expect(menuHost()).toBe(host)
+    expect(queries()).toEqual([])
+    expect(await toContent({ type: "db:open-at", token: "competing", rows: 1, box: { left: 10, top: 10, right: 250, bottom: 42 } } as ToContent)).toBe(false)
+    expect(menuHost()).toBe(host)
+  })
+
+  test("Escape cancels and is consumed before the page's handlers", async () => {
+    expect(await toContent({ type: "db:passkey-surface", token: "passkey-escape" })).toBe(true)
+    let leaked = 0
+    const listener = () => leaked++
+    document.body.addEventListener("keydown", listener)
+    const esc = trusted(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))
+    document.body.dispatchEvent(esc)
+    document.body.removeEventListener("keydown", listener)
+    expect(esc.defaultPrevented).toBe(true)
+    expect(leaked).toBe(0)
+    expect(fake.sent).toContainEqual({ type: "db:menu-close", token: "passkey-escape", dismissed: true })
   })
 })

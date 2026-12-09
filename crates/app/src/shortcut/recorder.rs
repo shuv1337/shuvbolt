@@ -212,9 +212,13 @@ impl Recorder {
     /// Pressing another modifier starts a new chord: the refused one and its
     /// error go.
     fn hold(&mut self, mods: Mods) {
-        if crate::keys::added_modifier(mods, self.held)
-            && let Some(refusal) = self.refusal_mut()
-        {
+        let held = self.held;
+        let more = (mods.ctrl && !held.ctrl)
+            || (mods.alt && !held.alt)
+            || (mods.shift && !held.shift)
+            || (mods.cmd && !held.cmd)
+            || (mods.logo && !held.logo);
+        if more && let Some(refusal) = self.refusal_mut() {
             *refusal = None;
         }
         self.held = mods;
@@ -299,7 +303,7 @@ mod tests {
         r.begin();
         let k = PhysicalKeyCode::KeyK;
         let Step::Propose(Some(chord)) = r.input(&key(k, command(), true, false)) else {
-            panic!("the shortcut is proposed");
+            panic!("⌘K is proposed");
         };
         r.finish(Some(chord.clone()), Ok(()));
         assert!(!r.is_recording());

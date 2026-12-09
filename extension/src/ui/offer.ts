@@ -3,10 +3,11 @@
 
 import type { ChooseReply, OfferChoice, SaveOffer, SaveWhat } from "../messages"
 import { h, icon, send } from "./dom"
-import { reducedMotion, rollLabel, timing } from "./motion"
+import { morphLabel, reducedMotion, timing } from "./motion"
 
 /** The words for each kind of form offer: the title's noun, and what its one line names. */
 const FORM_WORDS: Record<SaveWhat, { noun: string; line: string }> = {
+  signin: { noun: "sign-in", line: "Sign in" },
   card: { noun: "card", line: "Card" },
   address: { noun: "address", line: "Address" },
   details: { noun: "details", line: "Details" },
@@ -39,11 +40,11 @@ export function offerCard(offer: SaveOffer, tabId: number | undefined, render: (
     if (tabId === undefined) return
     card.classList.add("busy")
     button.setAttribute("disabled", "")
-    if (choice === "save") rollLabel(saveLabel, "Saving…")
+    if (choice === "save") morphLabel(saveLabel, "Saving…")
     const reply = await send<ChooseReply>({ type: "db:popup-offer", tabId, id: offer.id, choice })
     card.classList.remove("busy")
     button.removeAttribute("disabled")
-    if (choice === "save" && !reply?.ok) rollLabel(saveLabel, primary)
+    if (choice === "save" && !reply?.ok) morphLabel(saveLabel, primary)
     // Another offer took this one's place: show that one instead.
     if (reply && !reply.ok && reply.gone) return void render(true)
     if (!reply?.ok) {
@@ -61,7 +62,7 @@ export function offerCard(offer: SaveOffer, tabId: number | undefined, render: (
   const later = h("button", { class: "btn", type: "button" }, "Not now")
   // An update says so on its button, and may be kept as a new item instead.
   const primary = offer.update ? "Update" : "Save"
-  const saveLabel = h("span", { class: "roll-label" }, primary)
+  const saveLabel = h("span", { class: "morph-label" }, primary)
   saveLabel.dataset.text = primary
   const save = h("button", { class: "btn primary", type: "button" }, saveLabel)
   const asNew = offer.saveNew ? h("button", { class: "btn new", type: "button" }, "Save as new") : null
@@ -76,6 +77,7 @@ export function offerCard(offer: SaveOffer, tabId: number | undefined, render: (
 /** "Save card for shop.com?", "Update phone for Alex Mercer?", "Update Visa •••• 4242?": a form offer's heading in the popup. */
 function formHeading(offer: SaveOffer): string | null {
   if (!offer.what) return null
+  if (offer.what === "signin") return "Save sign-in?"
   if (!offer.update) return `Save ${FORM_WORDS[offer.what].noun} for ${offer.site}?`
   return offer.what === "card" ? `Update ${offer.username}?` : `Update ${offer.changes || FORM_WORDS[offer.what].noun} for ${offer.username}?`
 }
@@ -85,6 +87,8 @@ export function offerTitle(offer: { update: boolean; what?: SaveWhat; changes?: 
   // An identity's update names what changes: "Update phone?".
   if (offer.update && offer.changes && offer.what !== "card") return `Update ${offer.changes}?`
   switch (offer.what) {
+    case "signin":
+      return "Save sign-in?"
     case "card":
       return offer.update ? "Update card?" : "Save card?"
     case "address":

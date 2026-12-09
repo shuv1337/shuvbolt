@@ -35,6 +35,7 @@ export type LearnDeletedReply = ReplyOf<"learn-deleted">
 export type UnlockPromptReply = ReplyOf<"unlock-prompt">
 export type OpenAppReply = ReplyOf<"open-app">
 export type SaveRecipeReply = ReplyOf<"save-recipe">
+export type NoteUsedReply = ReplyOf<"note-used">
 export type ErrorReply = ReplyOf<"error">
 
 /** What a request of each type is answered with, besides an error. */
@@ -56,12 +57,14 @@ export interface ReplyFor {
   "passkey-create": PasskeyCreatedReply
   "passkey-get": PasskeyAssertionReply
   "passkey-cancel": PasskeyCancelledReply
+  "passkey-signal": ReplyOf<"passkey-signal">
   learn: LearnedReply
   "learn-read": LearnTextReply
   "learn-delete": LearnDeletedReply
   "unlock-prompt": UnlockPromptReply
   "open-app": OpenAppReply
   "save-recipe": SaveRecipeReply
+  "note-used": NoteUsedReply
 }
 
 /** The reply type each request expects. */
@@ -83,12 +86,14 @@ export const REPLY_TYPE: { [K in keyof ReplyFor]: ReplyFor[K]["type"] } = {
   "passkey-create": "passkey-created",
   "passkey-get": "passkey-assertion",
   "passkey-cancel": "passkey-cancelled",
+  "passkey-signal": "passkey-signal",
   learn: "learned",
   "learn-read": "learn-text",
   "learn-delete": "learn-deleted",
   "unlock-prompt": "unlock-prompt",
   "open-app": "open-app",
   "save-recipe": "save-recipe",
+  "note-used": "note-used",
 }
 
 export type HostMessage =
@@ -115,6 +120,7 @@ const isCode = memberOf<ErrorCode>({
   cancelled: true,
   weak: true,
   wrong_passphrase: true,
+  not_enrolled: true,
   failed: true,
 })
 const REF = /^[0-9a-f]{64}:[0-9a-f]{32}$/
@@ -245,6 +251,8 @@ export function parseReply(raw: Record<string, unknown>): Reply | null {
         // A newer host may name what this extension doesn't know: it has no use for it.
         capabilities: strings(raw.capabilities).filter(isCapability),
         ...(raw.touchIdReady === true ? { touchIdReady: true } : {}),
+        // Unlocked, but this browser profile isn't connected yet.
+        ...(raw.enroll === true ? { enroll: true } : {}),
         // The unpacked extension `deadbolt update` keeps current, when one is registered.
         ...(str(raw.extensionVersion, 64) ? { extensionVersion: raw.extensionVersion as string } : {}),
       }
@@ -262,6 +270,7 @@ export function parseReply(raw: Record<string, unknown>): Reply | null {
       return password && generated ? { type: "generate", password, generated } : null
     }
     case "generate-check":
+    case "passkey-signal":
     case "generate-keep":
     case "generate-drop":
       return { type: raw.type }
@@ -321,6 +330,8 @@ export function parseReply(raw: Record<string, unknown>): Reply | null {
       return { type: "open-app" }
     case "save-recipe":
       return { type: "save-recipe" }
+    case "note-used":
+      return { type: "note-used" }
     case "error": {
       return { type: "error", code: isCode(raw.code) ? raw.code : "failed", message: str(raw.message, 1000) ?? "" }
     }

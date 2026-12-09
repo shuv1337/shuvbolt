@@ -549,6 +549,102 @@ fn saved_urls_are_secure_pages_on_the_site() {
 mod shared_sites {
     use super::*;
 
+    #[test]
+    fn microsoft_account_lists_and_fills_across_live_and_microsoftonline() {
+        for saved in [
+            "https://live.com",
+            "https://outlook.live.com",
+            "https://login.live.com",
+            "https://login.microsoftonline.com",
+        ] {
+            let mut s = loaded();
+            let account = login(
+                &mut s,
+                &[
+                    ("url", saved),
+                    ("username", "alex@outlook.com"),
+                    ("password", "ms-pw"),
+                ],
+            );
+            for origin in [
+                "https://outlook.live.com",
+                "https://login.live.com",
+                "https://login.microsoftonline.com",
+            ] {
+                assert_eq!(
+                    list(&s, origin).unwrap().1[0].login,
+                    account,
+                    "{saved} on {origin}"
+                );
+                let values = fill(
+                    &s,
+                    origin,
+                    &account,
+                    &[Fill::Username, Fill::Password],
+                    Duration::ZERO,
+                )
+                .unwrap();
+                assert_eq!(values.username.as_deref(), Some("alex@outlook.com"));
+                assert_eq!(values.password.as_ref().map(Secret::expose), Some("ms-pw"));
+            }
+        }
+    }
+
+    #[test]
+    fn apple_account_lists_and_fills_on_icloud_and_the_auth_widget() {
+        for saved in [
+            "https://apple.com",
+            "https://appleid.apple.com",
+            "https://idmsa.apple.com",
+            "https://icloud.com",
+        ] {
+            let mut s = loaded();
+            let account = login(
+                &mut s,
+                &[
+                    ("url", saved),
+                    ("username", "alex"),
+                    ("password", "apple-pw"),
+                ],
+            );
+            for origin in ["https://www.icloud.com", "https://idmsa.apple.com"] {
+                assert_eq!(
+                    list(&s, origin).unwrap().1[0].login,
+                    account,
+                    "{saved} on {origin}"
+                );
+                let values = fill(
+                    &s,
+                    origin,
+                    &account,
+                    &[Fill::Username, Fill::Password],
+                    Duration::ZERO,
+                )
+                .unwrap();
+                assert_eq!(values.username.as_deref(), Some("alex"));
+                assert_eq!(
+                    values.password.as_ref().map(Secret::expose),
+                    Some("apple-pw")
+                );
+            }
+            for origin in ["https://evil.com", "https://me.com", "https://mac.com"] {
+                assert!(list(&s, origin).unwrap().1.is_empty());
+                assert!(mismatch(
+                    fill(&s, origin, &account, &[Fill::Password], Duration::ZERO).unwrap_err()
+                ));
+            }
+            // Sharing permits filling, not cross-site mutation of the saved login.
+            let other = if saved.contains("icloud.com") {
+                "https://idmsa.apple.com"
+            } else {
+                "https://www.icloud.com"
+            };
+            assert!(mismatch(
+                find_owned(&s, &account, &site(other).unwrap()).unwrap_err()
+            ));
+        }
+    }
+
     const X: &str = "https://x.com";
 
     fn twitter(s: &mut Engine, password: &str) -> LoginRef {
@@ -824,4 +920,79 @@ fn clearing_a_taught_form_removes_its_field() {
     assert_eq!(listed_recipe(&s, origin, &bank), None);
     // Nothing to clear: nothing written.
     assert!(!save_recipe(&mut s, origin, &bank, None).unwrap());
+}
+
+#[test]
+fn legacy_timestamps_decode_and_note_used_updates_frecency_order() {
+    use deadbolt_core::autofill::{FRECENCY_UNIT, Usage};
+    use std::time::Duration;
+
+    let mut s = loaded();
+    let base = s.now();
+    let day = 24 * 60 * 60_u64;
+    let a = login(
+        &mut s,
+        &[
+            ("url", "https://acme.test"),
+            ("username", "alpha@acme.test"),
+            ("password", "pw-a"),
+        ],
+    );
+    let b = login(
+        &mut s,
+        &[
+            ("url", "https://acme.test"),
+            ("username", "beta@acme.test"),
+            ("password", "pw-b"),
+        ],
+    );
+
+    // Legacy bare Unix timestamp JSON decodes as Usage::single(at).
+    let legacy = format!("{{\"{a}\": {}}}", base - 2 * day);
+    s.store().meta_set(META_FILLED, legacy.as_bytes()).unwrap();
+    assert_eq!(
+        s.usage().get(&a.to_string()),
+        Some(&Usage::single(base - 2 * day))
+    );
+    assert_eq!(s.filled().get(&a.to_string()), Some(&(base - 2 * day)));
+
+    // Multiple note_used calls accumulate frecency and survive legacy upgrade.
+    note_used(
+        &s,
+        "https://acme.test",
+        &b,
+        Duration::from_secs(base - 3 * day),
+    )
+    .unwrap();
+    note_used(
+        &s,
+        "https://acme.test",
+        &b,
+        Duration::from_secs(base - 2 * day),
+    )
+    .unwrap();
+    note_used(&s, "https://acme.test", &b, Duration::from_secs(base - day)).unwrap();
+    assert!(s.usage()[&b.to_string()].score > 2 * FRECENCY_UNIT);
+
+    // One newer note_used on Alpha does not displace frequently-used Beta.
+    note_used(
+        &s,
+        "https://acme.test",
+        &a,
+        Duration::from_secs(base - 3600),
+    )
+    .unwrap();
+    // Cross-domain origin is refused without mutating usage.
+    assert!(note_used(&s, "https://other.test", &a, Duration::from_secs(base)).is_err());
+
+    let (_, listed) = list(&s, "https://acme.test").unwrap();
+    assert_eq!(listed[0].login, b);
+    assert_eq!(listed[1].login, a);
+
+    // bump_filled stays monotonic and accumulates frecency only when advancing past coalesce window.
+    let before = s.usage()[&a.to_string()];
+    assert!(!s.bump_filled(&a, before.last_at).unwrap());
+    assert_eq!(s.usage()[&a.to_string()], before);
+    assert!(s.bump_filled(&a, before.last_at + 120).unwrap());
+    assert!(s.usage()[&a.to_string()].score > before.score);
 }

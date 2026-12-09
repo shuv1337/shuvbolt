@@ -21,7 +21,7 @@ mod items;
 mod mcp;
 // DELETABLE(v1-migrate): remove once existing v1 users have migrated to v2.
 mod migrate;
-mod mobile;
+mod mobile_pair;
 mod prompt;
 mod receive;
 mod recovery;
@@ -34,7 +34,7 @@ use deadbolt_core::site;
 mod update;
 use deadbolt_core::webauthn;
 
-use std::io::{IsTerminal, Write};
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -73,9 +73,9 @@ struct Cli {
     /// DEADBOLT_PASSPHRASE (init, join, unlock).
     #[arg(long, global = true)]
     passphrase_stdin: bool,
-    /// Vault to act on (default: this device's default vault).
-    #[arg(short, long, global = true)]
-    vault: Option<String>,
+    /// Vault to act on (default: this device's default vault; repeatable or comma-separated with `pair --qr`).
+    #[arg(short, long, global = true, action = clap::ArgAction::Append, value_delimiter = ',')]
+    vault: Vec<String>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -118,11 +118,26 @@ enum Commands {
         #[arg(long)]
         device_name: Option<String>,
     },
-    /// Approve the device showing a code from `shuvbolt join`: adds it to a
-    /// vault (the default vault, or --vault).
+    /// Approve a device into a vault: pass the code from `shuvbolt join`, or
+    /// `--qr` (`shuvbolt pair --qr`) to display a QR code for Shuvbolt on iOS.
+    #[command(visible_alias = "pair")]
     Approve {
+        /// Display a 5-minute QR code for Deadbolt on iOS (`dbjoin1:...`).
+        #[arg(long)]
+        qr: bool,
+        /// Pair all unlocked vaults where this device is an active member.
+        #[arg(long, requires = "qr", conflicts_with = "vault")]
+        all: bool,
+        /// Serve the QR pairing exchange over a 1-shot LAN HTTP listener instead
+        /// of the vault's configured remote store.
+        #[arg(long, requires = "qr", conflicts_with = "local")]
+        lan: bool,
+        /// Serve the QR pairing exchange on an explicit local address (such as
+        /// `127.0.0.1:0` for iOS Simulator).
+        #[arg(long, value_name = "ADDR", requires = "qr")]
+        local: Option<String>,
         /// The code, such as violin-garden-tiger-lamp-zoo.
-        #[arg(required = true, num_args = 1.., value_name = "CODE")]
+        #[arg(required_unless_present = "qr", conflicts_with = "qr", num_args = 1.., value_name = "CODE")]
         code: Vec<String>,
     },
     /// List the devices in a vault.
@@ -165,9 +180,6 @@ enum Commands {
     /// The vault's recovery kit.
     #[command(subcommand)]
     Recovery(remote::RecoveryCommand),
-    /// Put the vault on the iOS app.
-    #[command(subcommand)]
-    Mobile(mobile::MobileCommand),
     /// Sync now with every device (or only the devices in --vault).
     Sync,
     /// List what callers asked Shuvbolt for, and what the app showed or
@@ -383,6 +395,18 @@ enum DebugCommand {
     /// Print what changes in the daemon as JSON lines: lock state, items,
     /// vaults and devices, never values. Ends when the daemon stops.
     Watch,
+    /// For tests: answer the next approval cards as Deadbolt's app would,
+    /// printing each as a JSON line. Only a debug build's daemon takes an
+    /// answer from anything but the app.
+    #[command(hide = true)]
+    Approve {
+        /// Deny instead of allowing once.
+        #[arg(long)]
+        deny: bool,
+        /// How many cards to answer before exiting.
+        #[arg(long, default_value_t = 1)]
+        count: usize,
+    },
     /// Show whether the background daemon is running and locked, or stop it.
     Daemon {
         #[command(subcommand)]
@@ -432,6 +456,17 @@ enum BrowserCommand {
         #[arg(long, value_name = "DIR")]
         extension_dir: Option<PathBuf>,
     },
+    /// List the browser profiles connected to this computer's Deadbolt:
+    /// each one asked to fill, and you approved it (Touch ID or Deadbolt's
+    /// approval card).
+    Profiles {
+        /// One JSON object per line.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Disconnect a browser profile, by its id or the first characters of
+    /// it: it fills nothing until you approve it again.
+    Forget { id: String },
     /// Stop the extension reaching Shuvbolt (default: in every browser).
     Uninstall {
         #[arg(long, value_enum, conflicts_with = "extension_dir")]
@@ -643,7 +678,6 @@ fn takes_vault(command: &Commands) -> bool {
         | Commands::Status { .. }
         | Commands::Remote(_)
         | Commands::Recovery(_)
-        | Commands::Mobile(_)
         | Commands::Sync
         | Commands::Approve { .. }
         | Commands::Devices(_)
@@ -666,7 +700,7 @@ fn notices_updates(command: &Commands) -> bool {
             | Commands::OldDaemon
             | Commands::BrowserHost { .. }
             | Commands::Update(_)
-            | Commands::Debug(DebugCommand::Watch)
+            | Commands::Debug(DebugCommand::Watch | DebugCommand::Approve { .. })
             | Commands::App
             | Commands::Run(_)
             | Commands::Ask(_)
@@ -685,10 +719,20 @@ fn open_app() -> bool {
 async fn run(cli: Cli) -> Result<ExitCode> {
     let paths = Paths::get();
     let from_stdin = cli.passphrase_stdin;
-    let vault = cli.vault;
-    if vault.is_some() && !takes_vault(&cli.command) {
+    let mut vaults: Vec<String> = cli
+        .vault
+        .into_iter()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .collect();
+    if !vaults.is_empty() && !takes_vault(&cli.command) {
         bail!("--vault does not apply to this command");
     }
+    let is_qr_approve = matches!(cli.command, Commands::Approve { qr: true, .. });
+    if vaults.len() > 1 && !is_qr_approve {
+        bail!("--vault may only be given once for this command");
+    }
+    let vault = if is_qr_approve { None } else { vaults.pop() };
     caller::install();
     match cli.command {
         // DELETABLE(v1-migrate)
@@ -726,27 +770,15 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 apply: !dry_run,
                 by_vault,
             };
-            let (report, created, error) = request(&paths, command, from_stdin).await?.import()?;
-            if error.is_none() {
-                for line in report.lines(!dry_run) {
-                    println!("{line}");
-                }
+            let (report, created) = request(&paths, command, from_stdin).await?.import()?;
+            for line in report.lines(!dry_run) {
+                println!("{line}");
             }
             for created in created {
-                if error.is_some() {
-                    println!("\nrecovery kit for vault {}", created.vault.name);
-                } else {
-                    println!("\ncreated vault {}", created.vault.name);
-                }
+                println!("\ncreated vault {}", created.vault.name);
                 print!(
                     "{}",
                     recovery::kit_text(&created.vault.id, created.recovery_kit.expose()).as_str()
-                );
-            }
-            if let Some(error) = error {
-                std::io::stdout().flush()?;
-                bail!(
-                    "import stopped early; save the recovery kits above before retrying: {error}"
                 );
             }
         }
@@ -765,6 +797,12 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             extension_dir,
         }) => browser::install(&browser, extension_dir.as_deref(), &paths.config)?,
         Commands::Update(args) => return update::run(&paths, args).await,
+        Commands::Browser(BrowserCommand::Profiles { json }) => {
+            browser::profiles::list(&paths, json).await?;
+        }
+        Commands::Browser(BrowserCommand::Forget { id }) => {
+            browser::profiles::forget(&paths, &id).await?;
+        }
         Commands::Browser(BrowserCommand::Uninstall {
             browser,
             extension_dir: None,
@@ -846,6 +884,8 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             if status.v1_store {
                 bail!(daemon::migrate_v1::FOUND_V1);
             }
+            // Refuse a bad name before setting up the device or asking to unlock it.
+            deadbolt_engine::state::check_vault_name(&name)?;
             if !status.initialized {
                 setup(&paths, device_name, from_stdin).await?;
             }
@@ -891,18 +931,28 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             };
             join(&paths, command, from_stdin).await?.vault()?;
         }
-        Commands::Approve { code } => {
-            let code = code.join(" ");
-            code.parse::<PairingCode>()?;
-            client::ensure_running(&paths).await?;
-            let vault = match vault {
-                Some(vault) => Some(vault),
-                None => choose_vault(&paths, from_stdin).await?,
-            };
-            let (vault, device) = request(&paths, Command::Pair { code, vault }, from_stdin)
-                .await?
-                .device()?;
-            println!("✓ added \"{}\" to {}", device_name(&device), vault.name);
+        Commands::Approve {
+            qr,
+            all,
+            lan,
+            local,
+            code,
+        } => {
+            if qr {
+                mobile_pair::run(&paths, vaults, all, lan, local, from_stdin).await?;
+            } else {
+                let code = code.join(" ");
+                code.parse::<PairingCode>()?;
+                client::ensure_running(&paths).await?;
+                let vault = match vault {
+                    Some(vault) => Some(vault),
+                    None => choose_vault(&paths, from_stdin).await?,
+                };
+                let (vault, device) = request(&paths, Command::Pair { code, vault }, from_stdin)
+                    .await?
+                    .device()?;
+                println!("✓ added \"{}\" to {}", device_name(&device), vault.name);
+            }
         }
         Commands::Devices(args) => {
             client::ensure_running(&paths).await?;
@@ -992,7 +1042,6 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Remote(command) => remote::remote(&paths, vault, command, from_stdin).await?,
         Commands::Recover(args) => remote::recover(&paths, args, from_stdin).await?,
         Commands::Recovery(command) => remote::recovery(&paths, vault, command, from_stdin).await?,
-        Commands::Mobile(command) => mobile::mobile(&paths, vault, command, from_stdin).await?,
         Commands::Lock => {
             client::ensure_running(&paths).await?;
             client::simple(&paths, Command::Lock).await?;
@@ -1001,6 +1050,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Debug(DebugCommand::Whoami { json }) => caller::whoami(&paths, json).await?,
         Commands::Activity { since, limit, json } => {
             caller::activity(&paths, since, limit, json, from_stdin).await?;
+        }
+        Commands::Debug(DebugCommand::Approve { deny, count }) => {
+            debug::approve(&paths, deny, count).await?;
         }
         Commands::Debug(DebugCommand::Watch) => {
             client::ensure_running(&paths).await?;
@@ -1178,6 +1230,7 @@ async fn join(paths: &Paths, command: Command, from_stdin: bool) -> Result<Reply
                     None
                 }
             }
+            other => bail!("unexpected event {other:?}"),
         })
     })
     .await

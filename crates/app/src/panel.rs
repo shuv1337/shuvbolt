@@ -247,6 +247,9 @@ impl App {
 
     /// Summoned (`App::summon`), then placed under the pointer and in front.
     pub fn show_panel(&mut self, tx: &mut Tx) {
+        if self.ask_verifying() {
+            return;
+        }
         self.cancel_pending_ask();
         self.summon(tx);
         if let Some(windows) = &self.windows {
@@ -264,7 +267,7 @@ impl App {
         }
     }
 
-    /// ⇧⌘Space inside Shuvbolt while it isn't registered globally
+    /// ⇧⌘Space inside Deadbolt while it isn't registered globally
     /// (`App::shortcut_fallback`): the main window brings the panel up; the
     /// panel closes (or swaps an `Ask` card for the normal search panel).
     pub(crate) fn panel_shortcut(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -306,7 +309,7 @@ impl App {
     /// it goes as Escape sends it, unless the macOS Touch ID sheet is up.
     pub fn panel_focus(&mut self, focused: bool, tx: &mut Tx) {
         self.window_focused = focused;
-        if !focused && !self.touch_id_unlocking {
+        if !focused && !self.touch_id_unlocking && !self.ask_verifying() {
             self.dismiss(tx);
         }
     }
@@ -340,8 +343,7 @@ impl App {
         }
         // ⌘K's actions take Esc before it closes the panel.
         if self.nav.palette.is_some() && !self.panel_inert() {
-            self.palette_key(ev, tx);
-            return true;
+            return self.palette_window_key(ev, tx);
         }
         if self.panel_escape(ev, tx) {
             return true;
@@ -357,6 +359,9 @@ impl App {
     pub(crate) fn panel_escape(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if self.panel.is_none() || ev.key != Key::Escape {
             return false;
+        }
+        if self.ask_verifying() {
+            return true;
         }
         if self.shown_ask().is_some() && !self.panel_inert() {
             self.decide_ask(deadbolt_proto::daemon::AskDecision::Deny, tx);
@@ -385,7 +390,7 @@ impl App {
                 self.dismiss(tx);
                 return true;
             }
-            if crate::keys::Bind::Lock.matches(ev) {
+            if ev.is_command('l') && !ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl {
                 self.lock();
                 return true;
             }

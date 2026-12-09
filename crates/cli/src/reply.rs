@@ -76,6 +76,8 @@ replies! {
     remote_synced: RemoteSynced { report, .. } => RemoteReport [report];
     /// A device added to or removed from a vault.
     device: Device { vault, device, .. } => (VaultInfo, DeviceInfo) [vault, device];
+    /// One or more vaults paired with an iPhone via `qr-pair`.
+    qr_paired: QrPaired { device, vaults, .. } => (DeviceInfo, Vec<VaultInfo>) [device, vaults];
     /// The devices in a vault.
     devices: Devices { devices, .. } => Vec<DeviceInfo> [devices];
     /// What syncing with each peer did.
@@ -86,8 +88,8 @@ replies! {
     items: Items { items, .. } => Vec<ItemInfo> [items];
     /// The tags in use, with their counts.
     tags: Tags { tags, .. } => Vec<TagCount> [tags];
-    /// The import report, the recovery kits, and any partial failure.
-    import: Import { report, created, error, .. } => (ImportReport, Vec<CreatedVault>, Option<String>) [report, created, error];
+    /// The import report and the recovery kits of any vaults it created.
+    import: Import { report, created, .. } => (ImportReport, Vec<CreatedVault>) [report, created];
     /// An item's current one-time code.
     code: Code { code, .. } => Code [code];
     /// A generated password.

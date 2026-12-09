@@ -9,11 +9,11 @@ threat model.
 
 - **Source of truth:** `deadbolt_proto::browser` (`crates/proto/src/browser.rs`).
   `bun run gen:proto` generates `extension/src/gen/proto.ts`; CI fails on drift.
-- **Browser protocol version:** `BROWSER_PROTOCOL_VERSION = 4`
-  (`crates/proto/src/lib.rs`), returned as `"protocol": 4` in `hello`.
-- **Daemon control protocol version:** `DAEMON_PROTOCOL_VERSION = 42`
-  (`crates/proto/src/lib.rs`), spoken between `shuvbolt browser-host` and the
-  daemon over `daemon.sock`.
+- **Browser protocol version:** `BROWSER_PROTOCOL_VERSION = 6`
+  (`crates/proto/src/lib.rs`), returned as `"protocol": 6` in `hello`.
+- **Daemon control protocol version:** `DAEMON_PROTOCOL_VERSION = 43`
+  (`crates/proto/src/lib.rs`), spoken between `shuvbolt browser-host` and
+  `shuvbolt daemon` over `daemon.sock`.
 
 ## Framing, ordering, and limits
 
@@ -60,8 +60,8 @@ capabilities. Only `hello`, `unlock-prompt`, and `open-app` auto-start the
 daemon.
 
 ```json
-{ "id": "1", "type": "hello" }
-{ "id": "1", "type": "hello", "protocol": 4, "version": "0.0.0-dev-1",
+{ "id": "1", "type": "hello", "profile": "<64 lowercase hex digits>" }
+{ "id": "1", "type": "hello", "protocol": 6, "version": "0.0.0-dev-1",
   "status": "ready", "touchIdReady": false,
   "capabilities": ["list", "fill", "check", "save", "generate", "passkeys",
     "learn", "learn-files", "forms", "save-form", "unlock-prompt",
@@ -72,6 +72,14 @@ daemon.
   optional `detail`).
 - `touchIdReady`: `true` (omitted when `false`) when locked and Touch ID can
   unlock immediately via `unlock-prompt`.
+- `profile` (request): this browser profile's install secret
+  (`docs/autofill.md`, "Enrolled profiles"). The first one on a connection
+  sticks; a different one later is `bad_request`. The host carries it on every
+  daemon request after that.
+- `enroll`: `true` (omitted when `false`), with `status: "locked"`: the vault
+  is unlocked but this profile isn't connected yet, and `unlock-prompt`
+  connects it. A host the daemon verifies that sends no `profile` hears
+  `unavailable` with a detail asking to update the extension.
 - `extensionVersion`: optional manifest version from a directory registered with
   `shuvbolt browser install --extension-dir`. Compatible clients can detect a
   rebuilt unpacked extension without an automatic updater.
@@ -246,7 +254,10 @@ locked and without a running daemon.
   when the user picks "Unlock Shuvbolt" in the locked inline menu. Starts the
   daemon if needed; uses Touch ID when ready (`app: false`, `cancelled` if the
   user cancels the macOS sheet), and otherwise opens `shuvbolt app` so the user
-  types their passphrase in Shuvbolt's own window (`app: true`).
+  types their passphrase in Shuvbolt's own window (`app: true`). Unlocked,
+  or right after a Touch ID unlock, it also connects this connection's
+  profile if it isn't yet: Touch ID or the app's approval card, `cancelled`
+  if the person cancels or denies.
 - `open-app` -> `{ "type": "open-app" }`: brings Shuvbolt's window forward via
   `shuvbolt app`.
 
@@ -259,7 +270,25 @@ values) on `login`'s `autofill-recipe` field.
 ### `changed` (pushed) and `error`
 
 - `changed`: `{ "type": "changed", "change": "locked" | "unlocked" | "items" | "stopped" | "started", "touchIdReady"?: true }`.
+  `stopped` is not `locked`: the extension shows "Deadbolt isn't running"
+  and offers no unlock until `started`, on which it asks `hello` again.
+  `started` is also sent once for each daemon found that this host can't
+  talk to (another protocol or build; `hello` then answers `unavailable`
+  and says which), and when the registered extension's version changes,
+  with or without a daemon running.
+- A host whose own binary was replaced (`deadbolt update`) exits with status
+  0 with the browser's pipe still open: the extension reconnects, and the
+  browser starts the new binary. It looks at its binary (the path it was
+  started by, links followed) before each look for a daemon and after one
+  goes, never while it watches one. Once no request or passkey ceremony is
+  under way it stops reading; a request is under way from when it is read
+  until its answer has been written, so none is dropped.
 - `error`: `{ "id": …, "type": "error", "code": …, "message": "…" }` where
   `code` is one of `locked`, `not_found`, `domain_mismatch`, `bad_request`,
   `rate_limited`, `weak`, `wrong_passphrase`, `cancelled`, `exists`,
-  `forbidden`, or `failed`. `message` never contains secrets.
+  `forbidden`, `not_enrolled` (this profile isn't connected; the extension
+  asks `hello` again), or `failed`. `message` never contains secrets. A request that
+  finds no daemon at the socket answers `locked` with the message
+  `Deadbolt isn't running`: the extension takes that for `stopped` (it sends
+  no `hello`, which would start the daemon again), and the host says
+  `started` for the next daemon it finds.

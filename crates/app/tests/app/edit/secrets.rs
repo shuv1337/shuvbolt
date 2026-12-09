@@ -14,17 +14,65 @@ const NEW_KEY: &str =
 
 #[test]
 fn late_file_save_completion_after_lock_does_not_show_a_notice() {
+    let file_saved = |result| Done::FileSaved {
+        id: "doc-1".into(),
+        title: "Tax Return".into(),
+        field: "file".into(),
+        result,
+    };
     let mut r = rig("vault");
-    r.reply(Done::FileSaved(Ok("document.pdf".into())));
+    r.sent();
+    // Failed file save must NOT report AppAction::Reveal.
+    r.reply(file_saved(Err(Failure {
+        code: None,
+        message: "disk full".into(),
+    })));
+    assert_eq!(r.rt.state.notice.as_deref(), Some("Disk full."));
+    assert!(
+        !r.sent().iter().any(|j| matches!(
+            j,
+            Job::Report {
+                action: AppAction::Reveal,
+                ..
+            }
+        )),
+        "failed file save must not record a reveal"
+    );
+
+    // Successful file save in Vault reports AppAction::Reveal with item metadata.
+    r.reply(file_saved(Ok("document.pdf".into())));
     assert_eq!(r.rt.state.notice.as_deref(), Some("Saved document.pdf"));
-    r.reply(Done::FileSaved(Err(Failure {
+    let reports: Vec<_> = r
+        .sent()
+        .into_iter()
+        .filter_map(|j| match j {
+            Job::Report {
+                action: AppAction::Reveal,
+                item,
+                title,
+                field,
+            } => Some((item, title, field)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        reports,
+        vec![("doc-1".into(), "Tax Return".into(), "file".into())]
+    );
+
+    r.reply(file_saved(Err(Failure {
         code: Some(ErrorCode::Locked),
         message: "Locked".into(),
     })));
     assert_eq!(r.rt.state.screen, Screen::Locked);
-    r.reply(Done::FileSaved(Ok("document.pdf".into())));
+    r.sent();
+    r.reply(file_saved(Ok("document.pdf".into())));
     assert!(r.rt.state.notice.is_none());
-    r.reply(Done::FileSaved(Err(Failure {
+    assert!(
+        !r.sent().iter().any(|j| matches!(j, Job::Report { .. })),
+        "late file save after lock must not record a reveal"
+    );
+    r.reply(file_saved(Err(Failure {
         code: None,
         message: "Couldn't write document.pdf".into(),
     })));
@@ -71,6 +119,7 @@ fn a_shown_password_never_lingers_in_plain_text() {
     let mut r = rig("vault");
     r.sent();
     r.new_item();
+    r.rt.update(|s, _| s.generate());
     generate(&mut r, "first-Generated-1");
     assert!(r.plaintext("first-Generated-1").is_empty(), "shown");
     let form = r.rt.state.edit.form.as_ref().unwrap();
@@ -95,6 +144,7 @@ fn a_shown_password_never_lingers_in_plain_text() {
     assert!(r.plaintext("second-Generated-2").is_empty(), "cancelled");
 
     r.new_item();
+    r.rt.update(|s, _| s.generate());
     generate(&mut r, "third-Generated-3");
     let revealed = |r: &Rig| r.input("password").edit.is_revealed();
     r.rt.update(|s, _| s.toggle_shown(1));
@@ -108,6 +158,74 @@ fn a_shown_password_never_lingers_in_plain_text() {
     r.rt.frame(FRAME);
     assert_eq!(r.rt.state.screen, Screen::Locked);
     assert!(r.plaintext("third-Generated-3").is_empty(), "locked");
+}
+
+/// A generated password shows; typing over it masks it again, unless the
+/// person pressed Show themselves, which keeps it as they left it.
+#[test]
+fn typing_over_a_generated_password_masks_it_unless_shown_by_hand() {
+    let mut r = rig("vault");
+    let generate = |r: &mut Rig, password: &str| {
+        r.sent();
+        r.rt.update(|s, _| s.generate());
+        let seq = r.take_generate();
+        r.reply(Done::Generated {
+            seq,
+            result: Ok(Zeroizing::new(password.into())),
+        });
+    };
+    let revealed = |r: &Rig| r.input("password").edit.is_revealed();
+    r.new_item();
+    generate(&mut r, "auto-Generated-1");
+    assert!(revealed(&r), "a generated password shows");
+    r.focus("password");
+    r.command('a');
+    r.type_text("mine");
+    assert!(!revealed(&r), "typed over, it's masked");
+    assert!(r.plaintext("mine").is_empty());
+
+    // Shown by hand (hidden, then shown), typing keeps it shown.
+    generate(&mut r, "auto-Generated-2");
+    r.rt.update(|s, _| s.toggle_shown(1));
+    r.rt.update(|s, _| s.toggle_shown(1));
+    r.settle(0.05);
+    assert!(revealed(&r));
+    r.focus("password");
+    r.type_text("-more");
+    assert_eq!(r.value("password"), "auto-Generated-2-more");
+    assert!(revealed(&r), "Show was pressed: it stays shown");
+}
+
+/// A generated (and so shown) password carried into another type starts
+/// masked there, and back again.
+#[test]
+fn a_shown_password_is_masked_when_the_type_changes() {
+    let mut r = rig("vault");
+    r.new_item();
+    r.sent();
+    r.rt.update(|s, _| s.generate());
+    let seq = r.take_generate();
+    r.reply(Done::Generated {
+        seq,
+        result: Ok(Zeroizing::new("carry-Generated-4".into())),
+    });
+    assert!(r.input("password").edit.is_revealed());
+    r.rt.update(|s, _| s.choose_type("database"));
+    r.settle(0.05);
+    assert_eq!(r.rt.state.edit.form.as_ref().unwrap().kind, "database");
+    assert_eq!(r.value("password"), "carry-Generated-4");
+    assert!(
+        !r.input("password").edit.is_revealed(),
+        "masked in a database"
+    );
+    r.rt.update(|s, _| s.choose_type("login"));
+    r.settle(0.05);
+    assert_eq!(r.value("password"), "carry-Generated-4");
+    assert!(
+        !r.input("password").edit.is_revealed(),
+        "and back in a login"
+    );
+    assert!(r.plaintext("carry-Generated-4").is_empty());
 }
 
 /// ⌘C in a password field copies through the secret path: concealed, and
@@ -279,14 +397,7 @@ fn keys_in_a_secret_text_area() {
     r.type_text("b");
     assert_eq!(r.value("private-key"), "a\n\n\nb");
     for mods in [
-        if cfg!(target_os = "macos") {
-            ctrl()
-        } else {
-            Mods {
-                alt: true,
-                ..ctrl()
-            }
-        },
+        ctrl(),
         Mods {
             cmd: true,
             shift: true,

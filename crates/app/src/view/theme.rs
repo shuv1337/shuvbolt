@@ -1,6 +1,6 @@
 //! Shared typography, geometry, motion presets and icons across views.
 
-use rune::{Chrome, El, Icon, TextStyle, Transition, icon, row};
+use rune::{Chrome, Color, El, Icon, TextStyle, Transition, icon, row};
 use rune_kit::Kit;
 
 use crate::model::BAR_W;
@@ -220,11 +220,6 @@ glyph!(
     "deadbolt-star-fill",
     r#"<path d="m8 2.35 1.65 3.34 3.69.54-2.67 2.6.63 3.68L8 10.77l-3.3 1.74.63-3.68-2.67-2.6 3.69-.54z" fill="currentColor" stroke="currentColor" stroke-width="1.0" stroke-linejoin="round"/>"#
 );
-glyph!(
-    pub(crate) QUICK_PANEL,
-    "deadbolt-quick-panel",
-    r#"<rect x="2.25" y="3.5" width="11.5" height="9" rx="2" stroke="currentColor" stroke-width="1.25"/><path d="M5 7h6M5 9.75h3.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>"#
-);
 
 pub(crate) fn kind_icon(kind: &str) -> &'static Icon {
     match kind {
@@ -282,8 +277,8 @@ pub(crate) fn kind_name(kind: &str) -> &'static str {
     }
 }
 
-/// A tile with the item's kind glyph: quiet, one tone, as Seer's glyphs.
-pub(crate) fn glyph_tile(k: &Kit, kind: &str, size: f32, radius: f32) -> El {
+/// A `size` tile with `glyph` at half `size` in `color` on `layer_02`.
+pub(crate) fn icon_tile(k: &Kit, glyph: &'static Icon, color: Color, size: f32, radius: f32) -> El {
     row()
         .key("tile")
         .size(size, size)
@@ -291,5 +286,10 @@ pub(crate) fn glyph_tile(k: &Kit, kind: &str, size: f32, radius: f32) -> El {
         .radius(radius)
         .continuous_corners()
         .fill(k.c.layer_02)
-        .child(icon(kind_icon(kind), (size * 0.5).round()).color(k.c.icon_base))
+        .child(icon(glyph, (size * 0.5).round()).color(color))
+}
+
+/// A tile with the item's kind glyph: quiet, one tone, as Seer's glyphs.
+pub(crate) fn glyph_tile(k: &Kit, kind: &str, size: f32, radius: f32) -> El {
+    icon_tile(k, kind_icon(kind), k.c.icon_base, size, radius)
 }

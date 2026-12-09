@@ -1,7 +1,8 @@
-import { beforeEach, describe, expect, test } from "bun:test"
-import { Forms } from "../src/bg/forms"
+import { afterEach, beforeEach, describe, expect, jest, test } from "bun:test"
+import { Forms, formsTargetFor } from "../src/bg/forms"
 import type { Status } from "../src/messages"
 import { HostError } from "../src/bg/backend"
+import { TOLD_MS } from "../src/bg/unlock"
 import { CARDS, HOME_REF, IDENTITIES, SITE, VISA_REF, fakeHost, installChrome, menuSender, pageSender, type FakeChrome, type FakeHost } from "./chrome"
 
 let fake: FakeChrome, host: FakeHost, forms: Forms
@@ -15,6 +16,10 @@ beforeEach(() => {
     if (m.type === "db:forms-fill") return { filled: ["given-name"] }
     return true
   }
+})
+
+afterEach(() => {
+  forms.unlocker.clear()
 })
 
 /** Opens the identity menu on the top page's name field; its token. */
@@ -452,5 +457,144 @@ describe("from the popup", () => {
       }) as typeof host.host.send
       expect(await forms.popupCopyCard(1, VISA_REF, "number")).toEqual({ ok: false, message: "Touch ID didn't confirm it's you. Nothing was copied." })
     })
+  })
+})
+
+describe("a daemon that isn't running", () => {
+  const unlockable = () => {
+    host.host.capabilities.push("unlock-prompt")
+    const send = host.host.send.bind(host.host)
+    host.host.send = (async (req: Parameters<typeof send>[0], options?: Parameters<typeof send>[1]) => {
+      if (req.type !== "unlock-prompt") return send(req, options)
+      host.requests.push(req)
+      throw new HostError("failed", "a newer Deadbolt daemon is running (protocol 9, this is 8)")
+    }) as typeof host.host.send
+  }
+
+  test("is not a locked vault: its menu offers no unlock, and none is asked of the host", async () => {
+    unlockable()
+    host.setStatus({ state: "stopped" })
+    const reply = await forms.query(pageSender(), "identity", 0, "s0", true, undefined, ["given-name"])
+    if (reply.token) {
+      expect(await forms.menuLoad(reply.token, menuSender(), SITE)).toEqual({ kind: "status", status: { state: "stopped" } })
+      expect(await forms.menuUnlock(reply.token, menuSender())).toMatchObject({ ok: false })
+    }
+    expect(host.requests.some((r) => r.type === "unlock-prompt")).toBe(false)
+  })
+
+  test("closes an open list, but a menu just told why its unlock failed stays to be read", async () => {
+    unlockable()
+    const open = await menu()
+    host.setStatus({ state: "locked", touchId: true })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(forms.owns(open)).toBe(false)
+
+    const token = await menu()
+    expect(await forms.menuLoad(token, menuSender(), SITE)).toMatchObject({ kind: "status", unlock: true })
+    expect(await forms.menuUnlock(token, menuSender())).toEqual({ ok: false, message: "A newer Deadbolt is running than this browser helper. Update Deadbolt, then try again." })
+    expect(host.asked).toEqual(["hello"])
+    const sent = fake.delivered.length
+    // hello's answer: the daemon this helper could unlock has gone.
+    host.setStatus({ state: "stopped" })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(forms.owns(token)).toBe(true)
+    expect(fake.delivered.slice(sent).some((d) => d.message.type === "db:close-menu")).toBe(false)
+    expect(await forms.menuLoad(token, menuSender(), SITE)).toEqual({ kind: "status", status: { state: "stopped" } })
+  })
+
+  test("a menu kept to be read goes once read, so it holds no reload", async () => {
+    unlockable()
+    host.setStatus({ state: "locked", touchId: true })
+    const token = await menu()
+    await forms.menuLoad(token, menuSender(), SITE)
+    jest.useFakeTimers()
+    try {
+      await forms.menuUnlock(token, menuSender())
+      host.setStatus({ state: "stopped" })
+      expect(forms.owns(token)).toBe(true)
+      expect(forms.busy()).toBe(true)
+      jest.advanceTimersByTime(TOLD_MS + 100)
+      expect(forms.owns(token)).toBe(false)
+      expect(forms.busy()).toBe(false)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+})
+
+describe("frame-chain hardening and stale reports", () => {
+  const mkSender = (frameId: number, url: string, documentId: string) =>
+    pageSender({ frameId, url, origin: new URL(url).origin, documentId })
+
+  test("formsTargetFor walks full parentFrameId chain and rejects cross-site, broken, cyclic, and opaque ancestors", async () => {
+    fake.frames["1:0"] = { url: "https://shop.example.com/checkout", documentId: "top-doc", parentFrameId: -1 }
+    // Direct same-site child and direct Stripe child pass.
+    fake.frames["1:2"] = { url: "https://sub.example.com/inner", documentId: "sub-doc", parentFrameId: 0 }
+    fake.frames["1:3"] = { url: "https://js.stripe.com/v3/card.html", documentId: "stripe-direct", parentFrameId: 0 }
+    expect(await formsTargetFor(mkSender(2, "https://sub.example.com/inner", "sub-doc"), "identity")).toMatchObject({ frameId: 2 })
+    expect(await formsTargetFor(mkSender(3, "https://js.stripe.com/v3/card.html", "stripe-direct"), "card")).toMatchObject({ frameId: 3, provider: "Stripe" })
+    // shop -> same-site -> stripe passes.
+    fake.frames["1:4"] = { url: "https://js.stripe.com/v3/card.html", documentId: "stripe-via-sub", parentFrameId: 2 }
+    expect(await formsTargetFor(mkSender(4, "https://js.stripe.com/v3/card.html", "stripe-via-sub"), "card")).toMatchObject({ frameId: 4, provider: "Stripe" })
+
+    // shop -> thirdparty -> stripe fails closed.
+    fake.frames["1:5"] = { url: "https://thirdparty.evil.test/wrap", documentId: "tp-doc", parentFrameId: 0 }
+    fake.frames["1:6"] = { url: "https://js.stripe.com/v3/card.html", documentId: "stripe-via-tp", parentFrameId: 5 }
+    expect(await formsTargetFor(mkSender(6, "https://js.stripe.com/v3/card.html", "stripe-via-tp"), "card")).toBeNull()
+
+    // shop -> thirdparty -> shop fails closed for both identity and card.
+    fake.frames["1:7"] = { url: "https://shop.example.com/inner", documentId: "shop-via-tp", parentFrameId: 5 }
+    expect(await formsTargetFor(mkSender(7, "https://shop.example.com/inner", "shop-via-tp"), "identity")).toBeNull()
+    expect(await formsTargetFor(mkSender(7, "https://shop.example.com/inner", "shop-via-tp"), "card")).toBeNull()
+
+    // Opaque intermediate ancestor (about:blank) fails closed.
+    fake.frames["1:8"] = { url: "about:blank", documentId: "blank-doc", parentFrameId: 0 }
+    fake.frames["1:9"] = { url: "https://js.stripe.com/v3/card.html", documentId: "stripe-via-blank", parentFrameId: 8 }
+    expect(await formsTargetFor(mkSender(9, "https://js.stripe.com/v3/card.html", "stripe-via-blank"), "card")).toBeNull()
+
+    // Broken parent chain fails closed.
+    fake.frames["1:10"] = { url: "https://shop.example.com/orphan", documentId: "orphan-doc", parentFrameId: 99 }
+    expect(await formsTargetFor(mkSender(10, "https://shop.example.com/orphan", "orphan-doc"), "identity")).toBeNull()
+
+    // Cyclic parent chain fails closed.
+    fake.frames["1:11"] = { url: "https://shop.example.com/a", documentId: "cyc-a", parentFrameId: 12 }
+    fake.frames["1:12"] = { url: "https://shop.example.com/b", documentId: "cyc-b", parentFrameId: 11 }
+    expect(await formsTargetFor(mkSender(11, "https://shop.example.com/a", "cyc-a"), "identity")).toBeNull()
+  })
+
+  test("payment-provider frame can clear a stale card report with an empty kinds list", async () => {
+    fake.frames["1:0"] = { url: "https://www.example.com/checkout", documentId: "top-doc", parentFrameId: -1 }
+    fake.frames["1:3"] = { url: "https://js.stripe.com/v3/card.html", documentId: "stripe-doc", parentFrameId: 0 }
+    const stripe = mkSender(3, "https://js.stripe.com/v3/card.html", "stripe-doc")
+    await forms.page(stripe, ["card"], 1)
+    expect(forms.reported(1)).toHaveLength(1)
+    await forms.page(stripe, [], 1)
+    await new Promise((r) => setTimeout(r, 0))
+    expect(forms.reported(1)).toHaveLength(0)
+    const framesMsgs = fake.delivered.filter((d) => d.message.type === "db:forms-frames")
+    expect(framesMsgs.at(-1)?.message).toEqual({ type: "db:forms-frames", on: false })
+  })
+
+  test("navigating a subframe closes its open top-frame menu", async () => {
+    fake.frames["1:0"] = { url: "https://www.example.com/checkout", documentId: "top-doc", parentFrameId: -1 }
+    fake.frames["1:3"] = { url: "https://js.stripe.com/v3/card.html", documentId: "stripe-doc", parentFrameId: 0 }
+    const box = { left: 10, top: 20, right: 210, bottom: 50 }
+    fake.answer = (m) => {
+      if (m.type === "db:frame-child") return { boxes: [box] }
+      if (m.type === "db:frame-announce") return true
+      return true
+    }
+    const stripe = mkSender(3, "https://js.stripe.com/v3/card.html", "stripe-doc")
+    expect(await forms.query(stripe, "card", 0, "s0", true, box, ["cc-number"])).toEqual({ rows: 1 })
+    const opened = fake.delivered.find((d) => d.message.type === "db:open-at")
+    const token = opened?.message.token as string
+    expect(token).toBeTruthy()
+    expect(forms.owns(token)).toBe(true)
+
+    const before = fake.delivered.length
+    forms.navigated({ tabId: 1, frameId: 3 })
+    await new Promise((r) => setTimeout(r, 0))
+    expect(forms.owns(token)).toBe(false)
+    expect(fake.delivered.slice(before).some((d) => d.message.type === "db:close-menu" && d.message.token === token && (d.options as { documentId: string }).documentId === "top-doc")).toBe(true)
   })
 })

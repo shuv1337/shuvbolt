@@ -53,14 +53,23 @@ impl Device {
         )
         .unwrap();
         let state = Arc::new(Mutex::new(Some(Loaded::from_unlocked(store).unwrap())));
-        let member_state = state.clone();
-        let gate = MembershipGate::new(Arc::new(move |peer: &PeerId| {
-            member_state
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|s| s.admitted_nets().contains(&NetPublic::from_bytes(*peer)))
-        }));
+        struct SimMembership(Arc<Mutex<Option<Loaded>>>);
+        impl deadbolt_net::Membership for SimMembership {
+            fn is_member(&self, peer: &PeerId) -> bool {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|s| s.admitted_nets().contains(&NetPublic::from_bytes(*peer)))
+            }
+            fn can_approve(&self, peer: &PeerId) -> bool {
+                self.0.lock().unwrap().as_ref().is_some_and(|s| {
+                    s.active_approval_nets()
+                        .contains(&NetPublic::from_bytes(*peer))
+                })
+            }
+        }
+        let gate = MembershipGate::new(Arc::new(SimMembership(state.clone())));
         Self {
             dir,
             state,
@@ -149,6 +158,10 @@ fn report_problem(
 impl SyncHandler for Handler {
     type ReceiveState = deadbolt_net::application::ReceiveStream;
 
+    fn reset_stream(&self, state: &mut Self::ReceiveState) {
+        state.next_stream();
+    }
+
     async fn heads(&self, peer: PeerId) -> Result<Vec<u8>, HandlerError> {
         let guard = self.state.lock().unwrap();
         let s = guard.as_ref().ok_or("locked")?;
@@ -191,7 +204,11 @@ impl SyncHandler for Handler {
         if let Some(problem) = report_problem(s, &before, &reported) {
             self.unreported.lock().unwrap().push(problem);
         }
-        result.map(|_| ()).map_err(|e| e.to_string().into())
+        result.map_err(|e| HandlerError::from(e.to_string()))?;
+        if stream.from_removed_exhausted() {
+            return Err("removed peer exceeded sync frame limit".into());
+        }
+        Ok(())
     }
 }
 

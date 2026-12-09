@@ -7,8 +7,8 @@ pub mod ledger;
 
 use anyhow::Result;
 use deadbolt_proto::daemon::{
-    ActivityEntry, ActivityItem, AppAction, AskBroker, CallerClass, CallerInfo, Command, ErrorCode,
-    Fill, FormKind, Outcome, Purpose, Reference, Reply, Tier,
+    ActivityEntry, ActivityItem, AppAction, CallerClass, CallerInfo, Command, ErrorCode, Fill,
+    FormKind, Outcome, Purpose, Reference, Reply, Tier,
 };
 
 pub use ledger::Ledger;
@@ -38,7 +38,8 @@ pub fn tier(command: &Command) -> Tier {
         | C::SshInspect { .. }
         | C::RunTaint
         | C::RunUntaint { .. }
-        | C::AskDecide { .. } => Tier::Always,
+        | C::AskDecide { .. }
+        | C::BrowserProfile => Tier::Always,
         C::Setup { .. }
         | C::Unlock { .. }
         | C::UnlockBiometric { .. }
@@ -51,28 +52,29 @@ pub fn tier(command: &Command) -> Tier {
         | C::DeviceRemoveStolen { .. }
         | C::VaultConfirmReinstated { .. }
         | C::RecoveryRotate { .. }
-        | C::MobileExport { .. }
-        | C::MobilePair { .. }
-        | C::MobileRevoke { .. }
         | C::RemoteSet { .. }
         | C::RemoteRemove { .. }
         | C::Recover { .. }
         | C::Join { .. }
         | C::Pair { .. }
+        | C::QrPair { .. }
         | C::ItemRemove { .. }
         | C::Import { .. }
         | C::BreachChecksSet { .. }
-        | C::SettingsSet { .. } => Tier::Never,
+        | C::SettingsSet { .. }
+        // Which browsers get vault data at all, like pairing a device.
+        | C::BrowserEnroll
+        | C::BrowserForget { .. } => Tier::Never,
         C::Watch { .. }
         | C::VaultList
         | C::Devices { .. }
         | C::VaultStatus { .. }
-        | C::MobileList { .. }
         | C::RemoteShow { .. }
         | C::ItemList { .. }
         | C::TagList { .. }
         | C::ActivityList { .. }
-        | C::Health { .. } => Tier::Look,
+        | C::Health { .. }
+        | C::BrowserProfiles => Tier::Look,
         C::ItemNew { .. } => Tier::Add,
         C::ItemGet { .. } | C::ItemCode { .. } => Tier::Read,
         // Adding a field or editing a plain one will be Add (build order 6).
@@ -91,6 +93,7 @@ pub fn tier(command: &Command) -> Tier {
         | C::SiteSave { .. }
         | C::SiteLink { .. }
         | C::SiteRecipe { .. }
+        | C::SiteUsed { .. }
         | C::FormItems { .. }
         | C::FormFill { .. }
         | C::PasskeyList { .. }
@@ -206,11 +209,13 @@ pub fn draft(command: &Command, class: CallerClass) -> Option<Draft> {
                 | Command::Watch { .. }
                 | Command::AppActivate { .. }
                 | Command::SiteLogins { .. }
+                | Command::SiteUsed { .. }
                 | Command::SiteCheck { .. }
                 | Command::FormItems { .. }
                 | Command::PasskeyList { .. }
                 | Command::SiteGenerateCheck { .. }
                 | Command::SiteGenerateDrop { .. }
+                | Command::BrowserProfile
         ),
         CallerClass::AutoFill => matches!(
             command,
@@ -223,7 +228,10 @@ pub fn draft(command: &Command, class: CallerClass) -> Option<Draft> {
         ),
         CallerClass::Caller => matches!(
             command,
-            Command::Status | Command::Watch { .. } | Command::AppActivate { .. }
+            Command::Status
+                | Command::Watch { .. }
+                | Command::AppActivate { .. }
+                | Command::BrowserProfile
         ),
     };
     if quiet && !daemon {
@@ -319,6 +327,10 @@ pub fn draft(command: &Command, class: CallerClass) -> Option<Draft> {
             login(&target.vault, &target.item, origin),
             vec![deadbolt_core::site::recipe::RECIPE_FIELD.into()],
         ),
+        Command::SiteUsed {
+            origin,
+            login: target,
+        } => (login(&target.vault, &target.item, origin), Vec::new()),
         Command::PasskeyGet {
             origin, passkey, ..
         } => (login(&passkey.vault, &passkey.item, origin), Vec::new()),
@@ -351,11 +363,7 @@ pub fn draft(command: &Command, class: CallerClass) -> Option<Draft> {
         Command::AutofillPasskeyCreate { rp_id, .. } => (titled(rp_id), vec!["passkey".into()]),
         // The items and fields named, as given; the reply names what was
         // found. Never a value.
-        Command::Resolve { refs, .. }
-        | Command::Ask {
-            broker: AskBroker { refs, .. },
-            ..
-        } => {
+        Command::Resolve { refs, .. } => {
             let mut items: Vec<ActivityItem> = Vec::new();
             let mut fields: Vec<String> = Vec::new();
             for reference in refs {
@@ -369,6 +377,41 @@ pub fn draft(command: &Command, class: CallerClass) -> Option<Draft> {
                 };
                 push_once(&mut items, item);
                 push_once(&mut fields, reference.field);
+            }
+            (items, fields)
+        }
+        Command::Ask { broker, .. } => {
+            let mut items: Vec<ActivityItem> = Vec::new();
+            let mut fields: Vec<String> = Vec::new();
+            for reference in &broker.refs {
+                let Ok(reference) = Reference::parse(reference) else {
+                    continue;
+                };
+                let item = ActivityItem {
+                    vault: reference.vault.clone(),
+                    id: None,
+                    title: reference.item.clone(),
+                };
+                push_once(&mut items, item);
+                push_once(&mut fields, reference.field);
+            }
+            for m in &broker.matches {
+                if let deadbolt_proto::daemon::AskTargetSpec::Fuzzy {
+                    query, field_hint, ..
+                } = m
+                {
+                    push_once(
+                        &mut items,
+                        ActivityItem {
+                            vault: broker.vault.clone(),
+                            id: None,
+                            title: query.clone(),
+                        },
+                    );
+                    if let Some(fh) = field_hint {
+                        push_once(&mut fields, fh.clone());
+                    }
+                }
             }
             (items, fields)
         }
@@ -422,7 +465,8 @@ impl Draft {
                     ErrorCode::Forbidden
                     | ErrorCode::RateLimited
                     | ErrorCode::Denied
-                    | ErrorCode::Cancelled,
+                    | ErrorCode::Cancelled
+                    | ErrorCode::NotEnrolled,
                 ) => Outcome::Refused,
                 _ => Outcome::Failed,
             },
@@ -559,11 +603,14 @@ pub fn reported(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use deadbolt_proto::daemon::AskBroker;
     use deadbolt_proto::daemon::{ResolvedSecret, Secret};
 
     fn ask_entry(auto_approved: bool) -> ActivityEntry {
         let cmd = Command::Ask {
             broker: AskBroker {
+                matches: vec![],
+                vault: None,
                 refs: vec!["deadbolt://ai/OpenAI API/credential".into()],
                 destination: "api.openai.com/v1".into(),
                 carried: "Bearer header".into(),

@@ -9,9 +9,7 @@
 //! vault, …) swap with the whole-state replacement. Reduced motion keeps only
 //! fades (Rune).
 
-use rune::{
-    Cx, El, Icon, Shadow, Spring, SpringPair, Transition, col, el, icon, row, spacer, text,
-};
+use rune::{Cx, El, Icon, Shadow, Spring, SpringPair, Transition, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, TextInput};
 
 use super::{CLOSE, MARGIN, Phase};
@@ -34,23 +32,22 @@ pub fn panel(s: &App, cx: &mut Cx<App>) -> El {
     if s.reduced_motion {
         cx.reduced_motion(true);
     }
-    let k = crate::view::s2::kit(cx.system_dark(), s.theme);
-    let footer_w = cx
-        .layout_size("footer")
-        .map_or(super::SIZE.0 - MARGIN * 2.0, |[w, _]| w);
+    let k = rune_theme_opencode::kit(cx.system_dark());
     let is_ask = s.shown_ask().is_some();
     let mut window = col().key("panel").w_full().h_full().padding(MARGIN);
     if is_ask {
-        window = window
-            .items_center()
-            .on_press_tx(|s: &mut App, tx| s.dismiss(tx));
+        window = window.items_center().on_press_tx(|s: &mut App, tx| {
+            if !s.ask_verifying() {
+                s.dismiss(tx);
+            }
+        });
     }
     let showing = matches!(
         s.panel_phase(),
         Some(Phase::Open | Phase::Copied { .. }) | None
     );
     if showing {
-        let mut el = card(s, k, footer_w);
+        let mut el = card(s, k);
         if is_ask {
             el = el.on_press(|_: &mut App| {});
         }
@@ -64,7 +61,7 @@ fn screen(s: &App, k: &Kit) -> (El, El) {
     match &s.screen {
         Screen::Vault => (search(s, k), vault(s, k)),
         // DELETABLE(v1-migrate): the kits an upgrade makes show only in
-        // Shuvbolt's window, so the first unlock happens there.
+        // Deadbolt's window, so the first unlock happens there.
         Screen::Locked if s.upgrade_waits() => (
             title(k, "upgrade", k.glyph.lock, "Open Shuvbolt to upgrade to v2"),
             message(
@@ -167,7 +164,7 @@ fn elevate_card(k: &Kit, card: El) -> El {
         .box_shadow(sheen)
 }
 
-fn card(s: &App, k: &Kit, footer_w: f32) -> El {
+fn card(s: &App, k: &Kit) -> El {
     // An agent's Ask takes the card over the vault at intrinsic height, and
     // waits above the unlock prompt while locked.
     let ask_mode = s.shown_ask().is_some();
@@ -198,12 +195,16 @@ fn card(s: &App, k: &Kit, footer_w: f32) -> El {
         .child(rule("rule-top", k))
         .child(body_wrap)
         .child(rule("rule-bottom", k))
-        .child(footer(s, k, footer_w));
-    match crate::palette::view(s, k) {
+        .child(footer(s, k));
+    match crate::palette::view(s, k, None) {
+        // Over a scrim the card's own corners clip, as the window's is.
         Some(actions) => card.child(
             col()
                 .key("over")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .radius(CARD_RADIUS)
+                .continuous_corners()
+                .fill(crate::vault::scrim(k))
                 .items_end()
                 .justify_end()
                 .pr(16.0)
@@ -212,7 +213,7 @@ fn card(s: &App, k: &Kit, footer_w: f32) -> El {
                 .instant_changes()
                 .on_press_tx(|s: &mut App, tx| {
                     tx.instant();
-                    s.close_palette();
+                    s.dismiss_palette(tx);
                 })
                 .child(actions.on_press(|_: &mut App| {})),
         ),
@@ -460,7 +461,7 @@ pub(super) fn bar(k: &Kit) -> El {
 /// What ⏎ does, rolling into the copy's line (as in the vault's copy notice)
 /// once it lands or if it failed; a notice replaces it. The other keys sit on
 /// the right.
-fn footer(s: &App, k: &Kit, footer_w: f32) -> El {
+fn footer(s: &App, k: &Kit) -> El {
     if let Some(ask) = s.shown_ask() {
         return super::ask::footer(s, k, ask);
     }
@@ -469,15 +470,9 @@ fn footer(s: &App, k: &Kit, footer_w: f32) -> El {
         .copy
         .as_ref()
         .filter(|copy| copied || copy.error.is_some());
-    let mut bar = bar(k);
-    let pad = 12.0;
-    let gap = 6.0;
-    // The fork's tighter padding and gap keep the Linux keycaps inside the
-    // footer's hint budget below.
-    bar = bar.px(pad).gap(gap);
     let enter = enter_does(s);
-    if let (None, Some(notice)) = (copy, &s.notice) {
-        bar = bar.child(
+    let line = if let (None, Some(notice)) = (copy, &s.notice) {
+        Some(
             row()
                 .key(format!("notice:{notice}"))
                 .shrink()
@@ -489,36 +484,29 @@ fn footer(s: &App, k: &Kit, footer_w: f32) -> El {
                         .color(k.c.text_muted)
                         .truncate(),
                 ),
-        );
+        )
     } else if copy.is_some() || !enter.is_empty() {
-        bar = bar.child(copy_line(k, "footer-line", copy, enter, false));
-    }
-    let has_actions = s.screen == Screen::Vault && s.selected_item().is_some();
-    let left_reserve = if cfg!(target_os = "macos") {
-        140.0
+        Some(copy_line(k, "footer-line", copy, enter, false))
     } else {
-        160.0
+        None
     };
-    let tools_w = if cfg!(target_os = "macos") {
-        if has_actions { 150.0 } else { 62.0 }
-    } else if has_actions {
-        172.0
-    } else {
-        66.0
-    };
-    let extra_budget = (footer_w - pad * 2.0 - left_reserve - tools_w - gap * 3.0).max(0.0);
-    bar = bar.child(spacer()).child(
-        row()
-            .key("extra-copy-hints")
-            .gap(gap)
-            .center_y()
-            .children(extra_copy_hints(s, k, extra_budget, gap)),
-    );
-    let mut tools = row().key("h-tools").gap(gap).center_y();
-    if has_actions {
-        tools = tools.child(crate::view::actions_hint(k));
+    // The line takes the room the keys leave, and gives it up to them when
+    // it's short (a narrow card, a long notice): it fades out at its end
+    // rather than pushing `esc Close` off the card.
+    let lead = row()
+        .key("footer-lead")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h_full()
+        .center_y()
+        .clip_fade(0.0, 0.0, 16.0, 0.0)
+        .children(line);
+    let mut bar = bar(k).child(lead).children(extra_copy_hints(s, k));
+    if s.screen == Screen::Vault && s.selected_item().is_some() {
+        bar = bar.child(hint(k, "h-actions", &["⌘", "K"], "Actions"));
     }
-    bar.child(tools.child(hint(k, "h-close", &[crate::keys::cap("Esc")], "Close")))
+    bar.child(hint(k, "h-close", &["esc"], "Close"))
 }
 
 pub(super) fn enter_does(s: &App) -> &'static str {

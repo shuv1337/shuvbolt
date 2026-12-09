@@ -191,9 +191,16 @@ describe("automatic sign-in session", () => {
       account.urls = [SITE]
     }
   })
-  test("signInHost: this host or its www twin, or a provider's sign-in host on the saved site; no other host of the site", () => {
+  test("signInHost: this host or its www twin, or a provider's explicit first-party saved hosts; never user-content or sibling subdomains", () => {
     expect(signInHost("google.com", "https://accounts.google.com")).toBe(true)
     expect(signInHost("https://mail.google.com/", "https://accounts.google.com")).toBe(true)
+    expect(signInHost("https://sites.google.com", "https://accounts.google.com")).toBe(false)
+    expect(signInHost("https://promo.google.com", "https://accounts.google.com")).toBe(false)
+    expect(signInHost("https://gist.github.com", "https://github.com")).toBe(false)
+    expect(signInHost("https://icloud.com", "https://idmsa.apple.com")).toBe(true)
+    expect(signInHost("https://www.icloud.com", "https://appleid.apple.com")).toBe(true)
+    expect(signInHost("https://outlook.live.com", "https://login.microsoftonline.com")).toBe(true)
+    expect(signInHost("https://live.com", "https://login.microsoftonline.com")).toBe(true)
     expect(signInHost("google.com", "https://promo.google.com")).toBe(false)
     expect(signInHost("example.com", "https://promo.example.com")).toBe(false)
     expect(signInHost("https://www.example.com/a", "https://example.com")).toBe(true)
@@ -481,7 +488,7 @@ describe("filling from the popup", () => {
   test("not after the reporting document went away", async () => {
     await autofill.page(pageSender(), "login", ["email", "password"], 4)
     fake.frames["1:0"] = { url: "https://www.example.com/login", documentId: "new-doc" }
-    expect(await autofill.popupFill(1, ACCOUNTS[1].ref)).toEqual({ ok: false, message: "The page changed. Try again." })
+    expect(await autofill.popupFill(1, ACCOUNTS[1].ref)).toEqual({ ok: false, message: "No login form to fill on this page." })
     expect(delivered("db:fill")).toEqual([])
   })
 
@@ -654,6 +661,58 @@ describe("generated passwords", () => {
     expect(await autofill.menuPick(generator.token!, ACCOUNTS[0].ref, menuSender())).toEqual({ ok: false, message: "This menu has expired." })
     expect(fills()).toEqual([])
   })
+
+  test("re-opened empty top-frame password menu (and unlock-to-empty) offers generation into password box without firing on first click", async () => {
+    const baseSend = host.host.send.bind(host.host)
+    let saved: typeof ACCOUNTS = []
+    let checks = 0
+    host.host.send = (async (req: Parameters<typeof baseSend>[0]) => {
+      if (req.type === "list") return { type: "list", site: "example.com", accounts: saved }
+      if (req.type === "generate-check") checks++
+      return baseSend(req)
+    }) as typeof host.host.send
+
+    // Passive focus AND first mouse click (explicit=true, again=false) stay quiet with nothing saved.
+    expect(await autofill.query(pageSender(), ["email", "password"], "password", 1, false, "new@acme.test", false, "login", {})).toEqual({ rows: 0 })
+    expect(await autofill.query(pageSender(), ["email", "password"], "password", 1, true, "new@acme.test", false, "login", {})).toEqual({ rows: 0 })
+
+    // Explicit re-open (again=true: keyhole, ↓, re-click, shortcut) mints a dedicated generator token.
+    const opened = await autofill.query(pageSender(), ["email", "password"], "password", 1, true, "new@acme.test", true, "login", { minLength: 12 })
+    expect(opened.rows).toBe(1)
+    expect(await autofill.menuLoad(opened.token!, menuSender(), SITE)).toEqual({ kind: "generate", site: "www.example.com" })
+    expect(await autofill.menuPick(opened.token!, ACCOUNTS[0].ref, menuSender())).toEqual({ ok: false, message: "This menu has expired." })
+
+    fake.answer = (m) => (m.type === "db:approve" ? { approval: "pw-app", roles: ["email", "password"] } : m.type === "db:fill" ? { filled: ["password"] } : true)
+    expect(await autofill.menuGenerate(opened.token!, menuSender())).toEqual({ ok: true })
+    expect(delivered("db:fill").at(-1)?.message).toMatchObject({ values: { newPassword: "generated 1" }, intoPassword: true, approval: "pw-app", generated: "g1" })
+    expect(host.requests.at(-1)).toEqual({ type: "generate-keep", origin: SITE, generated: "g1" })
+
+    // Concurrent menuLoad calls on unlock share one generate-check and both return generate (no race to empty accounts).
+    host.setStatus({ state: "locked" })
+    const locked = await autofill.query(pageSender(), ["email", "password"], "password", 1, true, "", true, "login", {})
+    expect(locked.rows).toBe(1)
+    host.setStatus({ state: "ready", version: "0.0.0" })
+    const before = checks
+    const [r1, r2] = await Promise.all([
+      autofill.menuLoad(locked.token!, menuSender(), SITE),
+      autofill.menuLoad(locked.token!, menuSender(), SITE),
+    ])
+    expect(r1).toEqual({ kind: "generate", site: "www.example.com" })
+    expect(r2).toEqual({ kind: "generate", site: "www.example.com" })
+    expect(checks - before).toBe(1)
+
+    // Unlocking a locked password menu when saved logins exist clears fallbackRules permanently.
+    saved = ACCOUNTS
+    autofill.forgetList(SITE)
+    host.setStatus({ state: "locked" })
+    const lockedWith = await autofill.query(pageSender(), ["email", "password"], "password", 1, true, "", true, "login", {})
+    host.setStatus({ state: "ready", version: "0.0.0" })
+    expect((await autofill.menuLoad(lockedWith.token!, menuSender(), SITE))?.kind).toBe("accounts")
+    saved = []
+    autofill.forgetList(SITE)
+    expect((await autofill.menuLoad(lockedWith.token!, menuSender(), SITE))?.kind).toBe("accounts")
+    expect(await autofill.menuGenerate(lockedWith.token!, menuSender())).toMatchObject({ ok: false })
+  })
 })
 
 /**
@@ -674,6 +733,9 @@ describe("filling a frame's form", () => {
     fake.frames["1:2"] = { url: "https://www.example.com/shell", documentId: "mid-doc", parentFrameId: 0 }
     fake.frames["1:3"] = { url: "https://www.example.com/embed", documentId: "frame-doc", parentFrameId: 2 }
     scripts = {
+      "top-doc db:report": true,
+      "mid-doc db:report": true,
+      "frame-doc db:report": true,
       "frame-doc db:approve": { approval: "framed", roles: ["email", "password"], boxes: [BOX] },
       "frame-doc db:approved": { boxes: [BOX] },
       "frame-doc db:frame-announce": true,
@@ -714,8 +776,8 @@ describe("filling a frame's form", () => {
     fake.fillAck = () => ({ filled: ["email"] })
     expect(await autofill.popupFill(1, ACCOUNTS[1].ref)).toEqual({ ok: true })
     expect(fills()).toMatchObject([{ want: ["username"] }])
-    expect(asked("frame-doc").filter((m) => m.type === "db:approve")).toEqual([{ type: "db:approve", form: 2, measure: true }])
-    expect(asked("frame-doc").filter((m) => m.type === "db:approved")).toEqual([{ type: "db:approved", approval: "framed" }])
+    expect(asked("frame-doc").filter((m) => m.type === "db:approve")).toEqual([{ type: "db:approve", form: 2, measure: true, sameSite: true }])
+    expect(asked("frame-doc").filter((m) => m.type === "db:approved")).toEqual([{ type: "db:approved", approval: "framed", sameSite: true }])
     expect(delivered("db:fill")).toMatchObject([{ message: { values: { username: "alex@example.com" }, approval: "framed" } }])
     expect(delivered("db:fill")[0].message).not.toHaveProperty("values.password")
   })
@@ -935,7 +997,7 @@ describe("filling a frame's form", () => {
     expect(asked("frame-doc").filter((m) => m.type === "db:approve")).toEqual([])
     expect(fills()).toEqual([])
     // It was asked to put away this pick's own pill, by its token.
-    expect(delivered("db:hold")[0].message).toEqual({ type: "db:hold", token, hold: true })
+    expect(delivered("db:hold")[0].message).toEqual({ type: "db:hold", token, hold: true, clear: "menus" })
   })
 
   test("the frame hears when the top page closes its menu", async () => {
@@ -1492,5 +1554,26 @@ describe("sign in with a provider", () => {
     expect(withs.accountFor(1, "https://accounts.google.com")).toBeUndefined()
     host.setStatus({ state: "locked" })
     expect(withs.accountFor(2, "https://accounts.google.com")).toBeUndefined()
+  })
+
+  test("navigating a subframe closes its open top-frame login menu", async () => {
+    fake.frames["1:0"] = { url: "https://www.example.com/login", documentId: "top-doc", parentFrameId: -1 }
+    fake.frames["1:3"] = { url: "https://auth.example.com/embed", documentId: "sub-doc", parentFrameId: 0 }
+    const box = { left: 10, top: 20, right: 210, bottom: 50 }
+    fake.answer = (m) => {
+      if (m.type === "db:frame-child") return { boxes: [box] }
+      if (m.type === "db:frame-announce") return true
+      return true
+    }
+    const sub = pageSender({ frameId: 3, url: "https://auth.example.com/embed", origin: "https://auth.example.com", documentId: "sub-doc" })
+    const reply = await autofill.query(sub, ["email", "password"], "email", 1, true, undefined, false, "login", undefined, undefined, box)
+    expect(reply.rows).toBeGreaterThan(0)
+    const opened = delivered("db:open-at").at(-1)
+    const token = opened?.message.token as string
+    expect(token).toBeTruthy()
+    const before = fake.delivered.length
+    await autofill.navigated({ tabId: 1, frameId: 3, url: "https://auth.example.com/other" })
+    await new Promise((r) => setTimeout(r, 0))
+    expect(fake.delivered.slice(before).some((d) => d.message.type === "db:close-menu" && d.message.token === token && (d.options as { documentId: string }).documentId === "top-doc")).toBe(true)
   })
 })

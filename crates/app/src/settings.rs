@@ -71,14 +71,14 @@ pub enum Row {
     PassphraseAfter,
     AutoLock,
     LockOnSleep,
+    LockOnScreenLock,
     PasskeyGrace,
     Clear,
     Breaches,
     Shortcut,
     Command,
-    Theme,
+    PairIphone,
     Activity,
-    Keyboard,
 }
 
 impl Row {
@@ -89,14 +89,14 @@ impl Row {
             Row::PassphraseAfter => "passphrase-after",
             Row::AutoLock => "auto-lock",
             Row::LockOnSleep => "lock-on-sleep",
+            Row::LockOnScreenLock => "lock-on-screen-lock",
             Row::PasskeyGrace => "passkey-grace",
             Row::Clear => "clear",
             Row::Breaches => "breaches",
             Row::Shortcut => "shortcut",
             Row::Command => "command",
-            Row::Theme => "theme",
+            Row::PairIphone => "pair-iphone",
             Row::Activity => "activity-row",
-            Row::Keyboard => "keyboard-row",
         }
     }
 
@@ -127,6 +127,7 @@ pub fn rows(s: &App) -> Vec<Row> {
     }
     rows.push(Row::AutoLock);
     rows.push(Row::LockOnSleep);
+    rows.push(Row::LockOnScreenLock);
     rows.push(Row::PasskeyGrace);
     rows.push(Row::Clear);
     rows.push(Row::Breaches);
@@ -134,9 +135,10 @@ pub fn rows(s: &App) -> Vec<Row> {
     if s.installer.is_some() {
         rows.push(Row::Command);
     }
-    rows.push(Row::Theme);
+    if s.can_pair_iphone() {
+        rows.push(Row::PairIphone);
+    }
     rows.push(Row::Activity);
-    rows.push(Row::Keyboard);
     rows
 }
 
@@ -231,7 +233,7 @@ impl App {
         let step_row = match &ev.key {
             Key::Up => Some(at.saturating_sub(1)),
             Key::Down => Some((at + 1).min(last)),
-            Key::Tab if crate::keys::unmodified(ev) && !ev.mods.alt => Some(if ev.mods.shift {
+            Key::Tab if !ev.mods.cmd && !ev.mods.alt && !ev.mods.ctrl => Some(if ev.mods.shift {
                 at.saturating_sub(1)
             } else {
                 (at + 1).min(last)
@@ -286,8 +288,8 @@ impl App {
                 self.close_settings();
                 self.search.focused = true;
             }
-            Key::Left if plain => self.adjust(rows.get(at).copied(), -1, tx),
-            Key::Right if plain => self.adjust(rows.get(at).copied(), 1, tx),
+            Key::Left if plain => self.adjust(rows.get(at).copied(), -1),
+            Key::Right if plain => self.adjust(rows.get(at).copied(), 1),
             Key::Enter if plain => self.act(rows.get(at).copied(), tx),
             _ if letter(" ") => self.act(rows.get(at).copied(), tx),
             _ if crate::keys::is_question(ev) => self.nav.sheet = true,
@@ -327,7 +329,7 @@ impl App {
     }
 
     /// ← and → on a row that steps through values.
-    fn adjust(&mut self, row: Option<Row>, by: isize, tx: &mut Tx) {
+    fn adjust(&mut self, row: Option<Row>, by: isize) {
         match row {
             Some(Row::QuickUnlock) => self.step_unlock_method(by),
             Some(Row::PassphraseAfter) => self.step_passphrase_after(by),
@@ -337,10 +339,6 @@ impl App {
                 self.set_passkey_grace(next);
             }
             Some(Row::Clear) => self.step_clear_after(by),
-            Some(Row::Theme) => {
-                tx.instant();
-                self.step_theme(by as i32);
-            }
             _ => {}
         }
     }
@@ -354,6 +352,7 @@ impl App {
             }
             Some(Row::AppleWatch) => self.toggle_apple_watch(),
             Some(Row::LockOnSleep) => self.toggle_lock_on_sleep(),
+            Some(Row::LockOnScreenLock) => self.toggle_lock_on_screen_lock(),
             Some(Row::Breaches) => self.toggle_breach_checks(),
             // The recorder takes the keys' focus, as a press on it does, so
             // the chord comes from the physical keyboard either way.
@@ -367,12 +366,8 @@ impl App {
                 self.close_settings();
                 self.show_installer();
             }
+            Some(Row::PairIphone) => self.open_pair_iphone(tx),
             Some(Row::Activity) => self.toggle_activity(tx),
-            Some(Row::Keyboard) => self.toggle_shortcuts(),
-            Some(Row::Theme) => {
-                tx.instant();
-                self.step_theme(1);
-            }
             Some(_) | None => {}
         }
     }
@@ -435,6 +430,7 @@ impl App {
             key: Row::Clear.key(),
             unlock_timeout_secs: None,
             lock_on_sleep: None,
+            lock_on_screen_lock: None,
             clipboard_clear_secs: Some(next),
             unlock_method: None,
             passphrase_after_secs: None,
@@ -482,6 +478,7 @@ impl App {
             };
             if next == UnlockMethod::DeviceSession {
                 status.lock_on_sleep = true;
+                status.lock_on_screen_lock = true;
             }
         }
         self.settings_error = None;
@@ -489,6 +486,7 @@ impl App {
             key: Row::QuickUnlock.key(),
             unlock_timeout_secs: None,
             lock_on_sleep: None,
+            lock_on_screen_lock: None,
             clipboard_clear_secs: None,
             unlock_method: Some(next),
             passphrase_after_secs: None,
@@ -550,6 +548,7 @@ impl App {
             key: Row::PassphraseAfter.key(),
             unlock_timeout_secs: None,
             lock_on_sleep: None,
+            lock_on_screen_lock: None,
             clipboard_clear_secs: None,
             unlock_method: None,
             passphrase_after_secs: Some(next.unwrap_or(0)),
@@ -577,6 +576,7 @@ impl App {
             key: Row::AutoLock.key(),
             unlock_timeout_secs: Some(next.unwrap_or(0)),
             lock_on_sleep: None,
+            lock_on_screen_lock: None,
             clipboard_clear_secs: None,
             unlock_method: None,
             passphrase_after_secs: None,
@@ -584,7 +584,7 @@ impl App {
         });
     }
 
-    /// Whether the vaults lock when this Mac sleeps or its screen locks.
+    /// Whether the vaults lock when this Mac sleeps.
     pub fn toggle_lock_on_sleep(&mut self) {
         if self.unlock_method() == UnlockMethod::DeviceSession {
             return;
@@ -598,6 +598,29 @@ impl App {
             key: Row::LockOnSleep.key(),
             unlock_timeout_secs: None,
             lock_on_sleep: Some(next),
+            lock_on_screen_lock: None,
+            clipboard_clear_secs: None,
+            unlock_method: None,
+            passphrase_after_secs: None,
+            passkey_verify_grace_secs: None,
+        });
+    }
+
+    /// Whether the vaults lock when this Mac's screen locks.
+    pub fn toggle_lock_on_screen_lock(&mut self) {
+        if self.unlock_method() == UnlockMethod::DeviceSession {
+            return;
+        }
+        let next = !self.lock_on_screen_lock();
+        if let Some(status) = &mut self.status {
+            status.lock_on_screen_lock = next;
+        }
+        self.settings_error = None;
+        self.daemon.send(crate::daemon::Job::SettingsSet {
+            key: Row::LockOnScreenLock.key(),
+            unlock_timeout_secs: None,
+            lock_on_sleep: None,
+            lock_on_screen_lock: Some(next),
             clipboard_clear_secs: None,
             unlock_method: None,
             passphrase_after_secs: None,
@@ -628,6 +651,7 @@ impl App {
             key: Row::PasskeyGrace.key(),
             unlock_timeout_secs: None,
             lock_on_sleep: None,
+            lock_on_screen_lock: None,
             clipboard_clear_secs: None,
             unlock_method: None,
             passphrase_after_secs: None,
@@ -638,6 +662,11 @@ impl App {
     /// Whether the vaults lock on sleep; on unless the daemon says off.
     pub fn lock_on_sleep(&self) -> bool {
         self.status.as_ref().is_none_or(|s| s.lock_on_sleep)
+    }
+
+    /// Whether the vaults lock on screen lock; on unless the daemon says off.
+    pub fn lock_on_screen_lock(&self) -> bool {
+        self.status.as_ref().is_none_or(|s| s.lock_on_screen_lock)
     }
 
     /// How long a copied secret stays on the clipboard, from the daemon.

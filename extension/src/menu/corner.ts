@@ -1,27 +1,46 @@
 // The corner sign-in offer's own parts. The offer is the account list's
-// shell in the top right corner (menu.ts showUniversal); what it adds is
-// "Not now" at the end of its band, which the band itself captions while the
-// pointer is on it, and a pick that folds the offer into a pill
-// (menu/pill.ts) instead of tucking under a field.
+// shell in the top right corner (menu.ts showUniversal); what it adds is a ×
+// at the end of its band that puts it away for this page load, and its rows'
+// words, while a pick folds the offer into a pill (menu/fold-view.ts).
 
-import type { PickReply } from "../messages"
+import type { Account } from "../protocol"
 import { h, svg } from "../ui/dom"
-import { MENU_MOTION, reducedMotion, REDUCED_FADE, rollLabel } from "../ui/motion"
-import { FILLED_STAYS_MS } from "./offer"
-import { FAILED_STAYS_MS } from "./pill"
 
 /** The offer's width (content/inline/dom.ts SIGNIN_GUESS guesses the same before the frame says it). */
 export const CORNER_WIDTH = 300
-/** What the band says with the pointer on "Not now": what it does, and for how long. */
-export const NOT_NOW = "Not now · 30 min"
-/** The chevron's own stroke (menu/rows.ts CHEVRON), crossed. */
+/** The card's corners (menu.css .surface.universal; content/inline/dom.ts CORNER_RADIUS rounds the frame the same): its rows' 8px plus its 6px inset. */
+export const CORNER_RADIUS = 14
+/** A row, and the gap between two (menu.css .universal .row, .rows). */
+export const CORNER_ROW = 44
+export const ROW_GAP = 2
+/**
+ * Two logins or more: the list's height whatever their count, two rows and
+ * the gap between them, scrolling inside past the second. The page can
+ * measure the frame: sized to the count, it would tell the page how many
+ * logins the person keeps for its site. This way it tells only whether
+ * there's more than one.
+ */
+export const LISTED_HEIGHT = 2 * CORNER_ROW + ROW_GAP
+
+/**
+ * A login's row in the corner offer: who it signs in as, over the login's
+ * own name, after its vault when the list spans several. A row that only
+ * fills where the others sign in says so first.
+ */
+export function cornerWords(account: Account, o: { fillsOnly?: boolean; vault?: boolean } = {}): [title: string, sub: string] {
+  const name = account.username?.trim()
+  const title = account.title.trim()
+  const sub = [o.fillsOnly ? "Fill only" : "", o.vault ? account.vault : "", name ? title : "No username"]
+  return [name || title || "Login", sub.filter(Boolean).join(" · ")]
+}
+
+/** Where a click on a row goes: a right arrow, in the list's line-icon stroke. */
+export const ARROW = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M3 8h9.5M8.75 4.25 12.5 8l-3.75 3.75" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`
+
+/** A crossed stroke, 1.5 wide with round caps, as the list's other line icons. */
 const CLOSE = `<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`
 
 export interface DismissHost {
-  /** The band's right end: the site's name at rest. */
-  caption: HTMLElement
-  /** The site the band names. */
-  site(): string
   busy(): boolean
   /** The person's own pointer moving, not the browser replaying where it was (menu.ts moving). */
   real(e: PointerEvent): boolean
@@ -38,28 +57,24 @@ export interface Dismiss {
 }
 
 /**
- * "Not now for this site": a × at the end of the band, on the chevron's
- * centre line. With the pointer on it the band's caption rolls from the
- * site's name to what it does, and back as the pointer leaves. Its click
- * waits for every check a pick does (`dismiss`).
+ * A × at the end of the band, on the chevron's centre line: it lights with
+ * the pointer on it, and its click puts the offer away for this page load,
+ * after every check a pick does (`dismiss`). The band's caption stays the
+ * site's name throughout.
  *
  * Where the pointer is, by real movement only: the frame hears nothing when
  * the pointer leaves it for the page, so `:hover` goes stale there, and the
  * content script says so instead (`away`; see menu/offer.ts).
  */
 export function dismissButton(o: DismissHost): Dismiss {
-  const el = h("button", { class: "signin-dismiss", type: "button", tabindex: "-1", "aria-label": "Not now for this site (30 minutes)" }, svg(CLOSE))
+  const el = h("button", { class: "signin-dismiss", type: "button", tabindex: "-1", "aria-label": "Dismiss" }, svg(CLOSE))
   let inside = false
-  /** A click's check is under way: nothing rolls until it's over. */
+  /** A click's check is under way: a second click waits for it. */
   let checking = false
-  const show = () => {
-    el.classList.toggle("over", inside)
-    if (!o.busy() && !checking) rollLabel(o.caption, inside ? NOT_NOW : o.site())
-  }
   const over = (on: boolean) => {
     if (inside === on) return
     inside = on
-    show()
+    el.classList.toggle("over", on)
   }
   const enter = (e: PointerEvent) => void (o.real(e) && over(true))
   el.addEventListener("pointerenter", enter)
@@ -72,54 +87,8 @@ export function dismissButton(o: DismissHost): Dismiss {
   el.addEventListener("click", async (e) => {
     if (checking) return
     checking = true
-    const gone = await o.dismiss(e).catch(() => false)
+    await o.dismiss(e).catch(() => false)
     checking = false
-    // Refused: the band says where the pointer is now, which may have gone meanwhile.
-    if (!gone) show()
   })
   return { el, away: () => over(false) }
-}
-
-export interface FoldHost {
-  fold(tile: HTMLElement | null, name: string): HTMLElement
-  land(ok: boolean): void
-  settle(label: HTMLElement, text: string, ok: boolean): void
-  /** The pick is answered: the list may load again (menu.ts idle). */
-  idle(): void
-  relax(): void
-  announce(text: string): void
-  say(text: string): void
-  done(): void
-}
-
-/**
- * A pick from the corner offer: it folds into its pill, the picked row's
- * tile and its name, and waits there. The answer is the pill's own: its rim
- * lights and its check draws in, or it says "Couldn't fill" in red.
- */
-export async function foldPick(o: FoldHost, tile: HTMLElement | null, name: string, sendPick: () => Promise<PickReply | null>) {
-  const foldedAt = performance.now()
-  const label = o.fold(tile, name)
-  // After the fold: its size is the content script's to hear before anything else.
-  const reply = await sendPick()
-  o.idle()
-  // Gone under the pick (its page no longer qualifies): it leaves without a word.
-  if (!reply || (!reply.ok && !reply.message)) return o.done()
-  // Wait out the fold so the rim lights on the landed pill, never round the shell on the way.
-  const wait = foldedAt + (reducedMotion() ? REDUCED_FADE.duration : MENU_MOTION.frameMode * 1000) - performance.now()
-  if (wait > 0) await new Promise((r) => setTimeout(r, wait))
-  if (!label.isConnected) return
-  if (reply.ok) {
-    o.land(true)
-    o.settle(label, name, true)
-    o.relax()
-    o.announce("Continuing sign-in")
-    return void setTimeout(() => o.done(), FILLED_STAYS_MS + 450)
-  }
-  o.say(reply.message)
-  o.announce(`Couldn't fill. ${reply.message}`)
-  label.title = reply.message
-  o.land(false)
-  o.settle(label, "Couldn't fill", false)
-  setTimeout(() => o.done(), FAILED_STAYS_MS)
 }

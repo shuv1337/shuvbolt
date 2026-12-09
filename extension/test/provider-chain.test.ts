@@ -304,7 +304,7 @@ describe("provider chain authority", () => {
     await Bun.sleep(5)
     expect(saves()).toEqual([])
   })
-  test.each([["github", "https://gist.github.com", "https://github.com"], ["google", "https://sites.google.com", GOOGLE]])("a %s account never signs in to %s, the provider's own site", async (id, site, at) => {
+  test.each([["github", "https://gist.github.com", "https://github.com"], ["google", "https://sites.google.com", GOOGLE], ["apple", "https://www.icloud.com", "https://appleid.apple.com"], ["apple", "https://icloud.com", "https://idmsa.apple.com"]])("a %s account never signs in to %s, the provider's own site", async (id, site, at) => {
     await chain.start({ ...home, origin: site }, { ...own, urls: [at], signIn: { provider: id, account: own.username! } }, true)
     expect(chain.active(1)).toBe(false)
     expect(actions()).toHaveLength(0)
@@ -488,5 +488,193 @@ describe("provider chain authority", () => {
     expect(fake.session).toEqual({})
     await restarted.check(commit())
     expect(actions()).toHaveLength(1)
+  })
+  test("unlinked chain continues across opaque follow-up steps after verified home entry, while rejecting unverified entry or foreign return", async () => {
+    const own = { ...providerAccount, signIn: { provider: "google", account: providerAccount.username! } }
+    const used: Array<{ origin: string; ref: string; provider?: string }> = []
+    chain.onUsed = (origin, ref, p) => used.push({ origin, ref, provider: p?.id })
+
+    // Entry with no return URL is still rejected for an unlinked chain.
+    await chain.start(home, own, true)
+    expect(used).toEqual([{ origin: GOOGLE, ref: own.ref, provider: "google" }])
+    report = { kind: "form", form: 1, roles: ["password"], action: "pwd" }
+    await chain.check(commit(GOOGLE, "opaque-entry", 1, "/o/saml2/idp?SAMLRequest=abc"))
+    expect(chain.active(1)).toBe(false)
+    expect(fills()).toHaveLength(0)
+
+    // Verified home entry on chooser -> user picks tile -> SPA step with opaque TL token continues and fills password.
+    fake.frames["1:0"] = { url: SITE, documentId: "top-doc", parentFrameId: -1 }
+    report = { kind: "entry", action: "go" }
+    await chain.start(home, own, true)
+    report = { kind: "stop", reason: "choose" }
+    const entryPath = "/v3/signin/accountchooser?redirect_uri=" + encodeURIComponent(SITE + "/cb")
+    await chain.check(commit(GOOGLE, "chooser-doc", 1, entryPath))
+    expect(chain.active(1)).toBe(true)
+
+    report = { kind: "form", form: 2, roles: ["password"], action: "pwd-after-choose" }
+    await chain.check(commit(GOOGLE, "chooser-doc", 1, "/v3/signin/challenge/pwd?TL=opaque-token"))
+    expect(fills()).toHaveLength(1)
+    const probeMsg = fake.delivered.filter((d) => d.message.type === "db:provider-probe").at(-1)?.message
+    expect(probeMsg).toMatchObject({ verifiedHome: true })
+
+    // A foreign step still stops even after verifiedHome.
+    report = { kind: "form", form: 3, roles: ["otp"], action: "otp" }
+    await chain.check(commit(GOOGLE, "foreign-doc", 1, "/v3/signin/challenge/totp?redirect_uri=https%3A%2F%2Fevil.test%2Fcb"))
+    expect(chain.active(1)).toBe(false)
+  })
+  test("unlinked verifiedHome rejects popup cross-document opaque hijack, return->provider bounce, and post-transit opaque re-entry", async () => {
+    const own = { ...providerAccount, signIn: { provider: "google", account: providerAccount.username! } }
+    const entryPath = "/v3/signin/identifier?redirect_uri=" + encodeURIComponent(SITE + "/cb")
+
+    // 1. Popup opener hijack: cross-document link navigation to opaque SAML2 URL inside popup stops.
+    fake.frames["1:0"] = { url: SITE, documentId: "top-doc", parentFrameId: -1 }
+    report = { kind: "entry", action: "go" }
+    await chain.start(home, own, true)
+    fake.frames["2:0"] = { url: GOOGLE + entryPath, documentId: "popup-doc-1", parentFrameId: -1 }
+    await chain.opened({ sourceTabId: 1, sourceFrameId: 0, tabId: 2 })
+    expect(chain.active(2)).toBe(true)
+    report = { kind: "form", form: 1, roles: ["password"], action: "pwd" }
+    await chain.check(commit(GOOGLE, "popup-doc-2", 2, "/o/saml2/idp?SAMLRequest=victim"))
+    expect(chain.active(2)).toBe(false)
+    expect(fills()).toHaveLength(0)
+
+    // 2. Same-tab bounce: provider (verifiedHome) -> return (home) -> provider stops.
+    fake.frames["1:0"] = { url: SITE, documentId: "top-doc", parentFrameId: -1 }
+    report = { kind: "entry", action: "go" }
+    await chain.start(home, own, true)
+    report = { kind: "stop", reason: "choose" }
+    await chain.check(commit(GOOGLE, "g-doc", 1, entryPath))
+    expect(chain.active(1)).toBe(true)
+    commit(SITE, "return-doc", 1, "/cb")
+    commit(GOOGLE, "g-doc-2", 1, "/o/saml2/idp?SAMLRequest=victim", ["server_redirect"])
+    expect(chain.active(1)).toBe(false)
+
+    // 3. Transit bounce clears verifiedHome before re-entering provider on an opaque URL.
+    fake.frames["1:0"] = { url: SITE, documentId: "top-doc", parentFrameId: -1 }
+    report = { kind: "entry", action: "go" }
+    await chain.start(home, own, true)
+    commit("https://sso.example.com", "hop-1", 1, "/start", ["server_redirect"])
+    report = { kind: "stop", reason: "choose" }
+    await chain.check(commit(GOOGLE, "g-doc-3", 1, "/v3/signin/accountchooser?redirect_uri=" + encodeURIComponent("https://sso.example.com/cb")))
+    expect(chain.active(1)).toBe(true)
+    commit("https://sso.example.com", "hop-2", 1, "/bounce", ["server_redirect"])
+    commit(GOOGLE, "g-doc-4", 1, "/o/saml2/idp?SAMLRequest=victim", ["server_redirect"])
+    expect(chain.active(1)).toBe(false)
+  })
+  test("onUsed does not fire when a chain stops immediately without acting", async () => {
+    const used: string[] = []
+    chain.onUsed = (_origin, ref) => used.push(ref)
+    report = { kind: "stop", reason: "unknown" }
+    await chain.start(home, linked)
+    expect(chain.active(1)).toBe(false)
+    expect(used).toHaveLength(0)
+  })
+
+  test("unlinked same-tab chain rejects client_redirect to opaque provider step, allowing form_submit and pure server_redirect", async () => {
+    const own = { ...providerAccount, signIn: { provider: "google", account: providerAccount.username! } }
+    const entryPath = "/v3/signin/accountchooser?redirect_uri=" + encodeURIComponent(SITE + "/cb")
+    const opaque = "/v3/signin/challenge/pwd?TL=opaque-token"
+
+    // client_redirect alone stops the chain.
+    fake.frames["1:0"] = { url: SITE, documentId: "top-doc", parentFrameId: -1 }
+    report = { kind: "entry", action: "go" }
+    await chain.start(home, own, true)
+    report = { kind: "stop", reason: "choose" }
+    await chain.check(commit(GOOGLE, "g-1", 1, entryPath))
+    expect(chain.active(1)).toBe(true)
+    commit(GOOGLE, "g-2", 1, opaque, ["client_redirect"])
+    expect(chain.active(1)).toBe(false)
+
+    // client_redirect combined with server_redirect also stops the chain.
+    fake.frames["1:0"] = { url: SITE, documentId: "top-doc", parentFrameId: -1 }
+    report = { kind: "entry", action: "go" }
+    await chain.start(home, own, true)
+    report = { kind: "stop", reason: "choose" }
+    await chain.check(commit(GOOGLE, "g-3", 1, entryPath))
+    commit(GOOGLE, "g-4", 1, opaque, ["client_redirect", "server_redirect"])
+    expect(chain.active(1)).toBe(false)
+
+    // Pure server_redirect is still allowed.
+    fake.frames["1:0"] = { url: SITE, documentId: "top-doc", parentFrameId: -1 }
+    report = { kind: "entry", action: "go" }
+    await chain.start(home, own, true)
+    report = { kind: "stop", reason: "choose" }
+    await chain.check(commit(GOOGLE, "g-5", 1, entryPath))
+    commit(GOOGLE, "g-6", 1, opaque, ["server_redirect"])
+    expect(chain.active(1)).toBe(true)
+    chain.stop(1)
+
+    // form_submit is still allowed.
+    fake.frames["1:0"] = { url: SITE, documentId: "top-doc", parentFrameId: -1 }
+    report = { kind: "entry", action: "go" }
+    await chain.start(home, own, true)
+    report = { kind: "stop", reason: "choose" }
+    await chain.check(commit(GOOGLE, "g-7", 1, entryPath))
+    fake.frames["1:0"] = { url: GOOGLE + opaque, documentId: "g-8", parentFrameId: -1 }
+    chain.navigated({ tabId: 1, frameId: 0, url: GOOGLE + opaque, documentId: "g-8", transitionType: "form_submit" })
+    expect(chain.active(1)).toBe(true)
+  })
+
+  test("popup opened at about:blank does not set lastProviderUrl, allowing its first same-site SSO hop", async () => {
+    const own = { ...providerAccount, signIn: { provider: "google", account: providerAccount.username! } }
+    fake.frames["1:0"] = { url: SITE, documentId: "top-doc", parentFrameId: -1 }
+    report = { kind: "entry", action: "go" }
+    await chain.start(home, own, true)
+    fake.frames["2:0"] = { url: "about:blank", documentId: "blank-doc", parentFrameId: -1 }
+    await chain.opened({ sourceTabId: 1, sourceFrameId: 0, tabId: 2 })
+    expect(chain.active(2)).toBe(true)
+    // First real document in the popup is the site's same-site SSO host.
+    commit("https://sso.example.com", "sso-doc", 2, "/oauth/start")
+    expect(chain.active(2)).toBe(true)
+    // Followed by Google returning to sso.example.com.
+    report = { kind: "form", form: 1, roles: ["password"], action: "pwd" }
+    await chain.check(commit(GOOGLE, "g-doc", 2, "/v3/signin/identifier?redirect_uri=" + encodeURIComponent("https://sso.example.com/cb")))
+    expect(chain.active(2)).toBe(true)
+    expect(fills()).toHaveLength(1)
+  })
+
+  test("armed stays true during start() signInEnabled await across stopAutomatic and concurrent start() calls", async () => {
+    const events: boolean[] = []
+    chain.onActive = (_tab, on) => events.push(on)
+    const origGet = chrome.storage.local.get
+    const gates: Array<() => void> = []
+    chrome.storage.local.get = ((keys: unknown) =>
+      new Promise<Record<string, unknown>>((resolve) => {
+        gates.push(() => resolve({ [SIGNIN_SETTING]: true }))
+        void keys
+      })) as unknown as typeof chrome.storage.local.get
+    try {
+      let armedDuringStopAuto = false
+      chain.onStart = (tabId) => {
+        queueMicrotask(() => {
+          armedDuringStopAuto = chain.armed(tabId)
+        })
+      }
+      const p1 = chain.start(home, linked)
+      expect(chain.active(1)).toBe(false)
+      expect(chain.armed(1)).toBe(true)
+      await Promise.resolve()
+      expect(armedDuringStopAuto).toBe(true)
+
+      // Overlapping second start cancels the first while both are awaiting signInEnabled.
+      const p2 = chain.start(home, linked)
+      expect(chain.armed(1)).toBe(true)
+      // Resolve the superseded first call first: must NOT emit onActive(1, false).
+      gates.shift()!()
+      await p1
+      expect(chain.armed(1)).toBe(true)
+      expect(events).not.toContain(false)
+
+      // Restore storage.local.get for advance()'s own signInEnabled() calls, then resolve p2.
+      chrome.storage.local.get = origGet
+      gates.shift()!()
+      await p2
+      expect(chain.active(1)).toBe(true)
+      expect(chain.armed(1)).toBe(true)
+      expect(events.at(-1)).toBe(true)
+      expect(events).not.toContain(false)
+    } finally {
+      chrome.storage.local.get = origGet
+    }
   })
 })

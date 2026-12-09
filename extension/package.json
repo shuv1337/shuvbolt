@@ -1,5 +1,6 @@
 {
   "name": "@shuvbolt/extension",
+  "license": "MIT",
   "private": true,
   "version": "0.1.0",
   "description": "Shuvbolt's browser extension: fill and save logins through the local Shuvbolt daemon.",

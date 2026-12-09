@@ -378,6 +378,38 @@ pub(super) fn pax_path(body: &[u8]) -> Option<String> {
     None
 }
 
+/// Verifies the Developer ID signature of every binary unpacked from a macOS
+/// CLI tarball (`deadbolt`, optional `deadbolt-enclave`, and any bundled
+/// `deadbolt-ui`) before any file is moved into place.
+pub(super) fn verify_cli_signatures(
+    tool: &str,
+    new: &Path,
+    enclave: Option<&Path>,
+    ui: Option<&Path>,
+) -> Result<()> {
+    if !satisfies(tool, new, &requirement("dev.shuv.shuvbolt.cli"), false)? {
+        bail!("the new shuvbolt is not signed by Shuvbolt's Developer ID; nothing was changed");
+    }
+    if let Some(enclave) = enclave
+        && !satisfies(
+            tool,
+            enclave,
+            &requirement("dev.shuv.shuvbolt.enclave"),
+            false,
+        )?
+    {
+        bail!(
+            "the new deadbolt-enclave is not signed by Shuvbolt's Developer ID; nothing was changed"
+        );
+    }
+    if let Some(ui) = ui
+        && !satisfies(tool, ui, &requirement("dev.shuv.shuvbolt"), false)?
+    {
+        bail!("the new shuvbolt-ui is not signed by Shuvbolt's Developer ID; nothing was changed");
+    }
+    Ok(())
+}
+
 /// Replaces the standalone `exe` (and the `deadbolt-enclave` and
 /// `shuvbolt-ui` beside it) with the release's tarball.
 #[expect(clippy::too_many_arguments, reason = "one call site, all distinct")]
@@ -412,26 +444,12 @@ pub(super) async fn update_cli(
             installed_enclave.display()
         );
     }
-    if signature_required(macos, built) {
-        if !satisfies(CODESIGN, &new, &requirement("dev.shuv.shuvbolt.cli"), false)? {
-            bail!("the new shuvbolt is not signed by Shuvbolt's Developer ID; nothing was changed");
-        }
-        if let Some(enclave) = &enclave
-            && !satisfies(
-                CODESIGN,
-                enclave,
-                &requirement("dev.shuv.shuvbolt.enclave"),
-                false,
-            )?
-        {
-            bail!(
-                "the new deadbolt-enclave is not signed by Shuvbolt's Developer ID; nothing was changed"
-            );
-        }
-    }
     // The app beside it, when the release has one (glibc Linux).
     let ui = unpacked.join("shuvbolt-ui");
     let ui = ui.is_file().then_some(ui);
+    if signature_required(macos, built) {
+        verify_cli_signatures(CODESIGN, &new, enclave.as_deref(), ui.as_deref())?;
+    }
     let ours = daemon_runs(paths, |p| p == exe).await;
     let mut files = Vec::new();
     for file in std::iter::once(&new).chain(&enclave).chain(&ui) {

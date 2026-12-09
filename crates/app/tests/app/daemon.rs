@@ -602,7 +602,7 @@ fn finish(worker: &mut Worker) -> Vec<Progress> {
     let mut seen = Vec::new();
     loop {
         let (progress, _) = worker.drain(0.0);
-        for p in progress {
+        for (_, p) in progress {
             let end = matches!(p, Progress::Created(_) | Progress::Joined(_));
             seen.push(p);
             if end {
@@ -629,13 +629,13 @@ fn a_device_set_up_meanwhile_refuses_the_new_passphrase() {
         })
     };
     let mut worker = Worker::new(device.paths(), device.launch());
-    worker.create(new_device(), "work".into());
+    worker.create(1, new_device(), "work".into());
     let seen = finish(&mut worker);
     assert!(
         matches!(seen.last(), Some(Progress::Created(Err(f))) if f.message == ALREADY_SET_UP),
         "{seen:?}"
     );
-    worker.join(new_device());
+    worker.join(2, new_device());
     let seen = finish(&mut worker);
     assert!(
         matches!(seen.last(), Some(Progress::Joined(Err(f))) if f.message == ALREADY_SET_UP),
@@ -820,15 +820,17 @@ fn add_edit_and_delete_items() {
         s.screen == Screen::Vault && s.loaded && s.detail.is_some()
     });
 
-    // ⌘N: a new login, its password from the daemon's generator.
+    // ⌘N: a new login; ⏎ in the type list keeps Login and puts the name in
+    // focus. Generate fills its password from the daemon's generator.
     rt.key(command('n'));
+    rt.frame(1.0 / 60.0);
+    rt.key(key(Key::Enter));
+    rt.update(|s, _| s.generate());
     until(&mut rt, "a generated password", |s| {
         s.editing() && !form_value(s, "password").is_empty()
     });
     let password = form_value(&rt.state, "password");
     assert_eq!(password.chars().count(), 24);
-    // ⏎ in the type list keeps Login and puts the name in focus.
-    rt.key(key(Key::Enter));
     for c in "Linear".chars() {
         rt.key(key(Key::Text(c.into())));
     }

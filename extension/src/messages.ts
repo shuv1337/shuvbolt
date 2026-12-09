@@ -1,3 +1,5 @@
+export type { CredentialSignal } from "./protocol"
+
 // Messages inside the extension: content scripts, the inline menu and the
 // popup all talk to the background worker, which alone talks to the native
 // host. Secrets appear only in FillValues, sent by the background to the one
@@ -11,7 +13,7 @@ import type { Account, CardCopyField, CardField, Change, FieldRules, FormCard, F
 export type FieldRole = "username" | "email" | "phone" | "password" | "new-password" | "otp" | "captcha"
 export type SurfaceKind = "login" | "signup" | "change-password" | "reset" | "mfa"
 /** What Deadbolt's in-page surface shows: the account list, a pill on a field or at the top right, or the save offer. */
-export type SurfaceMode = "accounts" | "pill" | "save" | "signin"
+export type SurfaceMode = "accounts" | "pill" | "save" | "signin" | "passkey"
 
 /** Roles the inline menu opens on; on a new-password box, only in sign-up and change-password forms. */
 export const MENU_ROLES: FieldRole[] = ["username", "email", "phone", "password", "otp", "new-password"]
@@ -123,13 +125,18 @@ export interface FillValues {
   newPassword?: string
 }
 
+/** The window event that tells a content script orphaned by a reload to retire (content/lifetime.ts, bg/reinject.ts). */
+export const RETIRE = "deadbolt:retire"
+
 /** Where the extension stands with Deadbolt, as the popup and menus show it. */
 export type Status =
   | { state: "connecting" }
   | { state: "not-installed" }
   | { state: "disconnected"; message: string }
-  /** `touchId`: locked, and Touch ID can unlock it now. */
-  | { state: Exclude<HostStatus, "ready">; detail?: string; touchId?: boolean }
+  /** The daemon went away (quit, or restarting for an update): nothing is locked, there's nothing to ask. The host says `started` when one is back. */
+  | { state: "stopped" }
+  /** `touchId`: locked, and Touch ID can unlock it now. `enroll` (with locked): unlocked, but this browser profile isn't connected yet; the unlock row connects it. */
+  | { state: Exclude<HostStatus, "ready">; detail?: string; touchId?: boolean; enroll?: true }
   | { state: "ready"; version: string }
 
 /** Value-free provider step; its opaque handle fixes the controls before an RPC. */
@@ -163,7 +170,8 @@ export type ToBackground =
    * field shows in the frame's viewport, so the menu can open in the top
    * page under it (see Autofill.query).
    */
-  | { type: "db:query"; roles: FieldRole[]; focused: FieldRole; form: number; kind: SurfaceKind | null; rules?: FieldRules; explicit?: boolean; again?: boolean; identifier?: string; pageAccount?: string; box?: Box; asksNew?: boolean; teach?: boolean }
+  /** `force`: the user asked for the list itself (the field's keyhole, or ↓): it opens over a corner sign-in offer too. */
+  | { type: "db:query"; roles: FieldRole[]; focused: FieldRole; form: number; kind: SurfaceKind | null; rules?: FieldRules; explicit?: boolean; again?: boolean; identifier?: string; pageAccount?: string; box?: Box; asksNew?: boolean; teach?: boolean; force?: boolean }
   /** `stepped`: since the last fill in this document, the user submitted or the filled fields went. */
   /** `idEmpty`: the form has a username or email box and it's empty (a "Use a different account" step). */
   | { type: "db:page"; kind: SurfaceKind | null; roles: FieldRole[]; form: number; stepped: boolean; idEmpty?: boolean; asksNew?: boolean }
@@ -233,9 +241,11 @@ export type ToBackground =
   /** `signal`: what of a sign-in the page shows (content.ts askAboutSignIn); `provider`: a provider button among it. */
   | { type: "db:signin-check"; signal?: string; provider?: boolean }
   | { type: "db:signin-signout" }
-  | { type: "db:signin-stop" }
+  | { type: "db:signin-stop"; chainOnly?: true }
   // popup
   | { type: "db:popup-load"; tabId: number }
+  | { type: "db:popup-signin"; tabId: number; ref: string }
+  | { type: "db:sso-account"; account: string }
   | { type: "db:popup-fill"; tabId: number; ref: string }
   /** Fill the tab's card or identity fields from the popup's row. Answers with a PickReply. */
   | { type: "db:popup-form-fill"; tabId: number; kind: FormKind; ref: string }
@@ -261,15 +271,23 @@ export type ToBackground =
   /** `request`: the hook's id for the call; `options`: the page's options, checked in the background. */
   | { type: "pk:get" | "pk:create"; request: number; options: unknown; allowed: boolean }
   | { type: "pk:cancel"; request: number }
+  | { type: "pk:surface-choose"; token: string; choice: PasskeyChoice }
+  | { type: "pk:capabilities" }
+  | { type: "pk:signal"; options: unknown }
   /** The popup's answer to the passkey prompt `id`. */
   | { type: "pk:popup-choose"; tabId: number; id: string; choice: PasskeyChoice }
 
 export type ToContent =
+  | { type: "db:passkey-surface"; token: string }
+  /** Deadbolt is ready: the document's autofill sign-in the browser got while it wasn't asks again (see Passkeys.later). */
+  | { type: "db:passkey-retry" }
   /** `home`: a chain from a provider account on an unlinked site, held to these origins of its home's site (see ProviderChain). */
-  | { type: "db:provider-probe"; session: string; provider: string; site: string; account?: string; entry?: boolean; home?: string[] }
+  | { type: "db:provider-probe"; session: string; provider: string; site: string; account?: string; entry?: boolean; home?: string[]; verifiedHome?: true }
   | { type: "db:provider-act"; session: string; action: string; values?: FillValues }
   /** `hold`: the chain waits for the person (to pick their account); their clicks don't stop it, and the pill fades. */
   | { type: "db:provider-status"; session: string; label: string; done?: boolean; hold?: true }
+  /** Arms or disarms content-script gesture stops for this tab so idle tabs never wake the service worker on clicks. */
+  | { type: "db:signin-active"; on: boolean; chain?: true }
   /**
    * `form` is the form snapshot the fill was chosen for; a changed form gets
    * nothing. `approval` names the fields db:approve said may be filled: only
@@ -280,7 +298,7 @@ export type ToContent =
    * daemon once the page has it. `notice`: a sign-in session's step filled
    * without a pick shows a pill on the field, with this token for its frame.
    */
-  | { type: "db:fill"; values: FillValues; form: number; approval: string; generated?: string; notice?: string; automatic?: true }
+  | { type: "db:fill"; values: FillValues; form: number; approval: string; generated?: string; intoPassword?: true; notice?: string; automatic?: true }
   /** The daemon kept the generated password filled under this id: a submit names it by id from now on. */
   | { type: "db:generated"; generated: string }
   /**
@@ -338,9 +356,11 @@ export type ToContent =
    * frames below are measured, and back after (`hold` false): Chromium reads
    * nothing as fully visible while anything shows in the top layer. Answers
    * whether nothing of Deadbolt's shows now; asked about another token (or
-   * ""), it touches nothing.
+   * ""), it touches nothing, unless told to `clear`: then a menu or sign-in
+   * offer of Deadbolt's own closes first ("menus"), and a save offer too
+   * ("all", the toolbar popup's Fill). Never a passkey prompt, never a pill.
    */
-  | { type: "db:hold"; token: string; hold: boolean }
+  | { type: "db:hold"; token: string; hold: boolean; clear?: "menus" | "all"; keep?: true }
   /** To a frame: the menu the top page showed for its field went. */
   | { type: "db:menu-gone" }
   /** Open the save offer in the page, with this token for its frame (see bg/save.ts). */
@@ -350,8 +370,11 @@ export type ToContent =
   /** To the top page: a payment provider's frame below has card fields, so a submit here may carry a card typed there. */
   | { type: "db:forms-frames"; on: boolean }
   | { type: "db:signin-offer"; token: string }
+  /** Multi-step automatic sign-in progress forwarded to the active corner pill (see bg/corner-pill.ts). */
+  | { type: "db:menu-flow"; token: string; state: FlowState; message?: string }
   | { type: "db:auth-probe"; fresh?: boolean }
-  | { type: "db:signin-go"; action: string }
+  | { type: "db:signin-go"; action: string; account?: string }
+  | { type: "db:signin-retry" }
   /**
    * `first`: an automatic session's first step, held to a sign-in's own;
    * `account`: the session's username, which the page may show as its
@@ -365,7 +388,7 @@ export type ToContent =
    * element says it's unobscured; with `unsandboxed`, only if that element
    * has no `sandbox` attribute.
    */
-  | { type: "db:frame-child"; nonce: string; boxes: Box[]; track?: boolean; unsandboxed?: boolean; place?: boolean }
+  | { type: "db:frame-child"; nonce: string; boxes: Box[]; track?: boolean; unsandboxed?: boolean; place?: boolean; allowTopLayer?: boolean }
   /** To the frame below: tell the frame above which element you're in. */
   | { type: "db:frame-announce"; nonce: string }
   /** To every frame of a tab: the learning session it joins, or null when it ends. */
@@ -473,9 +496,12 @@ export interface QueryReply {
   token?: string
   /** Rows the menu will show, so the frame can be sized before it loads. */
   rows: number
+  /** True when deferred to an active corner offer (caller should not cache as empty). */
+  deferred?: boolean
 }
 
 export type MenuLoadReply =
+  | { kind: "passkey"; prompt: PasskeyPrompt }
   /** `passkeys`: for a sign-in waiting on a passkey pick (conditional mediation). */
   /** `continueAs`: the site signs in identifier first and has one login: say "Continue as …". */
   /** `signsIn`: the logins a pick here signs in with ("Offer to sign in", see Autofill.startAutomatic), not only fills. */
@@ -486,7 +512,8 @@ export type MenuLoadReply =
    * `reveal`: those hosts whose icon no menu has dithered in yet this browser session.
    */
   /** `teach`: the fields are ones the user asked to fill by hand, and a pick teaches Deadbolt the form (bg/recipes.ts). */
-  | { kind: "accounts"; site: string; accounts: Account[]; focused: FieldRole; passkeys?: MenuPasskey[]; continueAs?: boolean; universal?: boolean; signsIn?: string[]; icons?: Record<string, StoredIcon | null>; reveal?: string[]; teach?: boolean }
+  /** `fillsOnly`: a corner offer for a sign-in framed in the page (bg/universal.ts): a pick fills that frame and submits nothing. */
+  | { kind: "accounts"; site: string; accounts: Account[]; focused: FieldRole; passkeys?: MenuPasskey[]; continueAs?: boolean; universal?: boolean; fillsOnly?: boolean; signsIn?: string[]; icons?: Record<string, StoredIcon | null>; reveal?: string[]; teach?: boolean }
   | { kind: "generate"; site: string }
   /**
    * An identity or card field's menu: the identities or cards to pick from.
@@ -498,8 +525,8 @@ export type MenuLoadReply =
   | { kind: "forms"; form: FormKind; site: string; identities: FormIdentity[]; cards: FormCard[]; into?: string; verify: boolean; passphrase?: boolean; fills?: Record<string, string[]> }
   /** A pill on a field a sign-in session's step just filled ("Password filled"). */
   | { kind: "notice"; label: string; title: string }
-  /** `unlock`: the row unlocks from here ("Unlock Deadbolt", see bg/unlock.ts) rather than only saying it's locked. */
-  | { kind: "status"; status: Status; unlock?: boolean }
+  /** `unlock`: the row unlocks from here ("Unlock Deadbolt", see bg/unlock.ts) rather than only saying it's locked. `site`: the corner offer's page, which its locked row names. */
+  | { kind: "status"; status: Status; unlock?: boolean; universal?: boolean; site?: string }
   /**
    * The save offer's surface: what it may show. Never the password, a card's
    * number beyond its last four digits, or its code. `what`: a card or an
@@ -511,7 +538,10 @@ export type MenuLoadReply =
 export type UnlockReply = { ok: true; app: boolean } | { ok: false; message: string }
 
 /** `submitted`: the pick signed in (see Autofill.startAutomatic) and its form went on, beyond a fill. */
-export type PickReply = { ok: true; submitted?: boolean } | { ok: false; message: string }
+/** Progress of a multi-step automatic sign-in reported to the corner pill. */
+export type FlowState = "step" | "done" | "stop" | "failed"
+
+export type PickReply = { ok: true; submitted?: boolean; continues?: true } | { ok: false; message: string }
 
 /** The answer to a "Sign in with …" pick: whether the site's button was found and is being pointed at. */
 export type SignInReply = { ok: true; found: boolean; provider: string } | { ok: false; message: string }
@@ -521,6 +551,8 @@ export interface PopupReply {
   /** The tab's site, from the host; or why the tab gets no logins. */
   site?: string
   unfillable?: "scheme" | "insecure"
+  /** The tab's page has no content script answering, and couldn't be given one: nothing fills there until it reloads. */
+  unreachable?: true
   host?: string
   accounts: Account[]
   error?: string
@@ -575,7 +607,7 @@ export type RecordedReply = { ok: true; text?: string } | { ok: false; message: 
 export type OfferChoice = "save" | "later" | "never" | "new"
 
 /** What a form save offer keeps: a card, an identity with an address, or one with only contact details. */
-export type SaveWhat = "card" | "address" | "details"
+export type SaveWhat = "signin" | "card" | "address" | "details"
 
 export interface SaveOffer {
   /** Made for each offer; the popup answers by it. */
@@ -605,7 +637,7 @@ export interface MenuPasskey {
 }
 
 /** The background's answer to the page's hook. `credential` holds base64url fields. */
-export type HookReply = { credential: Record<string, string> } | { fallback: true } | { error: { name: string; message: string } }
+export type HookReply = { credential: Record<string, string> } | { fallback: true; later?: true } | { error: { name: string; message: string } }
 
 /**
  * What the popup asks about a page's passkey call. `verify`: Deadbolt asks

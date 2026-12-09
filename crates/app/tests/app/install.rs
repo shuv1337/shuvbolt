@@ -103,8 +103,8 @@ fn lock_and_settings_stay_in_the_narrowest_window() {
     rt.set_viewport((640.0, 540.0), 1.0);
     settle(&mut rt, 0.5);
     let elements = rt.elements();
-    // Off macOS the sidebar foot also opens the quick panel (macOS has its menus).
-    let panel = (!cfg!(target_os = "macos")).then_some("Open quick panel");
+    // Off macOS the hint bar also opens the quick panel (macOS has its menus).
+    let panel = (!cfg!(target_os = "macos")).then_some("Quick panel");
     for label in panel.into_iter().chain(["Lock", "Settings"]) {
         let e = elements
             .iter()
@@ -181,7 +181,7 @@ fn settings_takes_keys_before_the_focused_search() {
     let command = deadbolt_app::settings::rows(&rt.state)
         .iter()
         .position(|row| *row == deadbolt_app::settings::Row::Command)
-        .expect("Settings offers the deadbolt command");
+        .expect("Settings offers the shuvbolt command");
     // Opened with a press, no row is lit: the first ↓ shows the first row.
     for _ in 0..=command {
         rt.key(key(Key::Down));
@@ -199,34 +199,6 @@ fn settings_takes_keys_before_the_focused_search() {
     settle(&mut rt, 0.6);
     assert!(!rt.state.installing(), "Escape left the page");
     assert!(shows(&rt, "github.com"));
-}
-
-#[test]
-fn settings_hides_updates_from_a_live_daemon() {
-    use deadbolt_app::daemon::Daemon;
-    use deadbolt_proto::daemon::UpdateInfo;
-
-    let mut rt = runtime("settings-touch-id");
-    rt.set_viewport((820.0, 1_000.0), 1.0);
-    rt.update(|s, _| {
-        s.status.as_mut().unwrap().update = Some(UpdateInfo {
-            version: "9.9.9".into(),
-            method: "standalone".into(),
-        });
-    });
-    settle(&mut rt, 0.5);
-    let notice = "Shuvbolt 9.9.9 is out";
-    assert!(
-        shows(&rt, notice),
-        "the offline fixture can show the notice"
-    );
-
-    rt.update(|s, _| s.daemon = Daemon::loopback(|_| None, FRAME));
-    settle(&mut rt, 0.5);
-    assert!(rt.state.daemon.is_live());
-    assert!(rt.state.status.as_ref().unwrap().update.is_some());
-    assert!(shows(&rt, "Settings"));
-    assert!(!shows(&rt, notice));
 }
 
 #[test]

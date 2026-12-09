@@ -1,5 +1,4 @@
-//! The platform's Close shortcut (⌘W on macOS, Ctrl+W elsewhere). In the main
-//! window it is the Window menu's Close, which Rune runs on macOS
+//! ⌘W. In the main window it is the Window menu's Close, which Rune runs
 //! once no key handler takes the key: so whatever page, sheet, list or field
 //! has the keys, none of them may, or the window stays open. A changed form
 //! keeps it and asks first, and so do a new vault's unsaved recovery words.
@@ -78,27 +77,12 @@ fn command(c: char) -> KeyEvent {
     }
 }
 
-fn close_chord() -> KeyEvent {
-    let mut event = command('w');
-    if !cfg!(target_os = "macos") {
-        event.mods = Mods {
-            ctrl: true,
-            ..Mods::default()
-        };
-    }
-    event
-}
-
-/// Presses the platform's close chord and checks the action for this host.
+/// Presses ⌘W; true when every handler left it for the Window menu's Close.
 fn closes(rt: &mut Runtime<App>) -> bool {
     LEFT_ALONE.with(|n| n.set(0));
-    rt.key(close_chord());
+    rt.key(command('w'));
     rt.frame(FRAME);
-    if cfg!(target_os = "macos") {
-        LEFT_ALONE.with(Cell::get) == 1
-    } else {
-        rt.shell_request.take().is_some()
-    }
+    LEFT_ALONE.with(Cell::get) == 1
 }
 
 fn shows(rt: &Runtime<App>, s: &str) -> bool {
@@ -132,6 +116,10 @@ fn command_w_closes_the_main_window_from_every_page() {
         "sheet",
         "actions",
         "delete-confirm",
+        "pair-iphone-choose",
+        "pair-iphone-qr",
+        "pair-iphone-confirm",
+        "pair-iphone-done",
         // Before the vault.
         "locked",
         "welcome",
@@ -197,22 +185,19 @@ fn command_w_closes_the_quick_panel() {
     for scene in ["empty", "filtering", "no-match", "locked", "not-set-up"] {
         let mut rt = quick_panel(scene);
         assert!(!closing(&rt), "{scene} starts open");
-        rt.key(close_chord());
+        rt.key(command('w'));
         rt.frame(FRAME);
-        assert!(
-            closing(&rt),
-            "the close shortcut closes the panel from {scene}"
-        );
+        assert!(closing(&rt), "⌘W closes the panel from {scene}");
     }
 
-    // The actions take Esc before the panel does; the close shortcut still works.
+    // ⌘K's actions take Esc before the panel does; ⌘W closes the panel all the same.
     let mut rt = quick_panel("filtering");
     rt.key(command('k'));
     rt.frame(FRAME);
     assert!(rt.state.nav.palette.is_some(), "the actions are open");
-    rt.key(close_chord());
+    rt.key(command('w'));
     rt.frame(FRAME);
-    assert!(closing(&rt), "the close shortcut works over the actions");
+    assert!(closing(&rt), "⌘W closes the panel over its actions");
 }
 
 /// A new vault's 24 words exist only in this window, and closing it quits:
@@ -245,7 +230,7 @@ fn command_w_keeps_recovery_words_that_were_not_saved() {
     assert!(!closes(&mut rt), "however often it's asked");
 }
 
-/// The close shortcut closes the panel as a click outside it does: an Ask is
+/// ⌘W closes the panel as a click outside it does: an Ask it shows is
 /// cancelled, which the asker may retry, never denied, which holds it off.
 #[test]
 fn command_w_cancels_an_ask_instead_of_denying_it() {
@@ -255,16 +240,13 @@ fn command_w_cancels_an_ask_instead_of_denying_it() {
         rt.state.daemon = daemon;
         rt.update(|s, _| s.ask.as_mut().unwrap().id = Some("ask-1".into()));
         rt.frame(FRAME);
-        rt.key(close_chord());
+        rt.key(command('w'));
         rt.frame(FRAME);
-        assert!(
-            closing(&rt),
-            "the close shortcut closes the panel from {scene}"
-        );
+        assert!(closing(&rt), "⌘W closes the panel from {scene}");
         let decisions: Vec<_> = jobs
             .try_iter()
             .filter_map(|j| match j {
-                Job::AskDecide { id, decision } => Some((id, decision)),
+                Job::AskDecide { id, decision, .. } => Some((id, decision)),
                 _ => None,
             })
             .collect();

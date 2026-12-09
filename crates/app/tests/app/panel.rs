@@ -596,6 +596,51 @@ fn it_opens_under_the_pointer_near_the_top() {
     assert!(margin + panel::SIZE.1 <= 900.0);
 }
 
+/// With every hint showing (a login with a username and a code), each one,
+/// `esc Close` last, sits whole inside the footer, at the panel's size and
+/// in a card too narrow for everything: what ⏎ does gives up its room, and
+/// no key is cut at the card's edge.
+#[test]
+fn the_footer_hints_fit_inside_the_card() {
+    for (width, dark) in [(panel::SIZE.0, true), (panel::SIZE.0, false), (520.0, true)] {
+        let app = rune::tooling::initial_state(&panel::spec(), Some("empty"));
+        let mut rt = Runtime::new(
+            app,
+            panel::view::panel,
+            (width, panel::SIZE.1),
+            Env {
+                system_dark: dark,
+                scale: 1.0,
+            },
+        );
+        rt.frame(0.0);
+        frames(&mut rt, 10);
+        let card = find(&rt, "card").expect("the card").0;
+        let right = card[0] + card[2] - 16.0;
+        let lead = find(&rt, "footer-lead").expect("what ⏎ does").0;
+        let mut left = lead[0] + lead[2];
+        for key in ["h-user", "h-code", "h-actions", "h-close"] {
+            let rect = find(&rt, key).unwrap_or_else(|| panic!("{key} shows")).0;
+            assert!(
+                rect[0] >= left,
+                "{key} at {rect:?} overlaps what's before it ({left})"
+            );
+            assert!(
+                rect[0] + rect[2] <= right + 0.5,
+                "{key} at {rect:?} runs past the footer's edge ({right})"
+            );
+            left = rect[0] + rect[2];
+        }
+        let close = rt
+            .elements()
+            .into_iter()
+            .rfind(|e| e.text.as_deref() == Some("Close"))
+            .expect("Close")
+            .rect;
+        assert!(close[0] + close[2] <= right + 0.5, "Close at {close:?}");
+    }
+}
+
 #[test]
 fn a_copy_confirms_then_closes_and_reopens_clean() {
     let mut rt = runtime("empty", true);
@@ -1584,7 +1629,7 @@ fn an_ask_takes_the_card_and_its_keys() {
     assert!(shows(&rt, "api.openai.com/v1"));
     assert!(shows(&rt, "python eval.py"));
     assert!(shows(&rt, "“Run changelog eval”"), "the purpose, quoted");
-    assert!(shows(&rt, "Allow 15m"));
+    assert!(shows(&rt, "Allow 15 min"));
     assert_eq!(footer(&rt), "Allow once");
     // A key that isn't the Ask's never reaches the vault behind the card.
     press(&mut rt, Key::Text("g".into()));
@@ -1628,15 +1673,23 @@ fn a_locked_ask_waits_without_auto_unlocking() {
 
 fn live_ask_prompt(id: &str) -> deadbolt_proto::daemon::AskPrompt {
     deadbolt_proto::daemon::AskPrompt {
+        origin_device: None,
+        remote: false,
+        candidates: vec![],
         id: id.into(),
         caller: "OpenCode".into(),
         purpose: "Run changelog eval".into(),
         service: "OpenAI API".into(),
+        items: vec![deadbolt_proto::daemon::AskPromptItem {
+            title: "OpenAI API".into(),
+            field: "credential".into(),
+        }],
         vault: "AI".into(),
         destination: "api.openai.com/v1".into(),
         carried: "Bearer header".into(),
         command: "python eval.py".into(),
         expires_secs: 58,
+        confirm: None,
     }
 }
 
@@ -1663,7 +1716,7 @@ fn shortcut_and_show_panel_cancel_and_clear_pending_ask_in_every_phase() {
     let decisions: Vec<_> = jobs
         .try_iter()
         .filter_map(|j| match j {
-            Job::AskDecide { id, decision } => Some((id, decision)),
+            Job::AskDecide { id, decision, .. } => Some((id, decision)),
             _ => None,
         })
         .collect();
@@ -1691,7 +1744,7 @@ fn shortcut_and_show_panel_cancel_and_clear_pending_ask_in_every_phase() {
     let first: Vec<_> = jobs
         .try_iter()
         .filter_map(|j| match j {
-            Job::AskDecide { id, decision } => Some((id, decision)),
+            Job::AskDecide { id, decision, .. } => Some((id, decision)),
             _ => None,
         })
         .collect();
@@ -1750,7 +1803,7 @@ fn locked_ask_escape_from_focused_passphrase_sends_deny_not_cancel() {
     let decisions: Vec<_> = jobs
         .try_iter()
         .filter_map(|j| match j {
-            Job::AskDecide { id, decision } => Some((id, decision)),
+            Job::AskDecide { id, decision, .. } => Some((id, decision)),
             _ => None,
         })
         .collect();
@@ -1792,7 +1845,7 @@ fn clicking_away_from_ask_cancels_immediately_and_resists_late_updates() {
     let decisions: Vec<_> = jobs
         .try_iter()
         .filter_map(|j| match j {
-            Job::AskDecide { id, decision } => Some((id, decision)),
+            Job::AskDecide { id, decision, .. } => Some((id, decision)),
             _ => None,
         })
         .collect();
@@ -1864,7 +1917,7 @@ fn ask_footer_buttons_click_and_card_shrink_wraps_content() {
         let decisions: Vec<_> = jobs
             .try_iter()
             .filter_map(|j| match j {
-                Job::AskDecide { id, decision } => Some((id, decision)),
+                Job::AskDecide { id, decision, .. } => Some((id, decision)),
                 _ => None,
             })
             .collect();
@@ -1944,4 +1997,395 @@ fn clicking_a_field_row_in_panel_copies_that_field_and_confirms() {
 
     assert_eq!(board(&clip).as_deref(), Some("sam@example.com"));
     assert!(matches!(phase(&rt), Phase::Copied { .. }));
+}
+
+/// Remote exact & fuzzy Ask cards construct headlines from verified device metadata,
+/// render exact item titles & fields, strip format controls, parse canonical hosts,
+/// keep the card open and retryable across Touch ID failures, and close on `Ok`.
+#[test]
+fn remote_exact_and_fuzzy_asks_render_trusted_fields_and_survive_touch_id_retry() {
+    use deadbolt_app::daemon::{Done, Failure};
+    use deadbolt_proto::daemon::{
+        AskCandidate, AskDecision, AskPrompt, AskPromptItem, ChosenTarget,
+    };
+
+    // 1. Remote exact scene renders device headline + resolved item title + field badge.
+    let mut exact = runtime("ask-remote-exact", true);
+    frames(&mut exact, 2);
+    assert!(shows(&exact, "Approve from workstation"));
+    assert!(shows(&exact, "OpenAI Production"));
+    assert!(shows(&exact, "credential"));
+    let exact_rect = find(&exact, "card").expect("exact ask card").0;
+    assert!(
+        exact_rect[3] <= panel::SIZE.1 - panel::MARGIN * 2.0 + 1.0,
+        "remote exact card fits inside panel bounds ({exact_rect:?})"
+    );
+
+    // 2. Remote fuzzy scene + Touch ID busy -> error -> retry -> Ok dismissal.
+    let mut rt = runtime("ask-remote-fuzzy", true);
+    let (daemon, jobs, _replies) = Daemon::scripted();
+    rt.state.daemon = daemon;
+    rt.update(|s, _| s.ask.as_mut().unwrap().id = Some("ask-remote-1".into()));
+    frames(&mut rt, 2);
+
+    assert!(shows(&rt, "Approve from devbox"));
+    assert!(shows(&rt, "Cross-device"));
+    assert!(shows(&rt, "Allow once"));
+    assert!(shows(&rt, "OpenAI Production"));
+    assert!(shows(&rt, "OpenAI Staging"));
+    let card_rect = find(&rt, "card").expect("ask card").0;
+    assert!(
+        card_rect[3] <= panel::SIZE.1 - panel::MARGIN * 2.0 + 1.0,
+        "remote fuzzy card fits inside panel bounds ({card_rect:?})"
+    );
+
+    press(&mut rt, Key::Down);
+    assert_eq!(rt.state.ask.as_ref().unwrap().selected, 1);
+    press(&mut rt, Key::Enter);
+
+    // Card stays open in verifying state until Touch ID completes!
+    assert_eq!(phase(&rt), Phase::Open);
+    assert!(shows(&rt, "Verifying Touch ID…"));
+    assert_eq!(
+        rt.state.ask.as_ref().unwrap().id.as_deref(),
+        Some("ask-remote-1")
+    );
+
+    let decisions: Vec<_> = jobs
+        .try_iter()
+        .filter_map(|j| match j {
+            Job::AskDecide {
+                id,
+                decision,
+                chosen,
+            } => Some((id, decision, chosen)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].0, "ask-remote-1");
+    assert_eq!(decisions[0].1, AskDecision::AllowOnce);
+    assert_eq!(decisions[0].2[0].item_id, "item-1");
+
+    // While Touch ID is verifying, Escape, Deny button click, backdrop click,
+    // and macOS sheet focus loss MUST NOT dismiss the card or drop ask.id!
+    press(&mut rt, Key::Escape);
+    let (deny_r, _) = find(&rt, "h-deny").expect("deny button");
+    rt.pointer_down(deny_r[0] + 4.0, deny_r[1] + 4.0);
+    rt.pointer_up(deny_r[0] + 4.0, deny_r[1] + 4.0);
+    rt.pointer_down(2.0, 2.0);
+    rt.pointer_up(2.0, 2.0);
+    rt.update(|s, tx| s.panel_focus(false, tx));
+    frames(&mut rt, 1);
+    assert_eq!(phase(&rt), Phase::Open, "card stays open while verifying");
+    assert_eq!(
+        rt.state.ask.as_ref().unwrap().id.as_deref(),
+        Some("ask-remote-1"),
+        "ask id preserved while Touch ID is in flight"
+    );
+    assert_eq!(
+        jobs.try_iter()
+            .filter(|j| matches!(j, Job::AskDecide { .. }))
+            .count(),
+        0,
+        "no premature Cancel/Deny emitted during Touch ID verification"
+    );
+
+    // Touch ID cancelled -> card stays open, surfaces error, allows retry!
+    rt.update(|s, tx| {
+        s.apply(
+            Done::AskDecided {
+                id: "ask-remote-1".into(),
+                decision: AskDecision::AllowOnce,
+                result: Err(Failure::new("Touch ID was cancelled.")),
+            },
+            tx,
+        );
+    });
+    frames(&mut rt, 1);
+    assert_eq!(phase(&rt), Phase::Open);
+    assert!(shows(&rt, "Touch ID was cancelled."));
+    assert!(shows(&rt, "Allow once"));
+
+    // Retry Enter -> sends second AskDecide -> Ok dismisses cleanly!
+    press(&mut rt, Key::Enter);
+    assert_eq!(
+        jobs.try_iter()
+            .filter(|j| matches!(j, Job::AskDecide { .. }))
+            .count(),
+        1
+    );
+    rt.update(|s, tx| {
+        s.apply(
+            Done::AskDecided {
+                id: "ask-remote-1".into(),
+                decision: AskDecision::AllowOnce,
+                result: Ok(()),
+            },
+            tx,
+        );
+    });
+    assert!(matches!(phase(&rt), Phase::Closing { .. }));
+
+    // 3. Mouse click on cand-1 + full URL canonical host + Cf stripping on live prompt.
+    let mut rt = runtime("empty", true);
+    let (daemon, jobs, _replies) = Daemon::scripted();
+    rt.state.daemon = daemon;
+    let prompt = AskPrompt {
+        id: "ask-remote-2".into(),
+        origin_device: Some("iphone".into()),
+        remote: true,
+        candidates: vec![
+            AskCandidate {
+                target: ChosenTarget {
+                    vault: "v1".into(),
+                    item_id: "i-first".into(),
+                    field: "credential".into(),
+                },
+                title: "First Key".into(),
+                vault_name: "Personal".into(),
+            },
+            AskCandidate {
+                target: ChosenTarget {
+                    vault: "v1".into(),
+                    item_id: "i-second".into(),
+                    field: "credential".into(),
+                },
+                title: "Second Key".into(),
+                vault_name: "Personal".into(),
+            },
+        ],
+        caller: "agent\u{202e}spoof".into(),
+        purpose: "ship\u{2066}now".into(),
+        service: "Choose credential".into(),
+        items: vec![],
+        vault: "Personal".into(),
+        destination: "https://api.example.com:8443/v1".into(),
+        carried: "Bearer header".into(),
+        command: "curl\u{200f} https://api.example.com".into(),
+        expires_secs: 60,
+        confirm: None,
+    };
+    rt.update(move |s, tx| s.summon_ask(prompt, tx));
+    frames(&mut rt, 2);
+
+    assert!(shows(&rt, "Approve from iphone"));
+    assert!(shows(&rt, "Personal · api.example.com:8443"));
+    assert!(!shows(&rt, "https:"));
+    assert_eq!(rt.state.ask.as_ref().unwrap().caller, "agentspoof");
+    assert_eq!(rt.state.ask.as_ref().unwrap().purpose, "shipnow");
+
+    let (r, _) = find(&rt, "cand-1").expect("cand-1 row");
+    let (x, y) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(FRAME);
+    assert_eq!(rt.state.ask.as_ref().unwrap().selected, 1);
+
+    let (btn, _) = find(&rt, "h-session").expect("Allow 15 min button");
+    let (bx, by) = (btn[0] + btn[2] / 2.0, btn[1] + btn[3] / 2.0);
+    rt.pointer_down(bx, by);
+    rt.pointer_up(bx, by);
+    rt.frame(FRAME);
+
+    let decisions: Vec<_> = jobs
+        .try_iter()
+        .filter_map(|j| match j {
+            Job::AskDecide {
+                id,
+                decision,
+                chosen,
+            } => Some((id, decision, chosen)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].0, "ask-remote-2");
+    assert_eq!(decisions[0].1, AskDecision::AllowSession);
+    assert_eq!(decisions[0].2[0].item_id, "i-second");
+
+    // 4. Multi-item exact prompt (> 8 items) preserves all (title, field) entries without truncation.
+    let mut multi_rt = runtime("empty", true);
+    let multi_items: Vec<AskPromptItem> = (0..10)
+        .map(|i| AskPromptItem {
+            title: format!("Service Key {i}"),
+            field: format!("field_{i}"),
+        })
+        .collect();
+    let multi_prompt = AskPrompt {
+        id: "ask-multi-10".into(),
+        origin_device: Some("workstation".into()),
+        remote: true,
+        candidates: vec![],
+        caller: "OpenCode".into(),
+        purpose: String::new(),
+        service: "Service Key 0 (10 items)".into(),
+        items: multi_items.clone(),
+        vault: "Ops".into(),
+        destination: "api.openai.com/v1".into(),
+        carried: "Bearer header".into(),
+        command: "python deploy.py".into(),
+        expires_secs: 60,
+        confirm: None,
+    };
+    multi_rt.update(move |s, tx| s.summon_ask(multi_prompt, tx));
+    frames(&mut multi_rt, 2);
+    assert_eq!(multi_rt.state.ask.as_ref().unwrap().items, multi_items);
+    assert!(shows(&multi_rt, "Credentials"));
+    assert!(find(&multi_rt, "ask-cred-list").is_some());
+    assert!(find(&multi_rt, "cred-0").is_some());
+    assert!(find(&multi_rt, "cred-9").is_some());
+}
+
+/// A remote card keeps the caller's own claims apart from the verified
+/// headline, and closes when the daemon reports the ask was withdrawn.
+#[test]
+fn a_remote_card_splits_caller_claims_and_closes_when_withdrawn() {
+    use deadbolt_app::daemon::{Done, Failure};
+    use deadbolt_proto::daemon::{AskDecision, ErrorCode};
+
+    let mut rt = runtime("ask-remote-exact", true);
+    let (daemon, _jobs, _replies) = Daemon::scripted();
+    rt.state.daemon = daemon;
+    rt.update(|s, _| s.ask.as_mut().unwrap().id = Some("ask-gone".into()));
+    frames(&mut rt, 2);
+    assert!(shows(&rt, "Approve from workstation"));
+    assert!(shows(&rt, "AI · api.openai.com"));
+    assert!(shows(&rt, "Caller-supplied · not verified"));
+    assert!(shows(&rt, "OpenCode"));
+    assert!(shows(&rt, "Allow 15 min"));
+    assert_eq!(footer(&rt), "Allow once");
+
+    press(&mut rt, Key::Enter);
+    assert!(shows(&rt, "Verifying Touch ID…"));
+    rt.update(|s, tx| {
+        s.apply(
+            Done::AskDecided {
+                id: "ask-gone".into(),
+                decision: AskDecision::AllowOnce,
+                result: Err(Failure {
+                    code: Some(ErrorCode::Withdrawn),
+                    message: "approval is no longer pending".into(),
+                }),
+            },
+            tx,
+        );
+    });
+    assert!(matches!(phase(&rt), Phase::Closing { .. }));
+}
+
+/// Locking while a remote Touch ID approval is in flight clears `ask.deciding`
+/// so Escape still denies and dismisses the card; disconnecting clears `ask`
+/// so the panel is never trapped.
+#[test]
+fn ask_deciding_does_not_trap_panel_on_lock_or_disconnect() {
+    use deadbolt_app::daemon::{Done, Job};
+    use deadbolt_proto::daemon::AskDecision;
+
+    let mut rt = runtime("ask-remote-exact", true);
+    let (daemon, jobs, _replies) = Daemon::scripted();
+    rt.state.daemon = daemon;
+    rt.update(|s, _| s.ask.as_mut().unwrap().id = Some("ask-lock-esc".into()));
+    frames(&mut rt, 2);
+
+    press(&mut rt, Key::Enter);
+    assert!(shows(&rt, "Verifying Touch ID…"));
+    let _ = jobs.try_iter().count();
+
+    // Daemon locks mid-UV: deciding clears and Esc denies + dismisses cleanly.
+    rt.update(|s, tx| s.apply(Done::Locked(Ok(())), tx));
+    frames(&mut rt, 2);
+    assert_eq!(rt.state.screen, Screen::Locked);
+    assert_eq!(rt.state.ask.as_ref().and_then(|a| a.deciding), None);
+    press(&mut rt, Key::Escape);
+    assert!(matches!(phase(&rt), Phase::Closing { .. }));
+    assert!(jobs.try_iter().any(|j| matches!(
+        j,
+        Job::AskDecide {
+            id,
+            decision: AskDecision::Deny,
+            ..
+        } if id == "ask-lock-esc"
+    )));
+
+    // Daemon stops mid-UV: `fail` clears `ask` so Esc closes the panel.
+    let mut rt = runtime("ask-remote-exact", true);
+    let (daemon, _jobs, _replies) = Daemon::scripted();
+    rt.state.daemon = daemon;
+    rt.update(|s, _| s.ask.as_mut().unwrap().id = Some("ask-stop-esc".into()));
+    frames(&mut rt, 2);
+    press(&mut rt, Key::Enter);
+    rt.update(|s, tx| s.apply(Done::Status(None), tx));
+    frames(&mut rt, 2);
+    assert!(matches!(rt.state.screen, Screen::Failed(_)));
+    assert!(rt.state.ask.is_none());
+    press(&mut rt, Key::Escape);
+    assert!(matches!(phase(&rt), Phase::Closing { .. }));
+}
+
+/// Fuzzy candidate display fields are sanitized against control/bidi injection
+/// while the raw `ChosenTarget` stays intact when sent in `AskDecide`.
+#[test]
+fn ask_candidates_sanitize_display_but_keep_raw_chosen_target() {
+    use deadbolt_app::daemon::Job;
+    use deadbolt_proto::daemon::{AskCandidate, AskDecision, AskPrompt, ChosenTarget};
+
+    let mut rt = runtime("empty", true);
+    let (daemon, jobs, _replies) = Daemon::scripted();
+    rt.state.daemon = daemon;
+    let raw_field = "api\u{202e}_key\nspoof";
+    let prompt = AskPrompt {
+        id: "ask-sanitize".into(),
+        origin_device: Some("devbox".into()),
+        remote: false,
+        candidates: vec![AskCandidate {
+            target: ChosenTarget {
+                vault: "v-raw\n1".into(),
+                item_id: "i-raw\t1".into(),
+                field: raw_field.into(),
+            },
+            title: "Prod\u{202e}Key\nEvil".into(),
+            vault_name: "Ops\x1b[31mVault".into(),
+        }],
+        caller: "OpenCode".into(),
+        purpose: String::new(),
+        service: "Choose credential".into(),
+        items: Vec::new(),
+        vault: String::new(),
+        destination: "api.example.com".into(),
+        carried: "Bearer header".into(),
+        command: String::new(),
+        expires_secs: 60,
+        confirm: None,
+    };
+    rt.update(move |s, tx| s.summon_ask(prompt, tx));
+    frames(&mut rt, 2);
+
+    let cand = &rt.state.ask.as_ref().unwrap().candidates[0];
+    assert!(!cand.title.contains('\u{202e}') && !cand.title.contains('\n'));
+    assert!(!cand.vault_name.contains('\x1b'));
+    assert_eq!(cand.target.field, raw_field);
+    // Rendered element text contains no bidi/control chars from target.field.
+    assert!(rt.elements().iter().all(|e| {
+        e.text
+            .as_deref()
+            .is_none_or(|t| !t.contains('\u{202e}') && !t.contains('\x1b'))
+    }));
+
+    press(&mut rt, Key::Enter);
+    let chosen = jobs
+        .try_iter()
+        .find_map(|j| match j {
+            Job::AskDecide {
+                decision: AskDecision::AllowOnce,
+                chosen,
+                ..
+            } => Some(chosen),
+            _ => None,
+        })
+        .expect("AskDecide sent");
+    assert_eq!(chosen.len(), 1);
+    assert_eq!(chosen[0].vault, "v-raw\n1");
+    assert_eq!(chosen[0].item_id, "i-raw\t1");
+    assert_eq!(chosen[0].field, raw_field);
 }

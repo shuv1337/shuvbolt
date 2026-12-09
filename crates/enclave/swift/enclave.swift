@@ -331,16 +331,20 @@ private func runWatch() -> Never {
         object: nil,
         queue: nil
     ) { _ in
-        lastLocked = true
-        say("lock")
+        if !lastLocked && !isConsoleUnlocked() {
+            lastLocked = true
+            say("lock")
+        }
     }
     let _unlockObs = distributedCenter.addObserver(
         forName: Notification.Name("com.apple.screenIsUnlocked"),
         object: nil,
         queue: nil
     ) { _ in
-        lastLocked = false
-        say("unlock")
+        if lastLocked && isConsoleUnlocked() {
+            lastLocked = false
+            say("unlock")
+        }
     }
 
     let timer = Timer(timeInterval: 2.0, repeats: true) { _ in
@@ -359,6 +363,7 @@ private func runWatch() -> Never {
     }
     RunLoop.current.add(timer, forMode: .default)
     say("ready")
+    say(lastLocked ? "state=locked" : "state=unlocked")
     withExtendedLifetime((_sleepObs, _resignObs, _lockObs, _unlockObs, timer)) {
         RunLoop.current.run()
     }

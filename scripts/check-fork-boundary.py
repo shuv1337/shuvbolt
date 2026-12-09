@@ -170,15 +170,16 @@ def canonical(c):
     c.tokens("crates/enclave/swift/Info.plist", f"<string>{APP_ID}.enclave</string>")
     c.tokens(
         "ios/project.yml",
-        "name: Shuvbolt",
-        f"DEADBOLT_BUNDLE_ID: {APP_ID}.ios",
+        f"PRODUCT_BUNDLE_IDENTIFIER: {APP_ID}.ios",
+        f"PRODUCT_BUNDLE_IDENTIFIER: {APP_ID}.ios.autofill",
+        f"AppGroupIdentifier: group.{APP_ID}.ios",
         "CFBundleDisplayName: Shuvbolt",
         "PRODUCT_NAME: Shuvbolt",
         "ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon",
-        forbidden=("anomaly.deadbolt.ios", "anomaly.deadbolt.mobile-export"),
+        forbidden=("anomaly.deadbolt.ios",),
     )
-    c.tokens("ios/Shared/Keychain.swift", f"{APP_ID}.ios", forbidden=("anomaly.deadbolt.ios",))
-    c.tokens("crates/cli/src/mobile.rs", "open it in Shuvbolt.")
+    c.tokens("ios/Shared/KeychainStore.swift", f"{APP_ID}.ios", forbidden=("anomaly.deadbolt.ios",))
+    c.tokens("ios/Shared/AppGroup.swift", f"group.{APP_ID}.ios", forbidden=("anomaly.deadbolt.ios",))
     for page in ("popup", "menu"):
         c.tokens(f"extension/static/{page}.html", "<title>Shuvbolt</title>")
         # Markup the extension shows: no Deadbolt text outside comments.
@@ -301,7 +302,7 @@ def main():
         release_boundary(c)
         for path in ("FORK_CONTRACT.md", "UPSTREAM_SYNC.md"):
             c.tokens(path, "anomalyco/deadbolt", "9e76cf2", "74b0257")
-        c.tokens("Cargo.toml", 'license = "UNLICENSED"')
+        c.tokens("Cargo.toml", 'license = "MIT"')
         c.tokens(
             "README.md", "Shuvbolt", "`shuvbolt", "anomalyco/deadbolt",
             forbidden=("deadbolt.pw/install", "anomalyco/tap/deadbolt", "@deadbolt/cli"),

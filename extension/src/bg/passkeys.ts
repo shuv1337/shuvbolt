@@ -10,10 +10,11 @@
 // can't reach: the toolbar popup for a modal call, the inline menu for an
 // autofill one.
 
-import type { FieldRole, HookReply, MenuPasskey, PasskeyChoice, PasskeyPrompt, PasskeyReply, PickReply, ToBackground } from "../messages"
+import { CeremonySurface } from "./ceremony"
+import type { CredentialSignal, FieldRole, HookReply, MenuPasskey, PasskeyChoice, PasskeyPrompt, PasskeyReply, PickReply, ToBackground } from "../messages"
 import { IDENTIFIER_ROLES } from "../messages"
 import { isB64url, isRef, type Passkey, type PasskeysReply, type UserVerification, type ReplyFor, type RequestBody } from "../protocol"
-import { frameChain, fromExtensionPage, newToken, sameSiteTop, type FrameTarget } from "./frames"
+import { frameChain, fromExtensionPage, loginFrameTop, newToken, sendToFrame, type FrameTarget } from "./frames"
 import { HostError, type VaultBackend } from "./backend"
 import { openPopupFor } from "./save"
 import { fillableOrigin, namesHost, noRpId, senderOrigin, siteOf } from "./site"
@@ -37,10 +38,14 @@ const MAX_LISTED = 64
 /** The vault passphrase a prompt typed here; the host refuses more. */
 const MAX_PASSPHRASE = 1024
 const BADGE = "#f02e29"
+const UTF8 = new TextEncoder()
 
 const NOT_ALLOWED = "The operation either timed out or was not allowed."
 const fail = (name: string, message = NOT_ALLOWED): HookReply => ({ error: { name, message } })
 const FALLBACK: HookReply = { fallback: true }
+/** chrome.storage.session: the documents whose autofill sign-in the browser got while Deadbolt wasn't ready (see Passkeys.later). */
+const LATER_KEY = "pk:later"
+const LATER_MAX = 32
 /** Thrown once a call has ended (aborted, navigated, closed) to stop its work. */
 const GONE = new Error("the call ended")
 
@@ -65,6 +70,7 @@ interface CreateOptions extends CommonOptions {
   algorithms: number[]
   exclude: string[]
   attachment?: string
+  attestation?: string
 }
 
 /** A page's call, from the moment it arrives until it's answered. */
@@ -155,11 +161,64 @@ export function parseOptions(kind: "get" | "create", raw: unknown): GetOptions |
     return allow && { kind, ...common, allow, mediation: optional(o.mediation) }
   }
   const user = o.user ?? {}
-  if (!isB64url(user.id, MAX_USER_ID) || typeof user.name !== "string" || new TextEncoder().encode(user.name).length > MAX_USER_NAME) return null
+  if (!isB64url(user.id, MAX_USER_ID) || typeof user.name !== "string" || UTF8.encode(user.name).length > MAX_USER_NAME) return null
   // Every algorithm the site lists, or none (the default, ES256 among them).
   const algorithms = Array.isArray(o.algorithms) && o.algorithms.length <= MAX_LISTED && o.algorithms.every((a: unknown) => typeof a === "number") ? (o.algorithms as number[]) : null
   const exclude = ids(o.exclude)
-  return exclude && algorithms && { kind, ...common, user: { id: user.id, name: user.name }, algorithms, exclude, attachment: optional(o.attachment) }
+  return exclude && algorithms && { kind, ...common, user: { id: user.id, name: user.name }, algorithms, exclude, attachment: optional(o.attachment), attestation: optional(o.attestation) }
+}
+
+/** Upper bounds on WebAuthn signal inputs checked in the worker to prevent unbounded CPU/memory DoS. */
+const MAX_SIGNAL_B64 = 1 << 16
+const MAX_SIGNAL_IDS = 1024
+const MAX_SIGNAL_TOTAL = 1 << 18
+/** Canonical unpadded base64url trailing characters whose unused low bits are all zero (RFC 4648 §5). */
+const B64_TAIL_2 = /[AQgw]$/
+const B64_TAIL_3 = /[AEIMQUYcgkosw048]$/
+
+/** Canonical unpadded base64url within `max`, checked without decoding or copying the string. */
+const canonicalB64url = (v: unknown, max = MAX_SIGNAL_B64): v is string => {
+  if (!isB64url(v, max)) return false
+  const rem = v.length & 3
+  if (rem === 1) return false
+  if (rem === 2) return B64_TAIL_2.test(v)
+  if (rem === 3) return B64_TAIL_3.test(v)
+  return true
+}
+
+/**
+ * A complete L3 signal dictionary of canonical base64url, or null: the
+ * page's TypeError. `fits` is whether it's within what Deadbolt stores; one
+ * that isn't is still a valid signal, left to the browser alone.
+ */
+export function signalOptions(raw: unknown): { signal: CredentialSignal; fits: boolean } | null {
+  if (!raw || typeof raw !== "object") return null
+  const o = raw as Record<string, unknown>
+  if (typeof o.rpId !== "string") return null
+  if (o.kind === "unknown")
+    return canonicalB64url(o.credentialId) ? { signal: { kind: o.kind, rpId: o.rpId, credentialId: o.credentialId }, fits: o.credentialId.length <= MAX_CREDENTIAL_ID } : null
+  if (!canonicalB64url(o.userId)) return null
+  const user = o.userId.length <= MAX_USER_ID
+  if (o.kind === "accepted" && Array.isArray(o.allAcceptedCredentialIds) && o.allAcceptedCredentialIds.length <= MAX_SIGNAL_IDS) {
+    let total = 0
+    for (const id of o.allAcceptedCredentialIds) {
+      if (!canonicalB64url(id)) return null
+      total += id.length
+      if (total > MAX_SIGNAL_TOTAL) return null
+    }
+    const ids = o.allAcceptedCredentialIds as string[]
+    return { signal: { kind: o.kind, rpId: o.rpId, userId: o.userId, allAcceptedCredentialIds: ids }, fits: user && ids.length <= MAX_LISTED && ids.every((id) => id.length <= MAX_CREDENTIAL_ID) }
+  }
+  if (o.kind === "details" && typeof o.name === "string" && typeof o.displayName === "string") {
+    const fitsText = (s: string) => s.length <= MAX_USER_NAME && UTF8.encode(s).length <= MAX_USER_NAME
+    return { signal: { kind: o.kind, rpId: o.rpId, userId: o.userId, name: o.name, displayName: o.displayName }, fits: user && fitsText(o.name) && fitsText(o.displayName) }
+  }
+  return null
+}
+
+/** Whether `rpId` is plainly the page's own: its relying party, or its host where Deadbolt names none. */
+function ownRpId(page: URL, rpId: string): boolean {
+  return !!rpIdFor(page, rpId) || (noRpId(page.hostname) && namesHost(page.hostname, rpId))
 }
 
 export interface PasskeyOptions {
@@ -180,6 +239,7 @@ interface Lister {
 }
 
 export class Passkeys {
+  readonly surface = new CeremonySurface((tab, id, choice) => this.choose(tab, id, choice))
   /** Only the guarded provider chain supplies this one-ceremony authority. */
   automatic?: (target: FrameTarget, keys: Passkey[], optional?: boolean) => Promise<{ ref: string; signal: AbortSignal } | null | undefined>
   automaticSession?: (target: FrameTarget) => AbortSignal | undefined
@@ -211,15 +271,81 @@ export class Passkeys {
     })
     chrome.webNavigation.onCommitted.addListener((d) => this.navigated(d))
     chrome.tabs.onRemoved.addListener((tabId) => this.forgetTab(tabId))
+    this.host.onChange((status) => void (status.state === "ready" && this.unlocked()))
+  }
+
+  private laterQueue: Promise<unknown> = Promise.resolve()
+
+  /**
+   * An autofill sign-in made while Deadbolt is locked or away goes to the
+   * browser, whose dropdown is all there is to show. The browser can't be
+   * asked to give it back, and its dropdown would cover Deadbolt's menu from
+   * the unlock on, so the document is remembered (past a worker restart) and
+   * its hook keeps the browser's call on a signal of its own: at the unlock
+   * the hook ends that call and asks again (see unlocked, passkey-hook.ts).
+   * The page's promise never notices. With Deadbolt left locked, removed or
+   * turned off, nothing is ever taken back.
+   */
+  private later(p: FrameTarget): HookReply {
+    const doc = { tabId: p.tabId, frameId: p.frameId, documentId: p.documentId, origin: p.origin }
+    this.laterQueue = this.laterQueue.then(async () => {
+      const had: FrameTarget[] = ((await chrome.storage.session.get(LATER_KEY))[LATER_KEY] as FrameTarget[] | undefined) ?? []
+      await chrome.storage.session.set({ [LATER_KEY]: [...had.filter((d) => d.documentId !== doc.documentId), doc].slice(-LATER_MAX) })
+    }).catch(() => {})
+    return { fallback: true, later: true }
+  }
+
+  /** Deadbolt is ready: every document whose autofill sign-in the browser has asks again (see later). */
+  unlocked(): Promise<unknown> {
+    return (this.laterQueue = this.laterQueue.then(async () => {
+      const docs: FrameTarget[] = ((await chrome.storage.session.get(LATER_KEY))[LATER_KEY] as FrameTarget[] | undefined) ?? []
+      if (!docs.length) return
+      await chrome.storage.session.remove(LATER_KEY)
+      await Promise.all(docs.map((d) => sendToFrame(d, { type: "db:passkey-retry" })))
+    }).catch(() => {}))
   }
 
   async handle(message: ToBackground, sender: chrome.runtime.MessageSender): Promise<unknown> {
     switch (message.type) {
+      case "pk:capabilities": {
+        const frame = this.frameOf(sender)
+        if (!("tabId" in frame) || !await this.sameOrigin(frame)) return { ready: false }
+        await this.host.connect().catch(() => {})
+        return { ready: this.host.status.state === "ready" && this.host.capabilities.includes("passkeys") }
+      }
+      case "pk:signal": {
+        const parsed = signalOptions(message.options)
+        if (!parsed) return fail("TypeError", "Invalid credential signal options.")
+        const { signal, fits } = parsed
+        const frame = this.frameOf(sender)
+        if ("error" in frame) return fail("SecurityError", "This relying party ID isn't this site's.")
+        // `{}` resolves the page's call after the browser's own signal, if it
+        // has one; a fallback leaves the rpId to the browser to judge.
+        if (!("tabId" in frame)) {
+          // Incognito, say, where Deadbolt keeps nothing: the page's own rpId needs no browser to vouch for it.
+          const page = sender.id === chrome.runtime.id ? senderOrigin(sender) : null
+          return page && fillableOrigin(page) && ownRpId(page, signal.rpId) ? {} : FALLBACK
+        }
+        if (!await this.sameOrigin(frame)) return fail("SecurityError", "This relying party ID isn't this site's.")
+        const page = new URL(frame.origin)
+        if (!rpIdFor(page, signal.rpId)) {
+          if (ownRpId(page, signal.rpId)) return {}
+          if (this.host.status.state !== "ready" || !this.host.capabilities.includes("passkeys")) return FALLBACK
+          return fail("SecurityError", "This relying party ID isn't this site's.")
+        }
+        // Resolve after validation, not after vault work: credential presence
+        // must not be observable through success, errors, or response timing.
+        // A signal past what Deadbolt stores is the browser's alone.
+        if (fits) void this.host.send({ type: "passkey-signal", origin: frame.origin, signal }).catch(() => {})
+        return {}
+      }
       case "pk:get":
       case "pk:create":
         return this.request(message.type === "pk:get" ? "get" : "create", sender, message.request, message.options, message.allowed)
       case "pk:cancel":
         return this.cancelFrom(sender, message.request)
+      case "pk:surface-choose":
+        return this.surface.answer(message.token, sender, message.choice)
       case "pk:popup-choose":
         return fromExtensionPage(sender, "popup.html") ? this.choose(message.tabId, String(message.id), message.choice) : { ok: false }
     }
@@ -278,9 +404,12 @@ export class Passkeys {
     if (!options) return FALLBACK
     // A call asking for client extension outputs Deadbolt doesn't make (`prf`,
     // a required `largeBlob`, enforced credProtect, ...) would get empty
-    // results it can't use: the browser's own authenticator answers those.
-    if (options.hasUnsupportedExtensions) return FALLBACK
+    // results it can't use: the browser's own authenticator answers those. An
+    // autofill sign-in goes on without Shuvbolt's passkeys: its logins may still
+    // hold it (see conditional).
     const conditional = options.kind === "get" && options.mediation === "conditional"
+    if (options.hasUnsupportedExtensions && !conditional) return FALLBACK
+    if (options.kind === "create" && (options.attestation === "direct" || options.attestation === "enterprise")) return FALLBACK
     p.automaticOptional = conditional
     const automatic = !conditional && this.automaticSession?.(p)
     if (automatic) this.bindAutomatic(p, automatic)
@@ -294,7 +423,7 @@ export class Passkeys {
       return FALLBACK
     }
     // Off one origin all the way up, only a login frame's autofill sign-in is Deadbolt's (see conditional).
-    if (!same && !(conditional && (await sameSiteTop(p)))) return FALLBACK
+    if (!same && !(conditional && (await loginFrameTop(p)))) return FALLBACK
     this.live(p)
     p.framed = !same
     // Another site's rpId is a SecurityError, as the browser refuses it. A page
@@ -310,8 +439,8 @@ export class Passkeys {
 
     await this.host.connect()
     this.live(p)
-    // Locked or not running: Deadbolt has no menu to offer, and the browser's dropdown covers nothing.
-    if (this.host.status.state !== "ready") return FALLBACK
+    // Locked or not running: Deadbolt has no menu to offer, and the browser's dropdown covers nothing until it does (see later).
+    if (this.host.status.state !== "ready") return conditional ? this.later(p) : FALLBACK
     if (options.kind === "get" && conditional) return this.conditional(p, options)
     if (!this.host.capabilities.includes("passkeys")) return FALLBACK
     const listed = await this.passkeysFor(p, options.rpId)
@@ -349,7 +478,7 @@ export class Passkeys {
 
   /**
    * An autofill sign-in (mediation "conditional"), on the top page or in a
-   * login frame (see sameSiteTop): where Deadbolt's inline menu opens on the
+   * login frame (see loginFrameTop): where Deadbolt's inline menu opens on the
    * page's login fields. The browser draws its own autofill dropdown (other
    * providers' passkeys, such as Apple Passwords') in browser UI, above
    * anything a page or an extension shows, so whenever Deadbolt has
@@ -361,15 +490,17 @@ export class Passkeys {
    * reaches the browser's sheet and every other provider whenever Deadbolt
    * has no passkey for it (docs/autofill.md, Passkeys).
    *
-   * In a login frame on another origin of the site (Apple's sign-in frame
-   * in App Store Connect), the client data the daemon signs, never
-   * crossOrigin, wouldn't be true: the call is held for the logins alone.
+   * In a login frame on another origin (Apple's sign-in frame in App Store
+   * Connect, or in iCloud, a trusted embed on another site), the client data
+   * the daemon signs, never crossOrigin, wouldn't be true: the call is held
+   * for the logins alone. So is one asking for client extension outputs
+   * Deadbolt doesn't make (`prf`, `largeBlob`): its passkeys can't answer.
    */
   private async conditional(p: Pending, o: GetOptions): Promise<HookReply> {
     let passkeys: Passkey[] = []
     let canVerify = false
     let passphrase = false
-    if (!p.framed && this.host.capabilities.includes("passkeys")) {
+    if (!p.framed && !o.hasUnsupportedExtensions && this.host.capabilities.includes("passkeys")) {
       const listed = await this.passkeysFor(p, o.rpId)
       if (!("passkeys" in listed)) return listed
       p.rpId = listed.rpId
@@ -517,6 +648,8 @@ export class Passkeys {
     return new Promise<PasskeyChoice>((resolve) => {
       p.prompt = prompt
       p.choose = (choice) => {
+        this.surface.end(prompt.id)
+        void chrome.runtime.sendMessage({ type: "pk:changed", tabId: p.tabId }).catch(() => {})
         p.prompt = undefined
         p.choose = undefined
         p.attempt = undefined
@@ -526,7 +659,7 @@ export class Passkeys {
       if (run) p.attempt = (choice) => this.attempt(p, run, choice)
       p.timer = setTimeout(() => this.finish(p, fail("NotAllowedError")), ms)
       this.badge(p.tabId, "1")
-      void this.openPopup(p.tabId, () => p.prompt?.id === prompt.id)
+      void this.surface.open(p, prompt, () => { if (p.prompt?.id === prompt.id) void this.openPopup(p.tabId, () => p.prompt?.id === prompt.id) })
     })
   }
 
@@ -618,7 +751,7 @@ export class Passkeys {
 
   /** Whether `p`'s frame is still where its call may be Deadbolt's: one origin all the way up, or, held in a login frame, one site. */
   private stillPlaced(p: Pending): Promise<boolean> {
-    return p.framed ? sameSiteTop(p).then(Boolean) : this.sameOrigin(p)
+    return p.framed ? loginFrameTop(p).then(Boolean) : this.sameOrigin(p)
   }
 
   forgetTab(tabId: number) {
@@ -797,7 +930,7 @@ function cleanChoice(choice: unknown): PasskeyChoice | null {
   if (typeof choice !== "object" || choice === null) return null
   const c = choice as { action?: unknown; ref?: unknown; passphrase?: unknown }
   // The host measures the passphrase in UTF-8 bytes: refuse here before it must.
-  const bytes = typeof c.passphrase === "string" ? new TextEncoder().encode(c.passphrase).length : 0
+  const bytes = typeof c.passphrase === "string" ? UTF8.encode(c.passphrase).length : 0
   const passphrase = c.passphrase === undefined ? undefined : typeof c.passphrase === "string" && bytes <= MAX_PASSPHRASE ? c.passphrase : null
   if (passphrase === null) return null
   const typed = passphrase ? { passphrase } : {}

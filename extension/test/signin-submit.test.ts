@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test"
+import { fillable } from "../src/content/fill"
 import { scanPage } from "../src/content/detect"
-import { accountChip, HOLD_MS, holdNativeSubmit, noteStop, scriptHandled, searchLike, settledPlan, submitPlan } from "../src/content/signin-submit"
+import { accountChip, HOLD_MS, holdNativeSubmit, noteStop, readyPlan, scriptHandled, searchLike, settledPlan, submitPlan } from "../src/content/signin-submit"
 
 // happy-dom does no hit testing: the box last measured is on top there.
 const rect = Element.prototype.getBoundingClientRect
@@ -402,6 +403,43 @@ describe("a form", () => {
       document.elementsFromPoint = prevPoints
     }
   })
+
+  test("accepts a sole external type=button Next in the same main/dialog region when the form has no submit button", () => {
+    page(`<main>
+      <form method="post" action="/v3/signin/challenge/pwd">
+        <input type="password" name="Passwd" autocomplete="current-password">
+      </form>
+      <button type="button">Next</button>
+    </main>`)
+    fill("input[name=Passwd]", "correct horse")
+    const scan = scanPage()
+    expect(scan.submit?.textContent?.trim()).toBe("Next")
+    expect(typeof submitPlan({ kind: scan.kind, fields: scan.fields, submit: scan.submit, first: false })).toBe("object")
+
+    // Rejected when a second submit-labelled button sits in the same region.
+    page(`<main>
+      <form method="post" action="/v3/signin/challenge/pwd">
+        <input type="password" name="Passwd" autocomplete="current-password">
+      </form>
+      <button type="button">Next</button>
+      <button type="button">Continue</button>
+    </main>`)
+    fill("input[name=Passwd]", "correct horse")
+    const two = scanPage()
+    expect(submitPlan({ kind: two.kind, fields: two.fields, submit: document.querySelector("button")!, first: false })).toBe("scope")
+
+    // Rejected when a sibling form with visible inputs shares the region.
+    page(`<main>
+      <form method="post" action="/v3/signin/challenge/pwd">
+        <input type="password" name="Passwd" autocomplete="current-password">
+      </form>
+      <form method="post" action="/other"><input type="text" name="q"></form>
+      <button type="button">Next</button>
+    </main>`)
+    fill("input[name=Passwd]", "correct horse")
+    const sib = scanPage()
+    expect(submitPlan({ kind: sib.kind, fields: sib.fields, submit: document.querySelector("button")!, first: false })).toBe("scope")
+  })
 })
 
 describe("accountChip", () => {
@@ -413,5 +451,73 @@ describe("accountChip", () => {
     expect(accountChip("alex@acme.test")).toBeUndefined()
     page(`<p>alex@acme.test</p>`)
     expect(accountChip("alex@acme.test")).toBeUndefined()
+  })
+})
+
+describe("fillable passive scroll guard", () => {
+  test("scroll=false checks readiness without invoking scrollIntoView", () => {
+    page(`<input id="pw" type="password">`)
+    const el = document.getElementById("pw") as HTMLInputElement
+    let scrolls = 0
+    el.scrollIntoView = () => { scrolls++ }
+    expect(fillable(el, null, false, false, false)).toBe(true)
+    expect(scrolls).toBe(0)
+    expect(fillable(el, null, false, false, true)).toBe(true)
+    expect(scrolls).toBe(1)
+  })
+})
+
+describe("readyPlan async disabled submit button wait", () => {
+  test("waits briefly when a matching submit button starts disabled and enables asynchronously", async () => {
+    page(`<div class="signin"><input id="account" type="email" autocomplete="username"><button type="submit" id="sign-in" disabled>Continue</button></div>`)
+    fill("#account", "alex@acme.test")
+    const btn = document.getElementById("sign-in") as HTMLButtonElement
+    setTimeout(() => { btn.disabled = false }, 55)
+    const p = await readyPlan(() => {
+      const scan = scanPage()
+      return { kind: scan.kind, fields: scan.fields, submit: scan.submit, first: true }
+    }, 300)
+    expect(typeof p === "object" && p !== null && p.button === btn).toBe(true)
+  })
+
+  test("aborts immediately on Esc (noteStop) while waiting for a disabled button", async () => {
+    page(`<div class="signin"><input id="account" type="email" autocomplete="username"><button type="submit" id="sign-in" disabled>Continue</button></div>`)
+    fill("#account", "alex@acme.test")
+    const start = performance.now()
+    const waiting = readyPlan(() => {
+      const scan = scanPage()
+      return { kind: scan.kind, fields: scan.fields, submit: scan.submit, first: true }
+    }, 400)
+    setTimeout(() => noteStop(), 20)
+    expect(await waiting).toBeNull()
+    expect(performance.now() - start).toBeLessThan(250)
+  })
+
+  test("refuses as button if a disabled button stays disabled past waitMs, or immediately for non-submit labels", async () => {
+    page(`<div class="signin"><input id="account" type="email" autocomplete="username"><button type="submit" id="sign-in" disabled>Continue</button></div>`)
+    fill("#account", "alex@acme.test")
+    expect(await readyPlan(() => {
+      const scan = scanPage()
+      return { kind: scan.kind, fields: scan.fields, submit: scan.submit, first: true }
+    }, 60)).toBe("button")
+
+    page(`<div class="signin"><input id="account" type="email" autocomplete="username"><button type="button" id="cancel" disabled>Cancel</button></div>`)
+    fill("#account", "alex@acme.test")
+    const t0 = performance.now()
+expect(await readyPlan(() => {
+      const scan = scanPage()
+      return { kind: scan.kind, fields: scan.fields, submit: document.getElementById("cancel")!, first: true }
+    }, 400)).toBe("button")
+    expect(performance.now() - t0).toBeLessThan(100)
+
+    // On a first step, a disabled "Verify" button (valid for SUBMIT_LABEL, not FIRST_LABEL) refuses immediately.
+    page(`<div class="signin"><input id="account" type="email" autocomplete="username"><button type="submit" id="verify" disabled>Verify</button></div>`)
+    fill("#account", "alex@acme.test")
+    const t1 = performance.now()
+    expect(await readyPlan(() => {
+      const scan = scanPage()
+      return { kind: scan.kind, fields: scan.fields, submit: document.getElementById("verify")!, first: true }
+    }, 400)).toBe("button")
+    expect(performance.now() - t1).toBeLessThan(100)
   })
 })

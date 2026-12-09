@@ -12,7 +12,10 @@ import { Learner } from "./bg/learn"
 import { TopPages } from "./bg/pages"
 import { Passkeys } from "./bg/passkeys"
 import { Recipes } from "./bg/recipes"
+import { reinjectOnce, unreachableTab } from "./bg/reinject"
 import { Reloader } from "./bg/reload"
+import { reconcile, unlockFailure } from "./bg/unlock"
+import { ManualSso } from "./bg/sso"
 import { Saver } from "./bg/save"
 import { SignInWith } from "./bg/signinwith"
 import { senderOrigin } from "./bg/site"
@@ -20,6 +23,7 @@ import { ProviderChain } from "./bg/provider-chain"
 import { SiteIcons } from "./bg/site-icons"
 import { UniversalSignIn } from "./bg/universal"
 import type { PopupForms, PopupReply, Status, StatusChanged, ToBackground } from "./messages"
+import { providerOrigins } from "./signin"
 
 const host = new Host()
 const saver = new Saver(host)
@@ -36,16 +40,34 @@ saver.badge = (tabId, text) => learner.badge(tabId, text)
 learner.listen()
 const forms = new Forms(host)
 const siteIcons = new SiteIcons(host)
-const universal = new UniversalSignIn(host, autofill, (tabId) => saver.pending(tabId) !== undefined, providers)
-autofill.signedOut = (target) => universal.signedOutNow(target)
+const sso = new ManualSso(host, providers, saver)
+autofill.notedFill = (tabId, origin, account) => sso.notedFill(tabId, origin, account)
+const universal = new UniversalSignIn(host, autofill, (tabId) => saver.pending(tabId) !== undefined || autofill.menuOpen(tabId), providers)
+autofill.signedOut = (target, framed) => universal.signedOutNow(target, framed)
+autofill.framedReported = (tabId) => void universal.recheck(tabId)
+autofill.onMenuClosed = (tabId) => universal.menuClosed(tabId)
+autofill.onListInvalidated = (origin) => universal.forgetList(origin)
 // An app's own navigation (history.pushState) is a new page without a
 // document load: the corner offer and the capture belong to the one before it.
 const pages = new TopPages({
-  offer: (tabId) => void universal.closeTab(tabId),
+  offer: (tabId, url) => void universal.navigated(tabId, url),
   visited: (tabId, url) => saver.navigated(tabId, url),
 })
 providers.submitIdentifier = (target, username, form, signal) => autofill.submitIdentifier(target, username, form, signal)
-providers.onStart = (tabId) => { void autofill.stopAutomatic(tabId) }
+const watchSignIn = (tabId: number, on: boolean, chain: boolean, frameId?: number) => {
+  const msg = { type: "db:signin-active" as const, on, ...(on && chain ? { chain: true as const } : {}) }
+  void (frameId === undefined ? chrome.tabs.sendMessage(tabId, msg) : chrome.tabs.sendMessage(tabId, msg, { frameId })).catch(() => {})
+}
+providers.onActive = (tabId, on) => watchSignIn(tabId, on || autofill.automatic(tabId), on)
+autofill.onAutomatic = (tabId, on) => watchSignIn(tabId, on || providers.armed(tabId), providers.armed(tabId))
+providers.onStart = (tabId) => {
+  sso.forgetTab(tabId)
+  void autofill.stopAutomatic(tabId)
+}
+providers.onUsed = (origin, ref, p) => {
+  autofill.noteUsed(origin, ref, p ? providerOrigins(p) : [])
+}
+providers.onFilled = (origin) => autofill.forgetList(origin)
 saver.formFrames = (tabId) => forms.reported(tabId)
 saver.formFilledFrom = (tabId) => forms.filledFrom(tabId)
 saver.signedIn = (tabId, site) => {
@@ -57,7 +79,7 @@ saver.signedIn = (tabId, site) => {
   void siteIcons.used(tabId, site)
 }
 // After a fill (or a sign-in, above), the site's own icon, kept for the rows (bg/site-icons.ts).
-autofill.filled = (tabId, site) => void siteIcons.used(tabId, site)
+autofill.filled = (tabId, site) => { universal.clearPendingRecheck(tabId); void siteIcons.used(tabId, site) }
 passkeys.listen()
 listenFillDoors((tabId, frameId) => recipes.allow(tabId, frameId))
 
@@ -73,6 +95,8 @@ function title(status: Status): string {
       return "Shuvbolt: run `shuvbolt browser install`"
     case "unavailable":
       return "Shuvbolt couldn't start"
+    case "stopped":
+      return "Shuvbolt isn't running"
     default:
       return "Shuvbolt isn't connected"
   }
@@ -86,6 +110,7 @@ function title(status: Status): string {
 // recording. Each of those asks again when it finishes (see the message
 // handler below), and the reloader's own retry covers the rest.
 const reloader = new Reloader({
+  beforeReload: () => universal.closeAll(),
   busy: () =>
     autofill.busy() ||
     forms.busy() ||
@@ -114,10 +139,12 @@ async function handle(message: ToBackground, sender: chrome.runtime.MessageSende
       return universal.signedOut(sender)
     case "db:signin-stop":
       if (sender.tab?.id !== undefined) providers.stop(sender.tab.id)
-      if (sender.tab?.id !== undefined) return autofill.stopAutomatic(sender.tab.id)
+      if (sender.tab?.id !== undefined && message.chainOnly !== true) return autofill.stopAutomatic(sender.tab.id)
       return
     case "db:query":
       if (sender.tab?.id !== undefined && providers.active(sender.tab.id)) return { rows: 0 }
+      // A frame's field doesn't take the page's one surface from its corner offer unless the user asks for the list itself (the keyhole, ↓, shortcut, re-click).
+      if (sender.tab?.id !== undefined && sender.frameId !== 0 && message.force !== true && universal.showing(sender.tab.id)) return { rows: 0, deferred: true }
       return autofill.query(sender, message.roles, message.focused, message.form, message.explicit === true, message.identifier, message.again === true, message.kind, message.rules, message.pageAccount, message.box, message.asksNew, message.teach === true)
     case "db:page":
       if (Array.isArray(message.roles)) saver.page(sender, message.kind, message.roles)
@@ -127,8 +154,12 @@ async function handle(message: ToBackground, sender: chrome.runtime.MessageSende
     case "db:forms-page":
       return forms.page(sender, message.kinds, message.form)
     case "db:settled":
-      return saver.settled(sender)
+      await saver.settled(sender)
+      return sso.settled(sender)
+    case "db:sso-account":
+      return sso.notedAccount(sender, message.account)
     case "db:capture":
+      await sso.notedCapture(sender, message)
       return saver.capture(sender, message)
     case "db:failed":
       return saver.failed(sender, message.submission)
@@ -156,11 +187,13 @@ async function handle(message: ToBackground, sender: chrome.runtime.MessageSende
       return recipes.learned(sender, message.recipe, message.form)
     // The save offer's surface uses the menu's messages with a token of its own (see bg/save.ts).
     case "db:menu-close":
+      if (passkeys.surface.owns(message.token)) return passkeys.surface.closed(message.token, sender, message.dismissed === true)
       if (universal.owns(message.token)) return universal.closed(message.token, sender, message.dismissed === true)
       if (saver.ownsSurface(message.token)) return saver.surfaceClosed(String(message.token), sender)
       if (forms.owns(message.token)) return forms.menuClose(String(message.token), sender)
       return autofill.menuClose(String(message.token), message.dismissed === true, sender)
     case "db:menu-load":
+      if (passkeys.surface.owns(message.token)) return passkeys.surface.load(message.token, sender, String(message.parent))
       if (universal.owns(message.token)) return universal.load(message.token, sender, String(message.parent))
       if (saver.ownsSurface(message.token)) return saver.surfaceLoad(message.token, sender, String(message.parent))
       if (forms.owns(message.token)) return forms.menuLoad(message.token, sender, String(message.parent))
@@ -172,17 +205,20 @@ async function handle(message: ToBackground, sender: chrome.runtime.MessageSende
     case "db:menu-generate":
       return autofill.menuGenerate(message.token, sender)
     case "db:menu-unlock":
+      if (universal.owns(message.token)) return universal.menuUnlock(message.token, sender)
       if (forms.owns(message.token)) return forms.menuUnlock(String(message.token), sender)
       return autofill.menuUnlock(String(message.token), sender)
     case "db:menu-signin":
       if (universal.owns(message.token)) return universal.provider(message.token, String(message.ref), sender)
       return autofill.menuSignIn(message.token, String(message.ref), sender)
     case "db:menu-dismiss":
+      if (passkeys.surface.owns(message.token)) return passkeys.surface.answer(message.token, sender, { action: "cancel" })
       if (universal.owns(message.token)) return universal.dismiss(message.token, sender)
       if (saver.ownsSurface(message.token)) return saver.surfaceDismiss(message.token, sender)
       if (forms.owns(message.token)) return forms.menuDismiss(message.token, sender)
       return autofill.menuDismiss(message.token, sender)
     case "db:menu-resize":
+      if (passkeys.surface.owns(message.token)) return passkeys.surface.resize(message.token, sender, Number(message.height))
       if (universal.owns(message.token)) return universal.resize(message.token, sender, Number(message.height), message.width, message.mode)
       if (saver.ownsSurface(message.token)) return saver.surfaceResize(message.token, sender, Number(message.height), message.width, message.mode)
       if (forms.owns(message.token)) return forms.menuResize(message.token, Number(message.height), sender, message.width, message.mode)
@@ -195,11 +231,15 @@ async function handle(message: ToBackground, sender: chrome.runtime.MessageSende
       if (!fromExtensionPage(sender, "popup.html")) return null
       // Its cards and addresses load beside its logins, for the origin the logins did.
       await host.reconnectNow()
+      // First: a tab given its script here has reported its forms by the time they're read below, so this very popup offers to fill them.
+      const unreachable = await unreachableTab(message.tabId, host.status.state)
       const origin = host.status.state === "ready" ? (await topTarget(message.tabId)).target?.origin : undefined
       const [reply, formItems]: [PopupReply, PopupForms | undefined] = await Promise.all([
         autofill.popupLoad(message.tabId),
         origin ? forms.popupState(message.tabId, origin, autofill.showsLogin(message.tabId)) : undefined,
       ])
+      if (unreachable && !reply.unfillable) reply.unreachable = true
+      if (origin && reply.accounts && reply.status.state === "ready") reply.accounts = [...reply.accounts, ...(await universal.popupProviderAccounts(message.tabId, origin, reply.accounts))]
       if (formItems && reply.status.state === "ready" && !reply.unfillable && !reply.error) reply.forms = formItems
       const offer = reply.status.state === "ready" ? saver.pending(message.tabId) : undefined
       const passkey = reply.status.state === "ready" ? passkeys.prompt(message.tabId) : undefined
@@ -214,6 +254,8 @@ async function handle(message: ToBackground, sender: chrome.runtime.MessageSende
     case "db:popup-recorded":
       if (!fromExtensionPage(sender, "popup.html") || !["download", "delete", "dismiss"].includes(message.action)) return { ok: false, message: "" }
       return learner.recorded(message.tabId, message.action)
+    case "db:popup-signin":
+      return fromExtensionPage(sender, "popup.html") ? universal.popupSignIn(message.tabId, String(message.ref)) : { ok: false, message: "" }
     case "db:popup-fill":
       return fromExtensionPage(sender, "popup.html") ? autofill.popupFill(message.tabId, String(message.ref)) : { ok: false, message: "" }
     case "db:popup-form-fill":
@@ -240,7 +282,10 @@ async function handle(message: ToBackground, sender: chrome.runtime.MessageSende
       if (host.capabilities.includes("unlock-prompt")) {
         return host.unlockPrompt().then(
           (reply) => ({ ok: true, app: reply.app }),
-          (err) => ({ ok: false, app: false, cancelled: err instanceof HostError && err.code === "cancelled" }),
+          (err) => {
+            reconcile(host, err)
+            return { ok: false, app: false, cancelled: err instanceof HostError && err.code === "cancelled", message: unlockFailure(err) }
+          },
         )
       }
       return host.openApp().then(
@@ -275,8 +320,9 @@ chrome.runtime.onMessage.addListener((message: ToBackground, sender, respond) =>
 })
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  sso.closed(tabId)
   void providers.closed(tabId)
-  void universal.closeTab(tabId)
+  universal.forgetTab(tabId)
   autofill.forgetTab(tabId)
   recipes.forgetTab(tabId)
   forms.forgetTab(tabId)
@@ -288,33 +334,41 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   void reloader.idle()
 })
 chrome.webNavigation.onCommitted.addListener((d) => {
+  sso.navigated(d)
   providers.navigated(d)
   void autofill.navigated(d)
   forms.navigated(d)
-  learner.navigated(d)
-  // A page back from the back/forward cache has no DOMContentLoaded: it's told here.
-  void learner.loaded(d)
+  // A page back from the back/forward cache has no DOMContentLoaded: wait for navigated so a by-hand exit stops before loaded broadcasts.
+  void learner.navigated(d).then(() => learner.loaded(d))
   if (d.frameId === 0) {
     pages.committed(d.tabId, d.url)
     recipes.forgetTab(d.tabId)
-    void universal.closeTab(d.tabId)
+    void universal.navigated(d.tabId)
     saver.navigated(d.tabId, d.url, d.transitionType)
     signInWith.navigated(d.tabId, d.url)
   }
 })
 // A sign-in with a provider: its popup follows it, and its pages get told the account to point at.
 chrome.webNavigation.onCreatedNavigationTarget.addListener((d) => {
-  learner.opened(d)
+  sso.opened(d)
+  void learner.opened(d)
   if (providers.active(d.sourceTabId)) void providers.opened(d)
   else signInWith.opened(d.sourceTabId, d.tabId)
 })
 chrome.webNavigation.onDOMContentLoaded.addListener((d) => {
   void learner.loaded(d)
-  if (providers.active(d.tabId)) void providers.loaded(d)
-  else void signInWith.loaded(d)
+  if (providers.armed(d.tabId)) {
+    watchSignIn(d.tabId, true, true, d.frameId)
+    if (providers.active(d.tabId)) void providers.loaded(d)
+  } else {
+    void autofill.isAutomatic(d.tabId).then((on) => {
+      if (on && !providers.armed(d.tabId)) watchSignIn(d.tabId, true, false, d.frameId)
+    })
+    void signInWith.loaded(d)
+  }
 })
 chrome.webNavigation.onHistoryStateUpdated.addListener((d) => {
-  learner.navigated(d)
+  void learner.navigated(d)
   if (providers.active(d.tabId)) { providers.navigated(d); void providers.loaded(d) }
   else void signInWith.loaded(d)
   // The top page moved without loading a document: its corner offer and any
@@ -323,3 +377,5 @@ chrome.webNavigation.onHistoryStateUpdated.addListener((d) => {
 })
 
 void host.connect()
+// The tabs open before this build loaded get its content script (bg/reinject.ts).
+void reinjectOnce()

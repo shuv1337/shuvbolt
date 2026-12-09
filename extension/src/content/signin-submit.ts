@@ -34,13 +34,30 @@ const REGION = "dialog, [role=dialog], main, [role=main]"
 const BUTTONS = "button, input[type=submit], input[type=button], input[type=image], [role=button]"
 /** How long a filled step settles before its submit: the page may still be taking the values in, or swapping the step away. */
 export const SETTLE_MS = 150
+/** How long a freshly filled step waits for a `:disabled` submit button to enable asynchronously (e.g. Apple's `#sign-in`). */
+export const ENABLE_WAIT_MS = 400
+const ENABLE_POLL_MS = 25
 
-/** How many times the user pressed Esc in this page (see noteStop). */
+/** How many times the user pressed Esc or the background cancelled an automatic flow (see noteStop). */
 let stops = 0
+const stopWaiters = new Set<() => void>()
 
-/** The user pressed Esc themselves (a trusted keydown): a submit waiting out its settle doesn't go. */
+/** Wakes any pending submit wait immediately so Esc or cross-frame cancellation aborts without delay. */
 export function noteStop() {
   stops++
+  for (const wake of [...stopWaiters]) wake()
+}
+
+function sleepStoppable(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer)
+      stopWaiters.delete(done)
+      resolve()
+    }
+    const timer = setTimeout(done, ms)
+    stopWaiters.add(done)
+  })
 }
 
 /**
@@ -50,10 +67,31 @@ export function noteStop() {
  */
 export async function settledPlan(before: SubmitPlan, plan: () => SubmitPlan | null): Promise<SubmitPlan | null> {
   const seen = stops
-  await new Promise((resolve) => setTimeout(resolve, SETTLE_MS))
+  await sleepStoppable(SETTLE_MS)
   if (stops !== seen) return null
   const after = plan()
   return after && after.button === before.button && stops === seen ? after : null
+}
+
+const disabledSubmitButton = (el: Element | undefined, first: boolean): boolean =>
+  el instanceof HTMLElement && isVisible(el) && el.matches(":disabled, [aria-disabled=true]") && !el.closest("a[href]") && (first ? FIRST_LABEL : SUBMIT_LABEL).test(visibleLabel(el))
+
+/**
+ * Computes `submitPlan` for a filled step; when refused solely because the
+ * matching submit button is still `:disabled`, polls briefly (up to `waitMs`)
+ * while aborting immediately on Esc or `db:signin-active { on: false }` (`stops`).
+ */
+export async function readyPlan(step: () => SubmitStep | null, waitMs = ENABLE_WAIT_MS): Promise<SubmitPlan | Refusal | null> {
+  const seen = stops
+  const deadline = performance.now() + waitMs
+  for (;;) {
+    const s = step()
+    if (!s || stops !== seen) return null
+    const p = submitPlan(s)
+    if (p !== "button" || !disabledSubmitButton(s.submit, s.first) || performance.now() >= deadline) return p
+    await sleepStoppable(Math.min(ENABLE_POLL_MS, Math.max(1, deadline - performance.now())))
+    if (stops !== seen) return null
+  }
 }
 
 /** Whether the scope, or the page's title and headings, say it's for something other than signing in. */
@@ -165,24 +203,47 @@ export function holdNativeSubmit(form: HTMLFormElement) {
  * origin, or a script-handled form (see scriptHandled) that isn't a
  * search, in this tab.
  */
-function formScope(form: HTMLFormElement, fields: Field[], button: HTMLElement): Refusal | null {
+/**
+ * A sole script-handled `<button type="button">` sitting outside `form` inside the
+ * same enclosing dialog/main region when `form` holds no visible submit control of its
+ * own and no sibling form with inputs shares the region (e.g. Google v3 sign-in steps).
+ */
+const queryAll = (el: Element, sel: string) => Array.from(Element.prototype.querySelectorAll.call(el, sel))
+
+function externalFormButton(form: HTMLFormElement, button: HTMLElement): Element | null {
+  if (!(button instanceof HTMLButtonElement) || button.form || Element.prototype.hasAttribute.call(button, "form") || button.type !== "button") return null
+  const ownButtons = queryAll(form, BUTTONS).filter((el) => isVisible(el) && (SUBMIT_LABEL.test(controlText(el)) || SUBMIT_LABEL.test(visibleLabel(el))))
+  if (ownButtons.length) return null
+  const region = Element.prototype.closest.call(form, REGION)
+  if (!region || !Node.prototype.contains.call(region, button)) return null
+  if (queryAll(region, "form").some((f) => f !== form && queryAll(f, "input:not([type=hidden]), select, textarea").length > 0)) return null
+  const candidates = queryAll(region, BUTTONS).filter((el) => isVisible(el) && (SUBMIT_LABEL.test(controlText(el)) || SUBMIT_LABEL.test(visibleLabel(el))))
+  return sole(candidates) === button ? region : null
+}
+
+function formScope(form: HTMLFormElement, fields: Field[], button: HTMLElement): Refusal | Element {
   if (!fields.every((f) => f.el.form === form && form.contains(f.el))) return "scope"
   const control = button instanceof HTMLButtonElement || button instanceof HTMLInputElement ? button : null
-  // The button submits this form itself: its own control, or inside it.
-  if (control ? control.form !== form : !form.contains(button)) return "scope"
+  // The button submits this form itself: its own control, inside it, or the region's sole external type="button".
+  let scope: Element = form
+  if (control ? control.form !== form : !form.contains(button)) {
+    const region = externalFormButton(form, button)
+    if (!region) return "scope"
+    scope = region
+  }
   const method = control?.hasAttribute("formmethod") ? control.formMethod : form.method
   // The browsing context it goes to: the submitter's, the form's, else the document's <base target>.
   const target = button.getAttribute("formtarget") ?? form.getAttribute("target") ?? document.querySelector("base[target]")?.getAttribute("target") ?? ""
   if (target && target !== "_self") return "destination"
   // A sign-in posts; a GET or dialog form is allowed only when its page's script handles submit.
-  if (method !== "post") return (method === "get" || method === "dialog") && scriptHandled(form, control) && !searchLike(form) ? null : "destination"
+  if (method !== "post") return (method === "get" || method === "dialog") && scriptHandled(form, control) && !searchLike(form) ? scope : "destination"
   const destination = button.getAttribute("formaction") ?? form.getAttribute("action") ?? location.href
   try {
     if (new URL(destination, document.baseURI).origin !== location.origin) return "destination"
   } catch {
     return "destination"
   }
-  return null
+  return scope
 }
 
 /**
@@ -227,9 +288,9 @@ export function submitPlan(step: SubmitStep): SubmitPlan | Refusal {
   const form = control?.form ?? fields[0].el.form
   let scope: Element
   if (form) {
-    const refused = formScope(form, fields, button)
-    if (refused) return refused
-    scope = form
+    const checked = formScope(form, fields, button)
+    if (typeof checked === "string") return checked
+    scope = checked
   } else {
     const region = regionOf(fields, button)
     if (!region) return "scope"

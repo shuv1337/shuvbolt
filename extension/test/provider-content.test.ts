@@ -4,6 +4,7 @@ import { authReport, takeSignInAction } from "../src/content/auth-state"
 import { scanPage, type Field } from "../src/content/detect"
 import type { PageState } from "../src/content/inline"
 import { initProviderChain } from "../src/content/provider-chain"
+import { settledPlan } from "../src/content/signin-submit"
 import type { ProviderReport, ToContent } from "../src/messages"
 import { installChrome, settle, type FakeChrome } from "./chrome"
 
@@ -30,6 +31,7 @@ let fake: FakeChrome
 let fields: Field[] = []
 let formId = 0
 let kind: ReturnType<typeof scanPage>["kind"] = null
+let detectedSubmit: Element | undefined
 const submits: Array<{ form: HTMLFormElement | null; button: HTMLElement }> = []
 const state: PageState = {
   targets: () => fields,
@@ -37,6 +39,7 @@ const state: PageState = {
   kind: () => kind,
   rescan() {
     const r = scanPage()
+    detectedSubmit = r.submit
     const next = r.kind && r.kind !== "reset" ? r.fields : []
     if (next.length !== fields.length || next.some((f, i) => f.el !== fields[i].el)) formId++
     fields = next
@@ -74,7 +77,7 @@ beforeAll(() => {
   document.elementsFromPoint = (x, y) => [at(x, y)].filter((e): e is Element => !!e)
   fake = installChrome()
   fake.local[SIGNIN_SETTING] = true
-  initProviderChain(state, { enabled: () => true, submit: (form, button) => void submits.push({ form, button }) })
+  initProviderChain(state, { enabled: () => true, submit: (form, button) => void submits.push({ form, button }), submitControl: () => detectedSubmit })
 })
 afterAll(() => {
   ;(window as unknown as { happyDOM: { setURL(u: string): void } }).happyDOM.setURL("https://example.com/login")
@@ -320,13 +323,53 @@ describe("provider chain, page side", () => {
     expect(await probe(s)).toEqual({ kind: "stop", reason: "unknown" })
   })
 
-  test("a press before the first status still stops the pick", async () => {
+  test("idle clicks do not wake the worker; armed tabs stop before first status, and submit clicks spare automatic flows", async () => {
     await Bun.sleep(350)
-    const before = fake.sent.length
-    const press = new Event("pointerdown")
-    Object.defineProperty(press, "isTrusted", { value: true })
-    window.dispatchEvent(press)
-    expect(fake.sent.slice(before)).toContainEqual({ type: "db:signin-stop" })
+    const trusted = (type: string) => {
+      const ev = new Event(type, { bubbles: true, composed: true })
+      Object.defineProperty(ev, "isTrusted", { value: true })
+      return ev
+    }
+    // Idle tab: no db:signin-stop sent on trusted pointerdown/click.
+    const idleBefore = fake.sent.length
+    window.dispatchEvent(trusted("pointerdown"))
+    expect(fake.sent.slice(idleBefore)).toEqual([])
+
+    // Armed for a provider chain (before first db:provider-status): stops the pick.
+    expect(await deliver<boolean>({ type: "db:signin-active", on: true, chain: true })).toBe(true)
+    const chainBefore = fake.sent.length
+    window.dispatchEvent(trusted("pointerdown"))
+    expect(fake.sent.slice(chainBefore)).toContainEqual({ type: "db:signin-stop" })
+
+    // Armed for an automatic flow (not a chain): clicking the form's own submit button does NOT cancel it.
+    await Bun.sleep(350)
+    page(LOGIN)
+    state.rescan()
+    const submitBtn = document.querySelector("button")!
+    expect(await deliver<boolean>({ type: "db:signin-active", on: true })).toBe(true)
+    const autoSubmitBefore = fake.sent.length
+    submitBtn.dispatchEvent(trusted("pointerdown"))
+    submitBtn.dispatchEvent(trusted("click"))
+    expect(fake.sent.slice(autoSubmitBefore)).toEqual([])
+
+    // Clicking outside the submit button DOES cancel the automatic flow.
+    window.dispatchEvent(trusted("pointerdown"))
+    expect(fake.sent.slice(autoSubmitBefore)).toContainEqual({ type: "db:signin-stop" })
+
+    // Armed for a pre-status provider chain: clicking the form's submit button sends chainOnly so automatic flow isn't killed.
+    await Bun.sleep(350)
+    expect(await deliver<boolean>({ type: "db:signin-active", on: true, chain: true })).toBe(true)
+    const chainSubmitBefore = fake.sent.length
+    submitBtn.dispatchEvent(trusted("pointerdown"))
+    expect(fake.sent.slice(chainSubmitBefore)).toContainEqual({ type: "db:signin-stop", chainOnly: true })
+
+    // Disarming returns to quiet idle behavior, and non-worker senders cannot arm it.
+    expect(await deliver<boolean>({ type: "db:signin-active", on: false })).toBe(true)
+    expect(await deliver<boolean>({ type: "db:signin-active", on: true, chain: true }, { id: "other" } as chrome.runtime.MessageSender)).toBe(false)
+    await Bun.sleep(350)
+    const afterOff = fake.sent.length
+    window.dispatchEvent(trusted("pointerdown"))
+    expect(fake.sent.slice(afterOff)).toEqual([])
   })
 
   test("Google's sign-in disclosure is not consent when the chooser returns home; a consent control still is", async () => {
@@ -448,11 +491,47 @@ describe("provider chain, page side", () => {
       expect(await probe(s)).toEqual({ kind: "stop", reason: "unknown" })
       expect(pill()).toBeUndefined()
       await Bun.sleep(350)
+      // Idle frame stays quiet until the worker arms the tab.
+      const idleBefore = fake.sent.length
+      const idlePress = new Event("click")
+      Object.defineProperty(idlePress, "isTrusted", { value: true })
+      window.dispatchEvent(idlePress)
+      expect(fake.sent.slice(idleBefore)).toEqual([])
+      expect(await deliver<boolean>({ type: "db:signin-active", on: true, chain: true })).toBe(true)
       const before = fake.sent.length
       const press = new Event("click")
       Object.defineProperty(press, "isTrusted", { value: true })
       window.dispatchEvent(press)
       expect(fake.sent.slice(before)).toContainEqual({ type: "db:signin-stop" })
+      // In an armed subframe for an automatic flow, clicking the form's own submit button spares it.
+      state.rescan()
+      const frameBtn = document.querySelector("button")!
+      await Bun.sleep(350)
+      expect(await deliver<boolean>({ type: "db:signin-active", on: true })).toBe(true)
+      const subSubmitBefore = fake.sent.length
+      const subPress = new Event("pointerdown", { bubbles: true, composed: true })
+      Object.defineProperty(subPress, "isTrusted", { value: true })
+      frameBtn.dispatchEvent(subPress)
+      expect(fake.sent.slice(subSubmitBefore)).toEqual([])
+      // Form-less subframe step (e.g. Apple widget): clicking the detected submit control spares it, while Escape cancels.
+      page(`<div data-box="0 100 400 200"><input id="acct" type="email" autocomplete="username" data-box="10 120 300 32"><button type="submit" id="sign-in" data-box="10 170 100 32"><span data-box="20 175 60 20">Continue</span></button></div>`)
+      state.rescan()
+      const formlessBefore = fake.sent.length
+      const spanPress = new Event("pointerdown", { bubbles: true, composed: true })
+      Object.defineProperty(spanPress, "isTrusted", { value: true })
+      document.querySelector("#sign-in span")!.dispatchEvent(spanPress)
+      expect(fake.sent.slice(formlessBefore)).toEqual([])
+      const esc = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, composed: true })
+      Object.defineProperty(esc, "isTrusted", { value: true })
+      window.dispatchEvent(esc)
+      expect(fake.sent.slice(formlessBefore)).toContainEqual({ type: "db:signin-stop" })
+      // Disarming via db:signin-active { on: false } calls noteStop() and wakes settledPlan immediately.
+      const btn = document.querySelector<HTMLElement>("#sign-in")!
+      const t0 = performance.now()
+      const waiting = settledPlan({ form: null, button: btn }, () => ({ form: null, button: btn }))
+      expect(await deliver<boolean>({ type: "db:signin-active", on: false })).toBe(true)
+      expect(await waiting).toBeNull()
+      expect(performance.now() - t0).toBeLessThan(100)
       // Focus leaving (a provider popup opening) is no stop.
       window.dispatchEvent(new FocusEvent("blur"))
       await Bun.sleep(350)
@@ -466,5 +545,102 @@ describe("provider chain, page side", () => {
       else delete (window as { top?: unknown }).top
     }
     expect(window === window.top).toBe(true)
+  })
+
+  test("unlinked verifiedHome allows opaque challenge step and external type=button Next in main", async () => {
+    await settle()
+    const s = fresh()
+    page(
+      `<main data-box="0 0 600 400">
+        <div data-profile-identifier data-box="10 20 200 24">alex@acme.test</div>
+        <form method="post" action="/v3/signin/challenge/pwd" data-box="0 60 400 100">
+          <label for="pw">Password</label>
+          <input id="pw" type="password" autocomplete="current-password" data-box="10 80 300 32">
+        </form>
+        <button type="button" data-box="10 200 100 32">Next</button>
+      </main>`,
+      "https://accounts.google.com/v3/signin/challenge/pwd?TL=opaque-token",
+    )
+    await status(s)
+    // Without verifiedHome, strict home check rejects the opaque URL.
+    const blocked = await deliver<ProviderReport>({
+      type: "db:provider-probe",
+      session: s,
+      provider: "google",
+      site: "example.com",
+      account: "alex@acme.test",
+      home: ["https://www.example.com"],
+    })
+    expect(blocked).toEqual({ kind: "stop", reason: "unknown" })
+    // With verifiedHome, the opaque step succeeds and resolves the external Next button.
+    const ok = await deliver<ProviderReport>({
+      type: "db:provider-probe",
+      session: s,
+      provider: "google",
+      site: "example.com",
+      account: "alex@acme.test",
+      home: ["https://www.example.com"],
+      verifiedHome: true,
+    })
+    expect(ok).toMatchObject({ kind: "form", roles: ["password"] })
+    // A foreign return URL still stops even with verifiedHome.
+    page(
+      document.body.innerHTML,
+      "https://accounts.google.com/v3/signin/challenge/pwd?redirect_uri=https%3A%2F%2Fevil.test%2Fcb",
+    )
+    const foreign = await deliver<ProviderReport>({
+      type: "db:provider-probe",
+      session: s,
+      provider: "google",
+      site: "example.com",
+      account: "alex@acme.test",
+      home: ["https://www.example.com"],
+      verifiedHome: true,
+    })
+    expect(foreign).toEqual({ kind: "stop", reason: "unknown" })
+    // A sibling submit-labelled input or stray visible field in <main> rejects the external button.
+    page(
+      `<main data-box="0 0 600 400">
+        <div data-profile-identifier data-box="10 20 200 24">alex@acme.test</div>
+        <form method="post" action="/v3/signin/challenge/pwd" data-box="0 60 400 100">
+          <input id="pw" type="password" autocomplete="current-password" data-box="10 80 300 32">
+        </form>
+        <button type="button" data-box="10 200 100 32">Next</button>
+        <input type="button" value="Continue" data-box="130 200 100 32">
+      </main>`,
+      "https://accounts.google.com/v3/signin/challenge/pwd?TL=opaque-token",
+    )
+    const ambig = await deliver<ProviderReport>({
+      type: "db:provider-probe",
+      session: s,
+      provider: "google",
+      site: "example.com",
+      account: "alex@acme.test",
+      home: ["https://www.example.com"],
+      verifiedHome: true,
+    })
+    expect(ambig).toEqual({ kind: "stop", reason: "unknown" })
+
+    page(
+      `<main data-box="0 0 600 400">
+        <div data-profile-identifier data-box="10 20 200 24">alex@acme.test</div>
+        <form method="post" action="/v3/signin/challenge/pwd" data-box="0 60 400 100">
+          <input id="pw" type="password" autocomplete="current-password" data-box="10 80 300 32">
+        </form>
+        <input type="text" name="extra" data-box="10 150 200 32">
+        <button type="button" data-box="10 200 100 32">Next</button>
+      </main>`,
+      "https://accounts.google.com/v3/signin/challenge/pwd?TL=opaque-token",
+    )
+    const stray = await deliver<ProviderReport>({
+      type: "db:provider-probe",
+      session: s,
+      provider: "google",
+      site: "example.com",
+      account: "alex@acme.test",
+      home: ["https://www.example.com"],
+      verifiedHome: true,
+    })
+    expect(stray).toEqual({ kind: "stop", reason: "unknown" })
   })
 })

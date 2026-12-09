@@ -11,7 +11,7 @@ use rune::{Color, El, Key, KeyEvent, Transition, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 
 use crate::daemon::{Done, Failure, Job, Values};
-use crate::keys::{Bind, cap, plain, step};
+use crate::keys::{chord, plain, step};
 use crate::model::{App, Screen, VaultPane, field_words, title_case};
 use crate::view::theme::{FACT, PAGE_W, TITLE, kind_icon, kind_name};
 use crate::view::{LIST_EDGE, hint, item_fields, masked_secret, scroll_col};
@@ -246,7 +246,7 @@ impl App {
     /// The keys while Recently Deleted shows (`overlay_key`): they never
     /// reach the vault behind it.
     pub(crate) fn trash_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        let restore = Bind::Restore.matches(ev);
+        let restore = chord(ev, 'r');
         if self.trash.shown.is_some() {
             match &ev.key {
                 Key::Escape => self.close_deleted(),
@@ -425,7 +425,7 @@ fn restore_button(s: &App, k: &Kit, id: &str, keys: bool) -> El {
         .disabled(s.trash.restoring.is_some())
         .help("Restore");
     if keys {
-        button = button.shortcut(Bind::Restore.label());
+        button = button.shortcut("⌘R");
     }
     let id = id.to_owned();
     button
@@ -648,16 +648,16 @@ fn foot(s: &App, k: &Kit) -> El {
     let h = |key: &str, keys: &[&str], label: &str| hint(k, key, keys, label);
     let hints = if s.trash.shown.is_some() {
         vec![
-            h("h-restore", &[cap("Enter")], "Restore"),
-            h("h-back", &[cap("Esc")], "Back"),
+            h("h-restore", &["⏎"], "Restore"),
+            h("h-back", &["esc"], "Back"),
         ]
     } else if s.trash.items.is_empty() {
-        vec![h("h-close", &[cap("Esc")], "Close")]
+        vec![h("h-close", &["esc"], "Close")]
     } else {
         vec![
-            h("h-open", &[cap("Enter")], "Open"),
-            hint(k, "h-restore", &Bind::Restore.keycaps(), "Restore"),
-            h("h-close", &[cap("Esc")], "Close"),
+            h("h-open", &["⏎"], "Open"),
+            h("h-restore", &["⌘", "R"], "Restore"),
+            h("h-close", &["esc"], "Close"),
         ]
     };
     row()

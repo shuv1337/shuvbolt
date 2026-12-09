@@ -334,15 +334,21 @@ fn command_k_lists_the_actions_and_runs_one() {
     assert!(rt.find("action-copy").is_some());
     assert!(rt.find("action-edit").is_some());
 
-    // Keys stay in the card: ↓ and J move, typing doesn't search.
+    // Keys stay in the card: ↓ moves, and typing filters its actions
+    // rather than searching the vault (J types too).
     tap(&mut rt, Key::Down);
-    text(&mut rt, "j");
+    tap(&mut rt, Key::Down);
     assert_eq!(rt.state.nav.palette, Some(2));
     text(&mut rt, "x");
     assert_eq!(rt.state.search.text, "");
+    assert_eq!(rt.state.palette_query.text, "x");
     tap(&mut rt, Key::Escape);
-    assert_eq!(rt.state.nav.palette, None, "Esc closes it");
+    assert_eq!(rt.state.nav.palette, Some(0), "Esc clears what's typed");
+    assert_eq!(rt.state.palette_query.text, "");
+    tap(&mut rt, Key::Escape);
+    assert_eq!(rt.state.nav.palette, None, "then closes it");
     assert_eq!(rt.state.search.text, "");
+    assert!(rt.state.search.focused, "with the keys back in the search");
 
     // ↵ runs the row and closes it: the first copies the password.
     command(&mut rt, 'k');
@@ -597,6 +603,15 @@ fn auto_lock_and_lock_on_sleep_follow_the_status() {
     let before = rt.state.lock_on_sleep();
     tap(&mut rt, Key::Enter);
     assert_eq!(rt.state.lock_on_sleep(), !before);
+
+    let screen_lock = rows
+        .iter()
+        .position(|r| *r == deadbolt_app::settings::Row::LockOnScreenLock)
+        .unwrap();
+    rt.update(move |s, _| s.nav.row = screen_lock);
+    let before_screen = rt.state.lock_on_screen_lock();
+    tap(&mut rt, Key::Enter);
+    assert_eq!(rt.state.lock_on_screen_lock(), !before_screen);
 }
 
 #[test]
@@ -610,6 +625,7 @@ fn quick_unlock_rows_disclose_passphrase_cadence_and_lock_sleep_for_device_sessi
             st.enclave_available = true;
             st.unlock_method = deadbolt_proto::daemon::UnlockMethod::Passphrase;
             st.lock_on_sleep = false;
+            st.lock_on_screen_lock = false;
         }
     });
     command(&mut rt, ',');
@@ -630,6 +646,7 @@ fn quick_unlock_rows_disclose_passphrase_cadence_and_lock_sleep_for_device_sessi
     );
     assert_eq!(rt.state.passphrase_after_secs(), Some(8 * 3600));
     assert!(rt.state.lock_on_sleep());
+    assert!(rt.state.lock_on_screen_lock());
     let rows = deadbolt_app::settings::rows(&rt.state);
     assert_eq!(rows[1], deadbolt_app::settings::Row::PassphraseAfter);
 
@@ -648,6 +665,14 @@ fn quick_unlock_rows_disclose_passphrase_cadence_and_lock_sleep_for_device_sessi
     rt.update(move |s, _| s.nav.row = sleep_idx);
     tap(&mut rt, Key::Enter);
     assert!(rt.state.lock_on_sleep());
+
+    let screen_idx = rows
+        .iter()
+        .position(|r| *r == deadbolt_app::settings::Row::LockOnScreenLock)
+        .unwrap();
+    rt.update(move |s, _| s.nav.row = screen_idx);
+    tap(&mut rt, Key::Enter);
+    assert!(rt.state.lock_on_screen_lock());
 }
 
 /// The breach switch's own failure shows under it; a failed Security report
@@ -722,8 +747,9 @@ fn clicking_the_shortcut_recorder_syncs_row_selection_and_clears_focus() {
     assert!(rt.state.settings_open());
     assert_eq!(rt.state.nav.row, 0);
 
-    rt.update(|_, tx| tx.scroll_into_view("set-shortcut"));
-    settle(&mut rt, 0.1);
+    rt.update(|_, tx| tx.scroll_into_view("recorder"));
+    rt.frame(FRAME);
+
     let (x, y) = rt.find("recorder").expect("the shortcut recorder");
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
@@ -806,7 +832,7 @@ fn a_shorter_settings_page_keeps_its_highlight() {
     let last = rows.len() - 1;
     rt.update(move |s, tx| {
         s.nav.row = last;
-        tx.scroll_into_view("set-keyboard-row");
+        tx.scroll_into_view("set-activity-row");
     });
     settle(&mut rt, 0.1);
     let lit = |rt: &Runtime<App>, key: &str| {
@@ -816,7 +842,7 @@ fn a_shorter_settings_page_keeps_its_highlight() {
             .map(|e| e.fill.a)
             .unwrap_or(0.0)
     };
-    assert!(lit(&rt, "set-keyboard-row") > 0.0, "the last row is lit");
+    assert!(lit(&rt, "set-activity-row") > 0.0, "the last row is lit");
 
     // Quick unlock leaves the list (both Quick unlock and Ask for passphrase):
     // the keys' row is past the end and stays clamped on the last row.
@@ -834,7 +860,7 @@ fn a_shorter_settings_page_keeps_its_highlight() {
     assert!(shorter.len() < rows.len());
     assert!(rt.state.nav.row >= shorter.len(), "the keys' row went");
     assert!(
-        lit(&rt, "set-keyboard-row") > 0.0,
+        lit(&rt, "set-activity-row") > 0.0,
         "the highlight stays on a row that shows"
     );
 }
@@ -877,7 +903,7 @@ fn a_settings_menu_stays_clear_of_the_hint_bar() {
     );
 
     let field = rect(&rt, "auto-lock-trigger");
-    let (x, y) = rt.find("title").expect("the page's title");
+    let (x, y) = rt.find("group-security").expect("the Security card");
     rt.wheel(x, y, -120.0);
     settle(&mut rt, 0.4);
     assert_eq!(rt.state.nav.menu, None, "the wheel closed the menu");
@@ -973,4 +999,24 @@ fn enter_on_the_shortcut_row_focuses_the_recorder_until_it_ends() {
     assert!(!rt.has_focus(), "Esc gave them back to the row");
     assert!(rt.state.settings_open());
     assert_eq!(rt.state.nav.row, shortcut);
+}
+
+/// Devices' commands read as code: the words show without their backticks,
+/// and the update row's command reads the same way.
+#[test]
+fn settings_commands_drop_their_backticks() {
+    let mut rt = scene("settings");
+    rt.update(|s, _| {
+        let status = s.status.as_mut().unwrap();
+        status.peers = 0;
+        status.peers_online = 0;
+    });
+    settle(&mut rt, 0.2);
+    let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(
+        texts.iter().any(|t| t
+            == "No other devices yet. Pair an iPhone below, or run shuvbolt join on another Mac, then shuvbolt approve here, in Terminal."),
+        "{texts:?}"
+    );
+    assert!(!texts.iter().any(|t| t.contains('`')), "{texts:?}");
 }

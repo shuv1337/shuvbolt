@@ -209,6 +209,7 @@ export function serializeCreate(options: any, extensions?: Extensions) {
     exclude: ids(pk.excludeCredentials),
     userVerification: text(select.userVerification),
     attachment: text(select.authenticatorAttachment),
+    attestation: text(pk.attestation),
     timeout: num(pk.timeout),
     hasUnsupportedExtensions: (extensions ?? clientExtensions("create", pk)).unsupported,
   }

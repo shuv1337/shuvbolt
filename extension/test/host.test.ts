@@ -32,6 +32,9 @@ class FakePort {
   }
 }
 
+/** This profile's install secret, as hello sends it (bg/profile.ts). */
+const PROFILE = "ab".repeat(32)
+
 const chromeStub = { runtime: { lastError: undefined as { message: string } | undefined } }
 ;(globalThis as unknown as { chrome: unknown }).chrome = chromeStub
 
@@ -57,7 +60,7 @@ beforeEach(() => {
     const port = new FakePort()
     ports.push(port)
     return port as unknown as chrome.runtime.Port
-  })
+  }, () => PROFILE)
   statuses = []
   host.onChange((s) => statuses.push(s))
 })
@@ -68,10 +71,48 @@ afterEach(() => {
 })
 
 describe("Host", () => {
+  test("unlocked but not enrolled reads as locked with enroll, and a not_enrolled answer while ready asks hello once", async () => {
+    const ready = host.connect()
+    ports[0].push(hello(1, "locked", { enroll: true, touchIdReady: true, detail: "Connect this browser to Deadbolt to fill passwords" }))
+    await ready
+    expect(host.status).toEqual({ state: "locked", detail: "Connect this browser to Deadbolt to fill passwords", touchId: true, enroll: true })
+    // Already offering to connect: no second hello.
+    const early = host.send({ type: "list", origin: "https://github.com" }).catch((e: HostError) => e.code)
+    ports[0].push({ id: 2, type: "error", code: "not_enrolled", message: "this browser isn't connected" })
+    expect(await early).toBe("not_enrolled")
+    expect(ports[0].sent.length).toBe(2)
+    // Forgotten while ready: hello says so.
+    const again = host.hello()
+    ports[0].push(hello(3))
+    await again
+    const list = host.send({ type: "list", origin: "https://github.com" }).catch((e: HostError) => e.code)
+    ports[0].push({ id: 4, type: "error", code: "not_enrolled", message: "this browser isn't connected" })
+    expect(await list).toBe("not_enrolled")
+    expect(ports[0].last()).toEqual({ type: "hello", profile: PROFILE, id: 5 })
+  })
+
+  test("a request made while hello reads the profile from storage is written after hello, never before", async () => {
+    const port = new FakePort()
+    let give!: (profile: string) => void
+    const h = new Host(() => port as unknown as chrome.runtime.Port, () => new Promise<string>((resolve) => (give = resolve)))
+    const ready = h.connect()
+    const list = h.send({ type: "list", origin: "https://github.com" }).catch((e: HostError) => e.code)
+    await tick()
+    expect(port.sent).toEqual([])
+    give(PROFILE)
+    await tick()
+    expect(port.sent.map((m) => m.type)).toEqual(["hello", "list"])
+    expect(port.sent[0]).toEqual({ type: "hello", profile: PROFILE, id: 1 })
+    port.push(hello(1))
+    await ready
+    port.push({ id: 2, type: "list", site: "github.com", accounts: [] })
+    expect(await list).not.toBe("not_enrolled")
+  })
+
   test("connect sends hello with a numeric id and follows its status", async () => {
     const ready = host.connect()
     expect(ports).toHaveLength(1)
-    expect(ports[0].sent).toEqual([{ type: "hello", id: 1 }])
+    expect(ports[0].sent).toEqual([{ type: "hello", profile: PROFILE, id: 1 }])
     ports[0].push(hello(1))
     await ready
     expect(host.status).toEqual({ state: "ready", version: "0.4.0" })
@@ -149,7 +190,7 @@ describe("Host", () => {
     // are out at once, and only the newer one's status counts.
     const overlapping = async (order: [number, number]) => {
       const port = new FakePort()
-      const h = new Host(() => port as unknown as chrome.runtime.Port)
+      const h = new Host(() => port as unknown as chrome.runtime.Port, () => PROFILE)
       const ready = h.connect()
       port.push(hello(1))
       await ready
@@ -175,7 +216,7 @@ describe("Host", () => {
     expect(ports[0].last()).toEqual({ type: "unlock-prompt", id: 2 })
     ports[0].push({ id: 2, type: "unlock-prompt", app: false })
     expect(await asked).toEqual({ type: "unlock-prompt", app: false })
-    expect(ports[0].last()).toEqual({ type: "hello", id: 3 })
+    expect(ports[0].last()).toEqual({ type: "hello", profile: PROFILE, id: 3 })
     ports[0].push(hello(3))
     await tick()
     expect(host.status).toEqual({ state: "ready", version: "0.4.0" })
@@ -258,7 +299,7 @@ describe("Host", () => {
     const list = host.send({ type: "list", origin: "https://github.com" })
     ports[0].push({ id: 2, type: "error", code: "locked", message: "Shuvbolt is locked." })
     await list.catch(() => {})
-    expect(ports[0].last()).toEqual({ type: "hello", id: 3 })
+    expect(ports[0].last()).toEqual({ type: "hello", profile: PROFILE, id: 3 })
     ports[0].push(hello(3, "locked"))
     await tick()
     expect(host.status.state).toBe("locked")
@@ -292,6 +333,35 @@ describe("Host", () => {
     expect(err.code).toBe("timeout")
   })
 
+  test("a request that finds no daemon is the daemon stopping: no hello, which would start it again", async () => {
+    const ready = host.connect()
+    ports[0].push(hello(1))
+    await ready
+    expect(host.status.state).toBe("ready")
+    const changes: Array<string | undefined> = []
+    host.onChange((_s, change) => changes.push(change))
+    // The request beat the host's `stopped` push here.
+    const list = host.send({ type: "list", origin: "https://github.com" }).catch((e: HostError) => e.code)
+    ports[0].push({ id: ports[0].sent[1].id, type: "error", code: "locked", message: "Deadbolt isn't running" })
+    expect(await list).toBe("locked")
+    expect(host.status).toEqual({ state: "stopped" })
+    expect(changes).toEqual(["stopped"])
+    expect(ports[0].sent.map((m) => m.type)).toEqual(["hello", "list"])
+    // The daemon is back: the host says so, and only then is it asked.
+    ports[0].push({ type: "changed", change: "started" })
+    expect(ports[0].sent.map((m) => m.type)).toEqual(["hello", "list", "hello"])
+  })
+
+  test("a locked answer from a daemon that is there is followed with a hello", async () => {
+    const ready = host.connect()
+    ports[0].push(hello(1))
+    await ready
+    const list = host.send({ type: "list", origin: "https://github.com" }).catch((e: HostError) => e.code)
+    ports[0].push({ id: ports[0].sent[1].id, type: "error", code: "locked", message: "the vault is locked" })
+    expect(await list).toBe("locked")
+    expect(ports[0].sent.map((m) => m.type)).toEqual(["hello", "list", "hello"])
+  })
+
   test("changed pushes: locked, items, stopped, unlocked", async () => {
     const ready = host.connect()
     ports[0].push(hello(1))
@@ -302,13 +372,14 @@ describe("Host", () => {
     ports[0].push({ type: "changed", change: "locked" })
     expect(host.status.state).toBe("locked")
 
+    // A daemon that went away isn't a locked vault: nothing offers to unlock it.
     ports[0].push({ type: "changed", change: "stopped" })
-    expect(host.status).toEqual({ state: "locked", detail: "Shuvbolt isn't running" })
+    expect(host.status).toEqual({ state: "stopped" })
     // Stopped must not send hello: hello would start the daemon again.
     expect(ports[0].sent).toHaveLength(1)
 
     ports[0].push({ type: "changed", change: "unlocked" })
-    expect(ports[0].last()).toEqual({ type: "hello", id: 2 })
+    expect(ports[0].last()).toEqual({ type: "hello", profile: PROFILE, id: 2 })
     ports[0].push(hello(2))
     await tick()
     expect(host.status.state).toBe("ready")
@@ -338,13 +409,13 @@ describe("Host", () => {
       const port = new FakePort()
       ports.push(port)
       return port as unknown as chrome.runtime.Port
-    })
+    }, () => PROFILE)
     await host.connect()
     expect(host.status.state).toBe("disconnected")
     // After installing Deadbolt, opening the popup connects at once: the failed promise is never left as `ready`.
     const again = host.reconnectNow()
     expect(ports).toHaveLength(1)
-    expect(ports[0].sent).toEqual([{ type: "hello", id: 1 }])
+    expect(ports[0].sent).toEqual([{ type: "hello", profile: PROFILE, id: 1 }])
     ports[0].push(hello(1))
     await again
     expect(host.status).toEqual({ state: "ready", version: "0.4.0" })

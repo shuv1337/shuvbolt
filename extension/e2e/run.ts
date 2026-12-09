@@ -5,7 +5,7 @@
 // real browser profile or vault: each run uses a fresh profile directory with
 // the fake host's manifest in it.
 //
-//   bun run e2e [--stills <dir>] [--video <dir>] [--only <scenario>,<scenario>] [--shard <i>/<n>] [--list] [--dist <dir>]
+//   bun run e2e [--stills <dir>] [--video <dir>] [--only <scenario>,<scenario>] [--skip <scenario>,<scenario>] [--shard <i>/<n>] [--list] [--dist <dir>]
 //
 // `--video <dir>` records the `film` run (the menu, a fill, a sign-in and
 // the save offer in the page) to <dir>/deadbolt-surface.webm, and
@@ -31,7 +31,7 @@
 
 import { generateAuthenticationOptions, generateRegistrationOptions, verifyAuthenticationResponse, verifyRegistrationResponse, type WebAuthnCredential } from "@simplewebauthn/server"
 import { chromium, type BrowserContext, type Frame, type Page, type Worker } from "playwright-core"
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises"
+import { appendFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { axe, describe } from "./axe"
@@ -45,16 +45,31 @@ const arg = (name: string) => {
   const i = process.argv.indexOf(name)
   return i > 0 ? process.argv[i + 1] : undefined
 }
+const uniqueArg = (name: string) => {
+  let found: string | undefined
+  for (let i = 2; i < process.argv.length; i++) {
+    if (process.argv[i] !== name) continue
+    if (found !== undefined) throw new Error(`Duplicate ${name} flag (combine values with commas)`)
+    const next = process.argv[i + 1]
+    if (next === undefined || next.startsWith("--")) throw new Error(`${name} requires a value`)
+    found = next
+    i++
+  }
+  return found
+}
+const listOnly = process.argv.includes("--list")
+// Validate --only/--skip up front before spending time on the e2e build.
+const only = uniqueArg("--only")
+const skip = uniqueArg("--skip")
 // An e2e build of its own (DEADBOLT_E2E: provider pages on .test hosts), never dist/.
 const prebuilt = arg("--dist")
-const dist = prebuilt ?? (await mkdtemp(join(tmpdir(), "deadbolt-e2e-dist-")))
-if (!prebuilt) {
+const dist = listOnly ? "" : (prebuilt ?? (await mkdtemp(join(tmpdir(), "deadbolt-e2e-dist-"))))
+if (!listOnly && !prebuilt) {
   const built = Bun.spawnSync(["bun", join(root, "scripts", "build.ts"), "--e2e", dist], { stdout: "inherit", stderr: "inherit" })
   if (!built.success) throw new Error("the e2e build failed")
 }
 const stills = arg("--stills")
 const video = arg("--video")
-const only = arg("--only")
 // Absolute: Chromium reads a relative host path in the manifest as relative to the manifest.
 const deadbolt = arg("--deadbolt") && resolve(arg("--deadbolt")!)
 if (stills) await mkdir(stills, { recursive: true })
@@ -637,6 +652,14 @@ const FORMS: Record<string, string> = {
     <label for="exp">Expiration</label><input id="exp" autocomplete="cc-exp" placeholder="MM / YY">
     <label for="cvc">CVC</label><input id="cvc" autocomplete="cc-csc" inputmode="numeric">
     <button type="submit">Pay</button></form>`,
+  // An insurance claim's address, by its labels only, required ones starred.
+  claim: `<h1>Your details</h1><form>
+    <label for="first">*First Name</label><input id="first" name="first"><label for="last">*Last Name</label><input id="last" name="last">
+    <label for="a1">*Current Address</label><input id="a1" name="a1"><label for="a2">Current Address Continued</label><input id="a2" name="a2">
+    <label for="city">*City</label><input id="city" name="city">
+    ${sel("country", "*Country", countries)}${sel("state", "*State", states)}
+    <label for="zip">*Zip Code</label><input id="zip" name="zip">
+    <button type="button">Continue</button></form>`,
   // A shipping address that goes on in place: the form goes once it's sent.
   ship: `<h1>Shipping</h1><form id="ship">
     <label for="n">Full name</label><input id="n" autocomplete="shipping name">
@@ -965,7 +988,7 @@ const server = Bun.serve({
           <script>document.getElementById("google").addEventListener("click", () => location.assign("http://accounts.google.test:${url.port}/o/oauth2/chooser?return=" + encodeURIComponent(location.origin + "/social/done")))</script>`,
         )
       case "/social/done":
-        return html("Acme", `<h1>Welcome</h1><p>Signed in as <strong>${(url.searchParams.get("as") ?? "").replace(/[<>&"]/g, "")}</strong> with Google.</p>`)
+        return html("Acme", `<h1>Welcome</h1><p>Signed in as <strong>${(url.searchParams.get("as") ?? "").replace(/[<>&"]/g, "")}</strong> with Google.</p><button type="button">Sign out</button>`)
       // Google's password step: a cleaned copy of the real page's <main>
       // (google-pwd-step.html, no <form>). The page itself sets the account:
       // the chip's text (?as; ?nochip takes the chip out) and the hidden
@@ -1272,6 +1295,8 @@ interface Run {
   context: BrowserContext
   worker: Worker
   log: string
+  /** The fake host's control file (see fake-host.py). */
+  control: string
   dir: string
 }
 
@@ -1318,11 +1343,16 @@ interface LaunchOptions {
   oneLine?: boolean
   /** http origins the browser treats as secure contexts, which WebAuthn needs. */
   secure?: string[]
+  /** The extension can be loaded again over CDP (Extensions.loadUnpacked), as its Reload button does. */
+  reloadable?: boolean
+  /** The fake host can be asked to unlock, and turns it down with this message. */
+  unlock?: string
 }
 
 async function launch(options: LaunchOptions = {}): Promise<Run> {
   const dir = await mkdtemp(join(tmpdir(), "deadbolt-e2e-"))
   const log = join(dir, "host.log")
+  const control = join(dir, "host.control")
   if (options.host !== false) {
     await mkdir(join(dir, "NativeMessagingHosts"))
     await writeFile(
@@ -1346,7 +1376,7 @@ async function launch(options: LaunchOptions = {}): Promise<Run> {
     // *.acme.test is one site on this machine: two origins of it for the sign-in session runs; *.apple.test for Apple's sign-in frame.
     // CDP DPR emulation alone does not change ResizeObserver device pixels
     // or an extension OOPIF's DPR. Scale the renderer too, as a real display does.
-    args: [`--force-device-scale-factor=${options.scale ?? 2}`, `--disable-extensions-except=${dist}`, `--load-extension=${dist}`, "--host-resolver-rules=MAP *.acme.test 127.0.0.1, MAP *.apple.test 127.0.0.1, MAP *.schwab.test 127.0.0.1, MAP *.google.test 127.0.0.1, MAP *.stripe.test 127.0.0.1, MAP *.braintreegateway.test 127.0.0.1, MAP *.evilpay.test 127.0.0.1, MAP intranet.example 127.0.0.1", ...(options.secure ? [`--unsafely-treat-insecure-origin-as-secure=${options.secure.join(",")}`] : [])],
+    args: [`--force-device-scale-factor=${options.scale ?? 2}`, `--disable-extensions-except=${dist}`, `--load-extension=${dist}`, "--host-resolver-rules=MAP *.acme.test 127.0.0.1, MAP *.apple.test 127.0.0.1, MAP *.schwab.test 127.0.0.1, MAP *.google.test 127.0.0.1, MAP *.stripe.test 127.0.0.1, MAP *.braintreegateway.test 127.0.0.1, MAP *.evilpay.test 127.0.0.1, MAP intranet.example 127.0.0.1", ...(options.secure ? [`--unsafely-treat-insecure-origin-as-secure=${options.secure.join(",")}`] : []), ...(options.reloadable ? ["--enable-unsafe-extension-debugging"] : [])],
     ignoreDefaultArgs: [...(options.bfcache ? ["--disable-back-forward-cache"] : []), ...(options.scrollbars ? ["--hide-scrollbars"] : [])],
     ...(options.record ? { recordVideo: { dir: options.record, size: { width: 900, height: 640 } } } : {}),
     env: {
@@ -1363,6 +1393,8 @@ async function launch(options: LaunchOptions = {}): Promise<Run> {
       DEADBOLT_FAKE_KEYLOGIN: options.keyLogin ? "1" : "",
       DEADBOLT_FAKE_TOUCHID: options.touchId ?? "",
       DEADBOLT_FAKE_ONE_LINE: options.oneLine ? "1" : "",
+      DEADBOLT_FAKE_CONTROL: control,
+      DEADBOLT_FAKE_UNLOCK: options.unlock ?? "",
       ...options.realHost,
     },
   })
@@ -1371,7 +1403,14 @@ async function launch(options: LaunchOptions = {}): Promise<Run> {
   const worker = context.serviceWorkers()[0] ?? (await context.waitForEvent("serviceworker"))
   check(worker.url().startsWith(`chrome-extension://${ID}/`), `extension id is ${ID}`)
   if (options.offerToSignIn !== "default") await worker.evaluate((on) => chrome.storage.local.set({ offerToSignIn: on }), options.offerToSignIn ?? false)
-  // A probe: every content-script message the worker receives, for diagnosis.
+  await installProbe(worker)
+  const run = { context, worker, log, control, dir }
+  runs.set(context, run)
+  return run
+}
+
+/** A probe in the worker: every content-script message it receives, for diagnosis. A worker of a reloaded extension needs its own. */
+async function installProbe(worker: Worker) {
   await worker.evaluate(() => {
     const seen: string[] = []
     ;(globalThis as unknown as { __seen: string[] }).__seen = seen
@@ -1404,9 +1443,6 @@ async function launch(options: LaunchOptions = {}): Promise<Run> {
       if (m?.type === "db:menu-load" && m.token) tokens.push(m.token)
     })
   })
-  const run = { context, worker, log, dir }
-  runs.set(context, run)
-  return run
 }
 
 /** The one-time password the fake host's Acme login has. */
@@ -1626,7 +1662,7 @@ async function fillAndTotp(scheme: Scheme) {
     check((await p.locator(".top .pill").count()) === 0 && (await p.locator(".top button").count()) === 1, "unlocked, the header is the mark, the name and Settings")
     check(!((await p.locator("#app").textContent()) ?? "").includes("never copies"), "and nothing lectures about the clipboard")
     // The vault's card is there to copy from, under the logins, with no Fill: this page has no card fields.
-    check((await p.locator(".site .section-head .label").allTextContents()).join(",") === "Logins,Cards", "the vault's cards list under the logins")
+    check((await p.locator(".site .section-head .label").allTextContents()).join(",") === "Logins,Cards,Addresses", "the vault's cards and addresses list under the logins")
     check((await p.locator(".card-row .copy-pill").allTextContents()).join(",") === "Number,Expiry,CVV" && (await p.locator(".card-row .btn").count()) === 0, "each with its copies, and no Fill where the page has no card fields")
   } catch (err) {
     check(false, `fill scenario threw: ${(err as Error).message.split("\n")[0]}`)
@@ -1982,6 +2018,9 @@ async function savedInPage(scheme: Scheme) {
     surface = await saveSurface(page)
     if (surface) {
       await Bun.sleep(500)
+      // The pointer still rests where the last offer's row was, and this one
+      // came in under it: that's no approach (see menu/offer.ts real). Away, then back.
+      await page.mouse.move(40, 400)
       await surface.locator(".offer-row").hover()
       await until("it opens on approach", async () => (await frameBox(surface!)).height > 60)
       await settled(surface)
@@ -3891,6 +3930,87 @@ async function quietPages() {
   }
 }
 
+/** iCloud's first-party cross-site widget, fulfilled locally on production origins. */
+async function icloudLogins() {
+  const run = await launch({ saved: "https://icloud.com" })
+  const page = await run.context.newPage()
+  const top = "https://www.icloud.com"
+  const auth = "https://idmsa.apple.com"
+  // Fulfill locally at the real origins: exercise production trust predicates
+  // without a .test alias, real Apple traffic, credentials or submissions.
+  await run.context.route(/^https:\/\/(www\.icloud\.com|sub\.icloud\.com|idmsa\.apple\.com|evil\.example)\//, async (route) => {
+    const url = new URL(route.request().url())
+    if (url.origin === auth) return route.fulfill({ contentType: "text/html", body: APPLE_WIDGET.replace('autocomplete="off"', 'autocomplete="username webauthn"') })
+    const mode = url.searchParams.get("mode")
+    const widget = `${auth}/appleauth/auth/authorize/signin`
+    const src = mode === "middle" ? "https://evil.example/shell" : widget
+    const sandbox = mode === "sandbox" ? ' sandbox="allow-scripts allow-forms allow-same-origin"' : mode === "opaque" ? ' sandbox="allow-scripts allow-forms"' : ""
+    const body = `<h1>iCloud</h1><iframe name="aid-auth-widget" src="${src}"${sandbox} style="width:640px;height:350px;border:0"></iframe>${mode === "cover" ? '<div style="position:fixed;inset:0;background:white;pointer-events:none"></div>' : ""}`
+    await route.fulfill({ contentType: "text/html", body: `<!doctype html><body style="margin:40px;background:white">${body}</body>` })
+  })
+  const open = async (url = top) => {
+    await page.goto(url)
+    const inner = await until("the local iCloud widget loads", () => page.frames().find((f) => f.url().startsWith(auth)) ?? null)
+    await inner?.locator("#account_name_text_field").waitFor()
+    return inner
+  }
+  const wants = async () => (await hostLog(run)).filter((r) => r.type === "fill")
+  try {
+    const inner = await open()
+    if (!inner) return
+    await inner.click("#account_name_text_field")
+    const menu = await until("iCloud's inline menu opens", async () => {
+      const f = extensionFrame(page, "menu.html")
+      return f && (await f.locator("button.row").count()) > 0 ? f : null
+    }, 15_000)
+    if (!menu) return
+    check(menu.parentFrame() === page.mainFrame(), "iCloud owns the Apple widget's inline menu")
+    await settled(menu)
+    await menu.locator("button.row", { hasText: "alex@acme.test" }).click()
+    await until("iCloud's username fills", async () => (await inner.inputValue("#account_name_text_field")) === "alex@acme.test")
+    check((await inner.inputValue("#password_text_field")) === "", "iCloud's collapsed password stays empty")
+    await inner.click("#sign-in")
+    check(!!await until("iCloud's password step fills", async () => (await inner.inputValue("#password_text_field")) === "correct horse"), "iCloud's same-frame password follows the user's Continue")
+    check(JSON.stringify((await wants()).map((r) => [r.origin, r.want])) === JSON.stringify([[auth, ["username"]], [auth, ["password"]]]), "both iCloud steps request values for the Apple auth origin")
+
+    const fresh = await open()
+    if (!fresh) return
+    const p = await popup(run, top)
+    await p.locator("button", { hasText: "Fill" }).first().click()
+    check(!!await until("iCloud popup Fill writes the username", async () => (await fresh.inputValue("#account_name_text_field")) === "alex@acme.test"), "popup Fill discovers iCloud's cross-site widget")
+    check((await fresh.inputValue("#password_text_field")) === "", "popup Fill skips iCloud's collapsed password")
+    if (!p.isClosed()) await p.close()
+
+    // HTTP rejection is unit-tested: Chromium's static HSTS preload upgrades
+    // icloud.com, so an HTTP popup tab lookup would test no tab at all.
+    for (const url of [`${top}/?mode=middle`, `${top}/?mode=sandbox`, `${top}/?mode=opaque`, `${top}/?mode=cover`, "https://evil.example/", "https://sub.icloud.com/"]) {
+      const denied = await open(url)
+      if (!denied) continue
+      check(page.url() === url, `the denied frame test is on its intended top page: ${url}`)
+      // Coverage is checked at pick time; an untrusted or sandboxed ancestry
+      // must not open a menu at all, even on a real field click.
+      if (!url.includes("mode=cover")) {
+        await denied.click("#account_name_text_field")
+        await Bun.sleep(800)
+        check(!extensionFrame(page, "menu.html"), `untrusted widget opens no inline menu: ${url}`)
+      }
+      const before = (await wants()).length
+      const p = await popup(run, new URL(url).origin)
+      const fill = p.locator("button", { hasText: "Fill" }).first()
+      await fill.waitFor()
+      await fill.click()
+      await until("the unsafe frame's popup Fill is refused", async () => p.isClosed() || await p.locator("#error").isVisible())
+      check((await wants()).length === before && (await denied.inputValue("#account_name_text_field")) === "", `iCloud widget refused: ${url}`)
+      if (!p.isClosed()) await p.close()
+    }
+  } catch (err) {
+    check(false, `icloudLogins threw: ${(err as Error).message.split("\n")[0]}`)
+    await diagnose(run, page, "icloudLogins")
+  } finally {
+    await close(run)
+  }
+}
+
 /**
  * A sign-in in a frame of the page's own site, as Apple's: App Store Connect
  * (appstoreconnect.apple.test) embeds its sign-in widget from
@@ -4089,11 +4209,315 @@ async function frameLogins() {
       await Bun.sleep(2500)
       check(!extensionFrame(page, "menu.html"), `${what} gets no menu`)
     }
+
+    // Stop the actual worker, leaving the widget's content script alive.
+    // Popup Fill must rediscover both steps with no in-memory page reports.
+    const fresh = await open()
+    if (fresh) {
+      const cdp = await run.context.newCDPSession(page)
+      let version = ""
+      cdp.on("ServiceWorker.workerVersionUpdated", ({ versions }) => {
+        for (const v of versions) if (v.scriptURL.startsWith(`chrome-extension://${ID}/`) && v.runningStatus === "running") version = v.versionId
+      })
+      await cdp.send("ServiceWorker.enable")
+      for (const step of ["email", "password"]) {
+        if (step === "password") {
+          // A script opens the next step: no trusted submit to authorize an automatic fill.
+          await fresh.evaluate(() => document.getElementById("sign-in")!.click())
+          await fresh.locator("#password_text_field").waitFor({ state: "visible" })
+          // Let the 300ms height transition finish before popup() opens another tab and throttles this frame.
+          await until("the expanded password wrapper finishes opening", () => fresh.evaluate(() => (document.querySelector(".password .form-cell-wrapper")?.getBoundingClientRect().height ?? 0) >= 59))
+          await until("the expanded password step is focused", () => fresh.evaluate(() => document.activeElement?.id === "password_text_field"))
+          // The menu is left open in the top page, with no Esc: the popup's Fill closes Deadbolt's own surface (see db:hold).
+          await fresh.click("#password_text_field")
+          await until("the password menu is open for the popup's Fill", () => extensionFrame(page, "menu.html") ?? null)
+        }
+        await until("the worker version is known", () => version || null)
+        await run.worker.evaluate(() => { (globalThis as unknown as { __popupWake?: boolean }).__popupWake = true })
+        const stopping = version
+        version = ""
+        await cdp.send("ServiceWorker.stopWorker", { versionId: stopping })
+        const p = await popup(run, `${top}/apple/login`)
+        const restarted = await until("the restarted worker target is ready", async () => {
+          const worker = run.context.serviceWorkers().filter((w) => w.url().startsWith(`chrome-extension://${ID}/`)).at(-1)
+          return worker && version && await worker.evaluate(() => (globalThis as unknown as { __popupWake?: boolean }).__popupWake !== true).catch(() => false) ? worker : null
+        })
+        if (!restarted) return
+        run.worker = restarted
+        check(await run.worker.evaluate(() => (globalThis as unknown as { __popupWake?: boolean }).__popupWake !== true), `the ${step} step starts with a fresh worker global`)
+        const fill = p.locator("button", { hasText: "Fill" }).first()
+        await fill.waitFor()
+        // A real toolbar popup leaves its tab visible; a hidden one gets no visibility readings in time (headless Linux).
+        await page.bringToFront()
+        await fill.evaluate((el) => (el as HTMLButtonElement).click())
+        await until(`popup Fill answers on the ${step} step after a worker restart`, async () => p.isClosed() || await p.locator("#error").isVisible().catch(() => false))
+        const said = p.isClosed() ? "" : await p.locator("#error").textContent().catch(() => "")
+        check((await fresh.inputValue("#account_name_text_field")) === "alex@acme.test", `popup Fill rediscovers the floating-label iframe's ${step} step after a worker restart (${said || "filled"})`)
+        check((await fresh.inputValue("#password_text_field")) === (step === "email" ? "" : "correct horse"), `popup Fill ${step === "email" ? "leaves the collapsed password empty" : "fills the expanded floating-label password"}`)
+        if (!p.isClosed()) await p.close()
+      }
+      await cdp.detach()
+    }
   } catch (err) {
     check(false, `frameLogins threw: ${(err as Error).message.split("\n")[0]}`)
     await diagnose(run, page, "frameLogins")
   } finally {
     await close(run)
+  }
+}
+
+/**
+ * App Store Connect as it really is around Apple's widget: something else in
+ * the top page's top layer (another extension's toast, a page's popover), a
+ * login saved for apple.com, and a page whose only sign-in is the frame's.
+ * Anything at all in the top layer makes Chromium's visibility reading of
+ * every frame say "not visible": one far from the field must not stop the
+ * pick, and one over it still must, with its pill saying so in full. The
+ * field's keyhole opens and puts away the list, the rows carry the bundled
+ * brand mark with site icons off, and the corner offer fills the frame.
+ */
+async function appleWidget(scheme: "light" | "dark" = "light") {
+  const top = `http://appstoreconnect.apple.test:${server.port}`
+  const widget = (page: Page) => page.frames().find((f) => f.url().includes("/appleauth/auth/signin")) ?? null
+  const menus = (page: Page) => page.frames().filter((f) => f.url().startsWith(`chrome-extension://${ID}/menu.html`))
+  /** The list under the frame's field (not the corner offer). */
+  const list = async (page: Page) => {
+    for (const m of menus(page)) {
+      const b = await m.frameElement().then((e) => e.boundingBox()).catch(() => null)
+      if (b && b.y > 200 && (await m.locator("button.row").count()) > 0) return m
+    }
+    return null
+  }
+  const open = async (page: Page, run: Run) => {
+    await run.worker.evaluate(() => void (globalThis as unknown as { __seen: string[] }).__seen.splice(0))
+    await page.goto(`${top}/apple/login`)
+    const inner = await until("the sign-in frame loads", () => widget(page))
+    if (inner) await until("the frame's form is found", async () => (await run.worker.evaluate(() => (globalThis as unknown as { __seen: string[] }).__seen)).some((s) => /^db:page@[1-9]\d*:\/appleauth\/auth\/signin$/.test(s)), 15_000)
+    return inner
+  }
+  /** A popover of the page's own in the top layer, at `box` in the top page. */
+  const popover = (page: Page, box: number[]) =>
+    page.evaluate(([x, y, w, h]) => {
+      const el = document.createElement("x-toast")
+      el.setAttribute("popover", "manual")
+      el.style.cssText = `border:0;padding:0;margin:0;position:fixed;inset:auto;left:${x}px;top:${y}px;width:${w}px;height:${h}px;background:#1a8cff;border-radius:6px`
+      document.documentElement.append(el)
+      ;(el as HTMLElement & { showPopover(): void }).showPopover()
+    }, box)
+  /** The keyhole's host in the frame: fixed, just under the menu's z-index. */
+  const keyhole = (inner: Frame) =>
+    inner.evaluate(() => {
+      for (const el of Array.from(document.documentElement.children)) {
+        const s = getComputedStyle(el)
+        if (s.position === "fixed" && s.zIndex === "2147483646" && s.display !== "none") {
+          const r = el.getBoundingClientRect()
+          return r.width > 0 ? { x: r.left + r.width / 2, y: r.top + r.height / 2, width: r.width } : null
+        }
+      }
+      return null
+    })
+  const run = await launch({ scheme, saved: "https://apple.com" })
+  const page = await run.context.newPage()
+  try {
+    // A toast far from the field, in the top layer: the pick still fills.
+    let inner = await open(page, run)
+    if (!inner) return
+    await popover(page, [8, 8, 40, 40])
+    await inner.click("#account_name_text_field")
+    const menu = await until("the menu opens with a toast in the top layer", () => list(page), 15_000)
+    if (!menu) return void (await diagnose(run, page, "appleWidget"))
+    // Site icons are off (the default): the login saved for apple.com still shows Apple's bundled mark.
+    const tile = menu.locator("button.row", { hasText: "alex@acme.test" }).locator(".avatar")
+    check(!!(await until("the row's brand mark draws", async () => (await tile.getAttribute("class"))?.includes("resolved") && (await tile.locator("canvas.site-icon").count()) > 0, 5000)), "with site icons off, a login saved for apple.com carries the bundled Apple mark")
+    await settled(menu)
+    await menu.locator("button.row", { hasText: "alex@acme.test" }).click()
+    check(!!(await until("the frame's username fills", async () => (await inner!.inputValue("#account_name_text_field")) === "alex@acme.test")), "an unrelated popover in the top layer, far from the field, doesn't stop the pick")
+
+    // The keyhole: on the focused field, it opens the list and puts it away, and the field keeps focus.
+    inner = await open(page, run)
+    if (!inner) return
+    await inner.click("#account_name_text_field")
+    const opened = await until("the menu opens", () => list(page), 15_000)
+    const hole = await until("the keyhole shows on the focused field", () => keyhole(inner!), 5000)
+    const field = await inner.locator("#account_name_text_field").boundingBox()
+    const frameAt = await page.locator("#aid-auth-widget-iFrame").boundingBox()
+    check(!!hole && !!field && !!frameAt && hole.x + frameAt.x > field.x + field.width - 40 && hole.x + frameAt.x < field.x + field.width, `a keyhole shows at the right end of the focused login field (${JSON.stringify(hole)})`)
+    if (opened && hole && frameAt) {
+      await settled(opened)
+      await page.mouse.click(frameAt.x + hole.x, frameAt.y + hole.y)
+      check(!!(await until("the keyhole puts the list away", async () => !(await list(page)), 4000)), "pressing the keyhole puts the open list away")
+      await page.mouse.click(frameAt.x + hole.x, frameAt.y + hole.y)
+      check(!!(await until("the keyhole brings the list back", () => list(page), 6000)), "and pressing it again brings it back")
+      check(await inner.evaluate(() => document.activeElement?.id === "account_name_text_field"), "the field keeps focus through both presses")
+      await shotAround(page, "apple-widget-keyhole", (await list(page)) ?? opened, "#aid-auth-widget-iFrame")
+    }
+
+    // A single tiny trailing top-layer badge (e.g. another extension's inline field icon during migration) still fills.
+    inner = await open(page, run)
+    if (!inner) return
+    const badgeAt = await inner.locator("#account_name_text_field").boundingBox()
+    if (badgeAt) await popover(page, [badgeAt.x + badgeAt.width - 58, badgeAt.y + Math.round((badgeAt.height - 22) / 2), 44, 22])
+    await inner.click("#account_name_text_field")
+    const badged = await until("the menu opens with a tiny trailing badge", () => list(page), 15_000)
+    if (badged) {
+      await settled(badged)
+      await badged.locator("button.row", { hasText: "alex@acme.test" }).click()
+      check(!!(await until("the frame's username fills past a tiny trailing badge", async () => (await inner!.inputValue("#account_name_text_field")) === "alex@acme.test")), "a single compact trailing badge at the field's far right end doesn't stop the pick")
+    }
+
+    // A popover over the field's right end, in the top layer: nothing fills, and the pill says so in full.
+    inner = await open(page, run)
+    if (!inner) return
+    const at = await inner.locator("#account_name_text_field").boundingBox()
+    if (at) await popover(page, [at.x + at.width - 110, at.y + 8, 96, at.height - 16])
+    await inner.click("#account_name_text_field")
+    const covered = await until("the menu opens over the covered field", () => list(page), 15_000)
+    if (covered) {
+      await settled(covered)
+      await covered.locator("button.row", { hasText: "alex@acme.test" }).click()
+      const failed = await until("the pill says it didn't fill", async () => {
+        for (const m of menus(page)) if ((await m.locator(".pill.failed").count().catch(() => 0)) > 0) return m
+        return null
+      }, 8000)
+      check((await inner.inputValue("#account_name_text_field")) === "", "a popover over the field, in the top layer, still stops the pick")
+      if (failed) {
+        const fits = await until("the failure pill is laid out in full", async () => {
+          const host = await failed.frameElement().then((e) => e.boundingBox()).catch(() => null)
+          const label = await failed.locator(".pill.failed").evaluate((el) => ({ scroll: el.scrollWidth, client: el.clientWidth, text: el.textContent ?? "" })).catch(() => null)
+          return host && label && host.width >= 100 && label.scroll <= label.client + 1 && label.text.includes("Couldn't fill") ? { host, label } : null
+        }, 5000)
+        check(!!fits, `its pill says "Couldn't fill" without being cut off (${JSON.stringify(fits)})`)
+      }
+    }
+  } catch (err) {
+    check(false, `appleWidget threw: ${(err as Error).message.split("\n")[0]}`)
+    await diagnose(run, page, "appleWidget")
+  } finally {
+    await close(run)
+  }
+
+  // The corner offer, on a verified login frame with a matching saved URL: fills and auto-submits both steps.
+  const offerRun = await launch({ scheme, saved: "https://apple.com", offerToSignIn: true })
+  const offerPage = await offerRun.context.newPage()
+  try {
+    await offerPage.goto(`${top}/apple/login`)
+    await until("the host connects", async () => (await hostLog(offerRun)).some((r) => r.type === "hello"), 10_000)
+    await Bun.sleep(500)
+    await forgetSignIns(offerRun)
+    const inner = await open(offerPage, offerRun)
+    if (!inner) return
+    const offer = await until("the corner offer for the frame's sign-in", async () => {
+      for (const m of menus(offerPage)) if ((await m.locator(".universal button.row").count()) > 0) return m
+      return null
+    }, 15_000)
+    if (!offer) return void (await diagnose(offerRun, offerPage, "appleWidget corner offer"))
+    const offerRow = { title: (await offer.locator("button.row .title").first().textContent()) ?? "", sub: (await offer.locator("button.row .sub").first().textContent()) ?? "" }
+    check(offerRow.title === "alex@acme.test" && !/Fill only|Fills and submits|Sign in as/.test(offerRow.sub), `the corner offer leads its row with the account, and a qualifying framed sign-in says no more (${JSON.stringify(offerRow)})`)
+    await settled(offer)
+    // Motion lint: report events synchronously out of the page/iframe so navigation never drops a late glitch.
+    let visibleSeen = false
+    let dropouts = 0
+    let extraPill = false
+    let badRing = false
+    let multiBadge = false
+    const onConsole = (msg: { text(): string }) => {
+      const t = msg.text()
+      if (t === "__db_motion:seen") visibleSeen = true
+      else if (t === "__db_motion:dropout") dropouts++
+      else if (t === "__db_motion:extrapill") extraPill = true
+      else if (t === "__db_motion:badring") badRing = true
+      else if (t === "__db_motion:multibadge") multiBadge = true
+    }
+    offerPage.on("console", onConsole)
+    await offerPage.evaluate(() => {
+      const first = document.querySelector<HTMLElement>('[popover="manual"]')
+      let seen = false
+      let wasVisible = false
+      let flaggedExtra = false
+      const step = () => {
+        const all = document.querySelectorAll<HTMLElement>('[popover="manual"]')
+        if (!flaggedExtra && (all.length > 1 || (all.length === 1 && first && all[0] !== first))) {
+          flaggedExtra = true
+          console.debug("__db_motion:extrapill")
+        }
+        if (first?.isConnected) {
+          const vis = first.matches(":popover-open") && getComputedStyle(first).display !== "none"
+          if (vis) {
+            if (!seen) { seen = true; console.debug("__db_motion:seen") }
+            else if (!wasVisible) console.debug("__db_motion:dropout")
+          }
+          wasVisible = vis
+        }
+        requestAnimationFrame(step)
+      }
+      step()
+    })
+    await offer.evaluate(() => {
+      let reportedRing = false
+      let reportedBadge = false
+      const watch = () => {
+        if (!reportedRing) {
+          const svg = document.querySelector<SVGSVGElement>(".ring svg")
+          if (svg) {
+            const r = svg.getBoundingClientRect()
+            const vb = (svg.getAttribute("viewBox") ?? "").split(" ").map(Number)
+            if ((r.width > 0 && (r.width < 10 || r.height < 10)) || (vb.length === 4 && (vb[2] < 10 || vb[3] < 10))) {
+              reportedRing = true
+              console.debug("__db_motion:badring")
+            }
+          }
+        }
+        if (!reportedBadge && document.querySelectorAll(".pill-badge").length > 1) {
+          reportedBadge = true
+          console.debug("__db_motion:multibadge")
+        }
+        requestAnimationFrame(watch)
+      }
+      watch()
+    })
+    await offer.locator("button.row").first().click()
+    const done = await until("the corner pick completes the 2-step framed sign-in", async () => offerPage.url().includes("/apple/apps?u=alex%40acme.test"), 10_000)
+    offerPage.off("console", onConsole)
+    check(!!done, "picking in the corner offer auto-submits email, fills password, and signs in")
+    check(visibleSeen, "corner-offer host was observed visible before pick")
+    check(dropouts === 0, `corner-offer framed 2-step fill had zero pill blink-outs (saw ${dropouts})`)
+    check(!extraPill, "corner-offer 2-step flow stayed in a single pill host with no competing notice pill")
+    check(!badRing, "corner-offer pill never mounted a degenerate <10px ring SVG")
+    check(!multiBadge, "corner-offer pill rendered at most one green check badge")
+  } catch (err) {
+    check(false, `appleWidget corner offer threw: ${(err as Error).message.split("\n")[0]}`)
+    await diagnose(offerRun, offerPage, "appleWidget corner offer")
+  } finally {
+    await close(offerRun)
+  }
+
+  // With a login saved only for an unrelated subdomain, the corner offer stays fills-only and submits nothing.
+  const fillsRun = await launch({ scheme, saved: "https://unrelated.apple.test", offerToSignIn: true })
+  const fillsPage = await fillsRun.context.newPage()
+  try {
+    await fillsPage.goto(`${top}/apple/login`)
+    await until("the host connects", async () => (await hostLog(fillsRun)).some((r) => r.type === "hello"), 10_000)
+    await Bun.sleep(500)
+    await forgetSignIns(fillsRun)
+    const inner = await open(fillsPage, fillsRun)
+    if (!inner) return
+    const offer = await until("the fills-only corner offer for an unrelated subdomain", async () => {
+      for (const m of menus(fillsPage)) if ((await m.locator(".universal button.row").count()) > 0) return m
+      return null
+    }, 15_000)
+    if (!offer) return void (await diagnose(fillsRun, fillsPage, "appleWidget fills-only offer"))
+    const fillsSub = (await offer.locator("button.row .sub").first().textContent()) ?? ""
+    check(fillsSub.startsWith("Fill only"), `a mismatched subdomain keeps the corner offer fills-only, and its row says so (${fillsSub})`)
+    await settled(offer)
+    await offer.locator("button.row").first().click()
+    check(!!(await until("the fills-only pick fills the frame", async () => (await inner.inputValue("#account_name_text_field")) === "alex@acme.test")), "picking fills the frame's username")
+    await Bun.sleep(1200)
+    check(fillsPage.url().includes("/apple/login") && (await inner.inputValue("#password_text_field")) === "", "and submits nothing for an unrelated subdomain")
+  } catch (err) {
+    check(false, `appleWidget fills-only offer threw: ${(err as Error).message.split("\n")[0]}`)
+    await diagnose(fillsRun, fillsPage, "appleWidget fills-only offer")
+  } finally {
+    await close(fillsRun)
   }
 }
 
@@ -4278,13 +4702,14 @@ async function corner() {
 }
 
 /**
- * The corner sign-in offer is the account list's own shell in the top right
- * corner: the band (Shuvbolt, the site, and "Not now" on the chevron's centre
- * line) over the tray with the top login's row. The band says what "Not now"
- * does while the pointer is on it. The pointer leaving for the page, which
- * the frame itself never hears of, puts the caption back and folds the
- * listed accounts away. "Not now" waits out the dwell as a pick does, then
- * keeps the site quiet; a pick folds into a pill with no ring.
+ * The corner sign-in offer is a card in the top right corner: the band
+ * (Shuvbolt, the site, and a × on the rows' arrows' axis) over every login
+ * up front, in two rows' room. The × lights with the pointer on it while the band keeps its
+ * words, and nothing grows. The pointer leaving for the page, which the
+ * frame itself never hears of, puts the × out and the rows quiet. The ×
+ * waits out the dwell as a pick does, then puts the offer away for this
+ * page load; a reload brings it back. A pick folds into a pill with no
+ * ring, and its check pops onto the tile.
  */
 async function signInOffer() {
   const run = await launch({ universal: "both", offerToSignIn: true })
@@ -4293,17 +4718,10 @@ async function signInOffer() {
     const f = extensionFrame(page, "menu.html")
     return f && (await f.locator(".universal button.row").count()) ? f : null
   })
-  const caption = (f: Frame) => f.evaluate(() => document.querySelector<HTMLElement>("#site")?.dataset.text ?? "")
+  const caption = async (f: Frame) => (await f.locator("#site").textContent())?.trim() ?? ""
   const centreX = async (f: Frame, selector: string) => {
     const b = await f.locator(selector).boundingBox()
     return b ? b.x + b.width / 2 : NaN
-  }
-  /** Onto the top row from beside it, as a hand would: the others list. */
-  const list = async (f: Frame) => {
-    const row = (await f.locator("button.row").first().boundingBox())!
-    await page.mouse.move(row.x + 40, row.y + row.height / 2, { steps: 4 })
-    await page.mouse.move(row.x + 90, row.y + row.height / 2 + 1, { steps: 6 })
-    return until("the pointer moving onto the row lists the accounts", async () => (await f.locator("button.row").count()) > 1, 4000)
   }
   try {
     // The host connects on first use, and a page asks about its sign-in once: let the host
@@ -4319,60 +4737,62 @@ async function signInOffer() {
     const view = page.viewportSize() ?? { width: 900, height: 640 }
     const inCorner = (b: { x: number; y: number; width: number }) => Math.abs(b.x + b.width - (view.width - 12)) <= 1.5 && Math.abs(b.y - 12) <= 1.5
     const rest = await frameBox(menu)
-    check(inCorner(rest) && rest.width === 300 && rest.height === 81, `at rest it's the list's shell round one row, in the top right corner (${JSON.stringify(rest)})`)
-    check((await (await menu.frameElement()).evaluate((el) => getComputedStyle(el as Element).borderRadius)) === "12px", "with the list's corners")
+    check(inCorner(rest) && rest.width === 300 && rest.height === 130 && (await menu.locator("button.row").count()) >= 2, `at rest it's the card round its logins, two rows' room, in the top right corner (${JSON.stringify(rest)})`)
+    check((await (await menu.frameElement()).evaluate((el) => getComputedStyle(el as Element).borderRadius)) === "14px", "with the card's corners")
     check((await menu.locator(".band .brand").innerText()).trim() === "Shuvbolt" && (await caption(menu)) === "localhost", "its band says Shuvbolt and names the site")
     const x = menu.locator(".band .signin-dismiss")
-    check((await x.count()) === 1 && (await x.locator("svg").count()) === 1 && (await x.innerText()).trim() === "", "\"Not now\" is a drawn × in the band")
-    const [cross, chevron] = [await centreX(menu, ".signin-dismiss"), await centreX(menu, ".row .more")]
-    check(Math.abs(cross - chevron) < 0.5 && Math.abs(rest.x + rest.width - cross - 23) < 0.5, `on the chevron's centre line, 23 px in (${cross} and ${chevron})`)
+    check((await x.count()) === 1 && (await x.locator("svg").count()) === 1 && (await x.innerText()).trim() === "" && (await x.getAttribute("aria-label")) === "Dismiss", "the band ends in a drawn ×, named Dismiss")
+    const [cross, arrow] = [await centreX(menu, ".signin-dismiss"), await centreX(menu, "button.row:first-child .go")]
+    check(Math.abs(cross - arrow) < 0.5 && Math.abs(rest.x + rest.width - cross - 21) < 0.5, `on the rows' arrows' axis, 21 px in (${cross} and ${arrow})`)
     await shotAround(page, "signin-offer-rest", menu)
 
-    // The band captions the ×, without the frame moving.
+    // The × lights, and nothing else moves: the band still names the site.
     const at = (await x.boundingBox())!
     await page.mouse.move(at.x - 60, at.y + 70)
     await page.mouse.move(at.x - 40, at.y + 45, { steps: 3 })
     check(!!(await until("the row lights", () => menu.locator("#highlight").isVisible(), 2000)), "the pointer crossing the row lights it")
     await page.mouse.move(at.x + at.width / 2, at.y + at.height / 2, { steps: 5 })
-    check(!!(await until("the caption rolls", async () => (await caption(menu)) === "Not now · 30 min", 3000)) && (await menu.locator(".signin-dismiss.over").count()) === 1, "with the pointer on it the band says Not now · 30 min")
+    check(!!(await until("the × lights", async () => (await menu.locator(".signin-dismiss.over").count()) === 1, 3000)) && (await caption(menu)) === "localhost", "with the pointer on it the × lights, and the band still names the site")
     await Bun.sleep(700)
     check(JSON.stringify(await frameBox(menu)) === JSON.stringify(rest), "and the frame doesn't move")
     check(await menu.locator("#highlight").isHidden(), "the row the pointer crossed on its way goes quiet again")
-    await shotAround(page, "signin-offer-not-now", menu)
+    await shotAround(page, "signin-offer-dismiss-over", menu)
     // Straight out into the page: the frame hears nothing of it.
     await page.mouse.move(80, 520, { steps: 2 })
-    check(!!(await until("the caption names the site again", async () => (await caption(menu)) === "localhost", 3000)) && (await menu.locator(".signin-dismiss.over").count()) === 0, "the pointer leaving for the page puts the site's name back")
+    check(!!(await until("the × goes out", async () => (await menu.locator(".signin-dismiss.over").count()) === 0, 3000)) && (await caption(menu)) === "localhost", "the pointer leaving for the page puts the × out")
 
-    // Listed: one fixed height, the band and its × where they were.
-    check(!!(await list(menu)), "the pointer moving onto the row lists the accounts")
-    const listed = await until("the frame has grown", async () => {
-      const b = await frameBox(menu)
-      return b.height === 173 ? b : null
-    }, 3000)
-    check(!!listed && inCorner(listed) && listed.width === 300 && (await menu.locator(".more").count()) === 0 && Math.abs((await centreX(menu, ".signin-dismiss")) - cross) < 0.5, `listed it's three rows tall, from the same corner (${JSON.stringify(listed)})`)
-    await shotAround(page, "signin-offer-listed", menu)
-    // "Not now" right as the list grew is refused, as a pick is.
-    await page.mouse.move(at.x + at.width / 2, at.y + at.height / 2, { steps: 3 })
-    await page.mouse.down()
-    await page.mouse.up()
-    await Bun.sleep(900)
-    check(!!extensionFrame(page, "menu.html") && (await caption(menu)) === "Not now · 30 min", "\"Not now\" right as the list grew is refused: the offer stays")
+    // Every login is up front: the second row lights under the pointer, and the frame doesn't grow.
+    const second = (await menu.locator("button.row").nth(1).boundingBox())!
+    await page.mouse.move(second.x + 60, second.y + second.height / 2, { steps: 4 })
+    await page.mouse.move(second.x + 90, second.y + second.height / 2 + 1, { steps: 4 })
+    check(!!(await until("the second row lights", async () => (await menu.locator("button.row.active").getAttribute("id")) === "row-1" && (await menu.locator("#highlight").isVisible()), 2000)), "the pointer on the second login lights it, with nothing to open first")
+    check(JSON.stringify(await frameBox(menu)) === JSON.stringify(rest) && (await menu.locator(".more").count()) === 0, "and the frame holds its size")
     await page.mouse.move(80, 520, { steps: 2 })
-    check(!!(await until("leaving folds the accounts away", async () => (await frameBox(menu)).height === 81 && (await menu.locator("button.row").count()) === 1, 4000)), "the pointer leaving for the page folds the accounts away")
+    check(!!(await until("the rows go quiet", () => menu.locator("#highlight").isHidden(), 3000)), "the pointer leaving for the page puts the rows quiet")
     check((await caption(menu)) === "localhost" && (await menu.locator(".band .signin-dismiss").count()) === 1, "with the band as it was")
 
-    // After the dwell, "Not now" puts it away and keeps the site quiet.
+    // After the dwell, the × puts it away for this page load.
     await settled(menu)
     await page.mouse.move(at.x + at.width / 2, at.y + at.height / 2, { steps: 5 })
     await Bun.sleep(150)
     await page.mouse.down()
     await page.mouse.up()
-    check(!!(await until("Not now puts the offer away", () => !extensionFrame(page, "menu.html"), 5000)), "after the dwell, \"Not now\" puts the offer away, even right after the caption rolled")
+    check(!!(await until("the × puts the offer away", () => !extensionFrame(page, "menu.html"), 5000)), "after the dwell, the × puts the offer away, even right after it lit")
+    // No cooldown: reloading the page brings it back.
     await page.reload()
-    await Bun.sleep(2500)
-    check(!extensionFrame(page, "menu.html"), "and the site stays quiet")
+    const back = await offer()
+    check(!!back && (await caption(back)) === "localhost", "and reloading the page brings it back")
+    // The × right as the offer came in is refused, as a pick is.
+    if (back) {
+      const bx = (await back.locator(".signin-dismiss").boundingBox())!
+      await page.mouse.move(bx.x + bx.width / 2, bx.y + bx.height / 2, { steps: 2 })
+      await page.mouse.down()
+      await page.mouse.up()
+      await Bun.sleep(900)
+      check(!!extensionFrame(page, "menu.html") && (await caption(back)) === "localhost", "the × right as the offer came in is refused: the offer stays")
+    }
 
-    // A pick folds into a pill: its tile and name, then its check. No ring.
+    // A pick folds into a pill: its tile and name, then the check on its tile. No ring.
     await forgetSignIns(run)
     await page.goto(`${site}/login`)
     const again = await offer()
@@ -4380,18 +4800,40 @@ async function signInOffer() {
     await settled(again)
     const fills = await fillCount(run)
     const row = (await again.locator("button.row").first().boundingBox())!
+    // Every state the pill goes through, as it changes: the landed pill may rest only a frame or two before its check pops on.
+    type PillState = { pill: string; rings: number; badges: number; marks: number; width: number }
+    await again.evaluate(() => {
+      const w = window as unknown as { __pill: PillState[] }
+      w.__pill = []
+      const note = () => {
+        const el = document.querySelector<HTMLElement>(".pill")
+        const pill = el?.className ?? ""
+        const rings = document.querySelectorAll(".ring, .ring-track, .ring-comet").length
+        const badges = document.querySelectorAll(".pill .avatar .pill-badge").length
+        const marks = document.querySelectorAll(".pill-mark").length
+        const width = el && !el.classList.contains("waiting") ? Math.round(el.getBoundingClientRect().width) : 0
+        const last = w.__pill.at(-1)
+        if (!last || last.pill !== pill || last.rings !== rings || last.badges !== badges || last.marks !== marks || last.width !== width) w.__pill.push({ pill, rings, badges, marks, width })
+      }
+      new MutationObserver(note).observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ["class"] })
+      note()
+    })
     await page.mouse.click(row.x + 120, row.y + row.height / 2)
-    const seen: Array<{ pill: string; rings: number }> = []
+    let seen: PillState[] = []
     const end = Date.now() + 5000
     while (Date.now() < end && extensionFrame(page, "menu.html")) {
-      const s = await again.evaluate(() => ({ pill: document.querySelector(".pill")?.className ?? "", rings: document.querySelectorAll(".ring, .ring-track, .ring-comet").length })).catch(() => null)
-      if (s) seen.push(s)
+      const s = await again.evaluate(() => (window as unknown as { __pill: PillState[] }).__pill).catch(() => null)
+      if (s) seen = s
       await Bun.sleep(30)
     }
-    const firstPlain = seen.findIndex((s) => s.pill === "pill")
+    const firstPlain = seen.findIndex((s) => s.pill === "pill" || s.pill === "pill corner")
     const firstOk = seen.findIndex((s) => /^pill\b.*\bok\b/.test(s.pill))
-    // Even a fast answer waits out the fold: the pill lands first, then opens its check.
-    check(firstPlain !== -1 && firstOk > firstPlain, `the pick folds into a pill before its check opens (${[...new Set(seen.map((s) => s.pill || "none yet"))].join(" → ")})`)
+    // Even a fast answer waits out the fold: the pill lands first, then its check pops onto the tile.
+    check(firstPlain !== -1 && firstOk > firstPlain, `the pick folds into a pill before its check comes (${[...new Set(seen.map((s) => s.pill || "none yet"))].join(" → ")})`)
+    check(firstOk !== -1 && seen.slice(firstOk).some((s) => s.badges > 0) && seen.every((s) => s.marks === 0), "its check is a badge on the tile, with no check at the pill's end")
+    // The pill never changes size once landed: the frame holds still under the check.
+    const widths = [...new Set(seen.slice(firstPlain).map((s) => s.width).filter((w) => w > 0))]
+    check(widths.length === 1, `and the pill keeps its width as the check comes (${widths.join(", ")} px)`)
     check(seen.length > 0 && seen.every((s) => s.rings === 0), "with no ring at any point")
     check(!!(await until("the pick fills", async () => (await fillCount(run)) > fills, 5000)), "and the pick goes ahead")
   } catch (err) {
@@ -4675,7 +5117,51 @@ async function deadboltStore() {
     const r = Bun.spawnSync([deadbolt!, ...args], { env: { ...process.env, ...env }, stdin: "ignore" })
     return { ok: r.exitCode === 0, out: `${r.stdout}${r.stderr}` }
   }
-  return { dir, env, cli }
+  /** `deadbolt debug approve`: answers the next approval card as Deadbolt's app would; resolves to the card once it's answered. */
+  const approve = async (deny = false) => {
+    const child = Bun.spawn([deadbolt!, "debug", "approve", ...(deny ? ["--deny"] : [])], { env: { ...process.env, ...env }, stdin: "ignore", stdout: "pipe", stderr: "inherit" })
+    const lines = child.stdout.pipeThrough(new TextDecoderStream()).getReader()
+    let buffered = ""
+    const line = async () => {
+      while (!buffered.includes("\n")) {
+        const { value, done } = await lines.read()
+        if (done) throw new Error("debug approve ended early")
+        buffered += value
+      }
+      const at = buffered.indexOf("\n")
+      const one = buffered.slice(0, at)
+      buffered = buffered.slice(at + 1)
+      return JSON.parse(one) as Record<string, unknown>
+    }
+    const watching = await line()
+    if (watching.watching !== true) throw new Error(`debug approve said ${JSON.stringify(watching)}`)
+    const card = line().then(async (c) => (await child.exited, c))
+    return { card, kill: () => child.kill() }
+  }
+  return { dir, env, cli, approve }
+}
+
+/**
+ * Connects this run's browser profile (docs/autofill.md, "Enrolled
+ * profiles"): until then the real host serves it nothing. The popup's
+ * "Connect this browser", approved on the card `deadbolt debug approve`
+ * answers as Deadbolt's app.
+ */
+async function connectBrowser(run: Run, store: Awaited<ReturnType<typeof deadboltStore>>, tabPrefix: string) {
+  const approver = await store.approve()
+  try {
+    const p = await popup(run, tabPrefix, "connect-browser")
+    const button = p.locator("button", { hasText: "Connect this browser" })
+    if (!check(await button.count() > 0, "a new browser profile is offered \"Connect this browser\", not logins")) return false
+    await button.first().click()
+    const card = await Promise.race([approver.card, Bun.sleep(30_000).then(() => null)])
+    if (!check(!!card && JSON.stringify(card).includes("profile"), "the approval card names a browser profile")) return false
+    const ready = await until("the popup shows the vault once the profile is connected", async () => (await p.locator("button", { hasText: "Connect this browser" }).count()) === 0 || null)
+    await p.close().catch(() => {})
+    return !!ready
+  } finally {
+    approver.kill()
+  }
 }
 
 async function passkeys() {
@@ -4701,10 +5187,15 @@ async function passkeys() {
     await p.close().catch(() => {})
   }
   try {
+    // Connected before any passkey page loads, as a profile that was
+    // connected all along: a page loaded while it wasn't parks its autofill
+    // sign-in, which connecting then retries (see bg/passkeys.ts later).
+    await page.goto(site)
+    if (!(await connectBrowser(run, store, site))) return
     await page.goto(`${site}/passkey`)
     await formFound(page)
 
-    // Registration, asked in the popup and signed by the daemon.
+    // Registration, asked in the guarded in-page surface and signed by the daemon.
     const reg = await generateRegistrationOptions({
       rpName: "Acme",
       rpID,
@@ -4714,11 +5205,16 @@ async function passkeys() {
       supportedAlgorithmIDs: [-7, -257],
     })
     await startCall(page, "register", "create", reg)
-    const save = await prompt("passkey-save")
+    const save = await until("the modal passkey prompt opens", async () => {
+      const frame = extensionFrame(page, "menu.html")
+      return frame && await frame.locator(".passkey-prompt").count() ? frame : null
+    })
+    if (save) await settled(save)
     let credential: WebAuthnCredential | null = null
     if (save) {
-      check((await save.locator(".passkey-prompt h2").textContent()) === "Save a passkey for localhost?", "the popup asks to save a passkey for the site")
-      await press(save, "Save")
+      check((await save.locator(".passkey-prompt h2").textContent()) === "Save a passkey for localhost?", "the in-page prompt asks to save a passkey for the site")
+      await shot(page, "passkey-modal")
+      await save.locator(".passkey-prompt button", { hasText: "Save" }).last().click()
       const made = await outcome(page, "register", "registration settles")
       if (check(!!made?.ok, `the page gets a credential (${made?.value && !made.ok ? made.value : "ok"})`)) {
         const v = await verifyRegistrationResponse({ response: made!.value, expectedChallenge: reg.challenge, expectedOrigin: site, expectedRPID: rpID, requireUserVerification: false }).catch((e) => {
@@ -5433,7 +5929,7 @@ async function formsFrames() {
     if (checkout) {
       await formsFound(run, page, "/forms/card-frame")
       const p = await popup(run, site, "popup-checkout-light")
-      check((await p.locator(".site .section-head .label").allTextContents()).join(",") === "Cards,Logins", "on a checkout with no login form, the popup lists cards first")
+      check((await p.locator(".site .section-head .label").allTextContents()).join(",") === "Cards,Logins,Addresses", "on a checkout with no login form, the popup lists cards first, and addresses (no fields for one) last")
       check(((await p.locator("#cards-aside").textContent()) ?? "") === "Into Stripe", "and names the provider the card would go to")
       check((await p.locator(POPUP_TITLE).allTextContents()).join(",") === "Acme,Acme admin", "the logins under them are only logins")
       check((await p.locator(".btn.primary").count()) === 1 && (await p.locator(".card-row .btn.primary").count()) === 1, "the card's Fill is the one primary button")
@@ -5716,7 +6212,9 @@ async function learnAndNever() {
     const plain = await popup(run, "http://intranet.example")
     check((await plain.locator("button.record").count()) === 0, "the header has no unexplained Record dot")
     await plain.locator('.top button[aria-label="Settings"]').click()
-    check((await plain.locator(".settings button.record:not([disabled])").count()) === 1, "Record is a named row in Settings on a plain-http page, where Learn this site was hidden")
+    // Settings renders after the click, and its Record row enables once the popup knows the tab: wait for it rather than count at once.
+    const record = await plain.locator(".settings button.record:not([disabled])").waitFor({ timeout: 5000 }).then(() => true, () => false)
+    check(record && (await plain.locator(".settings button.record").count()) === 1, "Record is a named row in Settings on a plain-http page, where Learn this site was hidden")
     check(((await plain.locator(".settings .action-row .title").textContent()) ?? "") === "Record this tab", "and says what it records")
     await plain.close()
     const shortcut = (await run.worker.evaluate(() => chrome.commands.getAll())).find((c) => c.name === "record")?.shortcut ?? ""
@@ -5969,8 +6467,239 @@ async function a11yStates(scheme: Scheme) {
   }
 }
 
+
+/** Standalone IdP chooser entry, popup Fill, narrow corner placement and manual SSO saving. */
+async function chooserEntry(mode: "offer" | "popup" | "narrow" | "manual") {
+  const run = await launch({ google: true, offerToSignIn: true, scheme: "dark" })
+  const page = await run.context.newPage()
+  const origin = `http://accounts.google.test:${server.port}`
+  const back = `http://www.acme.test:${server.port}/social/done`
+  try {
+    if (mode === "narrow") await page.setViewportSize({ width: 280, height: 640 })
+    await page.goto(`${origin}/o/oauth2/chooser?return=${encodeURIComponent(back)}`)
+    const menu = await until("standalone chooser corner offer", async () => {
+      const f = extensionFrame(page, "menu.html")
+      return f && await f.locator(".universal button.row").count() ? f : null
+    })
+    check(!!menu, `${mode}: a chooser without a form has a corner offer`)
+    if (!menu) return
+    await settled(menu)
+    if (mode === "narrow") {
+      const box = await frameBox(menu)
+      check(box.x >= 4 && box.x + box.width <= 280 && box.width <= 272, "280px chooser offer fits wholly inside the viewport")
+      await shotAround(page, "chooser-narrow", menu)
+      return
+    }
+    if (mode === "manual") {
+      await page.locator('[data-identifier="alex@gmail.com"]').click()
+      await page.waitForURL("**/social/done**")
+      const saved = await until("manual SSO save offer", async () => {
+        const f = extensionFrame(page, "menu.html")
+        return f && await f.getByText("Save sign-in?", { exact: true }).count() ? f : null
+      }, 10_000)
+      check(!!saved, "a manual chooser sign-in offers Save sign-in?")
+      if (!saved) await diagnose(run, page, "manual SSO")
+      if (saved) {
+        await settled(saved)
+        check(!!(await saved.locator(".offer-user").textContent())?.includes("Google · alex@gmail.com"), "the offer names the chosen provider account")
+        await shotAround(page, "manual-sso-save", saved)
+        await page.setViewportSize({ width: 280, height: 640 })
+        await until("save offer reflows after narrowing the viewport", async () => {
+          const box = await frameBox(saved)
+          return box.x >= 4 && box.x + box.width <= 280 && box.width <= 272
+        })
+        const row = (await saved.locator(".offer-row").boundingBox())!
+        await page.mouse.move(row.x + 30, row.y + row.height / 2, { steps: 5 })
+        await page.mouse.move(row.x + 60, row.y + row.height / 2 + 1, { steps: 5 })
+        await until("narrow save offer expands", async () => (await frameBox(saved)).height > 60)
+        await settled(saved)
+        const fits = await saved.evaluate(() => [".offer", ".offer-more", ".offer-user", ".offer-actions"].every((selector) => {
+          const box = document.querySelector(selector)!.getBoundingClientRect()
+          return box.left >= 0 && box.right <= innerWidth + 1
+        }))
+        check(fits, "expanded Save sign-in details and actions fit a 280px viewport")
+        await page.setViewportSize({ width: 900, height: 640 })
+        const widened = await until("save offer widens when viewport widens back", async () =>
+          await saved.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--offer-max").trim() === "360px")
+        )
+        check(!!widened, "expanded Save sign-in restores --offer-max when viewport widens back")
+        await settled(saved)
+        await saved.locator(".offer-row .btn.primary").click()
+        const writes = await until("saved provider link", async () => (await hostLog(run)).filter((r) => r.type === "save").at(-1))
+        check(!!writes?.entry && (writes.entry as { signIn?: { provider?: string } }).signIn?.provider === "google", "Save writes a provider link")
+      }
+    } else if (mode === "popup") {
+      const p = await popup(run, origin)
+      const row = p.locator(".account").filter({ hasText: "alex@gmail.com" })
+      await row.getByRole("button", { name: "Fill", exact: true }).waitFor()
+      // A real toolbar popup leaves its tab visible. Keep that property while
+      // driving the popup document in this headless stand-in.
+      await page.bringToFront()
+      await row.getByRole("button", { name: "Fill", exact: true }).evaluate((el) => (el as HTMLButtonElement).click())
+      await page.waitForURL("**/social/done**")
+      check(new URL(page.url()).searchParams.get("as") === "alex@gmail.com", "popup Fill picks the requested chooser account")
+    } else {
+      // Approach with pointer motion, as a hand does; a synthetic enter after
+      // resize is deliberately ignored by the menu's replay guard.
+      const row = (await menu.locator("button.row").first().boundingBox())!
+      await page.mouse.move(row.x + 40, row.y + row.height / 2, { steps: 4 })
+      await page.mouse.move(row.x + 90, row.y + row.height / 2 + 1, { steps: 6 })
+      await until("chooser account list expands", async () => await menu.locator("button.row").count() === 3)
+      await settled(menu)
+      await menu.locator("button.row").filter({ hasText: "alex@gmail.com" }).click()
+      await page.waitForURL("**/social/done**")
+      check(new URL(page.url()).searchParams.get("as") === "alex@gmail.com", "corner pick selects the exact chooser tile")
+    }
+    check(!(await hostLog(run)).some((r) => r.type === "fill"), "choosing an existing session discloses no password")
+  } catch (err) {
+    check(false, `chooser ${mode} threw: ${(err as Error).message.split("\n")[0]}`)
+    await diagnose(run, page, `chooser-${mode}`)
+  } finally { await close(run) }
+}
+
+/** Tells the fake host something through its control file: a push to send, or a status to answer hello with from now on. */
+const hostControl = (run: Run, line: Record<string, unknown>) => appendFile(run.control, `${JSON.stringify(line)}\n`)
+
+/**
+ * The update a person lives through with a tab open: the extension reloads
+ * under a page (its content script orphaned), the daemon goes away and comes
+ * back locked, and the helper can't talk to the daemon that's running.
+ */
+async function lifecycle() {
+  const run = await launch({ reloadable: true, unlock: "a newer Deadbolt daemon is running (protocol 9, this is 8)" })
+  const page = await run.context.newPage()
+  const menus = () => page.frames().filter((f) => f.url().includes("/menu.html"))
+  const hosts = () => page.evaluate(() => document.querySelectorAll("[popover=manual]").length)
+  const menuText = async () => (await Promise.all(menus().map((f) => f.locator("body").innerText().catch(() => "")))).join("\n")
+  /**
+   * A click elsewhere first: a menu opens on a field only right after a click
+   * on it. Clicked again after a beat while no menu shows: a click that lands
+   * before the page's new script has arrived (it's injected a moment after
+   * the extension reloads, later on a slow machine) opens nothing.
+   */
+  const openOn = async (selector: string, what: string, has: string) => {
+    let clicked = 0
+    return until(what, async () => {
+      const f = menus().at(-1)
+      if (f && (await f.locator(has).count().catch(() => 0)) > 0) return f
+      if (Date.now() - clicked > 2500) {
+        await page.click("h1")
+        await page.click(selector)
+        clicked = Date.now()
+      }
+      return null
+    }, 30_000)
+  }
+  let cdp: { send: unknown; detach(): Promise<void> } | undefined
+  try {
+    await page.goto(`${site}/forms/claim`)
+    const first = await formsMenu(run, page, "#first", "/forms/claim")
+    check(!!first && (await first.locator("button.row", { hasText: "Home" }).count()) === 1, "a claim form's First Name lists the saved addresses")
+
+    // The extension reloads (an update, or off and on) with the tab open and its menu up.
+    const old = run.worker
+    // Loaded again over CDP, as the Reload button on chrome://extensions does it:
+    // chrome.runtime.reload() leaves an extension loaded from the command line off in headless Chromium.
+    cdp = await run.context.browser()!.newBrowserCDPSession()
+    await (cdp.send as unknown as (method: string, params: unknown) => Promise<unknown>)("Extensions.loadUnpacked", { path: dist })
+    const fresh = await until("the reloaded extension's worker", async () => {
+      const worker = run.context.serviceWorkers().filter((w) => w !== old && w.url().startsWith(`chrome-extension://${ID}/`)).at(-1)
+      return worker && (await worker.evaluate(() => true).catch(() => false)) ? worker : null
+    }, 20_000)
+    if (!fresh) return
+    run.worker = fresh
+    await installProbe(fresh)
+    check(!!(await until("the orphan's menu goes", async () => menus().length === 0 && (await hosts()) === 0)), "the script the reload cut off takes its menu off the page")
+    // No reload of the tab: the new build's script is injected, and the field has its menu again.
+    const again = await openOn("#last", "the menu reopens with no tab reload", "button.row")
+    check(!!again, "after the extension reloads, a field in the open tab gets its menu with no tab reload")
+    if (again) {
+      await settled(again)
+      check(menus().length === 1 && (await hosts()) === 1, `exactly one menu, from one script (${menus().length} menus, ${await hosts()} hosts)`)
+    }
+
+    // The popup lists the addresses and fills, with the page's own menu still up (no Escape first).
+    const p = await popup(run, site)
+    check((await p.locator(".tab-bar").count()) === 0, "the popup reaches the tab: no Refresh tab bar")
+    const home = p.locator(".identity-row").filter({ hasText: "Home" })
+    const fill = home.getByRole("button", { name: "Fill Home", exact: true })
+    check((await fill.count()) === 1, "the popup lists Addresses with Fill on an address form")
+    if (await fill.count()) {
+      await page.bringToFront()
+      await fill.evaluate((el) => (el as HTMLButtonElement).click())
+      await until("the popup's Fill lands", async () => (await page.inputValue("#zip")) === "11201")
+      const got = (await values(page, ["first", "last", "a1", "a2", "city", "country", "state", "zip"])).join("|")
+      check(got === "Alex|Mercer|123 Main St|Apt 4|Brooklyn|US|NY|11201", `the popup's Fill fills the claim form (${got})`)
+    }
+    await p.close()
+
+    // The daemon stops (quit, or restarting for an update): nothing is locked, so nothing offers to unlock.
+    await hostControl(run, { push: { type: "changed", change: "stopped" } })
+    const stopped = await until("the popup says Deadbolt isn't running", async () => {
+      const q = await popup(run, site)
+      const text = (await q.locator("#app").innerText().catch(() => "")) ?? ""
+      await q.close()
+      return text.includes("Deadbolt isn't running") ? text : null
+    }, 15_000)
+    check(!!stopped && !/unlock/i.test(stopped), "a stopped daemon is said as that in the popup, with no Unlock")
+    await page.click("h1")
+    await page.click("#city")
+    await Bun.sleep(1500)
+    check(!/Unlock Deadbolt/.test(await menuText()), "and no menu on a field offers to unlock it")
+
+    // A daemon runs again, locked, and it's one this helper can't talk to: the unlock says exactly that.
+    await hostControl(run, { status: "locked" })
+    await hostControl(run, { push: { type: "changed", change: "started" } })
+    await until("the popup says Deadbolt is locked", async () => {
+      const q = await popup(run, site)
+      const text = (await q.locator("#app").innerText().catch(() => "")) ?? ""
+      await q.close()
+      return text.includes("Unlock Deadbolt")
+    }, 15_000)
+    const locked = await openOn("#first", "the locked menu offers to unlock", "button.row")
+    check(!!locked && /Unlock Deadbolt/.test((await locked.locator("button.row").first().innerText()) ?? ""), "locked, the menu offers Unlock Deadbolt")
+    if (locked) {
+      await settled(locked)
+      // What hello answers once the unlock has failed: the daemon is one this helper can't use.
+      await hostControl(run, { status: "unavailable" })
+      await Bun.sleep(1000)
+      // Picked with the keyboard: headless Chromium on Linux sends a click on
+      // a frame added to a page that was open before its script arrived to
+      // the page itself, never the menu (see the restored page in bfcache).
+      await page.focus("#first")
+      await page.keyboard.press("ArrowDown")
+      await Bun.sleep(300)
+      await page.keyboard.press("Enter")
+      const said = await until("the menu says why", async () => {
+        const text = await footText(locked)
+        return /newer Deadbolt/.test(text) ? text : null
+      })
+      check(said === "A newer Deadbolt is running than this browser helper. Update Deadbolt, then try again.", `a failed unlock says why, not "pick again" (${said ?? (await footText(locked))})`)
+      // The failure asks the host how Deadbolt stands (hello), and the menu follows the answer with its reason still said.
+      const settledOn = await until("the menu follows the status the host gives next", async () => (/isn't available/.test(await menuText()) ? await menuText() : null), 10_000)
+      check(!!settledOn && !/Unlock Deadbolt/.test(settledOn), "the failed unlock asks how Deadbolt stands: locked becomes unavailable in the open menu, with no unlock offered")
+      check(menus().length === 1 && /newer Deadbolt/.test(await footText(locked)), "and the menu stays up to be read while the status settles")
+      check((await hostLog(run)).filter((r) => r.type === "unlock-prompt").length === 1, "one unlock was asked of the host")
+      const q = await popup(run, site)
+      check(/Deadbolt couldn't start/.test((await q.locator("#app").innerText().catch(() => "")) ?? ""), "the popup says the same")
+      await q.close()
+      // Read, it goes: a menu over a daemon that can't be used holds nothing open (nor an update's reload).
+      check(!!(await until("the read menu goes", async () => menus().length === 0 && (await hosts()) === 0, 15_000)), "once read, the menu closes by itself")
+    }
+  } catch (err) {
+    check(false, `lifecycle threw: ${(err as Error).message.split("\n")[0]}`)
+    await diagnose(run, page, "lifecycle")
+  } finally {
+    await cdp?.detach().catch(() => {})
+    await close(run)
+  }
+}
 const scenarios: Record<string, (scheme: Scheme) => Promise<void>> = { fillAndTotp, savePrompt, savedInPage, generator, signInWith, locked, notInstalled, formsSurface, a11y, a11yStates }
 const once: Record<string, () => Promise<void>> = {
+  chooserSignIn: () => chooserEntry("offer"),
+  chooserPopupFill: () => chooserEntry("popup"),
+  narrowCornerOffer: () => chooserEntry("narrow"),
+  manualSsoSave: () => chooserEntry("manual"),
   film,
   detection,
   coldSave,
@@ -5986,6 +6715,8 @@ const once: Record<string, () => Promise<void>> = {
   quietPages,
   signUpStep,
   frameLogins,
+  appleWidget,
+  icloudLogins,
   frameMoves,
   conditionalHeld,
   rateLimited,
@@ -6014,11 +6745,22 @@ const once: Record<string, () => Promise<void>> = {
   formsFrames,
   formsTouchId,
   learnAndNever,
+  lifecycle,
 }
 const gauntletRun = gauntletScenarios<Run>({ site, port: server.port!, launch, close, check, settled, hostLog, isCode, diagnose, popup, video })
 Object.assign(once, gauntletRun.scenarios)
 const groups: Record<string, string[]> = { gauntlet: Object.keys(gauntletRun.scenarios), forms: ["formsSurface", "formsShapes", "formsFrames", "formsTouchId"], security: ["securityPage", "keyboardEntry", "coveredMenu", "menuScale", "menuPosition", "topLayer", "viewportResize", "occlusionSweep", "midFill", "coveredPill", "backForward"] }
-const picked = only?.split(",").flatMap((name) => groups[name] ?? [name])
+const expand = (flag: string, raw: string) => {
+  const parts = raw.split(",")
+  if (parts.length === 0 || parts.some((p) => p.length === 0)) {
+    throw new Error(`${flag} contains an empty scenario name: ${JSON.stringify(raw)}`)
+  }
+  return parts.flatMap((name) => groups[name] ?? [name])
+}
+const picked = only !== undefined ? expand("--only", only) : undefined
+const skipped = new Set(skip !== undefined ? expand("--skip", skip) : [])
+const unknown = [...(picked ?? []), ...skipped].filter((name) => !(name in scenarios) && !(name in once))
+if (unknown.length) throw new Error(`Unknown E2E scenarios: ${unknown.join(", ")}`)
 
 // `--shard <i>/<n>` runs the i-th of n deterministic slices of the units below
 // (each scenario in each scheme, then each `once` entry), balanced by these
@@ -6026,14 +6768,14 @@ const picked = only?.split(",").flatMap((name) => groups[name] ?? [name])
 // unlisted ones count 10); `--list`
 // prints the units and their shards.
 const cost: Record<string, number> = {
-  detection: 111, occlusionSweep: 55, signInSessions: 53, pickSignsIn: 65, googleSignIn: 30, quietPages: 50, signUpStep: 19, frameLogins: 34, frameMoves: 2, conditionalHeld: 10, savedInPage: 46, securityPage: 164, coveredMenu: 56, generator: 43, signInOutcomes: 39,
-  signInShapes: 34, savePrompt: 20, topLayer: 18, keyboardEntry: 14, corner: 13, passkeys: 11, rateLimited: 12, signInWith: 8, fillAndTotp: 7, signInOffer: 25,
-  coldSave: 8, backForward: 7, narrowing: 6, googleAccount: 8, midFill: 6, coveredPill: 5, viewportResize: 15, locked: 2, notInstalled: 1,
-  formsSurface: 50, formsShapes: 50, formsFrames: 28, formsTouchId: 9, learnAndNever: 35, a11y: 18, a11yStates: 4,
-  menuReveal: 2, menuScale: 115, menuPosition: 169, menuPositionDpr: 247,
-  pageZoom: 11,
-  pageDismiss: 6,
-  escInDialog: 6,
+  detection: 111, occlusionSweep: 54, signInSessions: 47, pickSignsIn: 59, googleSignIn: 41, quietPages: 67, signUpStep: 16, frameLogins: 38, appleWidget: 14, frameMoves: 2, conditionalHeld: 9, savedInPage: 46, securityPage: 183, coveredMenu: 52, generator: 42, signInOutcomes: 39,
+  signInShapes: 34, savePrompt: 19, topLayer: 15, keyboardEntry: 14, corner: 12, passkeys: 13, rateLimited: 11, signInWith: 7, fillAndTotp: 6, signInOffer: 11,
+  coldSave: 7, backForward: 6, narrowing: 5, googleAccount: 7, midFill: 6, coveredPill: 5, viewportResize: 13, locked: 2, notInstalled: 1,
+  formsSurface: 42, formsShapes: 47, formsFrames: 28, formsTouchId: 8, learnAndNever: 25, a11y: 15, a11yStates: 3,
+  menuReveal: 1, menuScale: 102, menuPosition: 155, menuPositionDpr: 223,
+  pageZoom: 9, lifecycle: 18,
+  pageDismiss: 5,
+  escInDialog: 5,
   ...gauntletRun.cost,
 }
 const units = [
@@ -6042,7 +6784,10 @@ const units = [
   ),
   ...Object.entries(once).map(([name, run]) => ({ key: name, name, run })),
   // The recording runs only when asked for.
-].filter((u) => (!picked || picked.includes(u.key)) && (u.key !== "film" || video))
+].filter((u) => (!picked || picked.includes(u.key)) && !skipped.has(u.key) && (u.key !== "film" || video))
+if (!listOnly && units.length === 0) {
+  throw new Error("No E2E scenarios matched the given --only/--skip filters")
+}
 const [part, parts] = (arg("--shard") ?? "1/1").split("/").map(Number)
 if (!(parts >= 1 && part >= 1 && part <= parts)) throw new Error("--shard wants <i>/<n> with 1 <= i <= n")
 const load = Array<number>(parts).fill(0)

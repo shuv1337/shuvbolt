@@ -12,7 +12,9 @@ mod service;
 mod state;
 
 pub use self::extension::extension_dir_ok;
-pub(crate) use self::extension::registered_extension_version;
+pub(crate) use self::extension::{
+    extension_version_in, registered_extension_dirs, registered_extension_version,
+};
 pub use self::install::{Checked, Etags, UpdateArgs, available, run};
 pub use self::notice::notice;
 pub(crate) use self::protocol::build_channel;
@@ -53,7 +55,7 @@ use self::protocol::{Decision, Reason, Running, Target, decide, rollout_bucket};
 #[cfg(test)]
 use self::replace::{
     CODESIGN, check_app_zip, link_inside, pax_path, requirement, root_may_update, satisfies,
-    signature_required, swap, unpack_cli,
+    signature_required, swap, unpack_cli, verify_cli_signatures,
 };
 #[cfg(test)]
 use self::service::{SERVICE, SERVICE_OVERRIDE, file_url, loopback_or};

@@ -50,31 +50,71 @@ pub fn sign_in_provider(text: &str) -> Option<String> {
     (!line.is_empty()).then(|| line.to_string())
 }
 
-/// The hosts of each known provider's own sign-in pages, as the browser
-/// extension knows them (`extension/src/signin.ts`). A provider with none
-/// (Okta) is a company's own sign-in, never a provider account to link.
-pub const SIGN_IN_HOSTS: [(&str, &[&str]); 11] = [
-    ("google", &["accounts.google.com"]),
-    ("apple", &["appleid.apple.com", "idmsa.apple.com"]),
-    ("github", &["github.com"]),
+/// First-party account storage hosts for each linkable provider, mirrored in
+/// `extension/src/signin.ts`. A provider with none (Okta) is a company's own
+/// sign-in, never a provider account to link.
+pub const SIGN_IN_SAVED_HOSTS: [(&str, &[&str]); 11] = [
+    (
+        "google",
+        &[
+            "accounts.google.com",
+            "google.com",
+            "www.google.com",
+            "mail.google.com",
+        ],
+    ),
+    (
+        "apple",
+        &[
+            "appleid.apple.com",
+            "idmsa.apple.com",
+            "apple.com",
+            "www.apple.com",
+            "icloud.com",
+            "www.icloud.com",
+        ],
+    ),
+    ("github", &["github.com", "www.github.com"]),
     (
         "microsoft",
-        &["login.microsoftonline.com", "login.live.com"],
+        &[
+            "login.microsoftonline.com",
+            "login.live.com",
+            "microsoftonline.com",
+            "live.com",
+            "www.live.com",
+            "outlook.live.com",
+        ],
     ),
-    ("facebook", &["www.facebook.com", "m.facebook.com"]),
-    ("x", &["x.com", "twitter.com", "api.twitter.com"]),
-    ("amazon", &["www.amazon.com"]),
-    ("discord", &["discord.com"]),
-    ("slack", &["slack.com"]),
-    ("linkedin", &["www.linkedin.com"]),
-    ("gitlab", &["gitlab.com"]),
+    (
+        "facebook",
+        &["www.facebook.com", "m.facebook.com", "facebook.com"],
+    ),
+    (
+        "x",
+        &[
+            "x.com",
+            "twitter.com",
+            "api.twitter.com",
+            "www.x.com",
+            "www.twitter.com",
+        ],
+    ),
+    ("amazon", &["www.amazon.com", "amazon.com"]),
+    (
+        "discord",
+        &["discord.com", "www.discord.com", "discordapp.com"],
+    ),
+    ("slack", &["slack.com", "www.slack.com"]),
+    ("linkedin", &["www.linkedin.com", "linkedin.com"]),
+    ("gitlab", &["gitlab.com", "www.gitlab.com"]),
 ];
 
 /// Whether `url` is on one of `provider`'s own sign-in hosts exactly: https,
 /// no port. With `test_hosts` (end-to-end tests only), also their `.test`
 /// stand-ins for `.com` over http, as the extension's e2e build reads them.
 pub fn saved_at_provider(provider: &str, url: &str, test_hosts: bool) -> bool {
-    let Some((_, hosts)) = SIGN_IN_HOSTS.iter().find(|(id, _)| *id == provider) else {
+    let Some((_, hosts)) = SIGN_IN_SAVED_HOSTS.iter().find(|(id, _)| *id == provider) else {
         return false;
     };
     let raw = url.trim();
@@ -273,7 +313,10 @@ pub fn detail(item: &Item) -> Option<String> {
         }),
         "card" => value(item, "expiry")
             .and_then(|e| e.split_once('-'))
-            .map(|(year, month)| format!("{month}/{}", &year[year.len().saturating_sub(2)..])),
+            .map(|(year, month)| {
+                let start = year.char_indices().rev().nth(1).map_or(0, |(i, _)| i);
+                format!("{month}/{}", &year[start..])
+            }),
         "ssh" => first(&["comment", "fingerprint"]),
         "identity" => first(&["email", "phone"]),
         "passkey" | "server" => first(&["username"]),
@@ -403,4 +446,92 @@ pub fn input_field(
     let field = Field::new(field, value);
     check_new_value(name, &field)?;
     Ok(field)
+}
+
+#[cfg(test)]
+mod provider_hosts_tests {
+    use super::{SIGN_IN_PROVIDERS, SIGN_IN_SAVED_HOSTS, saved_at_provider};
+
+    #[test]
+    fn saved_hosts_cover_every_linkable_provider_over_https_default_port() {
+        let linkable: Vec<&str> = SIGN_IN_PROVIDERS
+            .iter()
+            .map(|(id, ..)| *id)
+            .filter(|id| *id != "okta")
+            .collect();
+        let have: Vec<&str> = SIGN_IN_SAVED_HOSTS.iter().map(|(id, _)| *id).collect();
+        assert_eq!(have, linkable);
+        for host in ["icloud.com", "www.icloud.com"] {
+            assert!(saved_at_provider(
+                "apple",
+                &format!("https://{host}"),
+                false
+            ));
+        }
+        for (id, hosts) in SIGN_IN_SAVED_HOSTS {
+            for host in hosts {
+                assert!(saved_at_provider(id, host, false));
+                assert!(saved_at_provider(id, &format!("https://{host}"), false));
+                assert!(!saved_at_provider(id, &format!("http://{host}"), false));
+                assert!(!saved_at_provider(
+                    id,
+                    &format!("https://{host}:8443"),
+                    false
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn saved_provider_hosts_exclude_user_content_and_lookalikes() {
+        for host in [
+            "sites.google.com",
+            "promo.google.com",
+            "google.com.evil.test",
+        ] {
+            assert!(!saved_at_provider("google", host, false));
+        }
+        assert!(!saved_at_provider("github", "gist.github.com", false));
+        assert!(!saved_at_provider("okta", "app.test", false));
+        assert!(!saved_at_provider("google", "http://google.test", false));
+        assert!(saved_at_provider("google", "http://google.test", true));
+    }
+
+    #[test]
+    fn card_expiry_detail_handles_multibyte_utf8_without_panicking() {
+        use crate::Vault;
+        use crate::item::{Field, FieldType};
+        use crate::vault::testing::{author, recovery};
+
+        let secret = author(1);
+        let (mut vault, _) = Vault::create(&recovery(), &secret, "personal", "t").unwrap();
+        let (id, _) = vault
+            .create_item(
+                &secret,
+                "card",
+                None,
+                vec![(
+                    "number".into(),
+                    Field::new(FieldType::Secret, "4242424242424242"),
+                )],
+            )
+            .unwrap();
+        let base = vault.item(&id).unwrap();
+        for (raw, expected) in [
+            ("2028-08", "08/28"),
+            ("8-08", "08/8"),
+            ("😀-08", "08/😀"),
+            ("令和八年-08", "08/八年"),
+            ("a😀b-12", "12/😀b"),
+        ] {
+            let mut item = base.clone();
+            item.fields
+                .insert("expiry".into(), Field::new(FieldType::Text, raw));
+            assert_eq!(
+                super::detail(&item).as_deref(),
+                Some(expected),
+                "raw={raw:?}"
+            );
+        }
+    }
 }

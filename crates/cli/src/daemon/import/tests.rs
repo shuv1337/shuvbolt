@@ -19,9 +19,9 @@ fn loaded(dir: &std::path::Path) -> Loaded {
 }
 
 fn import(s: &mut Loaded, export: &str, apply: bool) -> ImportReport {
-    let (items, mut report) = crate::import::parse(export).unwrap();
-    super::import(s, None, (items, &mut report), apply, false, &mut Vec::new()).unwrap();
-    report
+    super::import(s, None, crate::import::parse(export).unwrap(), apply, false)
+        .unwrap()
+        .0
 }
 
 fn count(s: &Loaded) -> usize {
@@ -61,50 +61,6 @@ fn imports_skip_duplicates_and_a_dry_run_writes_nothing() {
         ]
     );
     assert_eq!(count(&s), 8);
-}
-
-#[test]
-fn passkey_import_dedupes_on_relying_party_and_credential_id() {
-    use deadbolt_core::webauthn;
-    use serde_json::json;
-
-    let dir = tempfile::tempdir().unwrap();
-    let mut s = loaded(dir.path());
-    let key = webauthn::b64(&webauthn::generate().unwrap().private_key);
-    let passkey = |rp: &str, id: &str, user: &str| {
-        json!({
-            "credentialId": id, "keyValue": key, "rpId": rp,
-            "userHandle": "dXNlcg", "userName": user, "counter": "0",
-        })
-    };
-    let export = |credentials| {
-        json!({
-            "encrypted": false, "items": [{"type": 1, "name": "Example",
-                "login": {"username": "kit", "password": "pw", "fido2Credentials": credentials}}],
-        })
-        .to_string()
-    };
-    let guid = "00112233-4455-6677-8899-aabbccddeeff";
-    let encoded = "b64.ABEiM0RVZneImaq7zN3u_w";
-    let first = export(vec![
-        passkey("example.com", guid, "kit"),
-        passkey("example.com", encoded, "renamed"),
-    ]);
-    let report = import(&mut s, &first, true);
-    assert_eq!((report.count("passkey"), report.duplicates), (1, 1));
-    assert_eq!(count(&s), 2);
-
-    let more = export(vec![
-        passkey("example.com", encoded, "renamed"),
-        passkey("example.com", "b64.AQID", "kit"),
-        passkey("example.org", encoded, "kit"),
-    ]);
-    let report = import(&mut s, &more, true);
-    assert_eq!((report.count("passkey"), report.duplicates), (2, 2));
-    assert_eq!(count(&s), 4);
-    let again = import(&mut s, &more, true);
-    assert_eq!((again.total(), again.duplicates), (0, 4));
-    assert_eq!(count(&s), 4);
 }
 
 /// A 1PUX with "Sign in with" logins: one linked to an account later
@@ -346,11 +302,8 @@ fn import_1pux(s: &mut Loaded, export: &str, apply: bool) -> ImportReport {
     import(s, export, apply)
 }
 
-fn by_vault(s: &mut Loaded, export: &str, apply: bool) -> (ImportReport, Vec<CreatedVault>) {
-    let (items, mut report) = crate::import::parse(export).unwrap();
-    let mut created = Vec::new();
-    super::import(s, None, (items, &mut report), apply, true, &mut created).unwrap();
-    (report, created)
+fn by_vault(s: &mut Loaded, export: &str, apply: bool) -> (ImportReport, Vec<Created>) {
+    super::import(s, None, crate::import::parse(export).unwrap(), apply, true).unwrap()
 }
 
 /// The item named `name` in vault `vault` (the default one if `None`).
@@ -519,37 +472,6 @@ fn an_item_edited_here_is_kept() {
 }
 
 #[test]
-fn an_older_export_does_not_roll_back_a_sign_in_link() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut s = loaded(dir.path());
-    let export = |version, account| {
-        onepux(&[(
-            "v1",
-            "Personal",
-            vec![
-                login("old", "Old Google account", "old-pw", V1, &[], &[]),
-                login("new", "New Google account", "new-pw", V1, &[], &[]),
-                sso("notion", "Notion", version, ("v1", account)),
-            ],
-        )])
-    };
-    let old = export(V1, "old");
-    import_1pux(&mut s, &old, true);
-    let update = import_1pux(&mut s, &export(V2, "new"), true);
-    assert_eq!(update.updated_total(), 1);
-
-    let report = import_1pux(&mut s, &old, true);
-    assert_eq!((report.updated_total(), report.duplicates), (0, 3));
-    let notion = named(&s, None, "Notion");
-    let account = named(&s, None, "New Google account");
-    assert_eq!(
-        value(&notion, "sign-in-account"),
-        Some(hex(account.id.as_bytes()))
-    );
-    assert_recorded(&notion, V2);
-}
-
-#[test]
 fn an_item_that_changed_type_in_1password_is_kept() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = loaded(dir.path());
@@ -635,12 +557,12 @@ fn by_vault_imports_each_vault_into_its_own() {
 
     let (report, created) = by_vault(&mut s, &export, true);
     assert_eq!(vaults(&report), vaults(&preview));
-    let names: Vec<&str> = created.iter().map(|kit| kit.vault.name.as_str()).collect();
+    let names: Vec<&str> = created.iter().map(|(id, _)| s.vault(id).name()).collect();
     assert_eq!(names, ["anomaly", "automation"]);
     assert!(
         created
             .iter()
-            .all(|kit| kit.recovery_kit.expose().split(' ').count() == 24)
+            .all(|(_, words)| words.split(' ').count() == 24)
     );
     let google = named(&s, Some("anomaly"), "Google");
     for (vault, name) in [("personal", "Notion"), ("automation", "Deploy")] {
@@ -674,215 +596,22 @@ fn by_vault_imports_each_vault_into_its_own() {
 fn by_vault_needs_a_1pux() {
     let dir = tempfile::tempdir().unwrap();
     let mut s = loaded(dir.path());
-    let (items, mut report) =
+    let csv =
         crate::import::parse("name,url,username,password\nGitHub,https://github.com,sam,pw\n")
             .unwrap();
-    let mut created = Vec::new();
-    let error = super::import(
-        &mut s,
-        None,
-        (items, &mut report),
-        false,
-        true,
-        &mut created,
-    )
-    .unwrap_err();
+    let error = super::import(&mut s, None, csv, false, true).err().unwrap();
     assert!(
         error
             .to_string()
             .contains("--by-vault needs a 1Password .1pux export"),
         "{error}"
     );
-    let (items, mut report) = crate::import::parse(&first_export()).unwrap();
-    let error = super::import(
-        &mut s,
-        Some("personal"),
-        (items, &mut report),
-        false,
-        true,
-        &mut created,
-    )
-    .unwrap_err();
+    let export = crate::import::parse(&first_export()).unwrap();
+    let error = super::import(&mut s, Some("personal"), export, false, true)
+        .err()
+        .unwrap();
     assert!(error.to_string().contains("leave out --vault"), "{error}");
     assert_eq!(count(&s), 0);
-}
-
-#[test]
-fn by_vault_rejects_colliding_source_vaults_before_writing() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut s = loaded(dir.path());
-    for (left_id, right_id, right_name) in [
-        ("team1", "team2", "Team-Ops"),
-        ("team1", "team2", "Team Ops"),
-        ("", "", "Team-Ops"),
-    ] {
-        // A valid earlier group must not be written on apply either.
-        let export = onepux(&[
-            (
-                "v1",
-                "Personal",
-                vec![login("gh", "GitHub", "pw", V1, &[], &[])],
-            ),
-            (
-                left_id,
-                "Team Ops",
-                vec![login("a", "A", "a", V1, &[], &[])],
-            ),
-            (
-                right_id,
-                right_name,
-                vec![login("b", "B", "b", V1, &[], &[])],
-            ),
-        ]);
-        for apply in [false, true] {
-            let (items, mut report) = crate::import::parse(&export).unwrap();
-            let mut created = Vec::new();
-            let error = super::import(
-                &mut s,
-                None,
-                (items, &mut report),
-                apply,
-                true,
-                &mut created,
-            )
-            .unwrap_err();
-            assert!(error.to_string().contains("map to \"team-ops\""), "{error}");
-            assert!(created.is_empty());
-            assert_eq!(s.vaults.len(), 1);
-            assert_eq!(count(&s), 0);
-        }
-    }
-}
-
-#[test]
-fn by_vault_rejects_same_named_vaults_without_uuids_in_two_accounts() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut s = loaded(dir.path());
-    let export = json!({"accounts": [
-        {
-            "attrs": {"uuid": "user1"},
-            "vaults": [{
-                "attrs": {"name": "Personal"},
-                "items": [login("a", "First login", "a", V1, &[], &[])]
-            }]
-        },
-        {
-            "attrs": {"uuid": "user2"},
-            "vaults": [{
-                "attrs": {"name": "Personal", "uuid": ""},
-                "items": [login("b", "Second login", "b", V1, &[], &[])]
-            }]
-        }
-    ]})
-    .to_string();
-    for apply in [false, true] {
-        let (items, mut report) = crate::import::parse(&export).unwrap();
-        let mut created = Vec::new();
-        let error = super::import(
-            &mut s,
-            None,
-            (items, &mut report),
-            apply,
-            true,
-            &mut created,
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("map to \"personal\""), "{error}");
-        assert!(created.is_empty());
-        assert_eq!(s.vaults.len(), 1);
-        assert_eq!(count(&s), 0);
-    }
-}
-
-#[tokio::test]
-async fn by_vault_returns_recovery_kits_after_a_later_append_fails() {
-    use crate::daemon::{Daemon, Session, session::tests::fault_store, sync, tests::test_paths};
-    use crate::protocol::{Command, Message, PROTOCOL_VERSION, Reply, Request};
-    use deadbolt_net::{Node, NodeConfig, PeerId};
-    use std::sync::Arc;
-    use std::sync::atomic::Ordering::SeqCst;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::UnixStream;
-    use zeroize::Zeroizing;
-
-    for item_frames in [0, 1] {
-        let dir = tempfile::tempdir().unwrap();
-        let daemon = Daemon::new(
-            test_paths(dir.path()),
-            true,
-            crate::disk::KdfParams::DEFAULT,
-        );
-        let (mut s, fault) = fault_store(dir.path(), [7; 32]);
-        let personal = s.create_vault("personal").unwrap();
-        let genesis_frames = s.vault(&personal).frames().count();
-        let node = Node::spawn(
-            NodeConfig::local_only(s.node_key()),
-            Arc::new(|_: &PeerId| false),
-            sync::Handler(daemon.clone()),
-        )
-        .await
-        .unwrap();
-        *daemon.session.lock().unwrap() = Some(Session::new(s, node, daemon.next_epoch()));
-
-        let note = |id| {
-            json!({"uuid": id, "state": "active", "categoryUuid": "003",
-            "details": {"notesPlain": "remember this"}, "overview": {"title": id}})
-        };
-        let export = onepux(&[
-            ("v1", "First", vec![note("first note")]),
-            ("v2", "Second", vec![note("second note")]),
-        ]);
-        // The first vault and its one item land. Then either the second
-        // vault's last creation frame or its item lands but loses its ack.
-        fault.store(2 * genesis_frames + 1 + item_frames, SeqCst);
-        let request = Request {
-            v: PROTOCOL_VERSION,
-            trace: None,
-            command: Command::Import {
-                vault: None,
-                export: export.into(),
-                files: Vec::new(),
-                apply: true,
-                by_vault: true,
-            },
-        };
-        let (server, mut client) = UnixStream::pair().unwrap();
-        client
-            .write_all(&deadbolt_client::encode_json(b"", &request, b"\n").unwrap())
-            .await
-            .unwrap();
-        daemon
-            .clone()
-            .handle(server, crate::daemon::MAX_LINE)
-            .await
-            .unwrap();
-        let mut reply = Zeroizing::new(String::new());
-        client.read_to_string(&mut reply).await.unwrap();
-        let Message::Ok {
-            reply:
-                Reply::Import {
-                    created,
-                    error: Some(error),
-                    ..
-                },
-        } = serde_json::from_str(&reply).unwrap()
-        else {
-            panic!("expected a partial import reply with recovery kits");
-        };
-        assert!(error.contains("commit outcome is uncertain"), "{error}");
-        assert!(!daemon.status().unlocked);
-        daemon.lock().await;
-
-        let s = Loaded::open(dir.path(), b"test").unwrap();
-        assert_eq!(created.len(), 2);
-        for (kit, name) in created.iter().zip(["first", "second"]) {
-            let id = s.resolve(Some(name)).unwrap();
-            assert_eq!(kit.vault.id, id.to_string());
-            let root = deadbolt_core::recovery::decode(kit.recovery_kit.expose()).unwrap();
-            assert_eq!(s.vault(&id).recovery_root(), Some(root.recovery_id()));
-        }
-        assert_eq!(named(&s, Some("first"), "first note").kind, "note");
-    }
 }
 
 #[test]

@@ -8,13 +8,16 @@ use deadbolt_engine::items::host;
 use zeroize::Zeroize;
 
 /// What makes two items the same to an import: a login's URL host,
-/// username and password, a card's number, an SSH key's private key, or a
-/// passkey's relying party and credential ID. A
+/// username and password, a card's number, an SSH key's private key. A
 /// login without a URL host (a database, a Wi-Fi network) is also told
 /// apart by its name. A secure note or an identity is the same only with
 /// the same name and every field the same. Wiped when dropped.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Key {
+    Passkey {
+        rp_id: String,
+        credential_id: String,
+    },
     Login {
         host: String,
         name: String,
@@ -26,10 +29,6 @@ pub(super) enum Key {
     },
     Ssh {
         private_key: String,
-    },
-    Passkey {
-        rp_id: String,
-        credential_id: String,
     },
     /// Everything the item holds, as a digest of its field names and values
     /// and their total length: enough to tell two items apart without
@@ -46,6 +45,13 @@ pub(super) enum Key {
 impl Drop for Key {
     fn drop(&mut self) {
         match self {
+            Self::Passkey {
+                rp_id,
+                credential_id,
+            } => {
+                rp_id.zeroize();
+                credential_id.zeroize();
+            }
             Self::Login {
                 host,
                 name,
@@ -59,13 +65,6 @@ impl Drop for Key {
             }
             Self::Card { number } => number.zeroize(),
             Self::Ssh { private_key } => private_key.zeroize(),
-            Self::Passkey {
-                rp_id,
-                credential_id,
-            } => {
-                rp_id.zeroize();
-                credential_id.zeroize();
-            }
             Self::Whole { kind, name, .. } => {
                 kind.zeroize();
                 name.zeroize();
@@ -106,6 +105,14 @@ pub(super) fn key(kind: &str, name: Option<&str>, fields: &BTreeMap<String, Fiel
         }
     };
     match kind {
+        "passkey" => {
+            let rp_id = value("rp-id").to_ascii_lowercase();
+            let credential_id = value("credential-id");
+            (!rp_id.is_empty() && !credential_id.is_empty()).then_some(Key::Passkey {
+                rp_id,
+                credential_id,
+            })
+        }
         // A login without a password (a server, an API credential, an SSO
         // account) is told apart by all of it, not by host and username.
         "login" if !fields.contains_key("password") => Some(whole()),
@@ -136,10 +143,6 @@ pub(super) fn key(kind: &str, name: Option<&str>, fields: &BTreeMap<String, Fiel
         "ssh" => Some(Key::Ssh {
             private_key: value("private-key").trim().to_string(),
         }),
-        "passkey" => Some(Key::Passkey {
-            rp_id: value("rp-id"),
-            credential_id: value("credential-id"),
-        }),
         "note" | "identity" | "api" | "database" | "server" | "wifi" | "license" | "bank"
         | "document" | "passport" | "driver-license" | "membership" | "crypto" | "id-document" => {
             Some(whole())
@@ -161,6 +164,25 @@ mod tests {
             .iter()
             .map(|(name, value)| ((*name).into(), Field::new(FieldType::Text, *value)))
             .collect()
+    }
+
+    #[test]
+    fn passkey_reimport_deduplicates_by_rp_and_credential() {
+        let first = fields(&[
+            ("rp-id", "example.com"),
+            ("credential-id", "YWJj"),
+            ("username", "old"),
+        ]);
+        let mut changed = first.clone();
+        changed.insert("username".into(), Field::new(FieldType::Text, "new"));
+        let mut seen = std::collections::BTreeSet::new();
+        assert!(seen.insert(key("passkey", Some("old title"), &first).unwrap()));
+        assert!(!seen.insert(key("passkey", Some("new title"), &changed).unwrap()));
+        changed.insert("rp-id".into(), Field::new(FieldType::Text, "EXAMPLE.COM"));
+        assert!(!seen.insert(key("passkey", None, &changed).unwrap()));
+        changed.insert("rp-id".into(), Field::new(FieldType::Text, "other.com"));
+        assert!(seen.insert(key("passkey", None, &changed).unwrap()));
+        assert!(key("passkey", None, &fields(&[])).is_none());
     }
 
     /// The whole-item key is a digest and a length, so two items are the

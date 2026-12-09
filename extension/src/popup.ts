@@ -13,15 +13,15 @@ import { h, icon, ICONS, monogram, send, svg } from "./ui/dom"
 import { offerCard } from "./ui/offer"
 import { passkeyCard } from "./ui/passkey"
 import { recordControl, savingOffLine } from "./ui/site-notes"
-import { cardRow, identityRow, type FormRowHost } from "./ui/forms"
-import { animateTo, reducedMotion, ROLL_CSS, timing } from "./ui/motion"
+import { cardRow, identityRow, noAddressesRow, type FormRowHost } from "./ui/forms"
+import { animateTo, MORPH_CSS, reducedMotion, timing } from "./ui/motion"
 import { appearanceRows } from "./ui/appearance"
 import { signInRow } from "./ui/signin-setting"
 import { iconSettings, onIconSettings, type IconSettings } from "./ui/icon-store"
 import { siteTile } from "./ui/site-icon"
 
 const root = document.getElementById("app")!
-document.head.append(h("style", {}, ROLL_CSS))
+document.head.append(h("style", {}, MORPH_CSS))
 let tabId: number | undefined
 let rendered = ""
 /** Where rows show site icons; the popup's settings change them. */
@@ -119,9 +119,13 @@ async function openApp() {
 async function unlockFromPopup() {
   if (openingApp) return
   openingApp = true
+  // The next ask: what the last one said goes.
+  // Taken off in place: a repaint would take the button's focus mid-click.
+  openHelp = null
+  document.getElementById("open-help")?.remove()
   announce("Unlocking Shuvbolt.")
   try {
-    const res = await send<{ ok: boolean; app: boolean; cancelled?: boolean }>({ type: "db:popup-unlock" })
+    const res = await send<{ ok: boolean; app: boolean; cancelled?: boolean; message?: string }>({ type: "db:popup-unlock" })
     if (res?.ok && res.app) {
       window.close()
       return
@@ -134,26 +138,32 @@ async function unlockFromPopup() {
       announce("Unlock cancelled.")
       return
     }
-    showOpenHelp()
+    showOpenHelp(res?.message)
   } finally {
     openingApp = false
   }
 }
 
-/** Where to find Deadbolt, said once: the note stays put while it applies. */
-function showOpenHelp() {
-  announce("Open Shuvbolt from Applications or Spotlight, or run shuvbolt unlock.")
-  const help = document.getElementById("open-help")
-  if (help) {
-    help.hidden = false
-    return
-  }
-  document.querySelector(".body")?.append(
-    h(
-      "section",
-      { class: "open-help", id: "open-help" },
-      para("Open ", h("strong", {}, "Shuvbolt"), " from Applications or Spotlight. From a terminal, ", code("shuvbolt unlock"), " unlocks it too."),
-    ),
+/**
+ * Where to find Deadbolt, and `why` it's being said (bg/unlock.ts
+ * unlockFailure), for as long as the status it was said in lasts. Part of
+ * what's painted: a failed unlock is followed by a status push (the host is
+ * asked how Deadbolt stands), and that repaint keeps the note.
+ */
+let openHelp: { why?: string; state: Status["state"] } | null = null
+
+function showOpenHelp(why?: string) {
+  announce(`${why ? `${why} ` : ""}Open Shuvbolt from Applications or Spotlight, or run shuvbolt unlock.`)
+  openHelp = { ...(why ? { why } : {}), state: paintedState }
+  paint(painted, false)
+}
+
+function openHelpNote(why?: string): HTMLElement {
+  return h(
+    "section",
+    { class: "open-help", id: "open-help" },
+    why ? para(why) : null,
+    para("Open ", h("strong", {}, "Deadbolt"), " from Applications or Spotlight. From a terminal, ", code("deadbolt unlock"), " unlocks it too."),
   )
 }
 
@@ -167,7 +177,9 @@ function pill(status: Status): HTMLElement | null {
         ? ["Connecting", ""]
         : status.state === "not-set-up"
           ? ["Not set up", ""]
-          : ["Not connected", "bad"]
+          : status.state === "stopped"
+            ? ["Not running", ""]
+            : ["Not connected", "bad"]
   return h("span", { class: `pill ${tone}` }, label)
 }
 
@@ -202,11 +214,22 @@ function statusBody(status: Status): HTMLElement | null {
       )
     case "unavailable":
       return state(icon("plug"), "Shuvbolt couldn't start", para(status.detail || "The daemon didn't answer."))
+    // Quit, or restarting for an update: nothing to unlock, one thing to do.
+    case "stopped":
+      return state(icon("plug"), "Shuvbolt isn't running", para("If it's updating, it'll be back in a moment. Otherwise, open it to start it again."), openButton(true))
     case "not-set-up":
       return state(icon("keyhole"), "Set up Shuvbolt first", para("Create your vault in the Shuvbolt app, or run ", code("shuvbolt init"), "."), openButton(true))
     case "locked": {
-      const unlockBtn = h("button", { class: "btn primary", type: "button" }, "Unlock Shuvbolt")
+      const unlockBtn = h("button", { class: "btn primary", type: "button" }, status.enroll ? "Connect this browser" : "Unlock Shuvbolt")
       unlockBtn.addEventListener("click", () => void unlockFromPopup())
+      if (status.enroll) {
+        return state(
+          icon("lock"),
+          "Connect this browser",
+          para(status.touchId ? "Approve this browser once with Touch ID" : "Approve this browser once in the Deadbolt app", ". Until then Deadbolt fills nothing here."),
+          unlockBtn,
+        )
+      }
       return state(
         icon("lock"),
         "Unlock Shuvbolt",
@@ -228,7 +251,7 @@ function openButton(primary: boolean): HTMLElement {
 function accountRow(a: Account, primary: () => boolean, index = 0): HTMLElement {
   // One that signs in with another account and has no password has nothing to fill.
   const fillable = a.hasPassword || !a.signIn
-  const fill = h("button", { class: `btn${fillable && primary() ? " primary" : ""}`, type: "button" }, "Fill")
+  const fill = h("button", { class: `btn${primary() ? " primary" : ""}`, type: "button" }, fillable ? "Fill" : "Sign in")
   const copy = h(
     "button",
     {
@@ -249,7 +272,7 @@ function accountRow(a: Account, primary: () => boolean, index = 0): HTMLElement 
     tileFor(a, index),
     h("div", { class: "account-text" }, h("div", { class: "account-title" }, a.title), h("div", { class: "account-sub" }, sub)),
     copy,
-    fillable ? fill : null,
+    fill,
   )
   copy.addEventListener("click", async () => {
     if (!a.username) return
@@ -260,7 +283,7 @@ function accountRow(a: Account, primary: () => boolean, index = 0): HTMLElement 
   fill.addEventListener("click", async () => {
     if (tabId === undefined) return
     fill.setAttribute("disabled", "")
-    const reply = await send<PickReply>({ type: "db:popup-fill", tabId, ref: a.ref })
+    const reply = await send<PickReply>({ type: fillable ? "db:popup-fill" : "db:popup-signin", tabId, ref: a.ref })
     if (reply?.ok) return window.close()
     fill.removeAttribute("disabled")
     showError(reply?.message || "Couldn't fill.")
@@ -310,9 +333,11 @@ function group(label: string, aside: string, rows: HTMLElement[], asideId?: stri
 /**
  * The site's logins, and the vault's cards and addresses. Logins come first
  * unless the page is a checkout with no login form showing: then what the
- * page asks for does. Cards list on any page (their copy needs no fields);
- * addresses only where the page has fields for one. With an offer showing,
- * its Save is the one primary button; else the first Fill is.
+ * page asks for does. Cards and addresses list on any page, as what the
+ * vault has (a card's copy needs no fields); each gets Fill where the page
+ * has fields for it. A page with an address form and no address saved says
+ * so, with a way to add one. With an offer showing, its Save is the one
+ * primary button; else the first Fill is.
  */
 function siteBody(reply: PopupReply): HTMLElement {
   if (reply.unfillable === "scheme") return state(icon("keyhole"), "Nothing to fill here", para("Open a website to see its logins."))
@@ -324,7 +349,8 @@ function siteBody(reply: PopupReply): HTMLElement {
   const site = reply.site || reply.host || ""
   const forms: PopupForms | undefined = reply.forms
   const cardFill = !!forms?.cardFill && forms.cards.length > 0
-  const identityFill = !!forms?.identityFill && forms.identities.length > 0
+  // The page has an address form, with or without an address saved to fill it.
+  const identityFill = !!forms?.identityFill
   const checkout = cardFill || identityFill
   let free = !reply.offer
   const primary = () => {
@@ -350,10 +376,19 @@ function siteBody(reply: PopupReply): HTMLElement {
     forms?.cards.length
       ? [group("Cards", forms.cardFill?.into ? `Into ${forms.cardFill.into}` : "", forms.cards.map((c) => cardRow(formRows, c, { fill: cardFill, primary: cardFill && primary() })), "cards-aside")]
       : []
-  const addresses = () => (forms && identityFill ? [group("Addresses", "", forms.identities.map((i) => identityRow(formRows, i, { fill: true, primary: primary() })))] : [])
+  const addresses = () =>
+    forms?.identities.length
+      ? [group("Addresses", "", forms.identities.map((i) => identityRow(formRows, i, { fill: identityFill, primary: identityFill && primary() })))]
+      : identityFill
+        ? [group("Addresses", "", [noAddressesRow(() => void openApp())])]
+        : []
   // Built in the order shown, so the first Fill down the popup is the primary one.
+  // On a checkout with no login form, what the page asks for goes first; what it has no fields for stays under the logins.
   const first = checkout && !forms?.loginForm
-  return h("section", { class: "site" }, ...(first ? [...cards(), ...addresses(), ...logins()] : [...logins(), ...cards(), ...addresses()]), error)
+  const sections = first
+    ? [...(cardFill ? cards() : []), ...(identityFill ? addresses() : []), ...logins(), ...(cardFill ? [] : cards()), ...(identityFill ? [] : addresses())]
+    : [...logins(), ...cards(), ...addresses()]
+  return h("section", { class: "site" }, ...sections, error)
 }
 
 /**
@@ -370,6 +405,21 @@ function resetLearnedButton(): HTMLElement {
     void render(true)
   })
   return b
+}
+
+/**
+ * The tab's page has no content script answering: it was open before this
+ * build of the extension loaded and couldn't be given one (bg/reinject.ts).
+ * Nothing fills there until it reloads, so the popup says so and offers to.
+ */
+function refreshBar(): HTMLElement {
+  const refresh = h("button", { class: "btn", type: "button" }, "Refresh tab")
+  refresh.addEventListener("click", () => {
+    if (tabId === undefined) return
+    refresh.disabled = true
+    void chrome.tabs.reload(tabId).then(() => window.close(), () => (refresh.disabled = false))
+  })
+  return h("div", { class: "tab-bar", role: "status" }, h("span", { class: "tab-text" }, "Refresh this tab so Deadbolt can fill here."), refresh)
 }
 
 /** Opens and closes the popup's settings. */
@@ -395,14 +445,22 @@ async function render(changed = false) {
   paint(reply, changed)
 }
 
+/** What was last painted, for a repaint that asks the background nothing. */
+let painted: PopupReply | null = null
+let paintedState: Status["state"] = "connecting"
+
 function paint(reply: PopupReply | null, changed: boolean) {
   const status: Status = reply?.status ?? { state: "disconnected", message: "The extension's background worker didn't answer." }
+  painted = reply
+  paintedState = status.state
+  // Said of another state: Deadbolt has moved on since.
+  if (openHelp && openHelp.state !== status.state) openHelp = null
   const body = settingsOpen ? settingsBody() : (statusBody(status) ?? (reply ? siteBody(reply) : null))
 
   // Status pushes re-render; skip it when nothing visible changed. The tab and
   // the page's host count: switching tabs, or a host-only page (no site yet),
   // is another popup's worth of rows.
-  const key = JSON.stringify([tabId, status, reply?.site, reply?.host, reply?.accounts, reply?.forms, reply?.unfillable, reply?.error, reply?.offer, reply?.passkey, reply?.savingOff, settingsOpen, icons.menu, icons.vault])
+  const key = JSON.stringify([tabId, status, reply?.site, reply?.host, reply?.accounts, reply?.forms, reply?.unfillable, reply?.unreachable, reply?.error, reply?.offer, reply?.passkey, reply?.savingOff, settingsOpen, icons.menu, icons.vault, openHelp])
   if (key === rendered && !changed) return
   const first = rendered === ""
   rendered = key
@@ -410,7 +468,7 @@ function paint(reply: PopupReply | null, changed: boolean) {
   // "Open Deadbolt" asks the host over its native port, which a missing or
   // unreachable helper never answers (bg/host.ts openApp): those states say
   // how to install it instead. Locked and not set up have their own button.
-  const canOpen = status.state !== "not-installed" && status.state !== "disconnected" && status.state !== "locked" && status.state !== "not-set-up"
+  const canOpen = status.state !== "not-installed" && status.state !== "disconnected" && status.state !== "locked" && status.state !== "not-set-up" && status.state !== "stopped"
   const open = canOpen ? h("button", { class: "link", type: "button" }, "Open Shuvbolt", icon("arrow")) : null
   open?.addEventListener("click", () => void openApp())
   const oldBody = root.querySelector<HTMLElement>(".body")
@@ -429,12 +487,16 @@ function paint(reply: PopupReply | null, changed: boolean) {
             reply?.offer ? offerCard(reply.offer, tabId, () => void render(true)) : null,
             body,
             reply?.savingOff && !reply.offer ? savingOffLine(reply.savingOff, tabId, () => void render(true)) : null,
+            openHelp ? openHelpNote(openHelp.why) : null,
           ]),
   )
-  const version = status.state === "ready" ? h("span", { class: "mono faint" }, status.version.split("+")[0]) : null
+  const extVer = chrome.runtime.getManifest().version
+  const hostVer = status.state === "ready" ? status.version.split("+")[0] : ""
+  const version = status.state === "ready" ? h("span", { class: "mono faint" }, extVer && hostVer && extVer !== hostVer ? `${extVer} · host ${hostVer}` : hostVer || extVer) : null
   root.replaceChildren(
     h("header", { class: "top" }, h("span", { class: "logo" }, svg(ICONS.deadbolt)), h("h1", { class: "brand" }, "Shuvbolt"), pill(status), settingsButton()),
     record.bar,
+    ...(reply?.unreachable && !settingsOpen ? [refreshBar()] : []),
     body2,
     // Nothing to open and no version to name: no bar at all.
     ...(open || version ? [h("footer", { class: "bottom" }, open ?? h("span"), version)] : []),
@@ -469,7 +531,8 @@ onIconSettings((now) => {
   void render()
 })
 // And the page's fields: a card form a checkout draws while the popup is open gets its Fill.
-chrome.runtime.onMessage.addListener((message: StatusChanged | FormsChanged) => {
+chrome.runtime.onMessage.addListener((message: StatusChanged | FormsChanged | { type: "pk:changed"; tabId: number }) => {
+  if (message?.type === "pk:changed" && message.tabId === tabId && document.querySelector(".passkey-prompt")) return window.close()
   if (message?.type === "db:status" || (message?.type === "db:forms-changed" && message.tabId === tabId)) void render()
 })
 

@@ -25,7 +25,6 @@ use rune::{Key, KeyEvent, TextEdit, Tx};
 use zeroize::Zeroizing;
 
 use crate::daemon::{Failure, Job};
-use crate::keys::{Bind, plain, unmodified};
 use crate::model::{App, Screen, VaultPane};
 use crate::onboarding::sentence;
 use crate::view::theme::kind_noun;
@@ -133,11 +132,14 @@ impl App {
     }
 
     /// A menu's New Item, Edit Item or Delete Item…: only where ⌘N, ⌘E and
-    /// ⌘⌫ would act, and then with the main window in front.
-    pub fn from_menu(&mut self, act: fn(&mut App)) {
+    /// ⌘⌫ would act, and then with the main window in front. A menu's key
+    /// equivalent comes before the window's keys, so ⌘K's card may be open:
+    /// it closes first rather than staying over the form.
+    pub fn from_menu(&mut self, act: fn(&mut App), tx: &mut rune::Tx) {
         if !self.edits() {
             return;
         }
+        self.yield_palette(tx);
         act(self);
         if let Some(windows) = &self.windows {
             windows.open_main();
@@ -170,7 +172,8 @@ impl App {
     }
 
     /// ⌘N: a form for a new login, with its type list open and the filter
-    /// focused, so typing picks the type. A form already open stays.
+    /// focused, so typing picks the type. Its password starts empty and
+    /// masked; Generate beside it fills one. A form already open stays.
     pub fn new_item(&mut self) {
         if !self.edits() || !self.loaded || !self.leave_edit() {
             return;
@@ -179,12 +182,13 @@ impl App {
         self.edit.delete = None;
         self.edit.form = Some(Form::new("login", "", None));
         self.search.focused = false;
-        self.generate();
         self.open_types();
     }
 
     /// The new item's type picker: the form changes to that type, keeping
-    /// its name and any field both types have.
+    /// its name and any field both types have. Interactive callers land the
+    /// change at once (`step_kind`, `choose_type_tx`): the form is the same
+    /// form, only its fields differ, so nothing crossfades or slides.
     pub fn pick_kind(&mut self, kind: &str) {
         let Some(form) = self.edit.form.as_mut().filter(|f| f.is_new() && !f.saving) else {
             return;
@@ -208,7 +212,9 @@ impl App {
             }
             std::mem::swap(&mut input.edit, &mut old.edit);
             if input.secret() {
+                // A password shown in the last type starts masked in this one.
                 input.edit.set_secure(true);
+                input.edit.set_revealed(false);
             }
         }
         if !next.name.focused
@@ -218,13 +224,11 @@ impl App {
             next.name.focused = true;
         }
         *form = next;
-        if form.generates().is_some() {
-            self.generate();
-        }
     }
 
-    /// ⌃⇥ and ⌃⇧⇥ in a new item's form: the next or last type, round from the ends.
-    fn step_kind(&mut self, by: isize) {
+    /// ⌃⇥ and ⌃⇧⇥ in a new item's form: the next or last type, round from
+    /// the ends, landing at once.
+    fn step_kind(&mut self, by: isize, tx: &mut Tx) {
         let Some(at) = self
             .edit
             .form
@@ -237,6 +241,7 @@ impl App {
         // The picker's filter holds a caret of its own: stepping the type
         // from the form closes it first, so only one field is ever focused.
         self.close_types();
+        tx.instant();
         self.pick_kind(KINDS[next]);
     }
 
@@ -397,6 +402,31 @@ impl App {
         }
     }
 
+    /// The generated field typed or pasted into: the person is setting their
+    /// own password. A password still on its way is dropped, so it can't
+    /// replace what they typed; the generator's controls fold away (Generate
+    /// stays beside the field), and a password shown only because it was
+    /// generated is masked again. A Fix keeps its controls: it's there to
+    /// rotate the password.
+    pub fn password_typed(&mut self, field: usize) {
+        if let Some(form) = &mut self.edit.form
+            && form.generates() == Some(field)
+        {
+            form.generating = None;
+            form.copy_generated_once = false;
+            let folds = !form.fixing && form.generator;
+            if folds {
+                form.generator = false;
+            }
+            let input = &mut form.fields[field];
+            if form.auto_revealed && (folds || input.edit.text.is_empty()) {
+                input.edit.set_revealed(false);
+                form.auto_revealed = false;
+            }
+        }
+        self.form_changed();
+    }
+
     /// A wrapping one-line field changed: it keeps to one line.
     pub fn wrapped_changed(&mut self, field: usize) {
         if let Some(input) = self
@@ -429,6 +459,10 @@ impl App {
         };
         if !form.fields.get(field).is_some_and(Input::secret) {
             return;
+        }
+        // Shown or hidden by hand, it stays as the person left it.
+        if form.generates() == Some(field) {
+            form.auto_revealed = false;
         }
         let saved = form
             .base
@@ -626,22 +660,24 @@ impl App {
                     .map(|b| (b.0.id.clone(), b.0.label.clone()));
                 let input = &mut form.fields[at];
                 let field_name = input.name.clone();
-                let generated_text = std::mem::take(&mut *password);
-                input.edit.replace_text(generated_text.clone());
+                let copy_text = copy_once.then(|| Zeroizing::new((*password).clone()));
+                input.edit.replace_text(std::mem::take(&mut *password));
                 // A password the person didn't type shows, so they see what they got.
                 input.edit.set_revealed(true);
+                form.auto_revealed = true;
                 form.generated += 1;
+                form.generator = true;
                 if form.problem_for(&field_name).is_some() {
                     form.problem = None;
                 }
-                if copy_once {
-                    self.copy_value(saved, field_name, generated_text, tx);
+                if let Some(mut text) = copy_text {
+                    self.copy_value(saved, field_name, std::mem::take(&mut *text), tx);
                 }
             }
             Err(failure) if failure.locked() => self.on_locked(tx),
             Err(failure) => {
                 form.problem = Some(Problem {
-                    field: Some("password".into()),
+                    field: Some(form.fields[at].name.clone()),
                     message: format!("Couldn't generate a password: {}", failure.message),
                 })
             }
@@ -839,38 +875,43 @@ impl App {
         }
         if self.deleting() {
             // Only locking, the sidebar and the quick panel get past "Deleting…".
-            let through = Bind::Lock.matches(ev)
-                || Bind::Sidebar.matches(ev)
-                || Bind::PanelFallback.matches(ev);
+            let through = ev.is_command('l')
+                || rune_kit::shell::is_sidebar_toggle(ev)
+                || crate::panel::window::is_shortcut(ev);
             return (!through).then_some(true);
         }
         if !self.edits() {
             return None;
         }
+        let plain = !ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl;
+        let chord = |c| ev.is_command(c) && plain;
         if self.editing() {
             // The type list's keys, wherever focus is while it shows.
             if self.types_key(ev, tx) {
                 return Some(true);
             }
             match ev.key {
-                _ if Bind::Types.matches(ev) => self.toggle_types(),
-                _ if Bind::Favorite.matches(ev) => self.toggle_form_favorite(),
+                _ if chord('t') => self.toggle_types(),
+                _ if chord('d') => self.toggle_form_favorite(),
                 _ if fix::is_copy_current_shortcut(ev) => {
                     self.copy_base_password(tx);
                 }
-                _ if Bind::Open.matches(ev) => self.open_fix_site(tx),
+                _ if chord('o') => self.open_fix_site(tx),
                 Key::Escape => self.cancel_edit(),
-                _ if Bind::KindNext.matches(ev) => self.step_kind(1),
-                _ if Bind::KindPrev.matches(ev) => self.step_kind(-1),
-                _ if Bind::Save.matches(ev) => self.save(),
+                Key::Tab if ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt => {
+                    self.step_kind(if ev.mods.shift { -1 } else { 1 }, tx);
+                }
+                _ if chord('s') => self.save(),
                 // Every Enter is the form's: ⌘⏎ saves, and ⏎ does outside the
                 // search; other chords do nothing rather than reach the list.
                 Key::Enter => {
-                    if Bind::SaveEnter.matches(ev) || (plain(ev) && !self.search.focused) {
+                    if (ev.mods.cmd && plain)
+                        || (ev.mods == rune::Mods::default() && !self.search.focused)
+                    {
                         self.save();
                     }
                 }
-                _ if Bind::New.matches(ev) => self.new_item(),
+                _ if chord('n') => self.new_item(),
                 // An unchanged form gives way to the next item; one with
                 // changes keeps the selection and says so.
                 Key::Up | Key::Down => {
@@ -882,17 +923,17 @@ impl App {
             }
             return Some(true);
         }
-        if Bind::New.matches(ev) {
+        if chord('n') {
             self.new_item();
             return Some(true);
         }
-        if Bind::Edit.matches(ev) {
+        if chord('e') {
             self.edit_selected();
             return Some(true);
         }
         // In the search, ⌘⌫ clears what's typed first.
         let typing = self.search.focused && !self.search.text.is_empty();
-        if Bind::Delete.matches(ev) && !typing {
+        if ev.key == Key::Backspace && ev.mods.cmd && plain && !typing {
             self.ask_delete();
             return Some(true);
         }
@@ -914,7 +955,7 @@ impl App {
     /// to the clipboard concealed and clears with the countdown, as a copied
     /// item's password does.
     pub fn copy_secret_input(&mut self, field: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        if !Bind::CopySecret.matches(ev) {
+        if !ev.is_command('c') || ev.mods.shift || ev.mods.alt || ev.mods.ctrl {
             return false;
         }
         let Some(form) = self.edit.form.as_ref() else {
@@ -944,25 +985,30 @@ impl App {
             self.copy_base_password(tx);
             return true;
         }
-        if Bind::Open.matches(ev) {
+        let plain = !ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl;
+        if ev.is_command('o') && plain {
             self.open_fix_site(tx);
             return true;
         }
-        let save_enter = Bind::SaveEnter.matches(ev);
+        let cmd_enter = ev.mods.cmd && plain;
         match (&ev.key, field) {
             (Key::Escape, _) => self.cancel_edit(),
-            _ if Bind::KindNext.matches(ev) => self.step_kind(1),
-            _ if Bind::KindPrev.matches(ev) => self.step_kind(-1),
-            (Key::Enter, _) if save_enter => self.save(),
-            (Key::Enter, Field::SecretLines) if !unmodified(ev) => {}
+            (Key::Tab, _) if ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt => {
+                self.step_kind(if ev.mods.shift { -1 } else { 1 }, tx)
+            }
+            // A secret's text area submits ⌘⏎ itself (its `on_submit` saves);
+            // other ⌘ and ⌃ chords would submit too, so they do nothing.
+            (Key::Enter, Field::SecretLines) if cmd_enter => return false,
+            (Key::Enter, Field::SecretLines) if ev.mods.cmd || ev.mods.ctrl => {}
             (Key::Enter, Field::SecretLines) => return false,
-            (Key::Enter, Field::Line | Field::Wrapped) if !plain(ev) => {}
+            (Key::Enter, _) if cmd_enter => self.save(),
+            (Key::Enter, Field::Line | Field::Wrapped) if ev.mods != rune::Mods::default() => {}
             // A one-line value in a text area: ⏎ saves rather than breaking it.
             (Key::Enter, Field::Wrapped) => self.save(),
-            _ if Bind::Save.matches(ev) => self.save(),
-            _ if Bind::Favorite.matches(ev) => self.toggle_form_favorite(),
-            _ if Bind::New.matches(ev) => self.new_item(),
-            _ if Bind::Types.matches(ev) => self.toggle_types(),
+            _ if ev.is_command('s') && plain => self.save(),
+            _ if ev.is_command('d') && plain => self.toggle_form_favorite(),
+            _ if ev.is_command('n') && plain => self.new_item(),
+            _ if ev.is_command('t') && plain => self.toggle_types(),
             _ => return false,
         }
         true
