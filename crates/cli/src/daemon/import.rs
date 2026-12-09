@@ -329,12 +329,17 @@ impl Planner<'_> {
                                 .get(&id)
                                 .is_some_and(|e| same_passkey_key(&e.fields, &item.fields));
                             if same_key {
+                                let count_kind = existing
+                                    .get(&id)
+                                    .and_then(|e| e.fields.get("sign-count"))
+                                    .filter(|f| f.kind.is_secret())
+                                    .map_or(FieldType::Text, |f| f.kind.clone());
                                 if let Some(&(idx, max)) = backfilled.get(&id) {
                                     if incoming_count > max {
                                         group.updates[idx].0.edits[0] = DataOp::set(
                                             id,
                                             "sign-count",
-                                            Field::new(FieldType::Text, incoming_count.to_string()),
+                                            Field::new(count_kind, incoming_count.to_string()),
                                         );
                                         backfilled.insert(id, (idx, incoming_count));
                                     }
@@ -354,10 +359,7 @@ impl Planner<'_> {
                                             edits: vec![DataOp::set(
                                                 id,
                                                 "sign-count",
-                                                Field::new(
-                                                    FieldType::Text,
-                                                    incoming_count.to_string(),
-                                                ),
+                                                Field::new(count_kind, incoming_count.to_string()),
                                             )],
                                             source: None,
                                             link: None,

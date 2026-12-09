@@ -596,5 +596,26 @@ fn concurrent_passkey_sign_count_resolves_to_numeric_maximum() {
     let state = fold_from_scratch(&ctx, sim.shuffled(7));
     let projected = crate::vault::view::item(item(0), &state.items[&item(0)]);
     assert_eq!(projected.fields["sign-count"].value.as_str(), "45");
+    assert_eq!(projected.fields["sign-count"].kind, crate::FieldType::Text);
     assert_eq!(crate::passkeys::stored_sign_count(&projected), Some(45));
+
+    // If any standing write marks sign-count secret, projection keeps it secret.
+    sim.write(
+        hi,
+        vec![DataOp::SetField {
+            item: item(0),
+            field: "sign-count".into(),
+            value: FieldValue {
+                kind: "secret".into(),
+                value: "44".into(),
+            },
+        }],
+    );
+    let secret_state = fold_from_scratch(&ctx, sim.shuffled(8));
+    let secret_projected = crate::vault::view::item(item(0), &secret_state.items[&item(0)]);
+    assert_eq!(secret_projected.fields["sign-count"].value.as_str(), "45");
+    assert_eq!(
+        secret_projected.fields["sign-count"].kind,
+        crate::FieldType::Secret
+    );
 }

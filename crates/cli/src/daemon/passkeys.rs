@@ -73,11 +73,16 @@ pub(super) fn confirm(
     if !clear_flags && next_sign_count.is_none() {
         return Ok(false);
     }
+    let count_kind = item
+        .fields
+        .get("sign-count")
+        .filter(|f| f.kind.is_secret())
+        .map_or("text", |f| f.kind.as_str());
     let fields = next_sign_count
         .map(|count| {
             vec![crate::protocol::FieldInput {
                 name: "sign-count".into(),
-                kind: Some("text".into()),
+                kind: Some(count_kind.into()),
                 value: count.to_string(),
             }]
         })
@@ -1772,7 +1777,7 @@ pub(super) mod tests {
                 .unwrap();
 
             // Imported passkeys with a non-zero sign-count advance by 1 and persist.
-            let set_count = |value: &str| {
+            let set_count = |kind: &str, value: &str| {
                 daemon
                     .with(|s| {
                         deadbolt_engine::items::set(
@@ -1781,7 +1786,7 @@ pub(super) mod tests {
                             std::slice::from_ref(&made.passkey.item),
                             vec![crate::protocol::FieldInput {
                                 name: "sign-count".into(),
-                                kind: Some("text".into()),
+                                kind: Some(kind.into()),
                                 value: value.into(),
                             }],
                             None,
@@ -1790,7 +1795,7 @@ pub(super) mod tests {
                     })
                     .unwrap();
             };
-            set_count("41");
+            set_count("text", "41");
             let second = daemon
                 .clone()
                 .run(
@@ -1804,6 +1809,10 @@ pub(super) mod tests {
                 .with(|s| {
                     let (_, item) = find(s, &made.passkey, "example.com")?;
                     assert_eq!(item.fields["sign-count"].value.as_str(), "42");
+                    assert_eq!(
+                        item.fields["sign-count"].kind,
+                        deadbolt_core::FieldType::Text
+                    );
                     Ok(())
                 })
                 .unwrap();
@@ -1826,8 +1835,31 @@ pub(super) mod tests {
                 })
                 .unwrap();
 
+            // A secret-typed sign-count stays secret after advancing on assertion.
+            set_count("secret", "50");
+            let fourth = daemon
+                .clone()
+                .run(
+                    passphrase_get(&made.passkey, Verify::Discouraged, None),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            assert_eq!(sign_count_of(fourth), 51);
+            daemon
+                .with(|s| {
+                    let (_, item) = find(s, &made.passkey, "example.com")?;
+                    assert_eq!(item.fields["sign-count"].value.as_str(), "51");
+                    assert_eq!(
+                        item.fields["sign-count"].kind,
+                        deadbolt_core::FieldType::Secret
+                    );
+                    Ok(())
+                })
+                .unwrap();
+
             // Exhausted u32::MAX fails explicitly instead of repeating u32::MAX.
-            set_count(&u32::MAX.to_string());
+            set_count("text", &u32::MAX.to_string());
             let exhausted = daemon
                 .clone()
                 .run(

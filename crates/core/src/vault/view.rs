@@ -171,8 +171,15 @@ fn project(id: ItemId, state: &ItemState, files: bool) -> Item {
             && name == "sign-count"
             && let Some(max) = crate::passkeys::max_sign_count(reg)
         {
+            let kind = reg
+                .writes()
+                .iter()
+                .rev()
+                .filter_map(|w| w.value.as_ref().map(|v| FieldType::parse(&v.kind)))
+                .find(FieldType::is_secret)
+                .unwrap_or(FieldType::Text);
             out.fields
-                .insert(name.clone(), Field::new(FieldType::Text, max.to_string()));
+                .insert(name.clone(), Field::new(kind, max.to_string()));
             continue;
         }
         let Some(v) = value(reg) else { continue };

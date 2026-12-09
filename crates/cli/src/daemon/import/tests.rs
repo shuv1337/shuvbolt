@@ -749,5 +749,31 @@ fn reimporting_bitwarden_passkey_backfills_sign_count_without_lowering() {
         (0, 0, 1)
     );
     assert_eq!(item(&s).fields["sign-count"].value.as_str(), "20");
+
+    // Backfilling a passkey whose sign-count was stored as Secret keeps it Secret.
+    let id = item(&s).id;
+    s.update(vault, |v, author| {
+        v.write(
+            author,
+            vec![DataOp::set(
+                id,
+                "sign-count",
+                Field::new(FieldType::Secret, "20"),
+            )],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let secret_raise = import(&mut s, &export_with(Some("25")), true);
+    assert_eq!(
+        (
+            secret_raise.count("passkey"),
+            secret_raise.updated_total(),
+            secret_raise.duplicates
+        ),
+        (0, 1, 0)
+    );
+    assert_eq!(item(&s).fields["sign-count"].value.as_str(), "25");
+    assert_eq!(item(&s).fields["sign-count"].kind, FieldType::Secret);
     assert_eq!(count(&s), 1);
 }
