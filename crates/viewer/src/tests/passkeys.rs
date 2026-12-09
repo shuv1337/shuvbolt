@@ -359,7 +359,7 @@ fn list_and_totp_code_report_sorted_hits_and_remaining_seconds() {
 }
 
 #[test]
-fn sign_passkey_advances_nonzero_sign_count_and_keeps_zero_otherwise() {
+fn sign_passkey_refuses_nonzero_sign_count_and_keeps_zero_otherwise() {
     let blocks = MemBlocks::new();
     let author = Author::new(DeviceKeys::from_seed(&[83; 32]), NOW * 1000);
     let (mut vault, _) = Vault::create(
@@ -370,8 +370,6 @@ fn sign_passkey_advances_nonzero_sign_count_and_keeps_zero_otherwise() {
     )
     .unwrap();
     let generated = webauthn::generate().unwrap();
-    let signing = SigningKey::from_pkcs8_der(&generated.private_key).unwrap();
-    let verifying = *signing.verifying_key();
     let fields = vec![
         (
             "rp-id".into(),
@@ -424,18 +422,10 @@ fn sign_passkey_advances_nonzero_sign_count_and_keeps_zero_otherwise() {
         .unwrap()
         .with_clock(|| NOW);
     let client_hash = [0x77u8; 32];
-    let assertion = viewer
+    let err = viewer
         .sign_passkey(&id.to_string(), "dash.cloudflare.com", &client_hash, true)
-        .unwrap();
-    let expected_count = webauthn::next_sign_count(Some(42), NOW);
-    assert_eq!(
-        &assertion.authenticator_data[33..37],
-        &expected_count.to_be_bytes()
-    );
-    let mut signed_msg = assertion.authenticator_data.clone();
-    signed_msg.extend_from_slice(&client_hash);
-    let sig = Signature::from_der(&assertion.signature).unwrap();
-    verifying.verify(&signed_msg, &sig).unwrap();
+        .unwrap_err();
+    assert!(matches!(err, ViewerError::InvalidInput { .. }), "{err:?}");
 
     // Without sign-count, sign_count stays 0.
     let zero_blocks = MemBlocks::new();

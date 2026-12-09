@@ -536,15 +536,10 @@ impl Daemon {
                     if verified && !unlocked_by_touch_id {
                         s.record_passkey_verification(vault, self.passkey_verify_grace());
                     }
-                    let (signed, next_sign_count) = shared_passkeys::sign_hash_with_count(
-                        &item,
-                        &rp,
-                        &client_data_hash,
-                        verified,
-                        super::session::now(),
-                    )
-                    .map_err(map_passkey_error)?;
-                    let confirmed = passkeys::confirm(s, &passkey, &rp, next_sign_count)?;
+                    let signed =
+                        shared_passkeys::sign_hash(&item, &rp, &client_data_hash, verified)
+                            .map_err(map_passkey_error)?;
+                    let confirmed = passkeys::confirm(s, &passkey, &rp, signed.next_sign_count)?;
                     Ok((signed, identities_hash(s), confirmed))
                 })?;
                 if confirmed {

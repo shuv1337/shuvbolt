@@ -272,6 +272,7 @@ impl Planner<'_> {
             updates: Vec::new(),
             duplicates: 0,
         };
+        let mut backfilled: BTreeMap<ItemId, (usize, u32)> = BTreeMap::new();
         for item in dest.items {
             let op = item
                 .source
@@ -318,6 +319,64 @@ impl Planner<'_> {
             }
             if target != at {
                 self.not_new(kind);
+                if item.kind == "passkey"
+                    && let Some(incoming_count) =
+                        deadbolt_core::passkeys::stored_sign_count_in(&item.fields)
+                {
+                    match target {
+                        Target::Here(id) => {
+                            if let Some(&(idx, max)) = backfilled.get(&id) {
+                                if incoming_count > max {
+                                    group.updates[idx].0.edits[0] = DataOp::set(
+                                        id,
+                                        "sign-count",
+                                        Field::new(FieldType::Text, incoming_count.to_string()),
+                                    );
+                                    backfilled.insert(id, (idx, incoming_count));
+                                }
+                                group.duplicates += 1;
+                                continue;
+                            }
+                            let current = existing
+                                .get(&id)
+                                .and_then(deadbolt_core::passkeys::stored_sign_count)
+                                .unwrap_or(0);
+                            if incoming_count > current {
+                                let idx = group.updates.len();
+                                group.updates.push((
+                                    Pending {
+                                        id,
+                                        kind: item.kind.to_string(),
+                                        edits: vec![DataOp::set(
+                                            id,
+                                            "sign-count",
+                                            Field::new(FieldType::Text, incoming_count.to_string()),
+                                        )],
+                                        source: None,
+                                        link: None,
+                                        linked: None,
+                                    },
+                                    None,
+                                ));
+                                backfilled.insert(id, (idx, incoming_count));
+                                continue;
+                            }
+                        }
+                        Target::New { group: g, at: idx } if g == self.group => {
+                            if let DataOp::Create { fields, .. } = &mut group.creates[idx] {
+                                let current = deadbolt_core::passkeys::stored_sign_count_in(fields)
+                                    .unwrap_or(0);
+                                if incoming_count > current {
+                                    fields.insert(
+                                        "sign-count".into(),
+                                        Field::new(FieldType::Text, incoming_count.to_string()),
+                                    );
+                                }
+                            }
+                        }
+                        Target::New { .. } => {}
+                    }
+                }
                 group.duplicates += 1;
                 continue;
             }
@@ -449,7 +508,7 @@ fn write(s: &mut Loaded, groups: Vec<Group>) -> Result<Vec<Created>> {
                 if let Some(to) = to {
                     link(&mut ops, pending.id, to);
                 }
-                touched.push((pending.id, Some(pending.source)));
+                touched.push((pending.id, pending.source));
             }
             write_ops(v, secret, ops)?;
             let sources = sources(v, touched);

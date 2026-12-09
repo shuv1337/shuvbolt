@@ -167,6 +167,14 @@ fn project(id: ItemId, state: &ItemState, files: bool) -> Item {
         if name.starts_with(TAG) {
             continue;
         }
+        if out.kind == "passkey"
+            && name == "sign-count"
+            && let Some(max) = crate::passkeys::max_sign_count(reg)
+        {
+            out.fields
+                .insert(name.clone(), Field::new(FieldType::Text, max.to_string()));
+            continue;
+        }
         let Some(v) = value(reg) else { continue };
         match name.as_str() {
             NAME => out.name = Some(v.value.clone()),

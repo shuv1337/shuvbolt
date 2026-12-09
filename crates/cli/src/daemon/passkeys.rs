@@ -238,12 +238,10 @@ impl Daemon {
                     .verify_passkey(ctx, verify, &reason, passphrase, target, fresh_verification)
                     .await?;
                 let mut span = telemetry::child("daemon.passkey.sign");
-                let now_unix = session::now();
                 let signed = self.with(|s| {
                     s.check_passkey_epoch(target.0)?;
-                    let (signed, next_sign_count) =
-                        sign_with_count(s, &origin, &rp, &passkey, &challenge, verified, now_unix)?;
-                    let confirmed = confirm(s, &passkey, &rp, next_sign_count)?;
+                    let signed = sign(s, &origin, &rp, &passkey, &challenge, verified)?;
+                    let confirmed = confirm(s, &passkey, &rp, signed.next_sign_count)?;
                     Ok((signed, confirmed))
                 });
                 finish(&mut span, &signed);
@@ -1773,24 +1771,26 @@ pub(super) mod tests {
                 })
                 .unwrap();
 
-            // Imported passkeys with a non-zero sign-count advance monotonically and persist.
-            daemon
-                .with(|s| {
-                    deadbolt_engine::items::set(
-                        s,
-                        Some(&made.passkey.vault),
-                        std::slice::from_ref(&made.passkey.item),
-                        vec![crate::protocol::FieldInput {
-                            name: "sign-count".into(),
-                            kind: Some("text".into()),
-                            value: "1".into(),
-                        }],
-                        None,
-                        &[],
-                    )
-                })
-                .unwrap();
-            let before = u32::try_from(session::now()).unwrap_or(u32::MAX);
+            // Imported passkeys with a non-zero sign-count advance by 1 and persist.
+            let set_count = |value: &str| {
+                daemon
+                    .with(|s| {
+                        deadbolt_engine::items::set(
+                            s,
+                            Some(&made.passkey.vault),
+                            std::slice::from_ref(&made.passkey.item),
+                            vec![crate::protocol::FieldInput {
+                                name: "sign-count".into(),
+                                kind: Some("text".into()),
+                                value: value.into(),
+                            }],
+                            None,
+                            &[],
+                        )
+                    })
+                    .unwrap();
+            };
+            set_count("41");
             let second = daemon
                 .clone()
                 .run(
@@ -1799,17 +1799,16 @@ pub(super) mod tests {
                 )
                 .await
                 .unwrap();
-            let count1 = sign_count_of(second);
-            assert!(count1 >= before, "count {count1} should be >= {before}");
+            assert_eq!(sign_count_of(second), 42);
             daemon
                 .with(|s| {
                     let (_, item) = find(s, &made.passkey, "example.com")?;
-                    assert_eq!(item.fields["sign-count"].value.as_str(), count1.to_string());
+                    assert_eq!(item.fields["sign-count"].value.as_str(), "42");
                     Ok(())
                 })
                 .unwrap();
 
-            // A back-to-back assertion in the same second still strictly advances.
+            // A back-to-back assertion advances monotonically again.
             let third = daemon
                 .clone()
                 .run(
@@ -1818,18 +1817,25 @@ pub(super) mod tests {
                 )
                 .await
                 .unwrap();
-            let count2 = sign_count_of(third);
-            assert!(
-                count2 > count1,
-                "count2 {count2} should strictly exceed count1 {count1}"
-            );
+            assert_eq!(sign_count_of(third), 43);
             daemon
                 .with(|s| {
                     let (_, item) = find(s, &made.passkey, "example.com")?;
-                    assert_eq!(item.fields["sign-count"].value.as_str(), count2.to_string());
+                    assert_eq!(item.fields["sign-count"].value.as_str(), "43");
                     Ok(())
                 })
                 .unwrap();
+
+            // Exhausted u32::MAX fails explicitly instead of repeating u32::MAX.
+            set_count(&u32::MAX.to_string());
+            let exhausted = daemon
+                .clone()
+                .run(
+                    passphrase_get(&made.passkey, Verify::Discouraged, None),
+                    &ctx,
+                )
+                .await;
+            assert!(exhausted.is_err());
         }
     }
 }

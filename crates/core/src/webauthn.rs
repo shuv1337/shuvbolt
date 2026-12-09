@@ -218,15 +218,14 @@ pub fn attest(
 }
 
 /// Next assertion `signCount`: `0` when the passkey keeps no counter
-/// (`None` or `Some(0)`), otherwise strictly greater than `stored` and
-/// advancing with `now_unix` (clamped to `u32::MAX`) so synced desktops and
-/// read-only viewers stay monotonic without coordination.
-pub fn next_sign_count(stored: Option<u32>, now_unix: u64) -> u32 {
+/// (`None` or `Some(0)`), otherwise `stored + 1` via checked arithmetic.
+/// Fails explicitly at `u32::MAX` rather than repeating an exhausted counter.
+pub fn next_sign_count(stored: Option<u32>) -> Result<u32> {
     let Some(prev) = stored.filter(|&n| n > 0) else {
-        return 0;
+        return Ok(0);
     };
-    let floor = u32::try_from(now_unix).unwrap_or(u32::MAX);
-    prev.saturating_add(1).max(floor)
+    prev.checked_add(1)
+        .ok_or(Error::Invalid("passkey sign counter is exhausted"))
 }
 
 /// An assertion over a pre-computed 32-byte `client_data_hash` (such as
@@ -538,16 +537,12 @@ mod tests {
 
     #[test]
     fn sign_count_advances_only_when_nonzero_and_verifies() {
-        assert_eq!(next_sign_count(None, 1_796_810_000), 0);
-        assert_eq!(next_sign_count(Some(0), 1_796_810_000), 0);
-        assert_eq!(next_sign_count(Some(1), 1_796_810_000), 1_796_810_000);
-        assert_eq!(
-            next_sign_count(Some(1_796_810_000), 1_796_810_000),
-            1_796_810_001
-        );
-        assert_eq!(next_sign_count(Some(42), 0), 43);
-        assert_eq!(next_sign_count(Some(u32::MAX), 1_796_810_000), u32::MAX);
-        assert_eq!(next_sign_count(Some(1), u64::MAX), u32::MAX);
+        assert_eq!(next_sign_count(None).unwrap(), 0);
+        assert_eq!(next_sign_count(Some(0)).unwrap(), 0);
+        assert_eq!(next_sign_count(Some(1)).unwrap(), 2);
+        assert_eq!(next_sign_count(Some(42)).unwrap(), 43);
+        assert_eq!(next_sign_count(Some(u32::MAX - 1)).unwrap(), u32::MAX);
+        assert!(next_sign_count(Some(u32::MAX)).is_err());
 
         let key = generate().unwrap();
         let made = attest(
@@ -560,7 +555,7 @@ mod tests {
         let spki = VerifyingKey::from_public_key_der(&made.public_key).unwrap();
         let client =
             client_data(Ceremony::Get, &b64(&[2; 32]), "https://dash.cloudflare.com").unwrap();
-        let count = 1_796_810_123u32;
+        let count = 43u32;
         let (auth, signature) = assert_with_count(
             "dash.cloudflare.com",
             &key.private_key,

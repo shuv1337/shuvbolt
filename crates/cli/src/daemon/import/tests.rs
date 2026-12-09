@@ -629,3 +629,100 @@ fn vault_names_are_valid_here() {
     }
     assert_eq!(vault_name(&"a".repeat(100)).len(), 64);
 }
+
+#[test]
+fn reimporting_bitwarden_passkey_backfills_sign_count_without_lowering() {
+    use deadbolt_core::webauthn;
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = loaded(dir.path());
+    let vault = s.resolve(None).unwrap();
+    let generated = webauthn::generate().unwrap();
+    let cred = webauthn::b64(&generated.credential_id);
+    let pk = webauthn::b64(&generated.private_key);
+    let export_with = |counter: Option<&str>| {
+        let mut fido = json!({
+            "keyType": "public-key", "keyAlgorithm": "ECDSA", "keyCurve": "P-256",
+            "credentialId": format!("b64.{cred}"),
+            "rpId": "dash.cloudflare.com",
+            "userHandle": webauthn::b64(b"cf-user"),
+            "userName": "cf-user",
+            "keyValue": pk,
+        });
+        if let Some(c) = counter {
+            fido["counter"] = json!(c);
+        }
+        json!({"encrypted": false, "items": [{
+            "type": 1, "name": "Cloudflare", "login": { "fido2Credentials": [fido] }
+        }]})
+        .to_string()
+    };
+
+    // Initial pre-fix import without sign-count.
+    let first = import(&mut s, &export_with(None), true);
+    assert_eq!(
+        (
+            first.count("passkey"),
+            first.updated_total(),
+            first.duplicates
+        ),
+        (1, 0, 0)
+    );
+    let item = |s: &Loaded| {
+        s.vault(&vault)
+            .items()
+            .into_iter()
+            .find(|i| i.kind == "passkey")
+            .unwrap()
+    };
+    assert!(!item(&s).fields.contains_key("sign-count"));
+
+    // Dry-run re-import with counter reports an update without writing.
+    let dry = import(&mut s, &export_with(Some("12")), false);
+    assert_eq!(
+        (dry.count("passkey"), dry.updated_total(), dry.duplicates),
+        (0, 1, 0)
+    );
+    assert!(!item(&s).fields.contains_key("sign-count"));
+
+    // Applying re-import backfills sign-count to 12.
+    let repaired = import(&mut s, &export_with(Some("12")), true);
+    assert_eq!(
+        (
+            repaired.count("passkey"),
+            repaired.updated_total(),
+            repaired.duplicates
+        ),
+        (0, 1, 0)
+    );
+    assert_eq!(item(&s).fields["sign-count"].value.as_str(), "12");
+
+    // Same or lower counter is a no-op duplicate and never lowers sign-count.
+    let same = import(&mut s, &export_with(Some("12")), true);
+    assert_eq!(
+        (same.count("passkey"), same.updated_total(), same.duplicates),
+        (0, 0, 1)
+    );
+    let lower = import(&mut s, &export_with(Some("5")), true);
+    assert_eq!(
+        (
+            lower.count("passkey"),
+            lower.updated_total(),
+            lower.duplicates
+        ),
+        (0, 0, 1)
+    );
+    assert_eq!(item(&s).fields["sign-count"].value.as_str(), "12");
+
+    // Higher counter raises sign-count.
+    let higher = import(&mut s, &export_with(Some("20")), true);
+    assert_eq!(
+        (
+            higher.count("passkey"),
+            higher.updated_total(),
+            higher.duplicates
+        ),
+        (0, 1, 0)
+    );
+    assert_eq!(item(&s).fields["sign-count"].value.as_str(), "20");
+    assert_eq!(count(&s), 1);
+}
