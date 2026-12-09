@@ -278,13 +278,21 @@ pub fn validate(item: &Item, rp: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn sign(
+/// Non-zero WebAuthn `signCount` recorded on an imported passkey, if any.
+pub fn stored_sign_count(item: &Item) -> Option<u32> {
+    value(item, "sign-count")
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&n| n > 0)
+}
+
+pub fn sign_with_count(
     item: &Item,
     origin: &str,
     rp: &str,
     challenge: &str,
     verified: bool,
-) -> Result<Assertion> {
+    now_unix: u64,
+) -> Result<(Assertion, Option<u32>)> {
     rp_id(origin, Some(rp))?;
     validate(item, rp)?;
     let private_key = Zeroizing::new(
@@ -292,16 +300,64 @@ pub fn sign(
             .map_err(|_| Error::Incomplete)?,
     );
     let client = webauthn::client_data(Ceremony::Get, challenge, origin)?;
-    let (data, signature) = webauthn::assert(rp, &private_key, &client, verified)?;
-    Ok(Assertion {
-        credential_id: value(item, "credential-id")
-            .ok_or(Error::Incomplete)?
-            .into(),
-        client_data_json: webauthn::b64(&client),
-        authenticator_data: webauthn::b64(&data),
-        signature: webauthn::b64(&signature),
-        user_handle: value(item, "user-handle").ok_or(Error::Incomplete)?.into(),
-    })
+    let count = webauthn::next_sign_count(stored_sign_count(item), now_unix);
+    let (data, signature) =
+        webauthn::assert_with_count(rp, &private_key, &client, verified, count)?;
+    Ok((
+        Assertion {
+            credential_id: value(item, "credential-id")
+                .ok_or(Error::Incomplete)?
+                .into(),
+            client_data_json: webauthn::b64(&client),
+            authenticator_data: webauthn::b64(&data),
+            signature: webauthn::b64(&signature),
+            user_handle: value(item, "user-handle").ok_or(Error::Incomplete)?.into(),
+        },
+        (count > 0).then_some(count),
+    ))
+}
+
+pub fn sign(
+    item: &Item,
+    origin: &str,
+    rp: &str,
+    challenge: &str,
+    verified: bool,
+) -> Result<Assertion> {
+    sign_with_count(item, origin, rp, challenge, verified, 0).map(|(assertion, _)| assertion)
+}
+
+/// Sign a pre-computed 32-byte `clientDataHash` (`ASPasskeyCredentialRequest`),
+/// advancing any non-zero `sign-count` against `now_unix`.
+pub fn sign_hash_with_count(
+    item: &Item,
+    rp: &str,
+    client_data_hash: &str,
+    verified: bool,
+    now_unix: u64,
+) -> Result<(HashAssertion, Option<u32>)> {
+    let rp = site::valid_rp_id(rp).map_err(Error::DomainMismatch)?;
+    validate(item, &rp)?;
+    let hash = webauthn::client_data_hash(client_data_hash)?;
+    let private_key = Zeroizing::new(
+        webauthn::unb64(value(item, "private-key").ok_or(Error::Incomplete)?)
+            .map_err(|_| Error::Incomplete)?,
+    );
+    let count = webauthn::next_sign_count(stored_sign_count(item), now_unix);
+    let (data, signature) =
+        webauthn::assert_hash_with_count(&rp, &private_key, &hash, verified, count)?;
+    Ok((
+        HashAssertion {
+            credential_id: value(item, "credential-id")
+                .ok_or(Error::Incomplete)?
+                .into(),
+            client_data_hash: webauthn::b64(&hash),
+            authenticator_data: webauthn::b64(&data),
+            signature: webauthn::b64(&signature),
+            user_handle: value(item, "user-handle").ok_or(Error::Incomplete)?.into(),
+        },
+        (count > 0).then_some(count),
+    ))
 }
 
 /// Sign a pre-computed 32-byte `clientDataHash` (`ASPasskeyCredentialRequest`).
@@ -311,21 +367,5 @@ pub fn sign_hash(
     client_data_hash: &str,
     verified: bool,
 ) -> Result<HashAssertion> {
-    let rp = site::valid_rp_id(rp).map_err(Error::DomainMismatch)?;
-    validate(item, &rp)?;
-    let hash = webauthn::client_data_hash(client_data_hash)?;
-    let private_key = Zeroizing::new(
-        webauthn::unb64(value(item, "private-key").ok_or(Error::Incomplete)?)
-            .map_err(|_| Error::Incomplete)?,
-    );
-    let (data, signature) = webauthn::assert_hash(&rp, &private_key, &hash, verified)?;
-    Ok(HashAssertion {
-        credential_id: value(item, "credential-id")
-            .ok_or(Error::Incomplete)?
-            .into(),
-        client_data_hash: webauthn::b64(&hash),
-        authenticator_data: webauthn::b64(&data),
-        signature: webauthn::b64(&signature),
-        user_handle: value(item, "user-handle").ok_or(Error::Incomplete)?.into(),
-    })
+    sign_hash_with_count(item, rp, client_data_hash, verified, 0).map(|(assertion, _)| assertion)
 }

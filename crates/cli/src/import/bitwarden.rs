@@ -151,6 +151,9 @@ fn passkey(item: &Value, key: &Value, summary: &mut Summary) -> Option<Imported>
                 .and_then(|s| s.get(..10).map(str::to_owned))
                 .filter(|s| deadbolt_core::item::valid_date(s)),
         );
+        if let Some(count) = bitwarden_counter(key) {
+            b.extra("sign-count", FieldType::Text, count.to_string());
+        }
         Some(b)
     };
     let Some(b) = parse() else {
@@ -159,6 +162,15 @@ fn passkey(item: &Value, key: &Value, summary: &mut Summary) -> Option<Imported>
     };
     b.finish("passkey", item_name(text(item, "name")), summary)
 }
+fn bitwarden_counter(key: &Value) -> Option<u32> {
+    let raw = match key.get("counter")? {
+        Value::Number(n) => n.as_u64()?,
+        Value::String(s) => s.trim().parse::<u64>().ok()?,
+        _ => return None,
+    };
+    (raw > 0).then(|| u32::try_from(raw).unwrap_or(u32::MAX))
+}
+
 fn card(item: &Value, summary: &mut Summary) -> Option<Imported> {
     let card = item.get("card").unwrap_or(&Value::Null);
     let mut b = Builder::new("card");
@@ -403,6 +415,31 @@ mod tests {
         assert_eq!(items.len(), 1, "no empty login beside the passkey");
         assert_eq!(items[0].kind, "passkey");
         assert_eq!(items[0].name.as_deref(), Some("Example"));
+    }
+
+    #[test]
+    fn imports_nonzero_bitwarden_passkey_counter_and_omits_zero() {
+        use deadbolt_core::webauthn;
+        let generated = webauthn::generate().unwrap();
+        let make = |counter: Value| {
+            serde_json::json!({
+                "keyType": "public-key", "keyAlgorithm": "ECDSA", "keyCurve": "P-256",
+                "credentialId": "b64.YWJj", "rpId": "dash.cloudflare.com", "userHandle": "YQ",
+                "keyValue": webauthn::b64(&generated.private_key),
+                "counter": counter
+            })
+        };
+        let export = serde_json::json!({"encrypted": false, "items": [{
+            "type": 1, "name": "Cloudflare", "login": {
+                "fido2Credentials": [make("12".into()), make(7.into()), make("0".into()), make(0.into())]
+            }
+        }]});
+        let (items, _) = bitwarden(&export.to_string()).unwrap();
+        let counts: Vec<Option<&str>> = items
+            .iter()
+            .map(|i| i.fields.get("sign-count").map(|f| f.value.as_str()))
+            .collect();
+        assert_eq!(counts, vec![Some("12"), Some("7"), None, None]);
     }
 
     fn bitwarden(text: &str) -> Result<(Vec<Imported>, ImportReport)> {

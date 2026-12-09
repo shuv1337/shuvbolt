@@ -162,6 +162,22 @@ pub fn find(s: &Engine, passkey: &LoginRef, rp: &str) -> Result<(VaultId, Item)>
 pub use shared::Assertion;
 
 /// Signs `challenge` for the page at `origin` with the passkey `passkey`
+/// for the relying party `rp` (checked by [`rp_id`]), advancing any non-zero
+/// `sign-count` against `now_unix`.
+pub fn sign_with_count(
+    s: &Engine,
+    origin: &str,
+    rp: &str,
+    passkey: &LoginRef,
+    challenge: &str,
+    verified: bool,
+    now_unix: u64,
+) -> Result<(Assertion, Option<u32>)> {
+    let (_, item) = find(s, passkey, rp)?;
+    shared::sign_with_count(&item, origin, rp, challenge, verified, now_unix).map_err(shared_error)
+}
+
+/// Signs `challenge` for the page at `origin` with the passkey `passkey`
 /// for the relying party `rp` (checked by [`rp_id`]).
 pub fn sign(
     s: &Engine,
@@ -171,8 +187,7 @@ pub fn sign(
     challenge: &str,
     verified: bool,
 ) -> Result<Assertion> {
-    let (_, item) = find(s, passkey, rp)?;
-    shared::sign(&item, origin, rp, challenge, verified).map_err(shared_error)
+    sign_with_count(s, origin, rp, passkey, challenge, verified, 0).map(|(assertion, _)| assertion)
 }
 
 #[cfg(test)]

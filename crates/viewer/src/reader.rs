@@ -280,6 +280,12 @@ impl<R: BlockReader> PackViewer<R> {
                 "this passkey is not for this relying party",
             ));
         }
+        let head = self.read_head(&item)?;
+        let stored_count = head
+            .value("sign-count")
+            .and_then(|v| v.value.trim().parse::<u32>().ok())
+            .filter(|&n| n > 0);
+        let sign_count = webauthn::next_sign_count(stored_count, (self.clock)());
         let plain = self.reader.read_secret(&self.keys, &item)?;
         let record = ItemSecret::decode(&plain).map_err(corrupt)?;
         if *record.id.as_bytes() != *id.as_bytes() {
@@ -298,7 +304,7 @@ impl<R: BlockReader> PackViewer<R> {
             webauthn::unb64(&passkey.user_handle).map_err(corrupt)?
         };
         let (authenticator_data, signature) =
-            webauthn::assert_hash(&rp, &pk_der, hash, verified)
+            webauthn::assert_hash_with_count(&rp, &pk_der, hash, verified, sign_count)
                 .map_err(|err| ViewerError::corrupt(err.to_string()))?;
         Ok(ViewerPasskeyAssertion {
             credential_id,

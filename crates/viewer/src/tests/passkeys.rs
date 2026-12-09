@@ -357,3 +357,94 @@ fn list_and_totp_code_report_sorted_hits_and_remaining_seconds() {
     // Item 4 has no TOTP.
     assert_eq!(viewer.totp_code(&item_id(4), NOW).unwrap(), None);
 }
+
+#[test]
+fn sign_passkey_advances_nonzero_sign_count_and_keeps_zero_otherwise() {
+    let blocks = MemBlocks::new();
+    let author = Author::new(DeviceKeys::from_seed(&[83; 32]), NOW * 1000);
+    let (mut vault, _) = Vault::create(
+        &RecoverySecret::from_bytes([84; 32]),
+        &author,
+        "viewer",
+        "iphone",
+    )
+    .unwrap();
+    let generated = webauthn::generate().unwrap();
+    let signing = SigningKey::from_pkcs8_der(&generated.private_key).unwrap();
+    let verifying = *signing.verifying_key();
+    let fields = vec![
+        (
+            "rp-id".into(),
+            Field::new(FieldType::Text, "dash.cloudflare.com".to_owned()),
+        ),
+        (
+            "credential-id".into(),
+            Field::new(FieldType::Text, webauthn::b64(&generated.credential_id)),
+        ),
+        (
+            "user-handle".into(),
+            Field::new(FieldType::Text, webauthn::b64(b"cf-user")),
+        ),
+        (
+            "private-key".into(),
+            Field::new(FieldType::Secret, webauthn::b64(&generated.private_key)),
+        ),
+        (
+            "sign-count".into(),
+            Field::new(FieldType::Text, "42".to_owned()),
+        ),
+    ];
+    let (id, _) = vault
+        .transact(
+            |w| w.create_item(&author, "passkey", Some("Cloudflare".into()), fields),
+            |_, _| Ok::<_, Error>(()),
+        )
+        .unwrap();
+    let mut bundle = None;
+    vault
+        .transact(
+            |w| {
+                w.checkpoint(&author, |core, site| {
+                    let input = pack_input(core, site, 1).map_err(|e| e.to_string())?;
+                    let summary = pack::write(&blocks, "gen-1.pack", &input, site.key.as_bytes())
+                        .map_err(|e| e.to_string())?;
+                    bundle = Some(ViewerKeyBundle::derive_for_pack(
+                        &site.key,
+                        &summary.header,
+                        &device_kem().public_key(),
+                        EXPIRES,
+                    ));
+                    Ok(Vec::new())
+                })
+            },
+            |_, _| Ok::<_, Error>(()),
+        )
+        .unwrap();
+    let viewer = PackViewer::open(&blocks, &bundle.unwrap(), NOW)
+        .unwrap()
+        .with_clock(|| NOW);
+    let client_hash = [0x77u8; 32];
+    let assertion = viewer
+        .sign_passkey(&id.to_string(), "dash.cloudflare.com", &client_hash, true)
+        .unwrap();
+    let expected_count = webauthn::next_sign_count(Some(42), NOW);
+    assert_eq!(
+        &assertion.authenticator_data[33..37],
+        &expected_count.to_be_bytes()
+    );
+    let mut signed_msg = assertion.authenticator_data.clone();
+    signed_msg.extend_from_slice(&client_hash);
+    let sig = Signature::from_der(&assertion.signature).unwrap();
+    verifying.verify(&signed_msg, &sig).unwrap();
+
+    // Without sign-count, sign_count stays 0.
+    let zero_blocks = MemBlocks::new();
+    let (zero_bundle, zero_id, ..) = real_passkey_pack(&zero_blocks);
+    let zero_viewer = PackViewer::open(&zero_blocks, &zero_bundle, NOW)
+        .unwrap()
+        .with_clock(|| NOW);
+    let zero_assertion = zero_viewer
+        .sign_passkey(&zero_id, "github.com", &client_hash, true)
+        .unwrap();
+    assert_eq!(&zero_assertion.authenticator_data[33..37], &[0; 4]);
+}

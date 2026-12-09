@@ -65,18 +65,35 @@ pub(super) fn confirm(
     s: &mut super::Loaded,
     passkey: &crate::protocol::LoginRef,
     rp: &str,
+    next_sign_count: Option<u32>,
 ) -> Result<bool> {
     let (_, item) = find(s, passkey, rp)?;
-    if !item.fields.contains_key("unconfirmed") && !item.fields.contains_key("rp-unknown") {
+    let clear_flags =
+        item.fields.contains_key("unconfirmed") || item.fields.contains_key("rp-unknown");
+    if !clear_flags && next_sign_count.is_none() {
         return Ok(false);
     }
+    let fields = next_sign_count
+        .map(|count| {
+            vec![crate::protocol::FieldInput {
+                name: "sign-count".into(),
+                kind: Some("text".into()),
+                value: count.to_string(),
+            }]
+        })
+        .unwrap_or_default();
+    let unset: Vec<String> = if clear_flags {
+        vec!["unconfirmed".into(), "rp-unknown".into()]
+    } else {
+        Vec::new()
+    };
     deadbolt_engine::items::set(
         s,
         Some(&passkey.vault),
         std::slice::from_ref(&passkey.item),
-        Vec::new(),
+        fields,
         None,
-        &["unconfirmed".into(), "rp-unknown".into()],
+        &unset,
     )?;
     Ok(true)
 }
@@ -221,10 +238,12 @@ impl Daemon {
                     .verify_passkey(ctx, verify, &reason, passphrase, target, fresh_verification)
                     .await?;
                 let mut span = telemetry::child("daemon.passkey.sign");
+                let now_unix = session::now();
                 let signed = self.with(|s| {
                     s.check_passkey_epoch(target.0)?;
-                    let signed = sign(s, &origin, &rp, &passkey, &challenge, verified)?;
-                    let confirmed = confirm(s, &passkey, &rp)?;
+                    let (signed, next_sign_count) =
+                        sign_with_count(s, &origin, &rp, &passkey, &challenge, verified, now_unix)?;
+                    let confirmed = confirm(s, &passkey, &rp, next_sign_count)?;
                     Ok((signed, confirmed))
                 });
                 finish(&mut span, &signed);
@@ -486,7 +505,7 @@ pub(super) mod tests {
                 .fields
                 .contains_key("unconfirmed")
         );
-        assert!(confirm(&mut s, &made.passkey, "other.com").is_err());
+        assert!(confirm(&mut s, &made.passkey, "other.com", None).is_err());
         deadbolt_engine::items::set(
             &mut s,
             Some(&made.passkey.vault),
@@ -500,7 +519,7 @@ pub(super) mod tests {
             &[],
         )
         .unwrap();
-        assert!(confirm(&mut s, &made.passkey, "example.com").unwrap());
+        assert!(confirm(&mut s, &made.passkey, "example.com", None).unwrap());
         let (_, item) = find(&s, &made.passkey, "example.com").unwrap();
         assert!(!item.fields.contains_key("unconfirmed"));
         assert!(!item.fields.contains_key("rp-unknown"));
@@ -515,7 +534,7 @@ pub(super) mod tests {
             )
             .is_ok()
         );
-        assert!(!confirm(&mut s, &made.passkey, "example.com").unwrap());
+        assert!(!confirm(&mut s, &made.passkey, "example.com", None).unwrap());
     }
     #[test]
     fn a_registered_passkey_signs_for_its_relying_party_only() {
@@ -1713,6 +1732,104 @@ pub(super) mod tests {
             assert_eq!(cancelled.load(Ordering::SeqCst), 1);
             assert_eq!(count(&f.daemon), 0);
             assert!(f.daemon.passkey_prompt.lock().unwrap().is_none());
+        }
+
+        #[tokio::test]
+        async fn passkey_sign_count_stays_zero_when_unset_and_advances_when_nonzero() {
+            let f = unlocked().await;
+            let daemon = &f.daemon;
+            let (conv, _closed) = conversation();
+            let ctx = ReqCtx::for_tests(&conv);
+            let made = daemon
+                .with(|s| Ok(register(s, "https://example.com", None, "alex")))
+                .unwrap();
+
+            let sign_count_of = |reply: Reply| -> u32 {
+                let Reply::PasskeyAssertion {
+                    authenticator_data, ..
+                } = reply
+                else {
+                    panic!("expected PasskeyAssertion");
+                };
+                let auth = webauthn::unb64(&authenticator_data).unwrap();
+                u32::from_be_bytes(auth[33..37].try_into().unwrap())
+            };
+
+            // Passkeys without sign-count keep emitting 0 and do not gain the field.
+            let first = daemon
+                .clone()
+                .run(
+                    passphrase_get(&made.passkey, Verify::Discouraged, None),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            assert_eq!(sign_count_of(first), 0);
+            daemon
+                .with(|s| {
+                    let (_, item) = find(s, &made.passkey, "example.com")?;
+                    assert!(!item.fields.contains_key("sign-count"));
+                    Ok(())
+                })
+                .unwrap();
+
+            // Imported passkeys with a non-zero sign-count advance monotonically and persist.
+            daemon
+                .with(|s| {
+                    deadbolt_engine::items::set(
+                        s,
+                        Some(&made.passkey.vault),
+                        std::slice::from_ref(&made.passkey.item),
+                        vec![crate::protocol::FieldInput {
+                            name: "sign-count".into(),
+                            kind: Some("text".into()),
+                            value: "1".into(),
+                        }],
+                        None,
+                        &[],
+                    )
+                })
+                .unwrap();
+            let before = u32::try_from(session::now()).unwrap_or(u32::MAX);
+            let second = daemon
+                .clone()
+                .run(
+                    passphrase_get(&made.passkey, Verify::Discouraged, None),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            let count1 = sign_count_of(second);
+            assert!(count1 >= before, "count {count1} should be >= {before}");
+            daemon
+                .with(|s| {
+                    let (_, item) = find(s, &made.passkey, "example.com")?;
+                    assert_eq!(item.fields["sign-count"].value.as_str(), count1.to_string());
+                    Ok(())
+                })
+                .unwrap();
+
+            // A back-to-back assertion in the same second still strictly advances.
+            let third = daemon
+                .clone()
+                .run(
+                    passphrase_get(&made.passkey, Verify::Discouraged, None),
+                    &ctx,
+                )
+                .await
+                .unwrap();
+            let count2 = sign_count_of(third);
+            assert!(
+                count2 > count1,
+                "count2 {count2} should strictly exceed count1 {count1}"
+            );
+            daemon
+                .with(|s| {
+                    let (_, item) = find(s, &made.passkey, "example.com")?;
+                    assert_eq!(item.fields["sign-count"].value.as_str(), count2.to_string());
+                    Ok(())
+                })
+                .unwrap();
         }
     }
 }
