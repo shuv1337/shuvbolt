@@ -11,8 +11,13 @@ commit in the ancestry. Later deltas are the Shuvbolt product identity, disabled
 self-update and publishing, the executable `bun run check:fork` boundary, and
 targeted compatibility/UX patches kept minimal so upstream can supersede them:
 pre-#317 checkpoint compat reader (`#8`), opt-in Apple Watch approval (`#11`),
-opt-in passkey verification grace window (`#12`), and WebAuthn client
-extensions / 64 KiB challenge compatibility (`#9`/`#14`/`#16`/`#17`).
+opt-in passkey verification grace window (`#12`), WebAuthn client
+extensions / 64 KiB challenge compatibility (`#9`/`#14`/`#16`/`#17`), and
+checked monotonic non-zero passkey `sign-count` preservation for imported
+Bitwarden passkeys (desktop daemon/macOS AutoFill advance and persist by +1
+with numeric-max CRDT resolution across synced devices; unsynced concurrent
+devices are not coordinated, and the read-only iOS `PackViewer` fails closed
+for counter-bearing credentials).
 
 | Class | Families and decisions |
 | --- | --- |

@@ -565,3 +565,57 @@ fn gc_needs_full_coverage_or_thirty_days_and_never_a_dispute() {
     assert_eq!(plan.base, Some(newer.id));
     assert_eq!(plan.delete_frames.len(), 5);
 }
+
+#[test]
+fn concurrent_passkey_sign_count_resolves_to_numeric_maximum() {
+    let m = membership(2, None);
+    let adders = adders(2);
+    let ctx = FoldContext {
+        membership: &m,
+        adders: &adders,
+    };
+    let mut sim = Sim::new(2);
+    sim.write(
+        0,
+        vec![
+            DataOp::PutItem {
+                item: item(0),
+                kind: "passkey".into(),
+            },
+            set(0, "sign-count", "42"),
+        ],
+    );
+    sim.sync(0, 1);
+
+    // Higher-id device writes a lower counter (43) concurrently with lower-id
+    // device writing a higher counter (45); numeric max must win over dot order.
+    let (lo, hi) = if dev(0) < dev(1) { (0, 1) } else { (1, 0) };
+    sim.write(lo, vec![set(0, "sign-count", "45")]);
+    sim.write(hi, vec![set(0, "sign-count", "43")]);
+
+    let state = fold_from_scratch(&ctx, sim.shuffled(7));
+    let projected = crate::vault::view::item(item(0), &state.items[&item(0)]);
+    assert_eq!(projected.fields["sign-count"].value.as_str(), "45");
+    assert_eq!(projected.fields["sign-count"].kind, crate::FieldType::Text);
+    assert_eq!(crate::passkeys::stored_sign_count(&projected), Some(45));
+
+    // If any standing write marks sign-count secret, projection keeps it secret.
+    sim.write(
+        hi,
+        vec![DataOp::SetField {
+            item: item(0),
+            field: "sign-count".into(),
+            value: FieldValue {
+                kind: "secret".into(),
+                value: "44".into(),
+            },
+        }],
+    );
+    let secret_state = fold_from_scratch(&ctx, sim.shuffled(8));
+    let secret_projected = crate::vault::view::item(item(0), &secret_state.items[&item(0)]);
+    assert_eq!(secret_projected.fields["sign-count"].value.as_str(), "45");
+    assert_eq!(
+        secret_projected.fields["sign-count"].kind,
+        crate::FieldType::Secret
+    );
+}

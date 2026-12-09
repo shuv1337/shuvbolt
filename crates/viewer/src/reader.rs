@@ -269,7 +269,7 @@ impl<R: BlockReader> PackViewer<R> {
         let rp = site::valid_rp_id(rp_id).map_err(ViewerError::invalid)?;
         let id = ItemId::from_hex(&item_id.to_ascii_lowercase())
             .ok_or_else(|| ViewerError::invalid("an item id is 32 hex digits"))?;
-        let Some((item, hit)) = self.live_head(id)? else {
+        let Some((item, head, hit)) = self.live_head_record(id)? else {
             return Err(ViewerError::NotFound);
         };
         let Some(saved_rp) = hit.passkey_rp_id.as_deref() else {
@@ -280,10 +280,30 @@ impl<R: BlockReader> PackViewer<R> {
                 "this passkey is not for this relying party",
             ));
         }
+        if head
+            .fields
+            .get("sign-count")
+            .and_then(deadbolt_core::passkeys::max_sign_count)
+            .is_some()
+        {
+            return Err(ViewerError::invalid(
+                "this imported passkey requires a writable sign counter; sign in on desktop or re-register it",
+            ));
+        }
         let plain = self.reader.read_secret(&self.keys, &item)?;
         let record = ItemSecret::decode(&plain).map_err(corrupt)?;
         if *record.id.as_bytes() != *id.as_bytes() {
             return Err(ViewerError::NotFound);
+        }
+        if record
+            .fields
+            .get("sign-count")
+            .and_then(deadbolt_core::passkeys::max_sign_count)
+            .is_some()
+        {
+            return Err(ViewerError::invalid(
+                "this imported passkey requires a writable sign counter; sign in on desktop or re-register it",
+            ));
         }
         let secret = ViewerSecret::from_record(&record);
         let passkey = secret
@@ -366,20 +386,25 @@ impl<R: BlockReader> PackViewer<R> {
         Ok((mutation, created))
     }
 
-    /// The live Head that names the item `id`, with the index entry holding
-    /// it. A deleted Head (or one that is no autofill item) is no hit:
+    /// The live Head that names the item `id`, with its decoded record and
+    /// index entry. A deleted Head (or one that is no autofill item) is no hit:
     /// another entry filed under the same key may still be.
-    fn live_head(&self, id: ItemId) -> Result<Option<(ItemRef, ViewerHit)>> {
+    fn live_head_record(&self, id: ItemId) -> Result<Option<(ItemRef, ItemHead, ViewerHit)>> {
         let hex = id.to_string();
         for item in self.refs(&item_key(id.as_bytes())) {
-            let Some(hit) = self.head(&item)? else {
+            let head = self.read_head(&item)?;
+            let Some(hit) = ViewerHit::from_head(&head) else {
                 continue;
             };
             if hit.item_id == hex {
-                return Ok(Some((item, hit)));
+                return Ok(Some((item, head, hit)));
             }
         }
         Ok(None)
+    }
+
+    fn live_head(&self, id: ItemId) -> Result<Option<(ItemRef, ViewerHit)>> {
+        Ok(self.live_head_record(id)?.map(|(item, _, hit)| (item, hit)))
     }
 
     fn refs(&self, key: &[u8]) -> Vec<ItemRef> {

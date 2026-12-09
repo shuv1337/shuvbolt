@@ -194,7 +194,7 @@ pub fn attest(
     ]));
     let length =
         u16::try_from(credential_id.len()).map_err(|_| Error::Invalid("credential id too long"))?;
-    let mut data = auth_data(rp_id, flags(verified, true));
+    let mut data = auth_data(rp_id, flags(verified, true), 0);
     data.extend_from_slice(&AAGUID);
     data.extend_from_slice(&length.to_be_bytes());
     data.extend_from_slice(credential_id);
@@ -217,41 +217,77 @@ pub fn attest(
     })
 }
 
+/// Next assertion `signCount`: `0` when the passkey keeps no counter
+/// (`None` or `Some(0)`), otherwise `stored + 1` via checked arithmetic.
+/// Fails explicitly at `u32::MAX` rather than repeating an exhausted counter.
+pub fn next_sign_count(stored: Option<u32>) -> Result<u32> {
+    let Some(prev) = stored.filter(|&n| n > 0) else {
+        return Ok(0);
+    };
+    prev.checked_add(1)
+        .ok_or(Error::Invalid("passkey sign counter is exhausted"))
+}
+
 /// An assertion over a pre-computed 32-byte `client_data_hash` (such as
 /// macOS `ASPasskeyCredentialRequest.clientDataHash`, where the OS built
-/// `clientDataJSON` itself).
-pub fn assert_hash(
+/// `clientDataJSON` itself), with an explicit WebAuthn `signCount`.
+pub fn assert_hash_with_count(
     rp_id: &str,
     private_key: &[u8],
     client_data_hash: &[u8; 32],
     verified: bool,
+    sign_count: u32,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     let key = signing_key(private_key)?;
-    let data = auth_data(rp_id, flags(verified, false));
+    let data = auth_data(rp_id, flags(verified, false), sign_count);
     let mut signed = data.clone();
     signed.extend_from_slice(client_data_hash);
     let signature: DerSignature = key.sign(&signed);
     Ok((data, signature.as_bytes().to_vec()))
 }
 
+/// An assertion over a pre-computed 32-byte `client_data_hash` with a zero
+/// sign counter.
+pub fn assert_hash(
+    rp_id: &str,
+    private_key: &[u8],
+    client_data_hash: &[u8; 32],
+    verified: bool,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    assert_hash_with_count(rp_id, private_key, client_data_hash, verified, 0)
+}
+
+/// An assertion with an explicit WebAuthn `signCount`: authenticator data and
+/// the DER ECDSA signature over it and the SHA-256 of `client_data`.
+pub fn assert_with_count(
+    rp_id: &str,
+    private_key: &[u8],
+    client_data: &[u8],
+    verified: bool,
+    sign_count: u32,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let hash: [u8; 32] = Sha256::digest(client_data).into();
+    assert_hash_with_count(rp_id, private_key, &hash, verified, sign_count)
+}
+
 /// An assertion: authenticator data and the DER ECDSA signature over it
-/// and the SHA-256 of `client_data`.
+/// and the SHA-256 of `client_data`, with a zero sign counter.
 pub fn assert(
     rp_id: &str,
     private_key: &[u8],
     client_data: &[u8],
     verified: bool,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
-    let hash: [u8; 32] = Sha256::digest(client_data).into();
-    assert_hash(rp_id, private_key, &hash, verified)
+    assert_with_count(rp_id, private_key, client_data, verified, 0)
 }
 
-/// The rpIdHash, flags and a sign counter of zero: a passkey in a synced
-/// vault keeps no counter (see docs/autofill.md).
-fn auth_data(rp_id: &str, flags: u8) -> Vec<u8> {
+/// The rpIdHash, flags and big-endian 32-bit sign counter: zero for passkeys
+/// without a counter, or a monotonic non-zero counter for imported passkeys
+/// whose relying party enforces `signCount` progression.
+fn auth_data(rp_id: &str, flags: u8, sign_count: u32) -> Vec<u8> {
     let mut data = Sha256::digest(rp_id.as_bytes()).to_vec();
     data.push(flags);
-    data.extend_from_slice(&[0; 4]);
+    data.extend_from_slice(&sign_count.to_be_bytes());
     data
 }
 
@@ -497,5 +533,41 @@ mod tests {
         ] {
             assert!(client_data_hash(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn sign_count_advances_only_when_nonzero_and_verifies() {
+        assert_eq!(next_sign_count(None).unwrap(), 0);
+        assert_eq!(next_sign_count(Some(0)).unwrap(), 0);
+        assert_eq!(next_sign_count(Some(1)).unwrap(), 2);
+        assert_eq!(next_sign_count(Some(42)).unwrap(), 43);
+        assert_eq!(next_sign_count(Some(u32::MAX - 1)).unwrap(), u32::MAX);
+        assert!(next_sign_count(Some(u32::MAX)).is_err());
+
+        let key = generate().unwrap();
+        let made = attest(
+            "dash.cloudflare.com",
+            &key.credential_id,
+            &key.private_key,
+            true,
+        )
+        .unwrap();
+        let spki = VerifyingKey::from_public_key_der(&made.public_key).unwrap();
+        let client =
+            client_data(Ceremony::Get, &b64(&[2; 32]), "https://dash.cloudflare.com").unwrap();
+        let count = 43u32;
+        let (auth, signature) = assert_with_count(
+            "dash.cloudflare.com",
+            &key.private_key,
+            &client,
+            true,
+            count,
+        )
+        .unwrap();
+        assert_eq!(&auth[33..37], &count.to_be_bytes());
+        let mut signed = auth;
+        signed.extend_from_slice(&Sha256::digest(&client));
+        let signature = Signature::from_der(&signature).unwrap();
+        assert!(spki.verify(&signed, &signature).is_ok());
     }
 }

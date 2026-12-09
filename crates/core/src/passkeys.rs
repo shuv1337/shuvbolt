@@ -9,6 +9,7 @@ use crate::{
     DataOp, Field, FieldType, Item,
     autofill::value,
     site,
+    v2::{FieldValue, Register},
     webauthn::{self, Ceremony},
 };
 
@@ -256,6 +257,7 @@ pub struct Assertion {
     pub authenticator_data: String,
     pub signature: String,
     pub user_handle: String,
+    pub next_sign_count: Option<u32>,
 }
 
 pub struct HashAssertion {
@@ -264,6 +266,7 @@ pub struct HashAssertion {
     pub authenticator_data: String,
     pub signature: String,
     pub user_handle: String,
+    pub next_sign_count: Option<u32>,
 }
 
 pub fn validate(item: &Item, rp: &str) -> Result<()> {
@@ -276,6 +279,32 @@ pub fn validate(item: &Item, rp: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Parses a positive WebAuthn `signCount` field value.
+pub fn parse_sign_count(raw: &str) -> Option<u32> {
+    raw.trim().parse::<u32>().ok().filter(|&n| n > 0)
+}
+
+/// Non-zero WebAuthn `signCount` recorded in a field map, if any.
+pub fn stored_sign_count_in(fields: &BTreeMap<String, Field>) -> Option<u32> {
+    fields
+        .get("sign-count")
+        .and_then(|f| parse_sign_count(&f.value))
+}
+
+/// Non-zero WebAuthn `signCount` recorded on an imported passkey, if any.
+pub fn stored_sign_count(item: &Item) -> Option<u32> {
+    value(item, "sign-count").and_then(parse_sign_count)
+}
+
+/// Numeric maximum across concurrent standing writes to a passkey's `sign-count`
+/// register so syncing never moves a monotonic counter backward.
+pub fn max_sign_count(reg: &Register<Option<FieldValue>>) -> Option<u32> {
+    reg.writes()
+        .iter()
+        .filter_map(|w| w.value.as_ref().and_then(|v| parse_sign_count(&v.value)))
+        .max()
 }
 
 pub fn sign(
@@ -292,7 +321,9 @@ pub fn sign(
             .map_err(|_| Error::Incomplete)?,
     );
     let client = webauthn::client_data(Ceremony::Get, challenge, origin)?;
-    let (data, signature) = webauthn::assert(rp, &private_key, &client, verified)?;
+    let count = webauthn::next_sign_count(stored_sign_count(item))?;
+    let (data, signature) =
+        webauthn::assert_with_count(rp, &private_key, &client, verified, count)?;
     Ok(Assertion {
         credential_id: value(item, "credential-id")
             .ok_or(Error::Incomplete)?
@@ -301,6 +332,7 @@ pub fn sign(
         authenticator_data: webauthn::b64(&data),
         signature: webauthn::b64(&signature),
         user_handle: value(item, "user-handle").ok_or(Error::Incomplete)?.into(),
+        next_sign_count: (count > 0).then_some(count),
     })
 }
 
@@ -318,7 +350,9 @@ pub fn sign_hash(
         webauthn::unb64(value(item, "private-key").ok_or(Error::Incomplete)?)
             .map_err(|_| Error::Incomplete)?,
     );
-    let (data, signature) = webauthn::assert_hash(&rp, &private_key, &hash, verified)?;
+    let count = webauthn::next_sign_count(stored_sign_count(item))?;
+    let (data, signature) =
+        webauthn::assert_hash_with_count(&rp, &private_key, &hash, verified, count)?;
     Ok(HashAssertion {
         credential_id: value(item, "credential-id")
             .ok_or(Error::Incomplete)?
@@ -327,5 +361,6 @@ pub fn sign_hash(
         authenticator_data: webauthn::b64(&data),
         signature: webauthn::b64(&signature),
         user_handle: value(item, "user-handle").ok_or(Error::Incomplete)?.into(),
+        next_sign_count: (count > 0).then_some(count),
     })
 }

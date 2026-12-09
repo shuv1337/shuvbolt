@@ -48,8 +48,8 @@ pub(super) struct Pending {
     /// The edits that bring it to the export's copy; empty when only its
     /// sign-in link may change.
     pub edits: Vec<DataOp>,
-    /// Its source as the export has it; the digest is set once written.
-    pub source: Source,
+    /// Its source as the export has it, if any; the digest is set once written.
+    pub source: Option<Source>,
     /// The 1Password vault and item ids of the login it signs in with.
     pub link: Option<(String, String)>,
     /// Its `sign-in-account` now.
@@ -98,7 +98,7 @@ pub(super) fn plan(existing: &Item, incoming: Imported) -> Plan {
         id: existing.id,
         kind: existing.kind.clone(),
         edits,
-        source,
+        source: Some(source),
         link: incoming.sign_in_link,
         linked,
     })

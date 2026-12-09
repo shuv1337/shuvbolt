@@ -16,7 +16,7 @@ mod checkpoint;
 mod duty;
 mod remove;
 mod sync;
-mod view;
+pub(crate) mod view;
 mod write;
 
 use std::collections::{BTreeMap, BTreeSet};
