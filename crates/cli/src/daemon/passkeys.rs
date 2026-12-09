@@ -73,11 +73,15 @@ pub(super) fn confirm(
     if !clear_flags && next_sign_count.is_none() {
         return Ok(false);
     }
-    let count_kind = item
+    let count_kind = if item
         .fields
         .get("sign-count")
-        .filter(|f| f.kind.is_secret())
-        .map_or("text", |f| f.kind.as_str());
+        .is_some_and(|f| f.kind.is_secret())
+    {
+        "secret"
+    } else {
+        "text"
+    };
     let fields = next_sign_count
         .map(|count| {
             vec![crate::protocol::FieldInput {
@@ -1835,28 +1839,37 @@ pub(super) mod tests {
                 })
                 .unwrap();
 
-            // A secret-typed sign-count stays secret after advancing on assertion.
-            set_count("secret", "50");
-            let fourth = daemon
-                .clone()
-                .run(
-                    passphrase_get(&made.passkey, Verify::Discouraged, None),
-                    &ctx,
-                )
-                .await
-                .unwrap();
-            assert_eq!(sign_count_of(fourth), 51);
-            daemon
-                .with(|s| {
-                    let (_, item) = find(s, &made.passkey, "example.com")?;
-                    assert_eq!(item.fields["sign-count"].value.as_str(), "51");
-                    assert_eq!(
-                        item.fields["sign-count"].kind,
-                        deadbolt_core::FieldType::Secret
-                    );
-                    Ok(())
-                })
-                .unwrap();
+            // A secret-typed sign-count stays secret after advancing on assertion,
+            // even if stored with a secret subtype like otp whose validator would
+            // reject the next decimal counter.
+            for (kind, start, expected) in
+                [("secret", "50", 51u32), ("otp", "22222227", 22_222_228u32)]
+            {
+                set_count(kind, start);
+                let reply = daemon
+                    .clone()
+                    .run(
+                        passphrase_get(&made.passkey, Verify::Discouraged, None),
+                        &ctx,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(sign_count_of(reply), expected);
+                daemon
+                    .with(|s| {
+                        let (_, item) = find(s, &made.passkey, "example.com")?;
+                        assert_eq!(
+                            item.fields["sign-count"].value.as_str(),
+                            expected.to_string()
+                        );
+                        assert_eq!(
+                            item.fields["sign-count"].kind,
+                            deadbolt_core::FieldType::Secret
+                        );
+                        Ok(())
+                    })
+                    .unwrap();
+            }
 
             // Exhausted u32::MAX fails explicitly instead of repeating u32::MAX.
             set_count("text", &u32::MAX.to_string());

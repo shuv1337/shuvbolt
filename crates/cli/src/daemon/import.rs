@@ -329,11 +329,15 @@ impl Planner<'_> {
                                 .get(&id)
                                 .is_some_and(|e| same_passkey_key(&e.fields, &item.fields));
                             if same_key {
-                                let count_kind = existing
+                                let count_kind = if existing
                                     .get(&id)
                                     .and_then(|e| e.fields.get("sign-count"))
-                                    .filter(|f| f.kind.is_secret())
-                                    .map_or(FieldType::Text, |f| f.kind.clone());
+                                    .is_some_and(|f| f.kind.is_secret())
+                                {
+                                    FieldType::Secret
+                                } else {
+                                    FieldType::Text
+                                };
                                 if let Some(&(idx, max)) = backfilled.get(&id) {
                                     if incoming_count > max {
                                         group.updates[idx].0.edits[0] = DataOp::set(
