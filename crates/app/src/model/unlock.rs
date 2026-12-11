@@ -54,9 +54,16 @@ impl App {
                     self.quick_unlock_reset(),
                     self.unlock_method(),
                 );
-                self.passphrase.focused = true;
-                if self.panel.is_some() && !self.window_focused {
+                if self.panel.is_some() && !self.window_focused && self.shown_ask().is_none() {
                     self.dismiss(tx);
+                } else {
+                    if self.panel.is_some()
+                        && self.shown_ask().is_some()
+                        && let Some(windows) = &self.windows
+                    {
+                        windows.focus_panel();
+                    }
+                    self.passphrase.focused = self.panel.is_none() || self.window_focused;
                 }
             }
         }
@@ -222,7 +229,7 @@ impl App {
     }
 
     pub fn lock(&mut self) {
-        self.pair_iphone.cancel();
+        self.devices.close();
         self.touch_id_prompted = true;
         self.daemon.send(Job::Lock);
     }
@@ -264,6 +271,10 @@ pub(super) fn biometric_unlock_message(
         UnlockMethod::DeviceSession => {
             Some("Couldn't unlock automatically. Enter your passphrase.".into())
         }
-        _ => Some("Touch ID couldn't unlock this device. Enter your passphrase.".into()),
+        _ => Some(if cfg!(windows) {
+            "Windows Hello couldn't unlock this PC. Enter your passphrase.".into()
+        } else {
+            "Touch ID couldn't unlock this device. Enter your passphrase.".into()
+        }),
     }
 }

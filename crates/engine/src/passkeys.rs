@@ -161,6 +161,53 @@ pub fn find(s: &Engine, passkey: &LoginRef, rp: &str) -> Result<(VaultId, Item)>
 
 pub use shared::Assertion;
 
+/// Commits a counter-bearing assertion before the caller can return it and
+/// clears advisory flags once a credential has proved usable.
+pub fn confirm(
+    s: &mut Engine,
+    passkey: &LoginRef,
+    rp: &str,
+    next_sign_count: Option<u32>,
+) -> Result<bool> {
+    let (_, item) = find(s, passkey, rp)?;
+    let clear_flags =
+        item.fields.contains_key("unconfirmed") || item.fields.contains_key("rp-unknown");
+    if !clear_flags && next_sign_count.is_none() {
+        return Ok(false);
+    }
+    let kind = if item
+        .fields
+        .get("sign-count")
+        .is_some_and(|field| field.kind.is_secret())
+    {
+        "secret"
+    } else {
+        "text"
+    };
+    let fields = next_sign_count
+        .map(|count| deadbolt_proto::daemon::FieldInput {
+            name: "sign-count".into(),
+            kind: Some(kind.into()),
+            value: count.to_string(),
+        })
+        .into_iter()
+        .collect();
+    let unset = if clear_flags {
+        vec!["unconfirmed".into(), "rp-unknown".into()]
+    } else {
+        Vec::new()
+    };
+    crate::items::set(
+        s,
+        Some(&passkey.vault),
+        std::slice::from_ref(&passkey.item),
+        fields,
+        None,
+        &unset,
+    )?;
+    Ok(true)
+}
+
 /// Signs `challenge` for the page at `origin` with the passkey `passkey`
 /// for the relying party `rp` (checked by [`rp_id`]).
 pub fn sign(

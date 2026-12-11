@@ -6,14 +6,44 @@ use std::sync::Arc;
 use anyhow::{Result, bail};
 
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::UnixStream;
-use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::{mpsc, watch};
+
+#[cfg(unix)]
+pub(super) type Stream = UnixStream;
+#[cfg(unix)]
+pub(crate) type WriteHalf = tokio::net::unix::OwnedWriteHalf;
+#[cfg(windows)]
+pub(super) type Stream = tokio::net::windows::named_pipe::NamedPipeServer;
+#[cfg(windows)]
+pub(crate) type WriteHalf = tokio::io::WriteHalf<Stream>;
 use zeroize::Zeroizing;
 
 use super::{AbortOnDrop, Daemon, ErrorCode, IO_TIMEOUT, fail, macos_autofill};
 use crate::client::{DaemonError, protocol};
 use crate::protocol::{Answer, Command, Event, Message, Reply, Request};
+
+/// What a request in another protocol is told. `ours` is this daemon's and
+/// `theirs` the caller's; which is older decides what has to move. An older
+/// daemon is stopped and started again, which is what `deadbolt debug daemon
+/// stop` is for. An older client is the one that has to update or restart
+/// instead — a `deadbolt mcp` or an app left running across `deadbolt
+/// update` — and stopping the daemon only strands it while it locks the
+/// vaults the newer daemon serves.
+fn protocol_mismatch(ours: u32, theirs: u32) -> String {
+    debug_assert_ne!(ours, theirs);
+    if theirs < ours {
+        // The browser host cuts a detail at 200 characters
+        // (`browser/host/protocol.rs`), so this stays short enough to keep
+        // its point.
+        format!(
+            "the daemon speaks protocol {ours}, not {theirs}: update or restart this client — for `shuvbolt mcp`, restart the MCP server; for Shuvbolt.app, reopen it"
+        )
+    } else {
+        format!("the daemon speaks protocol {ours}, not {theirs}; run `shuvbolt debug daemon stop`")
+    }
+}
 
 /// Limit each line before buffering it, preserving buffered answers for the next read.
 pub(super) async fn request_line(
@@ -85,7 +115,7 @@ pub(super) fn invalid_request(error: &serde_json::Error) -> anyhow::Error {
 
 /// One control connection: sends events and reads answers.
 pub struct Conversation {
-    pub(crate) write: tokio::sync::Mutex<OwnedWriteHalf>,
+    pub(crate) write: tokio::sync::Mutex<WriteHalf>,
     pub(crate) answers: tokio::sync::Mutex<mpsc::Receiver<Answer>>,
     pub(crate) closed: watch::Receiver<bool>,
 }
@@ -123,28 +153,56 @@ impl Conversation {
 }
 
 impl Daemon {
-    pub(super) async fn handle(self: Arc<Self>, stream: UnixStream, max_line: usize) -> Result<()> {
+    pub(super) async fn handle(self: Arc<Self>, stream: Stream, max_line: usize) -> Result<()> {
         self.handle_on(stream, max_line, macos_autofill::SocketKind::Control)
             .await
     }
 
     pub(super) async fn handle_on(
         self: Arc<Self>,
-        stream: UnixStream,
+        stream: Stream,
         max_line: usize,
         socket: macos_autofill::SocketKind,
     ) -> Result<()> {
-        // The socket's directory keeps other users out; this holds even if
-        // it didn't. (macOS keeps a peer's uid, but not its audit token, once
-        // it hangs up.)
-        match deadbolt_client::peer::uid(&stream) {
-            Ok(uid) if uid == rustix::process::getuid().as_raw() => {}
-            Ok(uid) => bail!("refused a connection from uid {uid}: not this user"),
-            Err(error) => bail!("refused a connection: reading its credentials: {error}"),
-        }
-        let peer = deadbolt_client::peer::Peer::of(&stream);
-        let (read, write) = stream.into_split();
-        let mut read = BufReader::new(read);
+        #[cfg(unix)]
+        let (peer, mut read, write) = {
+            // The socket's directory keeps other users out; this holds even if
+            // it didn't. (macOS keeps a peer's uid, but not its audit token, once
+            // it hangs up.)
+            match deadbolt_client::peer::uid(&stream) {
+                Ok(uid) if uid == rustix::process::getuid().as_raw() => {}
+                Ok(uid) => bail!("refused a connection from uid {uid}: not this user"),
+                Err(error) => bail!("refused a connection: reading its credentials: {error}"),
+            }
+            let peer = deadbolt_client::peer::Peer::of(&stream);
+            let (read, write) = stream.into_split();
+            (peer, BufReader::new(read), write)
+        };
+        #[cfg(windows)]
+        let (peer, mut read, write) = {
+            use std::os::windows::io::AsHandle;
+            let peer_handle = stream
+                .as_handle()
+                .try_clone_to_owned()
+                .map_err(|error| anyhow::anyhow!("cloning pipe handle: {error}"))?;
+            let (read, write) = tokio::io::split(stream);
+            let mut read = BufReader::new(read);
+            // Win32 requires reading at least one byte from a Named Pipe before
+            // `ImpersonateNamedPipeClient` succeeds. Peek via `fill_buf` so we
+            // authenticate Medium+ IL and exact `TokenUser` SID before parsing
+            // any request or reading further bytes.
+            let peek = tokio::time::timeout(IO_TIMEOUT, read.fill_buf()).await??;
+            if peek.is_empty() {
+                return Ok(());
+            }
+            let peer = match deadbolt_client::peer::Peer::of_client(&peer_handle) {
+                Ok(peer) if peer.is_same_user() => Ok(peer),
+                Ok(peer) => bail!("refused a connection from pid {}: not this user", peer.pid),
+                Err(error) => bail!("refused a connection: reading its credentials: {error}"),
+            };
+            drop(peer_handle);
+            (peer, read, write)
+        };
         let request =
             match tokio::time::timeout(IO_TIMEOUT, request_line(&mut read, max_line)).await? {
                 Ok(Some(line)) => {
@@ -183,11 +241,7 @@ impl Daemon {
             {
                 Err(fail(
                     ErrorCode::Version,
-                    format!(
-                        "the daemon speaks protocol {}, not {}; run `shuvbolt debug daemon stop`",
-                        protocol(),
-                        request.v
-                    ),
+                    protocol_mismatch(protocol(), request.v),
                 ))
             }
             Ok(Request {
@@ -208,8 +262,38 @@ impl Daemon {
                     Some(screened) => screened,
                     None => {
                         let is_app = app && super::ask::may_decide_ask(&caller);
-                        return self.watch(&conversation, is_app).await;
+                        return self
+                            .watch(&conversation, self.watchers.subscribe(is_app))
+                            .await;
                     }
+                }
+            }
+            Ok(Request {
+                command: Command::BrowserWatch,
+                profile,
+                ..
+            }) if socket == macos_autofill::SocketKind::Control => {
+                let kernel = peer.as_ref().ok().copied();
+                let daemon = self.clone();
+                let caller = tokio::task::spawn_blocking(move || daemon.callers.identify(peer))
+                    .await
+                    .unwrap_or_else(|_| super::caller::nobody());
+                let screened =
+                    match macos_autofill::check_access(socket, &caller, &Command::BrowserWatch) {
+                        Err(error) => Some(Err(error)),
+                        Ok(()) => self.screen(kernel.as_ref(), &Command::BrowserWatch),
+                    };
+                let watching = match screened {
+                    Some(screened) => Err(screened),
+                    None => self.browser_watcher(&caller, profile.as_ref()).map_err(Err),
+                };
+                match watching {
+                    Ok(profile) => {
+                        return self
+                            .watch(&conversation, self.watchers.subscribe_browser(profile))
+                            .await;
+                    }
+                    Err(screened) => screened,
                 }
             }
             Ok(request) => {
@@ -270,5 +354,39 @@ impl Daemon {
             self.shutdown.notify_one();
         }
         sent
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The daemon is newer than the caller, as right after `deadbolt update`
+    /// leaves a `deadbolt mcp` running: the client is what has to restart,
+    /// and telling the person to stop the daemon strands that client while it
+    /// locks the vaults the newer daemon serves.
+    #[test]
+    fn a_client_older_than_the_daemon_is_told_to_restart_itself() {
+        let message = protocol_mismatch(protocol(), protocol() - 1);
+        assert!(
+            message.contains(&format!("protocol {}, not {}", protocol(), protocol() - 1)),
+            "{message}"
+        );
+        assert!(message.contains("restart the MCP server"), "{message}");
+        assert!(!message.contains("debug daemon stop"), "{message}");
+        // The browser host cuts its detail at 200 characters.
+        assert!(message.chars().count() <= 200, "{message}");
+    }
+
+    /// The daemon is older than the caller: it is the daemon that restarts.
+    #[test]
+    fn a_daemon_older_than_the_client_is_told_to_stop() {
+        let message = protocol_mismatch(protocol(), protocol() + 1);
+        assert!(
+            message.contains(&format!("protocol {}, not {}", protocol(), protocol() + 1)),
+            "{message}"
+        );
+        assert!(message.contains("shuvbolt debug daemon stop"), "{message}");
+        assert!(!message.contains("restart"), "{message}");
     }
 }

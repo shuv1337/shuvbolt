@@ -41,28 +41,43 @@ Or build `Shuvbolt.app` with `crates/app/scripts/bundle.sh` on macOS and use
 `Shuvbolt.app/Contents/Helpers/shuvbolt`. Production Touch ID and AutoFill
 require fork signing and provisioning.
 
+### Windows
+
+Build from a Visual Studio developer shell with Rust and the Windows SDK:
+
+```powershell
+cargo build --release --locked -p deadbolt-cli -p deadbolt-app
+.\target\release\shuvbolt.exe app
+```
+
+The desktop executable is `shuvbolt-ui.exe`. Windows Hello uses the
+`deadbolt-hello.exe` helper from that same build. The upstream installer,
+Scoop, and WinGet manifests are not Shuvbolt distribution channels.
+
 ### First run
 
 If you installed in `~/.local/bin`, put it on `PATH`.
 
 Create a vault with `shuvbolt init` or choose **Create a vault** in the app.
-To pair another device, run `shuvbolt join` there, then `shuvbolt approve <code>`
-on an enrolled device. A code works once, for five minutes.
+To pair another device, run `shuvbolt devices add` or open **Devices › Add device**
+on an enrolled device. Enter the code in **Join** or run `shuvbolt join <code>`
+on the new device. A code works once, for five minutes.
 
 ## Browser extension
 
-Build with Bun from the same checkout and register the native host using the
-installed CLI:
+Build with Bun, the `wasm32-unknown-unknown` Rust target, and the version of
+`wasm-bindgen` pinned in `crates/ext-core/Cargo.toml`:
 
 ```sh
 (cd extension && bun install --frozen-lockfile && bun run build)
-shuvbolt browser install
 ```
 
 In a supported Chromium-based browser, open `chrome://extensions`, turn on
 **Developer mode**, and **Load unpacked** from `extension/dist`. The fork and
 upstream share the same extension ID; use one per profile. Rebuild and reload
 the unpacked extension after updating your checkout.
+The browser is a separate Shuvbolt device with its own vault copy and passphrase.
+Create or join a vault from its first-run screen.
 
 ## Secrets and Send
 

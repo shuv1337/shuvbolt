@@ -5,15 +5,15 @@ pub mod activity;
 pub mod binary;
 pub mod cache;
 pub mod daemon;
+pub mod devices;
 pub mod edit;
 mod enclave;
-pub mod health;
 pub mod import;
 pub mod install;
 pub mod keys;
+pub mod leave;
 pub mod model;
 pub mod onboarding;
-pub mod pair;
 pub mod palette;
 pub mod panel;
 mod scenes;
@@ -21,6 +21,7 @@ pub mod settings;
 pub mod sheet;
 pub mod shortcut;
 pub mod ssh;
+pub mod switcher;
 pub mod trash;
 pub mod vault;
 pub mod view;
@@ -113,6 +114,7 @@ pub fn run(argv: Vec<String>) {
         // still get macOS Edit/Window shortcuts (⌘V paste in passphrase, ⌘A, ⌘W).
         let mut main = rune::App::new(spec())
             .chrome(view::CHROME)
+            .compositor(install::ashes::Ashes::default())
             .standard_menus()
             .gpu_backend(rune::GpuBackend::Metal);
         let mut quick = rune::App::new(panel::spec()).standard_menus().windowless();
@@ -136,8 +138,12 @@ pub fn run(argv: Vec<String>) {
                         daemon::Window::Main,
                     ));
                     app.onboarding.worker = Worker::new(paths.clone(), launch.clone());
-                    app.pair_iphone.worker = pair::Worker::new(paths.clone(), launch);
+                    app.devices.adder = devices::worker::Worker::new(paths.clone(), launch.clone());
+                    app.devices.vaults = Worker::new(paths.clone(), launch);
                     app.installer = install::Installer::from_env(&paths);
+                    app.switcher =
+                        switcher::Switcher::load(paths.config.with_file_name("app-vault"));
+                    app.daemon.set_vault(app.switcher.vault.clone());
                     if let Some(file) = shortcut_file {
                         app.hotkey = shortcut::Hotkey::live(quick_handle, file, chosen);
                     }
@@ -188,6 +194,7 @@ pub fn run(argv: Vec<String>) {
                 };
                 if wired {
                     app.windows = Some(panel_windows);
+                    app.window_focused = false;
                     if let Some(panel) = &mut app.panel {
                         panel.phase = panel::Phase::Hidden;
                     }
@@ -208,7 +215,7 @@ pub fn run(argv: Vec<String>) {
         }
         let specs = vec![
             rune::WindowSpec::from_app("main", main),
-            rune::WindowSpec::from_app("panel", quick).configured_options(panel::window::options()),
+            panel::window::spec(quick),
         ];
         launch.ok();
         launch.end();
@@ -223,7 +230,8 @@ pub fn is_live(args: &rune::tooling::Args) -> bool {
 
 fn setup(s: &mut App, waker: Waker) {
     s.onboarding.worker.set_waker(waker.clone());
-    s.pair_iphone.worker.set_waker(waker.clone());
+    s.devices.adder.set_waker(waker.clone());
+    s.devices.vaults.set_waker(waker.clone());
     if let Some(installer) = &s.installer {
         installer.set_waker(waker.clone());
     }

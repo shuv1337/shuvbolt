@@ -13,14 +13,14 @@
 
 uniffi::setup_scaffolding!();
 
-#[cfg(feature = "client")]
+#[cfg(all(unix, feature = "client"))]
 mod autofill;
-#[cfg(feature = "client")]
+#[cfg(all(unix, feature = "client"))]
 mod call;
 
-#[cfg(feature = "client")]
+#[cfg(all(unix, feature = "client"))]
 pub use autofill::*;
-#[cfg(feature = "client")]
+#[cfg(all(unix, feature = "client"))]
 pub use call::{CallHandle, CallOutcome, autofill_call};
 
 #[cfg(test)]
@@ -31,9 +31,9 @@ mod dep_guard_tests {
         "tokio", "zip", "flate2", "tempfile", "reqwest", "hyper", "nix",
     ];
 
-    /// Extracts non-optional dependency names from `[dependencies]` and
-    /// target-specific `[target.*.dependencies]` sections of a Cargo.toml.
-    fn unconditional_deps(manifest: &str) -> Vec<String> {
+    /// Extracts non-optional dependencies, excluding the Windows-only
+    /// section (its named-pipe transport never links into macOS AutoFill).
+    fn autofill_deps(manifest: &str) -> Vec<String> {
         let mut deps = Vec::new();
         let mut in_deps = false;
         for raw in manifest.lines() {
@@ -43,7 +43,9 @@ mod dep_guard_tests {
             }
             if line.starts_with('[') {
                 in_deps = line == "[dependencies]"
-                    || (line.starts_with("[target.") && line.ends_with(".dependencies]"));
+                    || (line.starts_with("[target.")
+                        && line.ends_with(".dependencies]")
+                        && line != "[target.'cfg(windows)'.dependencies]");
                 continue;
             }
             if !in_deps {
@@ -81,7 +83,7 @@ mod dep_guard_tests {
         for crate_name in ["ffi", "client", "proto", "os"] {
             let manifest =
                 std::fs::read_to_string(crates_dir.join(crate_name).join("Cargo.toml")).unwrap();
-            let deps = unconditional_deps(&manifest);
+            let deps = autofill_deps(&manifest);
             for forbidden in FORBIDDEN {
                 assert!(
                     !deps.iter().any(|d| d == forbidden),

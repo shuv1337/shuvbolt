@@ -265,7 +265,7 @@ function rowWords(item: Row, i: number): [HTMLElement, string, string] {
     return [
       avatar("", icon("lock")),
       unlock.touchId ? "Unlock Shuvbolt · Touch ID" : "Unlock Shuvbolt",
-      unlock.touchId ? "Then pick a login here" : "Opens Shuvbolt to type your passphrase",
+      unlock.touchId ? "Then pick a login here" : unlock.device ? "Type your passphrase in Shuvbolt’s menu" : "Opens Shuvbolt to type your passphrase",
     ]
   }
   if ("passkey" in item) return [avatar("", icon("passkey")), item.passkey.username || "Passkey", `Passkey · ${item.passkey.vault}`]
@@ -547,7 +547,7 @@ function showStatus(status: Status, unlock = false, corner = false, site = "") {
   surface.classList.toggle("locked", universal && status.state === "locked" && unlock)
   // Locked, with a host that unlocks from here: one row that does it, a pick like any other.
   if (status.state === "locked" && unlock) {
-    accounts = [{ unlock: { touchId: status.touchId === true, ...(status.enroll ? { enroll: true as const } : {}) } }]
+    accounts = [{ unlock: { touchId: status.touchId === true, ...(status.enroll ? { enroll: true as const } : {}), ...(status.device ? { device: true as const } : {}) } }]
     active = 0
     bare = false
     listbox("Shuvbolt")
@@ -948,7 +948,7 @@ function showUniversal() {
  * An identity or card field's menu: the identities ("Home · 123 Main St")
  * or cards ("Visa ••4242 · 08/28") to fill the whole section with. A card
  * says where it goes when that's a payment provider's frame ("Into Stripe
- * on shop.com"), and that Deadbolt may ask for Touch ID first (or, in the
+ * on shop.com"), and that Shuvbolt may ask for Touch ID first (or, in the
  * browser-only Deadbolt under Strict, for the passphrase).
  */
 /** For each identity listed, what of the section it fills (see fillsWords). */

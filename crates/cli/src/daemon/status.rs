@@ -17,6 +17,22 @@ use crate::config::Config;
 use crate::lock;
 use crate::protocol::Status;
 
+#[cfg(test)]
+#[test]
+fn biometric_status_reports_platform_availability_without_an_enclave() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = Daemon::new(
+        super::tests::test_paths(dir.path()),
+        true,
+        crate::disk::KdfParams::DEFAULT,
+    );
+    *lock(&daemon.biometric_status_override) = Some(biometric::BiometricStatus {
+        biometrics: true,
+        ..Default::default()
+    });
+    assert_eq!(daemon.status().touch_id_biometrics_available, cfg!(windows));
+}
+
 impl Daemon {
     /// Waits within the startup budget; the background loop owns the fallback.
     pub(crate) async fn wait_ready(&self) -> Result<()> {
@@ -110,6 +126,10 @@ impl Daemon {
             .iter()
             .map(|net| *net.as_bytes())
             .collect();
+        self.introductions.store(
+            session.vaults.values().any(|v| v.is_member(&session.id)),
+            Ordering::SeqCst,
+        );
         let closed = session.node.enforce_membership();
         if closed > 0 {
             info!(closed, "closed sync connections to removed devices");
@@ -119,6 +139,8 @@ impl Daemon {
             && !session.vaults.values().any(|v| v.is_member(&session.id))
         {
             drop(session.store.clear_biometric());
+            #[cfg(windows)]
+            super::biometric::windows::delete_mode_b_volatile_secret(&self.paths.data);
             self.biometric_was_enrolled.store(false, Ordering::SeqCst);
             *lock(&self.biometric_slot) = None;
         }
@@ -149,7 +171,8 @@ impl Daemon {
         if let Some(status) = *lock(&self.biometric_status_override) {
             return status;
         }
-        tokio::task::spawn_blocking(biometric::refresh_status)
+        let data_dir = self.paths.data.clone();
+        tokio::task::spawn_blocking(move || biometric::refresh_status_for(&data_dir))
             .await
             .unwrap_or_default()
     }
@@ -250,7 +273,7 @@ impl Daemon {
                 .unwrap_or_default(),
             peers: peers.len(),
             touch_id_available,
-            touch_id_biometrics_available: bio.enclave && bio.biometrics,
+            touch_id_biometrics_available: bio.is_available(),
             apple_watch_available: bio.enclave && bio.watch,
             touch_id_watch,
             enclave_available,

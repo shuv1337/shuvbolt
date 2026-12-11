@@ -42,22 +42,27 @@ impl Daemon {
         if fanout.specs.is_empty() || fanout.specs.len() > MAX_SPECS {
             return false;
         }
-        let Ok((planes, signed, kem_sk, origin_epoch)) = self.with(|s| {
-            let member_ids: HashSet<DeviceId> = match vault_hint {
-                Some(vid) => {
-                    let v = s.held_vault(&vid)?;
-                    if !v.is_member(&s.id) {
-                        bail!("not an active member of target vault");
+        let relay = Config::load(&self.paths.config).ok().and_then(|c| {
+            deadbolt_core::PushRegistration::relay_origin(c.push_relay_url.as_deref()?)
+        });
+        let Ok((planes, wakes, signed, kem_sk, origin_epoch)) = self.with(|s| {
+            let mut member_ids = HashSet::new();
+            let mut wakes = BTreeSet::new();
+            for vault in s
+                .vaults
+                .values()
+                .filter(|v| v.is_member(&s.id) && vault_hint.is_none_or(|id| v.id() == id))
+            {
+                for device in vault.members().filter(|d| *d != s.id) {
+                    member_ids.insert(device);
+                    if let Some(origin) = &relay
+                        && let Some(reg) = vault.push_registration(&device)
+                        && reg.relay() == origin
+                    {
+                        wakes.insert(reg);
                     }
-                    v.members().filter(|m| *m != s.id).collect()
                 }
-                None => s
-                    .vaults
-                    .values()
-                    .filter(|v| v.is_member(&s.id))
-                    .flat_map(|v| v.members().filter(|m| *m != s.id))
-                    .collect(),
-            };
+            }
             let peers = member_ids.iter().filter_map(|id| s.addr_of(id)).collect();
             let kem_sk = v2::KemSecret::generate()?;
             let now_ms = s.wall_clock().as_millis() as u64;
@@ -82,6 +87,7 @@ impl Daemon {
             })?;
             Ok::<_, anyhow::Error>((
                 Planes::in_session(s, peers, vault_hint),
+                wakes,
                 signed,
                 kem_sk,
                 s.epoch,
@@ -107,10 +113,23 @@ impl Daemon {
                 () = task_cancel.cancelled() => return,
                 res = start_rx => if res.is_err() { return },
             }
+            // Wakes run alongside signed delivery and are cancelled with the flight.
+            let mut hints = tokio::task::JoinSet::new();
+            for reg in wakes {
+                let expires = task_signed.request.expires_unix;
+                hints.spawn(async move {
+                    if !deadbolt_remote::push::wake(&reg, expires).await {
+                        tracing::debug!("approval wake was not accepted");
+                    }
+                });
+            }
             tokio::select! {
                 biased;
                 () = task_cancel.cancelled() => {}
-                () = planes.publish(&task_signed) => {}
+                () = async {
+                    planes.publish(&task_signed).await;
+                    while hints.join_next().await.is_some() {}
+                } => {}
             }
         });
         let meta = OutFlightMeta {
@@ -269,7 +288,7 @@ impl Daemon {
 /// Checks one grant against its spec, active membership of both devices, and
 /// this device's copy of the item when it has one. `expected` is `Some` for
 /// an exact ask whose card named targets (`Some(None)` is a count mismatch).
-fn open_grant(
+pub(super) fn open_grant(
     s: &Session,
     approver: DeviceId,
     spec: &AskTargetSpec,
@@ -280,10 +299,16 @@ fn open_grant(
     if !v.is_member(&s.id) || !v.is_member(&approver) {
         bail!("approver is not an active member of granted vault");
     }
-    if grant.secret.is_empty() || grant.field == "private-key" {
+    let synced = v.item_without_files(&grant.item).is_some();
+    if grant.secret.is_empty()
+        || grant.field.eq_ignore_ascii_case("private-key")
+        || (!synced
+            && (grant.field.eq_ignore_ascii_case("passphrase")
+                || grant.field.eq_ignore_ascii_case("otp")
+                || grant.field.eq_ignore_ascii_case("totp")))
+    {
         bail!("forbidden or empty granted field");
     }
-    let synced = v.item_without_files(&grant.item).is_some();
     // The local lookup to compare against, if any, and the waiter's reference.
     let (lookup, spec_ref) = match spec {
         AskTargetSpec::Exact { vault, item, field } => {
@@ -329,13 +354,14 @@ fn open_grant(
             target,
         });
     };
-    let found = find(s, &lookup, crate::config::wall_clock())?;
-    if found.file
-        || s.resolve(Some(&found.vault))? != grant.vault
+    let resolved = super::lookup(s, &lookup, crate::config::wall_clock())?;
+    resolved.ensure_brokerable()?;
+    let found = resolved.secret;
+    if s.resolve(Some(&found.vault))? != grant.vault
         || found.item != grant.item.to_string()
         || found.field != grant.field
     {
-        bail!("local item mismatch or file field");
+        bail!("local item mismatch");
     }
     if !bool::from(
         found

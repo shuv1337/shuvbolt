@@ -40,11 +40,32 @@ impl Device {
         }
     }
 
-    /// Production Argon2 instead of the fast test setting: seconds in a debug
-    /// build, long enough to act while it runs.
-    pub fn with_slow_kdf(mut self) -> Device {
-        self.vars.insert("DEADBOLT_KDF", "default".into());
+    /// Sets `name` for this device's CLI and daemon.
+    pub fn with_var(mut self, name: &'static str, value: &str) -> Device {
+        self.vars.insert(name, value.into());
         self
+    }
+
+    /// Runs `deadbolt devices add` in the background: the code it shows,
+    /// and the process, which ends once a device joined with it.
+    pub fn add_code(&self) -> (std::process::Child, String) {
+        use std::io::BufRead;
+        let mut child = Command::new(&self.bin)
+            .args(["devices", "add"])
+            .envs(&self.vars)
+            .env_remove("RUST_LOG")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        let code = lines
+            .find_map(|line| line.ok()?.strip_prefix("Code: ").map(str::to_owned))
+            .expect("shuvbolt devices add shows a code");
+        // Read the rest, so its last line doesn't meet a closed pipe.
+        std::thread::spawn(move || lines.for_each(drop));
+        (child, code)
     }
 
     pub fn run(&self, args: &[&str]) {
@@ -73,24 +94,6 @@ impl Device {
         String::from_utf8(out.stdout).unwrap()
     }
 
-    pub fn spawn(&self, args: &[&str]) -> std::process::Child {
-        self.spawn_with(args, &[])
-    }
-
-    /// [`Device::spawn`] with extra environment variables.
-    pub fn spawn_with(&self, args: &[&str], vars: &[(&str, &str)]) -> std::process::Child {
-        Command::new(&self.bin)
-            .args(args)
-            .envs(&self.vars)
-            .envs(vars.iter().copied())
-            .env_remove("RUST_LOG")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap()
-    }
-
     /// How the app starts this device's daemon: a script that runs `deadbolt`
     /// with the device's environment, as the app's own would have. The app
     /// checks the daemon is that `deadbolt` before sending a passphrase, as
@@ -100,16 +103,30 @@ impl Device {
         deadbolt_client::set_daemon_check(Box::new(move |socket| {
             deadbolt_client::peer::check(&socket, &bin).map(drop)
         }));
-        let script = self._dir.path().join("shuvbolt");
-        let mut body = String::from("#!/bin/sh\nexec env");
-        for (name, value) in &self.vars {
-            body.push_str(&format!(" {name}='{}'", value.to_string_lossy()));
+        #[cfg(unix)]
+        {
+            let script = self._dir.path().join("deadbolt");
+            let mut body = String::from("#!/bin/sh\nexec env");
+            for (name, value) in &self.vars {
+                body.push_str(&format!(" {name}='{}'", value.to_string_lossy()));
+            }
+            body.push_str(&format!(" '{}' \"$@\"\n", self.bin.display()));
+            std::fs::write(&script, body).unwrap();
+            std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+            Launch { program: script }
         }
-        body.push_str(&format!(" '{}' \"$@\"\n", self.bin.display()));
-        std::fs::write(&script, body).unwrap();
-        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
-        Launch { program: script }
+        #[cfg(windows)]
+        {
+            let script = self._dir.path().join("deadbolt.cmd");
+            let mut body = String::from("@echo off\r\n");
+            for (name, value) in &self.vars {
+                body.push_str(&format!("set \"{name}={}\"\r\n", value.to_string_lossy()));
+            }
+            body.push_str(&format!("\"{}\" %*\r\n", self.bin.display()));
+            std::fs::write(&script, body).unwrap();
+            Launch { program: script }
+        }
     }
 
     /// Writes `text` to a file named `name` in the device's temporary dir.

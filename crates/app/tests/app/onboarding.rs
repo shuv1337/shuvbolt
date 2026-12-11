@@ -78,15 +78,24 @@ fn every_state_renders_in_both_appearances() {
             "welcome",
             &["Shuvbolt", "Create a vault", "Join from another device"],
         ),
-        ("welcome-set-up", &["holds no vault yet"]),
+        (
+            "welcome-set-up",
+            &["Shuvbolt", "Create a vault", "Join from another device"],
+        ),
         (
             "create",
-            &["Create a vault", "This device", "At least 8 characters."],
+            &[
+                "Create a passphrase",
+                "It unlocks Shuvbolt on this device. There’s no reset.",
+                "Passphrase",
+                "Repeat passphrase",
+                "Create vault",
+            ],
         ),
-        ("create-typing", &["Fair.", "Doesn't match the passphrase."]),
-        ("create-ready", &["Strong.", "Matches"]),
-        ("create-shown", &["Strong.", "Matches"]),
-        ("create-invalid", &["Too short", "Use a-z, 0-9"]),
+        ("create-typing", &["Fair", "Doesn’t match the passphrase."]),
+        ("create-ready", &["Strong", "Create vault"]),
+        ("create-shown", &["Strong"]),
+        ("create-invalid", &["Too short"]),
         ("create-failed", &["Couldn’t create the vault"]),
         (
             "creating",
@@ -95,38 +104,50 @@ fn every_state_renders_in_both_appearances() {
         (
             "recovery",
             &[
-                "Save your recovery kit",
-                "bring your vault back",
-                "personal",
-                "b3f9c21a",
-                "Copy recovery words",
-                "I have saved these 24 words somewhere safe",
+                "Recovery kit",
+                "Your way back if every device is lost. Shown once.",
+                "Copy",
                 "I’ve saved these words",
                 "abandon",
                 "aerobic",
             ],
         ),
-        ("join", &["Join from another device", "Continue"]),
         (
-            "pairing",
+            "join",
             &[
-                "Joining personal",
-                "Receiving it from studio.",
-                "Getting the vault",
+                "Join from another device",
+                "Enter the code shown on a device with your vault.",
+                "Code",
+                "Join",
+                "Get a code from",
+                "App",
+                "Mobile",
+                "CLI",
+                "Open Shuvbolt on a device with your vault",
+                "Add device",
+            ],
+        ),
+        ("code", &["Join from another device", "Join"]),
+        (
+            "code-cli",
+            &[
+                "Open a terminal on a machine with your vault",
+                "shuvbolt devices add",
+            ],
+        ),
+        ("pairing", &["Joining", "Found studio", "Cancel"]),
+        (
+            "join-passphrase",
+            &[
+                "Create a passphrase",
+                "It unlocks Shuvbolt on this device. There’s no reset.",
+                "Strong",
+                "Open vault",
                 "Cancel",
             ],
         ),
-        (
-            "code",
-            &[
-                "Approve from your other device",
-                "violin garden tiger lamp zoo",
-                "shuvbolt approve violin-garden-tiger-lamp-zoo",
-                "Copy command",
-                "On a device with your vault, run:",
-            ],
-        ),
-        ("join-wrong-code", &["Someone tried a wrong code"]),
+        ("join-passphrase-wrong", &["Doesn’t match the passphrase."]),
+        ("join-wrong-code", &["No device is showing that code."]),
         ("join-cancelled", &["Join cancelled"]),
         ("join-failed", &["Couldn’t join"]),
         (
@@ -168,121 +189,36 @@ fn every_state_renders_in_both_appearances() {
             }
         }
     }
+    // What onboarding no longer asks or says.
+    for scene in ["welcome", "create", "join", "join-passphrase", "recovery"] {
+        let mut rt = runtime(scene, true);
+        settle(&mut rt, 0.1);
+        for gone in [
+            "This device",
+            "Vault",
+            "Step 1 of 2",
+            "Step 2 of 2",
+            "Start fresh on this device.",
+            "b3f9c21a",
+        ] {
+            assert!(
+                !rt.elements()
+                    .iter()
+                    .any(|e| e.text.as_deref() == Some(gone)),
+                "{scene} doesn't show {gone:?}"
+            );
+        }
+    }
 }
 
+/// The other device admits this one: the moment names who it came from,
+/// then the vault opens.
 #[test]
-fn the_code_shows_large_and_the_copy_is_the_whole_command() {
-    let mut rt = runtime("code", true);
-    settle(&mut rt, 0.1);
-    let code = find(&rt, "code").expect("the code");
-    assert!(code.rect[3] >= 30.0, "large: {:?}", code.rect);
-    rt.update(|s, tx| s.copy_code(tx));
-    rt.frame(FRAME);
-    assert!(shows(&rt, "Copied"));
-}
-
-/// The other device pairs while the code shows: the code goes, the moment
-/// names who it came from, then the vault opens.
-#[test]
-fn pairing_while_the_code_shows_opens_the_vault() {
+fn being_admitted_opens_the_vault() {
     let mut rt = runtime("joining", true);
-    settle(&mut rt, 0.5);
-    assert!(rt.state.onboarding.code.is_none(), "wiped once paired");
-    settle(&mut rt, 0.6);
+    settle(&mut rt, 1.1);
     assert!(matches!(rt.state.onboarding.step, Step::Done { .. }));
     assert!(shows(&rt, "Joined personal") && shows(&rt, "Synced from studio"));
-}
-
-/// The other device pairs: its code is wiped and the step still says Code
-/// until the vault lands. The window says what's happening, with a way out,
-/// rather than going blank with no title and no Cancel.
-#[test]
-fn a_pairing_in_progress_shows_its_card_and_a_way_out() {
-    use deadbolt_proto::daemon::DeviceInfo;
-    let mut rt = runtime("code", true);
-    rt.update(|s, _| {
-        s.onboarding.worker = Worker::scripted(vec![(
-            0.1,
-            Progress::Paired {
-                vault: "personal".into(),
-                inviter: DeviceInfo {
-                    id: "5f0c9a2e".into(),
-                    name: Some("studio".into()),
-                    this: false,
-                    connected: true,
-                    last_seen: None,
-                },
-            },
-        )]);
-    });
-    // Past the pairing event at 0.1 s and the card's fade in.
-    settle(&mut rt, 0.8);
-    let o = &rt.state.onboarding;
-    assert_eq!(o.step, Step::Code, "the vault hasn't landed yet");
-    assert!(o.code.is_none(), "the code is wiped once paired");
-    assert_eq!(
-        o.pairing.as_ref().map(|p| p.vault.as_str()),
-        Some("personal")
-    );
-    assert!(shows(&rt, "Joining personal"));
-    assert!(shows(&rt, "Receiving it from studio."));
-    assert!(find(&rt, "panel").is_some(), "the card is drawn");
-    assert_eq!(
-        find(&rt, "back").and_then(|e| e.label),
-        Some("Cancel".into()),
-        "the way out is still there"
-    );
-    assert!(
-        !shows(&rt, "Approve from your other device"),
-        "the code's step is gone"
-    );
-
-    // Esc still hangs up the join while the vault is on its way; the join's
-    // own reply then says so.
-    rt.key(key(Key::Escape));
-    rt.frame(FRAME);
-    rt.update(|s, _| {
-        s.onboarding.worker =
-            Worker::scripted(vec![(0.0, Progress::Joined(Err(failure("cancelled"))))]);
-    });
-    settle(&mut rt, 0.4);
-    let notice = rt
-        .state
-        .onboarding
-        .notice
-        .as_ref()
-        .expect("the cancelled join says so");
-    assert_eq!(notice.severity, Severity::Neutral);
-    assert_eq!(notice.title, "Join cancelled");
-}
-
-/// A join that reaches the code step with nothing to show has nothing to
-/// hang up: Cancel and Esc go straight back to the join form.
-#[test]
-fn cancelling_a_code_step_with_nothing_to_show_goes_back_at_once() {
-    let mut rt = runtime("code", true);
-    rt.update(|s, _| s.onboarding.code = None);
-    settle(&mut rt, 0.2);
-    assert_eq!(rt.state.onboarding.step, Step::Code);
-    assert!(shows(&rt, "Getting ready to pair"));
-
-    click(&mut rt, "back");
-    assert_eq!(rt.state.onboarding.step, Step::Join);
-    assert!(!rt.state.onboarding.stopping());
-    assert!(!shows(&rt, "Getting ready to pair"));
-    assert!(
-        shows(&rt, "Join from another device"),
-        "the join form is back"
-    );
-
-    // Esc is the same way out.
-    let mut rt = runtime("code", true);
-    rt.update(|s, _| s.onboarding.code = None);
-    rt.frame(FRAME);
-    rt.key(key(Key::Escape));
-    rt.frame(FRAME);
-    assert_eq!(rt.state.onboarding.step, Step::Join);
-    assert!(!rt.state.onboarding.stopping());
 }
 
 #[test]
@@ -291,9 +227,9 @@ fn the_create_form_confirms_in_place() {
     settle(&mut rt, 0.1);
     // Focus starts in the passphrase.
     type_text(&mut rt, "hunter22");
-    assert!(shows(&rt, "Weak."));
+    assert!(shows(&rt, "Weak"));
     type_text(&mut rt, " correct horse");
-    assert!(shows(&rt, "Strong."));
+    assert!(shows(&rt, "Strong"));
     assert!(
         !rt.elements()
             .iter()
@@ -304,23 +240,17 @@ fn the_create_form_confirms_in_place() {
     rt.key(key(Key::Enter));
     rt.frame(FRAME);
     type_text(&mut rt, "hunter");
-    assert!(shows(&rt, "Type it again"));
+    assert!(!shows(&rt, "Doesn’t match"), "quiet while it's a prefix");
+    assert!(!rt.state.onboarding.passphrase_ready());
     type_text(&mut rt, "X");
-    assert!(shows(&rt, "Doesn't match"));
+    assert!(shows(&rt, "Doesn’t match"));
     rt.key(key(Key::Backspace));
     type_text(&mut rt, "22 correct horse");
     assert_eq!(rt.state.onboarding.repeat.text, "hunter22 correct horse");
-    assert!(shows(&rt, "Matches"));
-
-    // A bad vault name stops the submit and says why, in place.
-    rt.update(|s, _| s.onboarding.vault = rune::TextEdit::new("My Vault"));
-    rt.update(|s, _| s.submit_create());
-    settle(&mut rt, 0.4);
-    assert_eq!(rt.state.onboarding.step, Step::Create);
-    assert!(shows(&rt, "Use a-z, 0-9"));
+    assert!(!shows(&rt, "Doesn’t match"));
     assert!(
-        rt.state.onboarding.vault.focused,
-        "focus goes to the problem"
+        rt.state.onboarding.passphrase_ready(),
+        "Create vault lights up"
     );
 
     // Escape goes back and forgets the passphrase.
@@ -432,8 +362,8 @@ fn a_created_vault_holds_its_recovery_words_until_they_are_saved() {
     assert_eq!(recovery.vault, "personal");
     assert_eq!(recovery.id, "b3f9c21a");
     assert_eq!(recovery.words(), WORDS.split(' ').collect::<Vec<_>>());
-    assert!(shows(&rt, "Save your recovery kit"));
-    assert!(shows(&rt, "Shuvbolt won’t show them again"));
+    assert!(shows(&rt, "Recovery kit"));
+    assert!(shows(&rt, "Shown once."));
     for n in 1..=24 {
         let word = find(&rt, &format!("word-{n}")).unwrap_or_else(|| panic!("word {n} shows"));
         assert!(word.opacity > 0.99, "word {n} is visible");
@@ -454,14 +384,6 @@ fn a_created_vault_holds_its_recovery_words_until_they_are_saved() {
         save[0] >= panel[0] && save[0] + save[2] <= panel[0] + panel[2] + 0.5,
         "the actions stay inside the panel: {save:?} in {panel:?}"
     );
-    // A stray click on the save button can't end the one chance to write the
-    // words down: nothing happens until the box is ticked.
-    click(&mut rt, "save-recovery");
-    assert!(
-        matches!(rt.state.onboarding.step, Step::Recovery(_)),
-        "the words stay until they're said to be saved"
-    );
-    assert!(shows(&rt, "abandon"));
 
     // Copying puts all 24 words on the clipboard, and the label counts the
     // clipboard's clear down for as long as they're on it.
@@ -479,12 +401,11 @@ fn a_created_vault_holds_its_recovery_words_until_they_are_saved() {
         "the countdown keeps running past the old 1.6 s check"
     );
 
-    // Ticking the box, then saving, opens the vault and drops the step.
-    click(&mut rt, "save-confirm");
+    // Saving opens the vault and drops the step.
     click(&mut rt, "save-recovery");
     assert_eq!(rt.state.screen, Screen::Vault);
     assert_eq!(rt.state.onboarding.step, Step::Welcome);
-    assert!(!shows(&rt, "Save your recovery kit"));
+    assert!(!shows(&rt, "Recovery kit"));
     assert!(!shows(&rt, "abandon"));
     assert!(rt.state.onboarding.copied_kit.is_none(), "no copy is held");
     assert_eq!(
@@ -495,109 +416,181 @@ fn a_created_vault_holds_its_recovery_words_until_they_are_saved() {
 }
 
 #[test]
-fn enter_in_name_fields_keeps_a_single_focused_field_and_submits_when_ready() {
-    let focused = |rt: &Runtime<App>| {
-        let o = &rt.state.onboarding;
-        [
-            ("device", o.device.focused),
-            ("vault", o.vault.focused),
-            ("passphrase", o.passphrase.focused),
-            ("repeat", o.repeat.focused),
-        ]
-        .into_iter()
-        .filter_map(|(name, on)| on.then_some(name))
-        .collect::<Vec<_>>()
-    };
+fn enter_moves_to_the_repeat_and_submits_when_ready() {
     let mut rt = runtime("create", true);
-    rt.update(|s, _| {
-        s.onboarding.blur();
-        s.onboarding.device.focused = true;
-    });
-    rt.frame(FRAME);
+    settle(&mut rt, 0.1);
+    type_text(&mut rt, "correct horse battery staple");
     rt.key(key(Key::Enter));
     rt.frame(FRAME);
-    assert_eq!(focused(&rt), ["passphrase"]);
-
-    rt.update(|s, _| {
-        s.onboarding.blur();
-        s.onboarding.vault.focused = true;
-    });
-    rt.frame(FRAME);
-    rt.key(key(Key::Enter));
-    rt.frame(FRAME);
-    assert_eq!(focused(&rt), ["passphrase"]);
-
-    let mut rt = runtime("create-ready", true);
-    rt.update(|s, _| {
-        s.onboarding.blur();
-        s.onboarding.vault = rune::TextEdit::new("work");
-        s.onboarding.vault.focused = true;
-    });
-    rt.frame(FRAME);
+    let o = &rt.state.onboarding;
+    assert!(
+        !o.passphrase.focused && o.repeat.focused,
+        "on to the repeat"
+    );
+    type_text(&mut rt, "correct horse battery staple");
     rt.key(key(Key::Enter));
     rt.frame(FRAME);
     assert_eq!(rt.state.onboarding.step, Step::Working(Flow::Create));
+    assert!(
+        rt.state.onboarding.passphrase.text.is_empty(),
+        "the passphrase went to the worker"
+    );
 }
 
-/// The computer's name is looked up off the main thread: a form opened
-/// before it lands keeps the placeholder, then fills in place, and a name
-/// the person typed meanwhile stays theirs.
+/// A device that's set up but holds no vault has nothing to ask: Create a
+/// vault creates.
 #[test]
-fn the_device_name_arrives_later_without_moving_the_field() {
-    // A fresh welcome screen: no name yet, and it lands `at` seconds in.
-    let fresh = |at: f64| {
-        let mut rt = runtime("welcome", true);
-        rt.update(move |s, _| {
-            s.onboarding.device = rune::TextEdit::new("");
-            s.onboarding.worker =
-                Worker::scripted(vec![(at, Progress::DeviceName("Alex's Mac".into()))]);
-        });
-        rt
-    };
-    let rect = |rt: &Runtime<App>| find(rt, "device-input").expect("the device field").rect;
-
-    let mut rt = fresh(0.5);
-    rt.update(|s, _| s.choose(Flow::Create));
-    settle(&mut rt, 0.2);
-    assert_eq!(rt.state.onboarding.device.text, "", "nothing yet");
-    let before = rect(&rt);
-    settle(&mut rt, 0.5);
-    assert_eq!(rt.state.onboarding.device.text, "Alex's Mac");
-    assert_eq!(rect(&rt), before, "the field holds still");
-
-    let mut rt = fresh(0.5);
-    rt.update(|s, _| s.choose(Flow::Join));
-    rt.update(|s, _| {
-        s.onboarding.blur();
-        s.onboarding.device.focused = true;
-    });
-    rt.frame(FRAME);
-    type_text(&mut rt, "Work laptop");
-    settle(&mut rt, 0.5);
-    assert_eq!(rt.state.onboarding.device.text, "Work laptop");
-
-    // Typed, then cleared: still theirs.
-    let mut rt = fresh(0.5);
-    rt.update(|s, _| s.choose(Flow::Create));
-    rt.update(|s, _| {
-        s.onboarding.blur();
-        s.onboarding.device.focused = true;
-    });
-    rt.frame(FRAME);
-    type_text(&mut rt, "x");
-    rt.key(key(Key::Backspace));
-    settle(&mut rt, 0.5);
-    assert_eq!(rt.state.onboarding.device.text, "");
-
-    // Landed while the welcome screen showed: the form opens with it.
-    let mut rt = fresh(0.0);
+fn a_set_up_device_creates_at_once() {
+    let mut rt = runtime("welcome-set-up", true);
     settle(&mut rt, 0.1);
-    assert_eq!(rt.state.onboarding.step, Step::Welcome);
-    rt.update(|s, _| s.choose(Flow::Create));
-    rt.frame(FRAME);
-    assert_eq!(rt.state.onboarding.device.text, "Alex's Mac");
+    click(&mut rt, "create");
+    assert_eq!(rt.state.onboarding.step, Step::Working(Flow::Create));
+    assert_eq!(rt.state.onboarding.plan, [Stage::CreatingVault]);
 }
 
+/// The join takes the code first. Join lights up at four words; the vault
+/// arrives and waits while this device's passphrase is chosen; then it
+/// opens, from the device that sent it.
+#[test]
+fn a_join_takes_the_code_then_the_passphrase() {
+    let mut rt = runtime("join", true);
+    settle(&mut rt, 0.1);
+    assert!(rt.state.onboarding.code.focused);
+    type_text(&mut rt, "violin garden tiger");
+    rt.key(key(Key::Enter));
+    rt.frame(FRAME);
+    assert_eq!(
+        rt.state.onboarding.step,
+        Step::Join,
+        "three words aren't a code"
+    );
+    type_text(&mut rt, " lamp");
+    rt.key(key(Key::Enter));
+    rt.frame(FRAME);
+    assert_eq!(rt.state.onboarding.step, Step::Working(Flow::Join));
+    let seq = rt.state.onboarding.seq();
+    rt.update(move |s, _| {
+        s.onboarding.worker = Worker::scripted_with_seq(
+            seq,
+            vec![(
+                0.0,
+                Progress::Paired {
+                    vault: "personal".into(),
+                    inviter: deadbolt_proto::daemon::DeviceInfo {
+                        id: "5f0c9a2e".into(),
+                        name: Some("studio".into()),
+                        this: false,
+                        connected: true,
+                        last_seen: None,
+                    },
+                    passphrase: true,
+                },
+            )],
+        );
+    });
+    settle(&mut rt, 0.4);
+    assert_eq!(rt.state.onboarding.step, Step::Passphrase);
+    assert!(shows(&rt, "Create a passphrase") && shows(&rt, "Open vault"));
+    assert!(rt.state.onboarding.passphrase.focused);
+    type_text(&mut rt, "correct horse battery staple");
+    assert!(shows(&rt, "Strong"), "the same meter as Create");
+    rt.key(key(Key::Enter));
+    rt.frame(FRAME);
+    type_text(&mut rt, "correct horse battery staple");
+    rt.key(key(Key::Enter));
+    rt.frame(FRAME);
+    let o = &rt.state.onboarding;
+    assert_eq!(o.step, Step::Working(Flow::Join));
+    assert!(o.passphrase.text.is_empty() && o.repeat.text.is_empty());
+    assert_eq!(o.stage, Some(Stage::Protecting));
+    rt.update(move |s, _| {
+        s.onboarding.worker = Worker::scripted_with_seq(
+            seq,
+            vec![(
+                0.0,
+                Progress::Joined(Ok(deadbolt_proto::daemon::VaultInfo {
+                    id: "v1".into(),
+                    name: "personal".into(),
+                    default: true,
+                    members: 2,
+                    member: true,
+                    error: None,
+                })),
+            )],
+        );
+    });
+    settle(&mut rt, 0.6);
+    assert!(shows(&rt, "Joined personal") && shows(&rt, "Synced from studio."));
+}
+
+/// Escape at the passphrase hangs up: nothing was saved, and the code step
+/// says so in one line.
+#[test]
+fn cancelling_at_the_passphrase_saves_nothing() {
+    let mut rt = runtime("join-passphrase", true);
+    settle(&mut rt, 0.1);
+    rt.key(key(Key::Escape));
+    settle(&mut rt, 0.2);
+    assert!(rt.state.onboarding.stopping());
+    assert!(rt.state.onboarding.passphrase.text.is_empty());
+    rt.state.onboarding.worker =
+        Worker::scripted(vec![(0.0, Progress::Joined(Err(failure("cancelled"))))]);
+    settle(&mut rt, 0.4);
+    assert_eq!(rt.state.onboarding.step, Step::Join);
+    assert!(shows(&rt, "Join cancelled. Nothing was saved."));
+}
+
+/// No device shows the code: the words stay for fixing, and one calm line
+/// says why.
+#[test]
+fn a_wrong_code_keeps_its_words() {
+    let mut rt = runtime("code", true);
+    settle(&mut rt, 0.1);
+    rt.update(|s, _| s.submit_join());
+    rt.state.onboarding.worker = Worker::scripted_with_seq(
+        rt.state.onboarding.seq(),
+        vec![(
+            0.0,
+            Progress::Joined(Err(failure(
+                "no device is showing that code: check it, or add this device again",
+            ))),
+        )],
+    );
+    settle(&mut rt, 0.4);
+    let o = &rt.state.onboarding;
+    assert_eq!(o.step, Step::Join);
+    assert_eq!(o.code.text, "violin garden tiger lamp");
+    assert!(o.code.focused);
+    assert!(shows(&rt, "No device is showing that code."));
+    assert!(find(&rt, "notice").is_none(), "no box");
+}
+
+/// A whole code pasted into the empty field joins at once.
+#[test]
+fn pasting_a_whole_code_joins() {
+    let mut rt = runtime("join", true);
+    settle(&mut rt, 0.1);
+    rt.update(|s, _| {
+        assert!(!s.paste_code("violin garden"));
+        assert!(s.paste_code("Violin-Garden-Tiger-Lamp\n"));
+    });
+    assert_eq!(rt.state.onboarding.step, Step::Working(Flow::Join));
+    assert_eq!(rt.state.onboarding.code.text, "violin garden tiger lamp");
+}
+
+/// Switching where the code comes from changes the steps, never the layout.
+#[test]
+fn the_code_sources_switch_in_place() {
+    let mut rt = runtime("join", true);
+    settle(&mut rt, 0.1);
+    let get = find(&rt, "get").expect("the sources").rect;
+    for source in deadbolt_app::onboarding::Source::ALL {
+        rt.update(move |s, _| s.onboarding.source = source);
+        settle(&mut rt, 0.6);
+        assert_eq!(find(&rt, "get").unwrap().rect, get, "{source:?}");
+    }
+    assert!(shows(&rt, "shuvbolt devices add"));
+}
 /// ⇧⌘Space in a field opens the quick panel; it never types a space, not
 /// into a plain field and not, unseen, into a passphrase.
 #[test]
@@ -617,15 +610,12 @@ fn the_panel_shortcut_types_nothing() {
     rt.frame(FRAME);
     assert_eq!(rt.state.onboarding.passphrase.text, "hunter22");
 
-    rt.update(|s, _| {
-        s.onboarding.passphrase.focused = false;
-        s.onboarding.vault.focused = true;
-    });
-    rt.frame(FRAME);
-    let before = rt.state.onboarding.vault.text.clone();
+    let mut rt = runtime("join", true);
+    settle(&mut rt, 0.1);
+    type_text(&mut rt, "violin");
     rt.key(shortcut);
     rt.frame(FRAME);
-    assert_eq!(rt.state.onboarding.vault.text, before);
+    assert_eq!(rt.state.onboarding.code.text, "violin");
 }
 
 #[test]
@@ -691,10 +681,9 @@ fn the_moment_throws_the_bolt_lights_the_strike_and_lets_it_cool() {
         );
     }
 
-    // The vault waits for its words: ticking the box and saving opens it.
+    // The vault waits for its words: saving opens it.
     assert_eq!(rt.state.screen, Screen::Onboarding);
     assert!(matches!(rt.state.onboarding.step, Step::Recovery(_)));
-    click(&mut rt, "save-confirm");
     click(&mut rt, "save-recovery");
     assert_eq!(rt.state.screen, Screen::Vault);
 }
@@ -725,7 +714,7 @@ fn a_lock_from_the_daemon_does_not_interrupt_a_create_or_join() {
         st.peers = 0;
         st
     };
-    for scene in ["creating", "code", "joining"] {
+    for scene in ["creating", "pairing", "joining"] {
         let mut rt = runtime(scene, false);
         rt.frame(FRAME);
         let step = format!("{:?}", rt.state.onboarding.step);
@@ -765,7 +754,7 @@ fn a_lock_wipes_the_recovery_kit_on_screen() {
         assert_eq!(rt.state.onboarding.step, Step::Welcome);
         assert!(rt.state.onboarding.copied_kit.is_none());
         assert_eq!(rt.state.screen, Screen::Locked);
-        assert!(!shows(&rt, "Save your recovery kit"));
+        assert!(!shows(&rt, "Recovery kit"));
         // Not a silent drop: the lock screen says the words went unsaved.
         assert!(rt.state.recovery_lost);
         assert!(shows(&rt, "Your recovery words weren’t saved"));
@@ -776,8 +765,8 @@ fn a_lock_wipes_the_recovery_kit_on_screen() {
 fn notices_say_how_serious_they_are() {
     for (scene, severity) in [
         ("join-cancelled", Severity::Neutral),
-        ("join-wrong-code", Severity::Caution),
-        ("join-failed", Severity::Danger),
+        ("join-wrong-code", Severity::Neutral),
+        ("join-failed", Severity::Neutral),
     ] {
         let rt = runtime(scene, true);
         let notice = rt.state.onboarding.notice.as_ref().unwrap();
@@ -787,7 +776,14 @@ fn notices_say_how_serious_they_are() {
 
 #[test]
 fn nothing_animates_on_first_paint() {
-    for scene in ["welcome", "create", "code", "pairing", "creating"] {
+    for scene in [
+        "welcome",
+        "create",
+        "code",
+        "pairing",
+        "join-passphrase",
+        "creating",
+    ] {
         let mut rt = runtime(scene, true);
         rt.frame(0.0);
         for e in rt.elements() {
@@ -804,22 +800,6 @@ fn board(clipboard: &MemoryClipboard) -> Option<String> {
     clipboard.text().map(|t| t.as_str().to_owned())
 }
 
-/// The code scene after "Copy command", with a clipboard the test can read.
-fn code_copied() -> (Runtime<App>, MemoryClipboard) {
-    let mut rt = runtime("code", true);
-    let clipboard = rune::clipboard::memory();
-    rt.use_clipboard(&clipboard);
-    rt.frame(FRAME);
-    rt.update(|s, tx| s.copy_code(tx));
-    rt.frame(FRAME);
-    assert_eq!(
-        board(&clipboard).as_deref(),
-        Some("shuvbolt approve violin-garden-tiger-lamp-zoo"),
-        "the whole command is on the clipboard"
-    );
-    (rt, clipboard)
-}
-
 fn failure(message: &str) -> Failure {
     Failure {
         code: None,
@@ -827,83 +807,12 @@ fn failure(message: &str) -> Failure {
     }
 }
 
-/// A click after idle stamps the clock before the poll catches up; "Copied"
-/// must still last its whole time from the first frame.
-#[test]
-fn copied_command_survives_a_stale_clock() {
-    let mut rt = runtime("empty", true);
-    settle(&mut rt, 0.1);
-    rt.update(|s, tx| {
-        s.clock = 0.0;
-        s.copy_command("shuvbolt daemon", tx);
-    });
-    rt.frame(FRAME);
-    assert!(
-        rt.state
-            .onboarding
-            .copied_command
-            .is_some_and(|(_, at)| at.is_some())
-    );
-    settle(&mut rt, 0.5);
-    assert!(rt.state.onboarding.copied_command.is_some(), "still copied");
-    settle(&mut rt, 1.5);
-    assert!(rt.state.onboarding.copied_command.is_none(), "then lapses");
-}
-
-#[test]
-fn a_copied_code_leaves_the_clipboard_with_the_screen() {
-    // Closing the window.
-    let (mut rt, clip) = code_copied();
-    rt.update(|s, tx| s.close(tx));
-    assert_eq!(board(&clip), None, "close clears it");
-    assert!(rt.state.onboarding.code.is_none());
-
-    // The daemon stopping, which leaves onboarding for the failed screen.
-    let (mut rt, clip) = code_copied();
-    rt.update(|s, tx| s.apply(Done::Status(None), tx));
-    assert!(matches!(rt.state.screen, Screen::Failed(_)));
-    assert_eq!(board(&clip), None, "leaving clears it");
-
-    // The code expiring, which ends the join.
-    let (mut rt, clip) = code_copied();
-    rt.state.onboarding.worker = Worker::scripted(vec![(
-        0.0,
-        Progress::Joined(Err(failure("the code expired"))),
-    )]);
-    rt.frame(FRAME);
-    assert_eq!(rt.state.onboarding.step, Step::Join);
-    assert_eq!(board(&clip), None, "the end of the join clears it");
-
-    // Something the person copied since stays, and the button stops saying
-    // the code is copied.
-    let (mut rt, clip) = code_copied();
-    clip.set_text("mine");
-    rt.frame(FRAME);
-    assert!(rt.state.onboarding.copied.is_none());
-    rt.update(|s, tx| s.close(tx));
-    assert_eq!(board(&clip).as_deref(), Some("mine"));
-}
-
-#[test]
-fn a_code_that_fails_to_copy_says_so() {
-    let mut rt = runtime("code", true);
-    let clip = rune::clipboard::memory();
-    clip.fail_writes(Some("no pasteboard"));
-    rt.use_clipboard(&clip);
-    rt.frame(FRAME);
-    rt.update(|s, tx| s.copy_code(tx));
-    settle(&mut rt, 0.4);
-    assert!(rt.state.onboarding.copied.is_none());
-    assert!(shows(&rt, "Couldn’t copy") && shows(&rt, "no pasteboard"));
-    assert!(!shows(&rt, "Copied"));
-}
-
 #[test]
 fn cancelling_while_the_device_is_set_up_waits_for_it() {
     let mut rt = runtime("join", true);
     rt.update(|s, _| {
         let o = &mut s.onboarding;
-        o.plan = vec![Stage::Protecting, Stage::MakingCode];
+        o.plan = vec![Stage::Joining, Stage::Protecting];
         o.stage = Some(Stage::Protecting);
         o.step = Step::Working(Flow::Join);
     });
@@ -912,7 +821,7 @@ fn cancelling_while_the_device_is_set_up_waits_for_it() {
     rt.key(key(Key::Escape));
     settle(&mut rt, 0.4);
     assert_eq!(rt.state.onboarding.step, Step::Working(Flow::Join));
-    assert!(shows(&rt, "Stopping") && shows(&rt, "finishes setting up"));
+    assert!(shows(&rt, "Stopping"));
     assert!(!shows(&rt, "Cancel"), "nothing more to cancel");
 
     // The setup finishes, then the join stops; the form knows the device is set up.
@@ -926,9 +835,7 @@ fn cancelling_while_the_device_is_set_up_waits_for_it() {
     assert!(o.device_ready, "no passphrase asked again");
     let notice = o.notice.as_ref().unwrap();
     assert_eq!(notice.severity, Severity::Neutral);
-    assert!(notice.body.contains("set up now"), "{notice:?}");
 }
-
 /// At the smallest window a tall step (Create with its hints and a notice)
 /// keeps clear of the title bar band and Back, and scrolls to its button.
 #[test]
@@ -941,7 +848,7 @@ fn a_tall_step_stays_under_the_title_bar_and_scrolls() {
             body: "Connecting to the daemon: connection refused. Try again.".into(),
         })
     });
-    rt.set_viewport((640.0, 420.0), 1.0);
+    rt.set_viewport((640.0, 380.0), 1.0);
     settle(&mut rt, 0.6);
     let rect = |rt: &Runtime<App>, key: &str| find(rt, key).unwrap().rect;
     let back = rect(&rt, "back");
@@ -952,14 +859,14 @@ fn a_tall_step_stays_under_the_title_bar_and_scrolls() {
     );
     let submit = rect(&rt, "submit");
     assert!(
-        submit[1] + submit[3] > 420.0,
+        submit[1] + submit[3] > 380.0,
         "the step is taller than the room: {submit:?}"
     );
     rt.wheel(320.0, 300.0, -600.0);
     settle(&mut rt, 0.4);
     let submit = rect(&rt, "submit");
     assert!(
-        submit[1] + submit[3] <= 420.0,
+        submit[1] + submit[3] <= 380.0,
         "scrolled to the button: {submit:?}"
     );
     assert_eq!(rect(&rt, "back"), back, "Back stays in the band");

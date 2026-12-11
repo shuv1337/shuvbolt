@@ -126,16 +126,16 @@ const SLOT_PASSPHRASE: u8 = 1;
 const AAD_PASSPHRASE: &[u8] = b"deadbolt/v2 passphrase slot";
 const AAD_BIOMETRIC: &[u8] = b"deadbolt/v2 biometric slot";
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 type LiveKey = deadbolt_os::mem::LockedSecret<KEY_LEN>;
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 type LiveKey = Zeroizing<[u8; KEY_LEN]>;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn live_key(key: &[u8; KEY_LEN]) -> LiveKey {
     LiveKey::from_bytes(key)
 }
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn live_key(key: &[u8; KEY_LEN]) -> LiveKey {
     Zeroizing::new(*key)
 }
@@ -219,22 +219,29 @@ fn split_biometric(file: &[u8]) -> Result<(&[u8], &[u8])> {
 /// `0700` too. A symbolic link where the directory belongs is refused: the
 /// create would follow it, and the chmod would widen whatever it points at.
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(dir)?;
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        if fs::symlink_metadata(dir)?.file_type().is_symlink() {
-            return Err(std::io::Error::other(format!(
-                "{} is a symbolic link",
-                dir.display()
-            )));
-        }
-        fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+        deadbolt_os::fs::create_private_dir_all(dir)
     }
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(dir)?;
+        #[cfg(unix)]
+        {
+            if fs::symlink_metadata(dir)?.file_type().is_symlink() {
+                return Err(std::io::Error::other(format!(
+                    "{} is a symbolic link",
+                    dir.display()
+                )));
+            }
+            fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+        }
+        Ok(())
+    }
 }
 
 fn device_blocks(dir: &Path) -> Result<FsBlocks> {
@@ -331,7 +338,28 @@ fn open_with(
         .ok_or_else(|| Error::corrupt("local state has no seed"))?;
     let meta = decode_meta(meta)?;
     let seed = Zeroizing::new(*seed);
+    sweep_deleted(dir);
     Ok(Unlocked::new(dir, device, &root, &seed, state, meta))
+}
+
+/// Where a vault being deleted goes: outside `v/`'s vault names, so
+/// nothing opens it again.
+fn deleted_dir(dir: &Path, vault: &VaultId) -> PathBuf {
+    dir.join(VAULTS).join(format!(".deleted-{vault}"))
+}
+
+/// Clears what a delete moved aside and a crash left behind.
+fn sweep_deleted(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir.join(VAULTS)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(".deleted-")
+            && let Err(error) = fs::remove_dir_all(entry.path())
+        {
+            tracing::warn!(%error, "clearing a deleted vault's files failed");
+        }
+    }
 }
 
 /// The opaque token enrolled beside the biometric slot, read while locked.
@@ -356,11 +384,27 @@ pub fn clear_biometric(dir: &Path) -> Result<bool> {
 
 /// A fresh 256-bit wrapping key for [`Unlocked::set_biometric`].
 #[cfg_attr(
-    all(not(target_os = "macos"), not(test)),
-    expect(dead_code, reason = "Touch ID enrolls only on macOS")
+    all(not(any(target_os = "macos", windows)), not(test)),
+    expect(dead_code, reason = "Quick unlock enrolls on macOS and Windows")
 )]
 pub fn generate_biometric_key() -> Result<SecretKey> {
     kdf::random_key()
+}
+
+/// AEAD-seals a short secret under a 32-byte key (used for Windows quick-unlock envelopes).
+#[cfg(windows)]
+pub(crate) fn aead_seal_slot(key: &[u8; KEY_LEN], aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
+    kdf::seal(key, aad, plain)
+}
+
+/// AEAD-opens a short secret sealed by [`aead_seal_slot`].
+#[cfg(windows)]
+pub(crate) fn aead_open_slot(
+    key: &[u8; KEY_LEN],
+    aad: &[u8],
+    sealed: &[u8],
+) -> Option<Zeroizing<Vec<u8>>> {
+    kdf::open(key, aad, sealed)
 }
 
 /// The device metadata name holding a vault's rollback anchor.
@@ -629,6 +673,40 @@ impl Unlocked {
         Ok(())
     }
 
+    /// Deletes `vault` from this device: its directory and its rollback
+    /// anchor. The anchor goes first (a crash then leaves the vault whole and
+    /// unanchored, which opens as a vault never anchored does), then one
+    /// rename moves the directory out of `v/`, the commit point: before it
+    /// the vault is whole, after it gone. What it moved is cleared now, or
+    /// at the next unlock after a crash. Pack's files are never renamed
+    /// (W1): the rename is of the directory holding them.
+    pub fn delete_vault(&self, vault: VaultId) -> Result<()> {
+        let mut inner = self.inner();
+        // Closing it releases its writer lock.
+        inner.vaults.remove(&vault);
+        let name = anchor_name(&vault);
+        if let Some(previous) = inner.meta.remove(&name) {
+            let slots = inner.local.slots.clone();
+            if let Err(err) = self.commit_device(&mut inner, &slots) {
+                inner.meta.insert(name, previous);
+                return Err(err);
+            }
+        }
+        let from = self.vault_dir(&vault);
+        let to = deleted_dir(&self.dir, &vault);
+        if to.exists() {
+            fs::remove_dir_all(&to)?;
+        }
+        match fs::rename(&from, &to) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+        deadbolt_os::fs::sync_dir(&self.dir.join(VAULTS))?;
+        fs::remove_dir_all(&to)?;
+        Ok(())
+    }
+
     /// Reads a metadata value.
     pub fn meta_get(&self, name: &str) -> Result<Option<Zeroizing<Vec<u8>>>> {
         let mut inner = self.inner();
@@ -732,14 +810,45 @@ impl Unlocked {
     /// Wraps the root under `key`, beside the opaque platform `token`,
     /// replacing any earlier biometric slot.
     pub fn set_biometric(&self, key: &[u8; KEY_LEN], token: &[u8]) -> Result<()> {
+        use std::io::Write;
         if token.is_empty() {
             return Err(Error::InvalidBiometric);
         }
         let sealed = kdf::seal(key, &[AAD_BIOMETRIC, token].concat(), self.root.as_ref())?;
         let file = [&(token.len() as u32).to_be_bytes()[..], token, &sealed].concat();
-        let inner = self.inner();
-        inner.device.blocks().delete(BIOMETRIC)?;
-        inner.device.blocks().create_new(BIOMETRIC, &file)?;
+        let _inner = self.inner();
+        let dir = self.dir.join(DEVICE);
+        let dest = dir.join(BIOMETRIC);
+        // Atomic rename-replace avoids leaving the slot missing on crash and
+        // avoids NTFS `DELETE_PENDING` collisions from delete + create_new.
+        #[cfg(windows)]
+        {
+            let (mut tmp, tmp_path) =
+                deadbolt_os::fs::create_private_temp_file(&dir, ".biometric-")?;
+            let written = (|| -> std::io::Result<()> {
+                tmp.write_all(&file)?;
+                deadbolt_os::fs::sync_file(&tmp)?;
+                drop(tmp);
+                deadbolt_os::fs::replace_file_atomic(&tmp_path, &dest)?;
+                deadbolt_os::fs::sync_dir(&dir)
+            })();
+            if written.is_err() {
+                let _removed = deadbolt_os::fs::delete_posix(&tmp_path);
+            }
+            written?;
+        }
+        #[cfg(not(windows))]
+        {
+            let mut builder = tempfile::Builder::new();
+            builder.prefix(".biometric-");
+            #[cfg(unix)]
+            builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600));
+            let mut tmp = builder.tempfile_in(&dir)?;
+            tmp.write_all(&file)?;
+            deadbolt_os::fs::sync_file(tmp.as_file())?;
+            tmp.persist(&dest).map_err(|e| e.error)?;
+            deadbolt_os::fs::sync_dir(&dir)?;
+        }
         Ok(())
     }
 
@@ -761,6 +870,17 @@ impl Unlocked {
             Err(e) => return Err(e.into()),
         };
         Ok(open_biometric(&file, key).is_ok_and(|root| *root == *self.root))
+    }
+
+    /// Domain-separated key derived from `device_root` used to seal/open the
+    /// Windows Hello `root_refresh_box` so passphrase unlock refreshes the
+    /// slot's timestamp with zero interactive Windows Hello dialogs.
+    #[cfg(windows)]
+    pub fn win_hello_refresh_key(&self) -> Zeroizing<[u8; KEY_LEN]> {
+        Zeroizing::new(blake3::derive_key(
+            "deadbolt/win-hello-refresh/v1",
+            self.root.as_ref(),
+        ))
     }
 
     /// Removes the biometric slot. Returns whether there was one.

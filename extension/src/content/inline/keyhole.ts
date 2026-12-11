@@ -106,8 +106,8 @@ function make(): HTMLElement {
   const b = document.createElement("button")
   b.type = "button"
   b.tabIndex = -1
-  b.setAttribute("aria-label", "Deadbolt")
-  b.title = "Deadbolt"
+  b.setAttribute("aria-label", "Shuvbolt")
+  b.title = "Shuvbolt"
   b.append(keyholeSvg())
   // The field keeps focus: a press here is about it.
   b.addEventListener("mousedown", (e) => {

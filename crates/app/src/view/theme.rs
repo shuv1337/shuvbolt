@@ -1,9 +1,24 @@
 //! Shared typography, geometry, motion presets and icons across views.
 
+use std::borrow::Cow;
+use std::sync::OnceLock;
+
 use rune::{Chrome, Color, El, Icon, TextStyle, Transition, icon, row};
 use rune_kit::Kit;
 
 use crate::model::BAR_W;
+
+/// The theme's kit without keyboard focus rings: the app marks the keyboard's
+/// place with row fills, never an outline.
+pub(crate) fn kit(dark: bool) -> &'static Kit {
+    static LIGHT: OnceLock<Kit> = OnceLock::new();
+    static DARK: OnceLock<Kit> = OnceLock::new();
+    (if dark { &DARK } else { &LIGHT }).get_or_init(|| {
+        let mut k = rune_theme_opencode::kit(dark).clone();
+        k.c.border_focus = Color::TRANSPARENT;
+        k
+    })
+}
 
 /// The main window: content under a transparent title bar, with the traffic
 /// lights centred in the shell's 48 pt band.
@@ -60,6 +75,25 @@ pub(crate) fn card(k: &Kit, key: &str) -> El {
         })
 }
 
+/// `k` for a floating card's default action (`ButtonVariant::Contrast`). In
+/// dark mode the theme's `bg_contrast` is a mid gray that reads as half
+/// disabled beside light mode's near-black button, so the action inverts the
+/// card instead, as the extension popup's primary does: a `text_strong` fill
+/// with `bg_base` ink, brightening on hover and dimming on press. Light mode
+/// keeps the theme's own button.
+pub(crate) fn crisp_contrast(k: &Kit) -> Cow<'_, Kit> {
+    if !k.dark {
+        return Cow::Borrowed(k);
+    }
+    let mut crisp = k.clone();
+    crisp.c.bg_contrast = k.c.text_strong;
+    crisp.c.text_contrast = k.c.bg_base;
+    crisp.c.icon_contrast = k.c.bg_base;
+    crisp.c.contrast_hover = k.c.white.alpha(0.5);
+    crisp.c.contrast_pressed = k.c.black.alpha(0.1);
+    Cow::Owned(crisp)
+}
+
 /// Tabular figures so counts and countdown digits hold one width.
 pub(crate) fn tnum(style: TextStyle) -> TextStyle {
     style.features("'tnum' 1")
@@ -91,9 +125,24 @@ macro_rules! glyph {
 }
 
 glyph!(
-    LOGIN,
+    pub(crate) LOGIN,
     "kind-login",
     r#"<circle cx="5.25" cy="10.75" r="2.75" stroke="currentColor" stroke-width="1.25"/><path d="M7.2 8.8L13 3M10.6 5.4l1.6 1.6M12.1 3.9l1.15 1.15" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>"#
+);
+glyph!(
+    pub(crate) GLOBE,
+    "ask-globe",
+    r#"<circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.25"/><ellipse cx="8" cy="8" rx="2.45" ry="5.5" stroke="currentColor" stroke-width="1.25"/><path d="M2.65 8h10.7" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>"#
+);
+glyph!(
+    pub(crate) BROWSER,
+    "ask-browser",
+    r#"<rect x="2.25" y="3" width="11.5" height="10" rx="1.75" stroke="currentColor" stroke-width="1.25"/><path d="M2.25 6.25h11.5M4.6 4.65h.01M6.45 4.65h.01" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>"#
+);
+glyph!(
+    pub(crate) KEYHOLE,
+    "ask-keyhole",
+    r#"<circle cx="8" cy="5.85" r="2.65" stroke="currentColor" stroke-width="1.25"/><path d="M6.9 8.2L5.95 13h4.1L9.1 8.2" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>"#
 );
 glyph!(
     CARD,
@@ -184,6 +233,51 @@ glyph!(
     pub(crate) SLIDERS,
     "sliders",
     r#"<path d="M2.75 5h6M11.75 5h1.5M2.75 11h1.5M7.25 11h6" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/><circle cx="10.25" cy="5" r="1.5" stroke="currentColor" stroke-width="1.25"/><circle cx="5.75" cy="11" r="1.5" stroke="currentColor" stroke-width="1.25"/>"#
+);
+glyph!(
+    pub(crate) DEVICES,
+    "deadbolt-devices",
+    r#"<path d="M10.25 4.25V3.5c0-.41-.34-.75-.75-.75h-6.5c-.41 0-.75.34-.75.75v5.75M1.25 11.25h8" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/><rect x="11" y="5.75" width="3.75" height="7.5" rx="0.9" stroke="currentColor" stroke-width="1.25"/>"#
+);
+/// A device's kind, as Devices draws it: 24-point paths.
+macro_rules! device_glyph {
+    ($ident:ident, $name:literal, $body:literal) => {
+        pub(crate) static $ident: Icon = Icon {
+            name: $name,
+            view: 24.0,
+            body: $body,
+        };
+    };
+}
+device_glyph!(
+    LAPTOP,
+    "device-laptop",
+    r#"<path d="M4.5 15.5V7a2 2 0 0 1 2-2h11a2 2 0 0 1 2 2v8.5" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M2 15.5h20v.8a2.2 2.2 0 0 1-2.2 2.2H4.2A2.2 2.2 0 0 1 2 16.3z" stroke="currentColor" stroke-width="1.5" fill="none" stroke-linejoin="round"/>"#
+);
+device_glyph!(
+    DESKTOP,
+    "device-desktop",
+    r#"<rect x="3" y="4" width="18" height="12.5" rx="2" stroke="currentColor" stroke-width="1.5" fill="none"/><path d="M12 16.5V20M8.5 20h7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#
+);
+device_glyph!(
+    PHONE,
+    "device-phone",
+    r#"<rect x="7" y="2.5" width="10" height="19" rx="2.6" stroke="currentColor" stroke-width="1.5" fill="none"/><path d="M10.75 5.6h2.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#
+);
+device_glyph!(
+    DEVICE_BROWSER,
+    "device-browser",
+    r#"<circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.5" fill="none"/><circle cx="12" cy="12" r="3.6" stroke="currentColor" stroke-width="1.5" fill="none"/><path d="M20.2 8.4H12M4.75 6.6 8.9 13.8M11 20.9l4.1-7.1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#
+);
+device_glyph!(
+    CHECK,
+    "device-check",
+    r#"<path d="m5 12.5 4.5 4.5L19 7.5" stroke="currentColor" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+glyph!(
+    pub(crate) ACTIVITY,
+    "deadbolt-activity",
+    r#"<circle cx="8" cy="8" r="5.75" stroke="currentColor" stroke-width="1.25"/><path d="M8 4.75V8l2.25 1.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>"#
 );
 glyph!(
     pub PLUS,
@@ -292,4 +386,44 @@ pub(crate) fn icon_tile(k: &Kit, glyph: &'static Icon, color: Color, size: f32, 
 /// A tile with the item's kind glyph: quiet, one tone, as Seer's glyphs.
 pub(crate) fn glyph_tile(k: &Kit, kind: &str, size: f32, radius: f32) -> El {
     icon_tile(k, kind_icon(kind), k.c.icon_base, size, radius)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WCAG contrast between two opaque linear-sRGB colours.
+    fn contrast(a: Color, b: Color) -> f32 {
+        let l = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+        let (hi, lo) = (l(a).max(l(b)), l(a).min(l(b)));
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn the_default_action_reads_as_crisply_in_dark_mode_as_in_light() {
+        let light = rune_theme_opencode::kit(false);
+        assert!(
+            matches!(crisp_contrast(light), Cow::Borrowed(_)),
+            "light mode keeps the theme's button"
+        );
+        let light_ratio = contrast(light.c.bg_contrast, light.c.text_contrast);
+
+        let dark = rune_theme_opencode::kit(true);
+        let crisp = crisp_contrast(dark);
+        let ink = contrast(crisp.c.bg_contrast, crisp.c.text_contrast);
+        assert!(
+            ink >= 7.0,
+            "AAA ink on the dark-mode default action ({ink:.1})"
+        );
+        assert!(
+            ink >= light_ratio * 0.9,
+            "dark ({ink:.1}) is as crisp as light ({light_ratio:.1})"
+        );
+        let lift = contrast(crisp.c.bg_contrast, dark.c.bg_base);
+        let theme = contrast(dark.c.bg_contrast, dark.c.bg_base);
+        assert!(
+            lift > theme * 2.0,
+            "stands off the card ({lift:.1}) far more than the theme's mid gray ({theme:.1})"
+        );
+    }
 }

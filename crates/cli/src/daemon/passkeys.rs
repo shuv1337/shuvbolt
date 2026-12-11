@@ -59,53 +59,7 @@ impl Drop for PasskeyPromptGuard<'_> {
     }
 }
 
-/// An assertion proves the credential was usable. Clearing metadata never
-/// removes key material; an RP's advisory rejection is recoverable too.
-pub(super) fn confirm(
-    s: &mut super::Loaded,
-    passkey: &crate::protocol::LoginRef,
-    rp: &str,
-    next_sign_count: Option<u32>,
-) -> Result<bool> {
-    let (_, item) = find(s, passkey, rp)?;
-    let clear_flags =
-        item.fields.contains_key("unconfirmed") || item.fields.contains_key("rp-unknown");
-    if !clear_flags && next_sign_count.is_none() {
-        return Ok(false);
-    }
-    let count_kind = if item
-        .fields
-        .get("sign-count")
-        .is_some_and(|f| f.kind.is_secret())
-    {
-        "secret"
-    } else {
-        "text"
-    };
-    let fields = next_sign_count
-        .map(|count| {
-            vec![crate::protocol::FieldInput {
-                name: "sign-count".into(),
-                kind: Some(count_kind.into()),
-                value: count.to_string(),
-            }]
-        })
-        .unwrap_or_default();
-    let unset: Vec<String> = if clear_flags {
-        vec!["unconfirmed".into(), "rp-unknown".into()]
-    } else {
-        Vec::new()
-    };
-    deadbolt_engine::items::set(
-        s,
-        Some(&passkey.vault),
-        std::slice::from_ref(&passkey.item),
-        fields,
-        None,
-        &unset,
-    )?;
-    Ok(true)
-}
+pub(super) use deadbolt_engine::passkeys::confirm;
 
 impl Session {
     fn recently_verified(&self, vault: VaultId, grace: Duration, now: Instant) -> bool {
@@ -219,7 +173,7 @@ impl Daemon {
                 finish(&mut sign, &made);
                 sign.end();
                 let made = made?;
-                self.sync_now.notify_one();
+                self.push_changes();
                 Ok(Reply::PasskeyCreated {
                     passkey: made.passkey,
                     credential_id: made.credential_id,
@@ -257,7 +211,7 @@ impl Daemon {
                 span.end();
                 let (signed, confirmed) = signed?;
                 if confirmed {
-                    self.sync_now.notify_one();
+                    self.push_changes();
                 }
                 Ok(Reply::PasskeyAssertion {
                     credential_id: signed.credential_id,
@@ -336,7 +290,21 @@ impl Daemon {
         let mode = biometric::SlotMode::touch_id(config.touch_id_watch());
         let bio = self.biometric_status();
         let max_age = config.passphrase_after().ok()?.map(|d| d.as_secs());
-        let token = self.with(|s| Ok(s.store.biometric_token()?)).ok()??;
+        let token = self
+            .with(|s| {
+                #[cfg(windows)]
+                {
+                    #[cfg(test)]
+                    let has_hook = lock(&self.biometric_hook).is_some();
+                    #[cfg(not(test))]
+                    let has_hook = false;
+                    if !has_hook && biometric::windows::load_anchor(&s.store)?.is_none() {
+                        return Ok(None);
+                    }
+                }
+                Ok(s.store.biometric_token()?)
+            })
+            .ok()??;
         let meta = biometric::token_meta(Some(&token))?;
         (bio.can_use(mode, meta) && meta.is_ready_for(mode, max_age, None, session::now()))
             .then_some((token, mode, max_age))
@@ -377,11 +345,16 @@ impl Daemon {
         if verify == Verify::Discouraged {
             return Ok(false);
         }
+        let label = if cfg!(windows) {
+            "Windows Hello"
+        } else {
+            "Touch ID"
+        };
         let Some((token, mode, max_age_secs)) = self.verification_slot() else {
             let Some(passphrase) = passphrase else {
                 if verify == Verify::Required {
                     return Err(anyhow!(
-                        "this site requires user verification: enter your passphrase or enable Touch ID"
+                        "this site requires user verification: enter your passphrase or enable {label}"
                     ));
                 }
                 return Ok(false);
@@ -402,9 +375,57 @@ impl Daemon {
             }
             return Ok(true);
         };
+        #[cfg(windows)]
+        {
+            #[cfg(test)]
+            let has_hook = lock(&self.biometric_hook).is_some();
+            #[cfg(not(test))]
+            let has_hook = false;
+
+            if !has_hook {
+                let (anchor, session_epoch) = self.with(|s| {
+                    let anchor = biometric::windows::load_anchor(&s.store)?;
+                    Ok((anchor, s.epoch))
+                })?;
+                let Some(anchor) = anchor else {
+                    return Err(anyhow!("{label} is not set up"));
+                };
+                let cancel = biometric::CancelHandle::new();
+                let prompt = PasskeyPromptGuard::claim(&self.passkey_prompt, cancel.clone())
+                    .ok_or_else(|| anyhow!("a passkey is already waiting for {label}"))?;
+                let verify_task = {
+                    let cancel = cancel.clone();
+                    let reason = reason.to_string();
+                    tokio::task::spawn_blocking(move || {
+                        biometric::windows::verify_uv_transcript(
+                            &anchor,
+                            &reason,
+                            None,
+                            session_epoch,
+                            &cancel,
+                            biometric::PROMPT_TIMEOUT,
+                        )
+                    })
+                };
+                let outcome = tokio::select! {
+                    outcome = verify_task => outcome,
+                    () = conv.closed() => {
+                        return Err(fail(ErrorCode::Cancelled, "the request was cancelled"));
+                    }
+                };
+                drop(prompt);
+                return match outcome? {
+                    Ok(()) => Ok(true),
+                    Err(biometric::UnlockError::Cancelled | biometric::UnlockError::TimedOut) => {
+                        Err(fail(ErrorCode::Cancelled, format!("{label} was cancelled")))
+                    }
+                    Err(error) => Err(anyhow!("{label} failed: {error}")),
+                };
+            }
+        }
         let cancel = biometric::CancelHandle::new();
         let prompt = PasskeyPromptGuard::claim(&self.passkey_prompt, cancel.clone())
-            .ok_or_else(|| anyhow!("a passkey is already waiting for Touch ID"))?;
+            .ok_or_else(|| anyhow!("a passkey is already waiting for {label}"))?;
         let unseal = {
             let cancel = cancel.clone();
             let reason = reason.to_string();
@@ -439,12 +460,12 @@ impl Daemon {
             // A cancel and a prompt nobody answered end the same way here,
             // and by their code: no caller reads the message to tell.
             Err(biometric::UnlockError::Cancelled | biometric::UnlockError::TimedOut) => {
-                return Err(fail(ErrorCode::Cancelled, "Touch ID was cancelled"));
+                return Err(fail(ErrorCode::Cancelled, format!("{label} was cancelled")));
             }
-            Err(error) => return Err(anyhow!("Touch ID failed: {error}")),
+            Err(error) => return Err(anyhow!("{label} failed: {error}")),
         };
         if !self.with(|s| Ok(s.store.check_biometric(&key)?))? {
-            return Err(anyhow!("Touch ID returned a key this vault doesn't know"));
+            return Err(anyhow!("{label} returned a key this vault doesn't know"));
         }
         Ok(true)
     }
@@ -768,6 +789,7 @@ pub(super) mod tests {
         use std::time::Duration;
 
         use deadbolt_net::{Node, NodeConfig, PeerId};
+        #[cfg(unix)]
         use tokio::net::UnixStream;
         use tokio::sync::{mpsc, watch};
 
@@ -798,7 +820,8 @@ pub(super) mod tests {
             let mut loaded = Loaded::open(dir.path(), b"test").unwrap();
             loaded.create_vault("personal").unwrap();
             let key = crate::disk::generate_biometric_key().unwrap();
-            let mut token = b"DBSE\x01\x01".to_vec();
+            let mut token = Vec::from(biometric::MAGIC.as_slice());
+            token.extend_from_slice(&[1, 1]);
             token.extend_from_slice(&session::now().to_le_bytes());
             token.extend_from_slice(b"payload");
             loaded.store.set_biometric(&key, &token).unwrap();
@@ -825,8 +848,21 @@ pub(super) mod tests {
         }
 
         pub(in crate::daemon) fn conversation() -> (Conversation, watch::Sender<bool>) {
-            let (socket, _client) = UnixStream::pair().unwrap();
-            let (_, write) = socket.into_split();
+            #[cfg(unix)]
+            let write = {
+                let (socket, _client) = UnixStream::pair().unwrap();
+                socket.into_split().1
+            };
+            #[cfg(windows)]
+            let write = {
+                static NEXT: AtomicUsize = AtomicUsize::new(0);
+                let id = NEXT.fetch_add(1, Ordering::Relaxed);
+                let name = format!(r"\\.\pipe\deadbolt-test-conv-{}-{id}", std::process::id());
+                let server =
+                    deadbolt_os::net::create_named_pipe_server(std::path::Path::new(&name), true)
+                        .unwrap();
+                tokio::io::split(server).1
+            };
             let (closed, rx) = watch::channel(false);
             let conv = Conversation {
                 write: tokio::sync::Mutex::new(write),
@@ -1221,8 +1257,9 @@ pub(super) mod tests {
             );
 
             // Install a device-session fixture for the mocked unseal.
-            let mut token = b"DBSE\x01\x02".to_vec();
-            token.extend_from_slice(&session::now().to_le_bytes());
+            let mut token =
+                biometric::encode_header_with_flags(biometric::FLAG_DEVICE_SESSION, session::now())
+                    .to_vec();
             token.push(16);
             token.extend_from_slice(&daemon.biometric_status().boot_uuid.unwrap());
             token.extend_from_slice(b"payload");
@@ -1245,6 +1282,7 @@ pub(super) mod tests {
                     .await
                     .unwrap()
             );
+            assert!(daemon.status().unlocked);
             assert!(
                 daemon
                     .with(|s| Ok(s.passkey_verified_at.is_empty()))
@@ -1253,6 +1291,7 @@ pub(super) mod tests {
             daemon.lock().await;
         }
 
+        #[cfg(target_os = "macos")]
         #[tokio::test]
         async fn watch_approval_starts_passkey_grace_after_opt_in() {
             let f = unlocked().await;
@@ -1508,12 +1547,12 @@ pub(super) mod tests {
                 .run(passphrase_create(Verify::Required, "bob", None), &ctx)
                 .await
                 .unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("enter your passphrase or enable Touch ID"),
-                "{error}"
-            );
+            let expected = if cfg!(windows) {
+                "enter your passphrase or enable Windows Hello"
+            } else {
+                "enter your passphrase or enable Touch ID"
+            };
+            assert!(error.to_string().contains(expected), "{error}");
             assert_eq!(count(&f.daemon), 1, "nothing stored");
             assert!(
                 f.daemon

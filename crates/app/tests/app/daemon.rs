@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use deadbolt_app::daemon::{Daemon, Job, Window};
 use deadbolt_app::model::{App, Screen};
-use deadbolt_app::onboarding::worker::{ALREADY_SET_UP, NewDevice, Progress, Stage, Worker};
+use deadbolt_app::onboarding::worker::{ALREADY_SET_UP, NewDevice, Progress, Worker};
 use deadbolt_app::onboarding::{Flow, Step};
 use deadbolt_app::view::Severity;
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
@@ -380,6 +380,95 @@ fn app(device: &Device) -> Runtime<App> {
     rt
 }
 
+/// [`app`] on Devices, its adds and vault requests live too.
+fn devices_app(device: &Device) -> Runtime<App> {
+    let mut rt = app(device);
+    rt.state.devices.adder =
+        deadbolt_app::devices::worker::Worker::new(device.paths(), device.launch());
+    rt.state.devices.vaults = Worker::new(device.paths(), device.launch());
+    until(&mut rt, "the vault", |s| {
+        s.screen == Screen::Vault && s.loaded
+    });
+    rt.update(|s, _| s.open_devices());
+    until(&mut rt, "its devices", |s| s.devices.loaded);
+    rt
+}
+
+/// One device shows a code from Add device, the other enters it in Join a
+/// vault, and that is the whole approval: no CLI on either side.
+#[test]
+fn devices_add_and_join_in_the_app() {
+    use deadbolt_app::devices::Mode;
+    let inviter = Device::new();
+    inviter.run(&["init", "--device-name", "studio"]);
+    let joiner = Device::new();
+    joiner.run(&["init", "--device-name", "laptop"]);
+    let mut a = devices_app(&inviter);
+    let mut b = devices_app(&joiner);
+    assert_eq!(a.state.devices.list.len(), 1, "studio alone");
+    assert!(a.state.devices.list[0].this);
+
+    a.update(|s, tx| s.devices_mode(Mode::Add, tx));
+    until(&mut a, "the code", |s| s.devices.code.is_some());
+    let code = a.state.devices.code.as_ref().unwrap().0.as_str().to_owned();
+    b.update(move |s, tx| {
+        s.devices_mode(Mode::Join, tx);
+        s.devices.field.replace_text(code);
+        s.join_vault();
+    });
+    until(&mut a, "the joined device", |s| {
+        assert!(s.devices.problem.is_none(), "{:?}", s.devices.problem);
+        s.devices.joined.is_some()
+    });
+    let joined = a.state.devices.joined.as_ref().unwrap().0.name.clone();
+    assert_eq!(joined.as_deref(), Some("laptop"));
+    until(&mut a, "two devices", |s| s.devices.list.len() == 2);
+    // studio takes laptop out again, and its list shows studio alone.
+    let laptop = a
+        .state
+        .devices
+        .list
+        .iter()
+        .find(|d| !d.this)
+        .unwrap()
+        .id
+        .clone();
+    a.update(move |s, tx| {
+        s.close_devices_sheet(tx);
+        s.confirm_remove(&laptop, tx);
+        s.remove_device();
+    });
+    until(&mut a, "one device", |s| {
+        assert!(s.devices.problem.is_none(), "{:?}", s.devices.problem);
+        s.devices.mode == Mode::List && s.devices.list.len() == 1
+    });
+    until(&mut b, "the join", |s| {
+        assert!(s.devices.problem.is_none(), "{:?}", s.devices.problem);
+        s.devices.noted.is_some() || s.devices.mode == Mode::List
+    });
+}
+
+/// Create a vault from Devices: its recovery kit goes to the save step, as
+/// a first vault's does.
+#[test]
+fn devices_create_a_vault_shows_its_recovery_kit() {
+    use deadbolt_app::devices::Mode;
+    let device = Device::new();
+    device.run(&["init"]);
+    let mut rt = devices_app(&device);
+    rt.update(|s, tx| {
+        s.devices_mode(Mode::Create, tx);
+        s.devices.field.replace_text("work");
+        s.create_vault();
+    });
+    until(&mut rt, "the recovery kit", |s| {
+        assert!(s.devices.problem.is_none(), "{:?}", s.devices.problem);
+        matches!(s.onboarding.step, Step::Recovery(_))
+    });
+    assert_eq!(rt.state.screen, Screen::Onboarding);
+    assert!(device.output(&["vault", "ls"]).contains("work"));
+}
+
 fn text(board: &rune::clipboard::MemoryClipboard) -> Option<String> {
     board.text().map(|t| t.as_str().to_owned())
 }
@@ -391,13 +480,18 @@ fn type_text(rt: &mut Runtime<App>, text: &str) {
     rt.frame(1.0 / 60.0);
 }
 
-/// Picks `flow` on the welcome screen and fills the form for a new device.
-fn fill_form(rt: &mut Runtime<App>, flow: Flow, name: &str) {
+/// Picks Create on the welcome screen and chooses the passphrase.
+fn create_form(rt: &mut Runtime<App>) {
     until(rt, "the welcome screen", |s| s.screen == Screen::Onboarding);
     assert!(shows(rt, "Shuvbolt"));
-    rt.update(|s, _| s.choose(flow));
-    rt.update(|s, _| s.onboarding.device = rune::TextEdit::new(name));
+    rt.update(|s, _| s.onboarding.suggested_device = Some("alpha".into()));
+    rt.update(|s, _| s.choose(Flow::Create));
     rt.frame(1.0 / 60.0);
+    passphrase(rt);
+}
+
+/// Types the passphrase, ⏎, the repeat, ⏎.
+fn passphrase(rt: &mut Runtime<App>) {
     type_text(rt, PASSPHRASE);
     rt.key(key(Key::Enter));
     rt.frame(1.0 / 60.0);
@@ -411,11 +505,21 @@ fn fill_form(rt: &mut Runtime<App>, flow: Flow, name: &str) {
     rt.key(key(Key::Enter));
 }
 
+/// Picks Join on the welcome screen and types `code`; this device joins as "beta".
+fn join_code(rt: &mut Runtime<App>, code: &str) {
+    until(rt, "the welcome screen", |s| s.screen == Screen::Onboarding);
+    rt.update(|s, _| s.onboarding.suggested_device = Some("beta".into()));
+    rt.update(|s, _| s.choose(Flow::Join));
+    rt.frame(1.0 / 60.0);
+    type_text(rt, code);
+    rt.key(key(Key::Enter));
+}
+
 #[test]
 fn create_a_vault_in_the_app() {
     let device = Device::new();
     let mut rt = app(&device);
-    fill_form(&mut rt, Flow::Create, "alpha");
+    create_form(&mut rt);
     until(&mut rt, "creating", |s| {
         matches!(s.onboarding.step, Step::Working(_) | Step::Recovery(_))
     });
@@ -427,7 +531,7 @@ fn create_a_vault_in_the_app() {
     for _ in 0..30 {
         rt.frame(1.0 / 60.0);
     }
-    assert!(shows(&rt, "Save your recovery kit"));
+    assert!(shows(&rt, "Recovery kit"));
     for n in 1..=24 {
         assert!(
             rt.elements()
@@ -436,19 +540,7 @@ fn create_a_vault_in_the_app() {
             "word {n} shows"
         );
     }
-    // Tick that the words are saved, then save them.
-    let confirm = rt
-        .elements()
-        .into_iter()
-        .rfind(|e| e.key.as_deref() == Some("save-confirm"))
-        .expect("the confirm checkbox");
-    let (x, y) = (
-        confirm.rect[0] + confirm.rect[2] / 2.0,
-        confirm.rect[1] + confirm.rect[3] / 2.0,
-    );
-    rt.pointer_down(x, y);
-    rt.pointer_up(x, y);
-    rt.frame(1.0 / 60.0);
+    // Save them.
     let save = rt
         .elements()
         .into_iter()
@@ -474,22 +566,6 @@ fn create_a_vault_in_the_app() {
     assert!(device.output(&["devices"]).contains("alpha"));
 }
 
-/// Shows a code on `device`'s app and pairs it from `inviter`; returns the
-/// inviter's `shuvbolt approve`.
-fn pair_from(rt: &mut Runtime<App>, inviter: &Device, form: bool) -> std::process::Child {
-    if form {
-        fill_form(rt, Flow::Join, "beta");
-    } else {
-        rt.update(|s, _| s.submit_join());
-    }
-    until(rt, "the code", |s| s.onboarding.code.is_some());
-    assert!(shows(rt, "Approve from your other device"));
-    let code = rt.state.onboarding.code.as_ref().unwrap().clone();
-    assert_eq!(code.split('-').count(), 5, "{}", code.as_str());
-    assert!(shows(rt, &format!("shuvbolt approve {}", code.as_str())));
-    inviter.spawn(&["approve", &code])
-}
-
 #[test]
 fn join_from_another_device_in_the_app() {
     let inviter = Device::new();
@@ -501,9 +577,17 @@ fn join_from_another_device_in_the_app() {
         "url=github.com",
         "password=hunter22",
     ]);
+    let (mut add, code) = inviter.add_code();
+    assert_eq!(code.split('-').count(), 4, "{code}");
     let device = Device::new();
     let mut rt = app(&device);
-    let mut pair = pair_from(&mut rt, &inviter, true);
+    join_code(&mut rt, &code.replace('-', " "));
+    // The vault arrives first and waits for this device's passphrase.
+    until(&mut rt, "the passphrase step", |s| {
+        s.onboarding.step == Step::Passphrase
+    });
+    assert!(shows(&rt, "Create a passphrase"));
+    passphrase(&mut rt);
     until(&mut rt, "joined", |s| {
         matches!(s.onboarding.step, Step::Done { .. })
     });
@@ -513,87 +597,82 @@ fn join_from_another_device_in_the_app() {
         "{:?}",
         rt.state.onboarding.step
     );
-    assert!(rt.state.onboarding.code.is_none(), "the code is wiped");
+    assert!(
+        rt.state.onboarding.code.text.is_empty(),
+        "the code is wiped"
+    );
     until(&mut rt, "the synced vault", |s| {
         s.screen == Screen::Vault && s.items.len() == 1
     });
     assert_eq!(rt.state.items[0].label, "github.com");
     assert!(
-        pair.wait().unwrap().success(),
+        add.wait().unwrap().success(),
         "the inviter added this device"
     );
+    // Named after the computer, with the passphrase chosen after the welcome.
+    assert!(device.output(&["devices"]).contains("beta"));
+    device.run(&["lock"]);
+    device.run(&["unlock"]);
 }
 
+/// A code no device shows: the words stay, one line says so, and nothing
+/// was set up.
 #[test]
-fn cancelling_a_join_keeps_the_device_set_up_and_ends_the_code() {
+fn a_code_no_device_shows_saves_nothing() {
+    let device = Device::new().with_var("DEADBOLT_TEST_PAIR_FIND_SECS", "2");
+    let mut rt = app(&device);
+    join_code(&mut rt, "violin garden tiger lamp");
+    until(&mut rt, "the notice", |s| {
+        s.onboarding.step == Step::Join && s.onboarding.notice.is_some()
+    });
+    let o = &rt.state.onboarding;
+    let notice = o.notice.clone().unwrap();
+    assert_eq!(
+        notice.title, "No device is showing that code.",
+        "{notice:?}"
+    );
+    assert_eq!(o.code.text, "violin garden tiger lamp", "the words stay");
+    assert!(!o.device_ready);
+    assert!(!status(&device).initialized, "nothing was saved");
+}
+
+/// Cancelling once the vault has arrived, at the passphrase: nothing is
+/// saved on this device.
+#[test]
+fn cancelling_at_the_passphrase_saves_nothing() {
     let inviter = Device::new();
-    inviter.run(&["init"]);
+    inviter.run(&["init", "--device-name", "studio"]);
+    let (mut add, code) = inviter.add_code();
     let device = Device::new();
     let mut rt = app(&device);
-    for form in [true, false] {
-        // The second try needs no passphrase.
-        if form {
-            fill_form(&mut rt, Flow::Join, "beta");
-        } else {
-            rt.update(|s, _| s.submit_join());
-        }
-        until(&mut rt, "the code", |s| s.onboarding.code.is_some());
-        let code = rt.state.onboarding.code.as_ref().unwrap().clone();
-        rt.key(key(Key::Escape));
-        until(&mut rt, "the neutral notice", |s| {
-            s.onboarding.step == Step::Join
-                && s.onboarding
-                    .notice
-                    .as_ref()
-                    .is_some_and(|n| n.severity == Severity::Neutral)
-        });
-        assert!(shows(&rt, "Join cancelled"));
-        assert!(rt.state.onboarding.code.is_none());
-        until(&mut rt, "the device set up", |s| s.onboarding.device_ready);
-        // The cancelled code no longer works.
-        let mut pair = inviter.spawn_with(
-            &["approve", &code],
-            &[("DEADBOLT_TEST_PAIR_FIND_SECS", "2")],
-        );
-        assert!(!pair.wait().unwrap().success());
-    }
-    assert!(device.output(&["vault", "ls"]).trim().is_empty());
-}
-
-#[test]
-fn cancelling_a_join_during_setup_waits_for_it() {
-    let device = Device::new().with_slow_kdf();
-    let mut rt = app(&device);
-    fill_form(&mut rt, Flow::Join, "beta");
-    until(&mut rt, "the slow setup", |s| {
-        s.onboarding.stage == Some(Stage::Protecting)
+    join_code(&mut rt, &code.replace('-', " "));
+    until(&mut rt, "the passphrase step", |s| {
+        s.onboarding.step == Step::Passphrase
     });
+    type_text(&mut rt, PASSPHRASE);
     rt.key(key(Key::Escape));
     rt.frame(1.0 / 60.0);
-    assert_eq!(
-        rt.state.onboarding.step,
-        Step::Working(Flow::Join),
-        "it waits for the setup the daemon is running"
-    );
     until(&mut rt, "the neutral notice", |s| {
         s.onboarding.step == Step::Join && s.onboarding.notice.is_some()
     });
     let o = &rt.state.onboarding;
-    // The form matches the daemon: set up, so no passphrase to type again
-    // (one typed now would never be used).
-    assert!(o.device_ready, "the form still asks for a passphrase");
     let notice = o.notice.clone().unwrap();
     assert_eq!(notice.severity, Severity::Neutral, "{notice:?}");
-    assert!(notice.body.contains("set up now"), "{notice:?}");
-    assert!(o.code.is_none(), "no code after the cancel");
-    // Set up with no vault: only the daemon's status names the device.
-    let status = tokio::runtime::Builder::new_current_thread()
+    assert!(o.passphrase.text.is_empty());
+    assert!(!o.device_ready);
+    assert!(!status(&device).initialized, "nothing was saved");
+    // The inviter admitted it; it shows there until removed.
+    assert!(add.wait().unwrap().success());
+}
+
+/// The daemon's status, read directly.
+fn status(device: &Device) -> deadbolt_proto::daemon::Status {
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
         .block_on(deadbolt_client::status(&device.paths()))
-        .expect("the daemon's status");
-    assert_eq!(status.device.and_then(|d| d.name).as_deref(), Some("beta"));
+        .expect("the daemon's status")
 }
 
 /// Runs `worker` until it reports the end of its request, collecting what it said.
@@ -635,13 +714,6 @@ fn a_device_set_up_meanwhile_refuses_the_new_passphrase() {
         matches!(seen.last(), Some(Progress::Created(Err(f))) if f.message == ALREADY_SET_UP),
         "{seen:?}"
     );
-    worker.join(2, new_device());
-    let seen = finish(&mut worker);
-    assert!(
-        matches!(seen.last(), Some(Progress::Joined(Err(f))) if f.message == ALREADY_SET_UP),
-        "{seen:?}"
-    );
-    assert!(!seen.iter().any(|p| matches!(p, Progress::Code(_))));
     assert!(!device.output(&["vault", "ls"]).contains("work"));
     // The passphrase it was set up with still unlocks it.
     device.run(&["lock"]);
@@ -676,9 +748,14 @@ fn the_app_follows_the_daemon() {
         "password=flyfly",
     ]);
     until(&mut rt, "the new item", |s| s.items.len() == 2);
-    assert!(shows(&rt, "fly.io"));
     assert_eq!(rt.state.selected, selected, "the selection stays");
     assert!(rt.state.detail.is_some(), "the selected item stays shown");
+    rt.update(|s, _| {
+        s.search = rune::TextEdit::new("fly");
+        s.search_changed();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(shows(&rt, "fly.io"), "a search finds it");
 
     device.run(&["lock"]);
     until(&mut rt, "the lock", |s| s.screen == Screen::Locked);

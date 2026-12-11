@@ -99,7 +99,7 @@ class Check:
         )
         self.require("update_url" not in manifest, path, "must not set update_url")
         if built:
-            self.require("nativeMessaging" in manifest["permissions"], path, "missing nativeMessaging")
+            self.require("nativeMessaging" not in manifest["permissions"], path, "standalone Chromium build must not have nativeMessaging")
             self.require(manifest.get("key") == key, path, "must use the checked-in manifest key")
 
     def guarded_jobs(self, path, required):
@@ -153,7 +153,8 @@ def canonical(c):
         "Shuvbolt.app", "Contents/MacOS/Shuvbolt",
         forbidden=("anomalyco/tap/deadbolt", "deadbolt.pw/install"),
     )
-    c.tokens("crates/app/src/binary.rs", '"Helpers/shuvbolt"', 'dir.join("shuvbolt")')
+    c.tokens("crates/app/src/binary.rs", '"Helpers/shuvbolt"', '"shuvbolt.exe"', 'dir.join(DAEMON_BIN)')
+    c.tokens("crates/app/build.rs", f'name="{APP_ID}"', 'rustc-link-arg-bin=shuvbolt-ui=')
     c.tokens("crates/cli/src/daemon/caller.rs", '"MacOS/Shuvbolt"', 'CallerClass::App => return "Shuvbolt"')
     c.tokens("crates/cli/src/desktop.rs", f'ID: &str = "{APP_ID}"', "Name=Shuvbolt")
     c.tokens("crates/app/src/lib.rs", f'APP_ID: &str = "{APP_ID}"', 'title: "Shuvbolt"')
@@ -172,7 +173,11 @@ def canonical(c):
         "ios/project.yml",
         f"PRODUCT_BUNDLE_IDENTIFIER: {APP_ID}.ios",
         f"PRODUCT_BUNDLE_IDENTIFIER: {APP_ID}.ios.autofill",
+        f"PRODUCT_BUNDLE_IDENTIFIER: {APP_ID}.ios.safari",
+        f"PRODUCT_BUNDLE_IDENTIFIER: {APP_ID}.ios.controls",
         f"AppGroupIdentifier: group.{APP_ID}.ios",
+        "DEVELOPMENT_TEAM: 7H54B326YZ",
+        "ITSAppUsesNonExemptEncryption: false",
         "CFBundleDisplayName: Shuvbolt",
         "PRODUCT_NAME: Shuvbolt",
         "ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon",
@@ -180,6 +185,8 @@ def canonical(c):
     )
     c.tokens("ios/Shared/KeychainStore.swift", f"{APP_ID}.ios", forbidden=("anomaly.deadbolt.ios",))
     c.tokens("ios/Shared/AppGroup.swift", f"group.{APP_ID}.ios", forbidden=("anomaly.deadbolt.ios",))
+    c.tokens("android/app/build.gradle.kts", f'applicationId = "{APP_ID}.android"')
+    c.tokens("android/app/src/main/res/values/strings.xml", '<string name="app_name">Shuvbolt</string>')
     for page in ("popup", "menu"):
         c.tokens(f"extension/static/{page}.html", "<title>Shuvbolt</title>")
         # Markup the extension shows: no Deadbolt text outside comments.
@@ -208,8 +215,8 @@ def compatibility(c):
         )
     c.tokens("crates/cli/tests/cli/migrate_v1.rs", r'b"deadbolt join consent v2\0"')
     c.tokens("crates/net/src/lib.rs", 'b"deadbolt/sync/1"', 'concat!("deadbolt/pair/", pair_version!())')
-    c.pattern("crates/net/src/lib.rs", r'macro_rules!\s*pair_version\s*\{\s*\(\)\s*=>\s*\{\s*"3"\s*\};?\s*\}', "pair_version!() must stay \"3\"")
-    c.tokens("crates/net/src/pair.rs", 'assert_eq!(PAIR_ALPN, b"deadbolt/pair/3");')
+    c.pattern("crates/net/src/lib.rs", r'macro_rules!\s*pair_version\s*\{\s*\(\)\s*=>\s*\{\s*"4"\s*\};?\s*\}', "pair_version!() must match upstream \"4\"")
+    c.tokens("crates/net/src/pair.rs", 'assert_eq!(PAIR_ALPN, b"deadbolt/pair/4");')
     c.tokens("crates/send/src/lib.rs", 'b"deadbolt/send/1"')
     c.tokens("crates/proto/src/browser.rs", 'NATIVE_HOST: &str = "anomaly.deadbolt.browser"')
     c.tokens("crates/cli/src/browser.rs", f'EXTENSION_ID: &str = "{EXTENSION_ID}"')
@@ -282,6 +289,8 @@ def release_boundary(c):
     )
     c.guarded_jobs(".github/workflows/release.yml", {"plan"})
     c.guarded_jobs(".github/workflows/deploy-site.yml", {"build", "deploy"})
+    c.pattern("ios/ci_scripts/ci_post_clone.sh", r'^#!/bin/sh\nset -eu\n\necho "Xcode Cloud distribution is disabled for Shuvbolt\." >&2\nexit 1', "Xcode Cloud hook must refuse before preparing a device build")
+    c.pattern("site/public/install.ps1", r"(?m)^if \(\[string\]::IsNullOrWhiteSpace\(\$ArchivePath\)\) \{\n    throw 'Shuvbolt has no Windows installer release channel\.", "Windows installer must refuse without an explicit local test archive")
     installer = "site/public/install"
     start = (ROOT / installer).read_text().splitlines()[:3]
     c.require(

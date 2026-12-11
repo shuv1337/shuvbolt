@@ -337,7 +337,7 @@ fn touch_id_auto_prompts_on_launch_and_focus_never_on_background_lock() {
         rt.elements().iter().any(|e| {
             e.text
                 .as_deref()
-                .is_some_and(|t| t.contains("Touch ID was reset; enter your passphrase"))
+                .is_some_and(|t| t.contains(crate::view::TOUCH_ID_RESET))
         }),
         "shows reset notice"
     );
@@ -357,9 +357,9 @@ fn touch_id_auto_prompts_on_launch_and_focus_never_on_background_lock() {
     assert!(!rt.state.touch_id_ready());
     assert!(
         rt.elements().iter().any(|e| {
-            e.text.as_deref().is_some_and(|t| {
-                t.contains("Enter your passphrase once to finish turning on Touch ID")
-            })
+            e.text
+                .as_deref()
+                .is_some_and(|t| t.contains(crate::view::TOUCH_ID_FINISH_SETUP))
         }),
         "shows first-time finish setup notice instead of reset notice"
     );
@@ -835,55 +835,6 @@ fn on_ssh_generated_locked_error_transitions_to_locked() {
     });
     assert_eq!(rt.state.screen, Screen::Locked);
     assert!(rt.state.edit.form.is_none());
-}
-
-#[test]
-fn on_generated_error_targets_active_generated_field_name() {
-    use crate::daemon::{Daemon, Failure, Job};
-
-    let mut rt = main("vault");
-    let (daemon, jobs, _replies) = Daemon::scripted();
-    rt.state.daemon = daemon;
-
-    // Open an SSH item form in fixing mode so `generates()` points to `passphrase`,
-    // not `password`.
-    rt.update(|s, _| {
-        s.new_item();
-        s.choose_type("ssh");
-        let form = s.edit.form.as_mut().unwrap();
-        form.fixing = true;
-        assert_eq!(
-            form.generates().map(|i| form.fields[i].name.as_str()),
-            Some("passphrase")
-        );
-        s.generate();
-    });
-    let seq = jobs
-        .try_iter()
-        .find_map(|j| match j {
-            Job::Generate { seq, .. } => Some(seq),
-            _ => None,
-        })
-        .expect("Generate queued");
-    rt.update(|s, tx| {
-        s.apply(
-            Done::Generated {
-                seq,
-                result: Err(Failure::new("generator unavailable")),
-            },
-            tx,
-        );
-    });
-    let problem = rt
-        .state
-        .edit
-        .form
-        .as_ref()
-        .unwrap()
-        .problem
-        .as_ref()
-        .expect("generation error recorded");
-    assert_eq!(problem.field.as_deref(), Some("passphrase"));
 }
 
 #[test]

@@ -31,7 +31,10 @@ export interface FakeChrome {
   popups: number[]
   session: Record<string, unknown>
   local: Record<string, unknown>
-  tabs: Record<number, { active: boolean; windowId: number; discarded?: boolean; status?: string }>
+  tabs: Record<number, { active: boolean; windowId: number; discarded?: boolean; status?: string; incognito?: boolean }>
+  windows: Record<number, { state?: string; focused?: boolean }>
+  updatedTabs: Array<{ tabId: number; update: { active?: boolean } }>
+  updatedWindows: Array<{ windowId: number; update: { focused?: boolean; state?: string } }>
   /** chrome.tabs.onUpdated listeners, and the browser saying a tab changed. */
   tabListeners: Array<(tabId: number, change: { status?: string }) => void>
   tabUpdated: (tabId: number, change: { status?: string }) => void
@@ -102,6 +105,9 @@ export function installChrome(): FakeChrome {
     session: {},
     local: {},
     tabs: { 1: { active: true, windowId: 7 } },
+    windows: { 7: { state: "normal", focused: true } },
+    updatedTabs: [],
+    updatedWindows: [],
     queries: [],
     tabListeners: [],
     tabUpdated: (tabId, change) => {
@@ -159,6 +165,20 @@ export function installChrome(): FakeChrome {
           .filter(([, tab]) => !query.active || tab.active)
           .map(([id, tab]) => ({ id: Number(id), ...tab }))
       },
+      update: async (tabId: number, update: { active?: boolean }) => {
+        fake.updatedTabs.push({ tabId, update })
+        const tab = fake.tabs[tabId]
+        if (!tab) throw new Error(`No tab with id: ${tabId}`)
+        if (update.active === true) {
+          for (const [, other] of Object.entries(fake.tabs)) {
+            if (other.windowId === tab.windowId) other.active = false
+          }
+          tab.active = true
+        } else if (update.active === false) {
+          tab.active = false
+        }
+        return { id: tabId, ...tab }
+      },
       create: async ({ url }: { url: string }) => void fake.opened.push(url),
       reload: async (tabId: number) => void fake.reloadedTabs.push(tabId),
       onUpdated: {
@@ -190,6 +210,20 @@ export function installChrome(): FakeChrome {
         get: async (key: string | string[]) => Object.fromEntries((Array.isArray(key) ? key : [key]).filter((k) => k in fake.local).map((k) => [k, fake.local[k]])),
         set: async (items: Record<string, unknown>) => void Object.assign(fake.local, structuredClone(items)),
         remove: async (key: string | string[]) => void (Array.isArray(key) ? key : [key]).forEach((k) => delete fake.local[k]),
+      },
+    },
+    windows: {
+      get: async (windowId: number) => ({
+        id: windowId,
+        state: fake.windows[windowId]?.state ?? "normal",
+        focused: fake.windows[windowId]?.focused ?? false,
+      }),
+      update: async (windowId: number, update: { focused?: boolean; state?: string }) => {
+        fake.updatedWindows.push({ windowId, update })
+        const win = (fake.windows[windowId] ??= { state: "normal" })
+        if (update.state !== undefined) win.state = update.state
+        if (update.focused !== undefined) win.focused = update.focused
+        return { id: windowId, ...win }
       },
     },
     action: {
@@ -281,7 +315,7 @@ export function fakeHost(): FakeHost {
   let held: Promise<void> | null = null
   const host = {
     status: { state: "ready", version: "0.0.0" } as Status,
-    capabilities: ["list", "fill", "check", "save", "generate", "forms", "save-form", "learn"],
+    capabilities: ["list", "fill", "check", "save", "generate", "forms", "save-form", "learn", "agent-login"],
     onChange: (l: (s: Status) => void) => void listeners.push(l),
     connect: async () => {},
     reconnectNow: async () => void asked.push("reconnect"),
@@ -327,6 +361,8 @@ export function fakeHost(): FakeHost {
           return { type: "save-form", ref: req.ref ?? `${"d".repeat(64)}:${"9".repeat(32)}`, created: !req.ref }
         case "unlock-prompt":
           return { type: "unlock-prompt", app: false }
+        case "login-report":
+          return { type: "login-report" }
       }
       throw new Error("unexpected")
     },

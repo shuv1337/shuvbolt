@@ -76,6 +76,7 @@ impl App {
     /// An `App` for the panel window.
     pub fn panel(daemon: Daemon) -> App {
         let mut app = App::new(daemon);
+        app.window_focused = true;
         app.panel = Some(Panel {
             phase: Phase::Open,
             opens: 0,
@@ -138,12 +139,20 @@ impl App {
         }
         self.forget_items();
         self.search.focused = self.screen == Screen::Vault && self.ask.is_none();
+        let target_w = if self.shown_ask().is_some()
+            || (self.ask.is_some() && self.screen == Screen::Connecting)
+        {
+            window::ASK_WINDOW_W
+        } else {
+            SIZE.0
+        };
+        tx.resize_window_instant((target_w, SIZE.1));
         if !self.busy_unlocking() {
             self.passphrase.clear();
             self.unlock_error = None;
             self.touch_id_prompted = false;
         }
-        self.passphrase.focused = self.screen == Screen::Locked;
+        self.passphrase.focused = self.screen == Screen::Locked && self.window_focused;
         self.daemon.send(Job::Connect);
         if self.screen == Screen::Vault {
             self.list();
@@ -152,9 +161,9 @@ impl App {
         }
     }
 
-    /// Escape, clicking away, the confirmation ending, or handing over to the
-    /// main window: the card fades, then the window hides. A part-typed passphrase goes as
-    /// the card starts leaving.
+    /// Escape, clicking away from the search picker, `⌘W`, the confirmation
+    /// ending, or handing over to the main window: the card fades, then the
+    /// window hides. A part-typed passphrase goes as the card starts leaving.
     pub fn dismiss(&mut self, tx: &mut Tx) {
         if self.begin_close(None) {
             tx.wake_after(Duration::ZERO);
@@ -306,11 +315,28 @@ impl App {
     }
 
     /// The panel's window lost focus (another app or window was clicked):
-    /// it goes as Escape sends it, unless the macOS Touch ID sheet is up.
+    /// the search picker goes as Escape sends it, unless the macOS Touch ID
+    /// sheet is up or an approval card is pending (which stays floating until
+    /// explicitly answered, denied, or expired).
     pub fn panel_focus(&mut self, focused: bool, tx: &mut Tx) {
+        let was_focused = self.window_focused;
         self.window_focused = focused;
-        if !focused && !self.touch_id_unlocking && !self.ask_verifying() {
-            self.dismiss(tx);
+        let pending_ask =
+            self.shown_ask().is_some() || (self.ask.is_some() && self.screen == Screen::Connecting);
+        if !focused {
+            if !self.touch_id_unlocking && !pending_ask {
+                self.dismiss(tx);
+            } else if pending_ask {
+                self.passphrase.focused = false;
+                self.search.focused = false;
+                tx.instant();
+            }
+        } else if !was_focused && self.shown_ask().is_some() {
+            if self.screen == Screen::Locked {
+                self.passphrase.focused = true;
+            }
+            self.arm_ask(tx);
+            tx.instant();
         }
     }
 
@@ -390,7 +416,7 @@ impl App {
                 self.dismiss(tx);
                 return true;
             }
-            if ev.is_command('l') && !ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl {
+            if crate::keys::chord(ev, 'l') {
                 self.lock();
                 return true;
             }

@@ -109,6 +109,17 @@ pub enum Command {
     VaultDefault {
         vault: String,
     },
+    /// Takes this device out of `vault` (the default with `None`): it signs
+    /// its own removal, waits until another member has it, then deletes the
+    /// vault here. `force` deletes here without the hand-off (the others can
+    /// remove it later); `delete` is needed to delete a vault this device is
+    /// the only member of, which loses its items. Replies `vault-left`;
+    /// fails `unreachable` when no other member took the removal in time.
+    VaultLeave {
+        vault: Option<String>,
+        force: bool,
+        delete: bool,
+    },
     Devices {
         vault: Option<String>,
     },
@@ -172,27 +183,23 @@ pub enum Command {
     Sync {
         vault: Option<String>,
     },
-    /// Emits `code`, then `joined` once paired, then replies `vault`. On a
-    /// device that isn't set up, the device key and the vault stay in memory
-    /// until the passphrase arrives: `passphrase` here, else the answer to
-    /// `joined`. A `false` answer or hanging up discards them. `device_name`
-    /// (default: the daemon's hostname) applies only then.
+    /// Joins the vault of the device showing `code` (its `device-add`):
+    /// emits `joined` once admitted, then replies `vault`. On a device that
+    /// isn't set up, the device key and the vault stay in memory until the
+    /// passphrase arrives: `passphrase` here, else the answer to `joined`. A
+    /// `false` answer or hanging up discards them. `device_name` (default:
+    /// the daemon's hostname) applies only then.
     Join {
+        code: String,
         device_name: Option<String>,
         passphrase: Option<Secret>,
     },
-    /// Admits the device showing `code` into `vault`; replies `device`.
-    Pair {
-        code: String,
+    /// Adds a device to `vault`: emits `code` (for `join`) and, once its
+    /// transport is up, `qr-ready` (for a phone's scan), then admits the
+    /// first device to use either, with no further approval, and replies
+    /// `device`. Hanging up ends both.
+    DeviceAdd {
         vault: Option<String>,
-    },
-    /// Starts an interactive `dbjoin1:` QR pairing session for 1..=64 vaults;
-    /// emits `qr-ready`, asks `qr-confirm`, emits `qr-done`, and replies `qr-paired`.
-    QrPair {
-        #[serde(default)]
-        vaults: Vec<String>,
-        #[serde(default)]
-        all: bool,
         mode: QrPairMode,
     },
     /// Creates an item; replies `item`.
@@ -684,6 +691,8 @@ pub enum Command {
     Ask {
         broker: AskBroker,
         purpose: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        no_ui: bool,
     },
     /// Answers a pending `ask` from Deadbolt's desktop app.
     AskDecide {
@@ -709,6 +718,49 @@ pub enum Command {
     /// prefix of it), which then has to be approved again. Replies `done`.
     BrowserForget {
         id: String,
+    },
+    /// An agent's browser sign-in (`docs/browser-fill.md`): finds the one
+    /// visible, signed-out tab on `origin` across the enrolled browsers,
+    /// asks the person (Deadbolt's card, letting them pick which login when
+    /// several match, then Touch ID when it's on; never a lease, never
+    /// auto-approved), and has that browser sign in with the saved login.
+    /// Replies `browser-fill` once the sign-in is filled or submitted, or
+    /// with `wait` once it ends; never a value, a title or a username.
+    BrowserFill {
+        origin: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vault: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        item: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        match_query: Option<String>,
+        purpose: String,
+        #[serde(default)]
+        wait: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        no_ui: bool,
+    },
+    /// Where the sign-in `request` stands, or with `wait` once it ends.
+    /// Replies `browser-fill`.
+    BrowserFillStatus {
+        request: String,
+        #[serde(default)]
+        wait: bool,
+    },
+    /// From Deadbolt's desktop app (`Open tab` on a `browser-fill` approval
+    /// card): brings the sign-in's candidate browser tab forward without
+    /// approving or dismissing the prompt. Replies `done`.
+    BrowserFillFocus {
+        request: String,
+    },
+    /// Streams [`crate::daemon::Change`]s as `watch` does, as a browser
+    /// that agents' sign-ins can reach: only for an enrolled profile.
+    BrowserWatch,
+    /// From the browser host: its tabs for a sign-in's preflight, or how a
+    /// sign-in it was told to go with stands. Replies `done`.
+    BrowserLoginReport {
+        request: String,
+        report: crate::daemon::LoginReport,
     },
 }
 
@@ -757,7 +809,11 @@ impl Command {
         match self {
             // Answered at once, or waiting on someone else: a send being
             // picked up, an app starting.
-            Self::Status | Self::Stop | Self::SendWait { .. } | Self::AppActivate { .. } => P::IDLE,
+            Self::Status
+            | Self::Stop
+            | Self::SendWait { .. }
+            | Self::AppActivate { .. }
+            | Self::BrowserFillStatus { .. } => P::IDLE,
             // A passphrase, a recovery kit, a remote's credentials, an export.
             Self::Setup { .. }
             | Self::Unlock { .. }
@@ -789,7 +845,8 @@ impl Command {
             | Self::SendShow { .. }
             | Self::SendRevoke { .. }
             | Self::SshGenerate { .. }
-            | Self::BrowserProfile => P::QUIET,
+            | Self::BrowserProfile
+            | Self::BrowserLoginReport { .. } => P::QUIET,
             // A passkey ceremony carries a secret of the client's only when
             // it carries the passphrase: Touch ID asks for none.
             Self::PasskeyCreate { passphrase, .. } | Self::PasskeyGet { passphrase, .. } => {
@@ -808,10 +865,14 @@ impl Command {
             | Self::TouchIdWatchEnable
             | Self::Lock
             | Self::Watch { .. }
+            | Self::BrowserWatch
+            | Self::BrowserFill { .. }
+            | Self::BrowserFillFocus { .. }
             | Self::VaultCreate { .. }
             | Self::VaultList
             | Self::VaultRename { .. }
             | Self::VaultDefault { .. }
+            | Self::VaultLeave { .. }
             | Self::Devices { .. }
             | Self::DeviceRemove { .. }
             | Self::DeviceRemoveStolen { .. }
@@ -821,8 +882,7 @@ impl Command {
             | Self::RemoteSync { .. }
             | Self::RemoteRemove { .. }
             | Self::Sync { .. }
-            | Self::Pair { .. }
-            | Self::QrPair { .. }
+            | Self::DeviceAdd { .. }
             | Self::ItemGet { .. }
             | Self::ItemList { .. }
             | Self::TagList { .. }
@@ -885,6 +945,7 @@ impl Command {
             Self::VaultList => "vault-list",
             Self::VaultRename { .. } => "vault-rename",
             Self::VaultDefault { .. } => "vault-default",
+            Self::VaultLeave { .. } => "vault-leave",
             Self::Devices { .. } => "devices",
             Self::DeviceRemove { .. } => "device-remove",
             Self::DeviceRemoveStolen { .. } => "device-remove-stolen",
@@ -898,8 +959,7 @@ impl Command {
             Self::Recover { .. } => "recover",
             Self::Sync { .. } => "sync",
             Self::Join { .. } => "join",
-            Self::Pair { .. } => "pair",
-            Self::QrPair { .. } => "qr-pair",
+            Self::DeviceAdd { .. } => "device-add",
             Self::ItemNew { .. } => "item-new",
             Self::ItemGet { .. } => "item-get",
             Self::ItemCode { .. } => "item-code",
@@ -955,6 +1015,11 @@ impl Command {
             Self::BrowserProfile => "browser-profile",
             Self::BrowserProfiles => "browser-profiles",
             Self::BrowserForget { .. } => "browser-forget",
+            Self::BrowserFill { .. } => "browser-fill",
+            Self::BrowserFillStatus { .. } => "browser-fill-status",
+            Self::BrowserFillFocus { .. } => "browser-fill-focus",
+            Self::BrowserWatch => "browser-watch",
+            Self::BrowserLoginReport { .. } => "browser-login-report",
         }
     }
 }

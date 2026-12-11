@@ -66,6 +66,36 @@ pub struct Found {
     /// The private half of an SSH key ([`crate::ssh_keys::private`]): the
     /// same value `ItemGet` withholds without `ssh_private`.
     pub ssh_private: bool,
+    /// A live one-time password code computed from an `otp` field: never
+    /// brokered over HTTP (`deadbolt ask`).
+    pub otp: bool,
+}
+
+impl Found {
+    /// Refuses fields an HTTP broker (`deadbolt ask`) must never hand out:
+    /// SSH private material (`private-key` / `passphrase`), file attachments,
+    /// and live one-time password codes (`FieldType::Otp`).
+    pub fn ensure_brokerable(&self) -> Result<()> {
+        if self.ssh_private {
+            return Err(fail(
+                ErrorCode::Forbidden,
+                "requested credential cannot be brokered; SSH private material is not supported",
+            ));
+        }
+        if self.secret.file {
+            return Err(fail(
+                ErrorCode::Failed,
+                "requested credential cannot be brokered; file fields are not supported",
+            ));
+        }
+        if self.otp {
+            return Err(fail(
+                ErrorCode::Forbidden,
+                "requested credential cannot be brokered; one-time password codes are not supported",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// The value `reference` names at `now`: a one-time password field gives
@@ -113,6 +143,7 @@ pub fn lookup(s: &Engine, reference: &Reference, now: Duration) -> Result<Found>
     }
     Ok(Found {
         ssh_private: crate::ssh_keys::private(&item, &reference.field),
+        otp: field.kind == FieldType::Otp,
         secret: ResolvedSecret {
             vault: s.vault(&vault).name().into(),
             item: item.id.to_string(),
@@ -162,5 +193,37 @@ mod tests {
             assert_eq!(parsed.item, title, "{text}");
             assert_eq!(parsed.field, "password", "{text}");
         }
+    }
+
+    #[test]
+    fn ensure_brokerable_refuses_ssh_private_before_file_and_allows_normal_secrets() {
+        let make = |ssh_private: bool, file: bool, otp: bool| Found {
+            secret: ResolvedSecret {
+                vault: "personal".into(),
+                item: "i1".into(),
+                title: "Deploy Key".into(),
+                field: "private-key".into(),
+                value: Secret::new("top-secret-value"),
+                file,
+            },
+            ssh_private,
+            otp,
+        };
+
+        let ssh_err = make(true, false, false).ensure_brokerable().unwrap_err();
+        assert_eq!(crate::code(&ssh_err), Some(ErrorCode::Forbidden));
+        assert!(ssh_err.to_string().contains("SSH private"));
+
+        // File-typed SSH private fields must still return Forbidden, not Failed.
+        let ssh_file_err = make(true, true, false).ensure_brokerable().unwrap_err();
+        assert_eq!(crate::code(&ssh_file_err), Some(ErrorCode::Forbidden));
+
+        let file_err = make(false, true, false).ensure_brokerable().unwrap_err();
+        assert_eq!(crate::code(&file_err), Some(ErrorCode::Failed));
+
+        let otp_err = make(false, false, true).ensure_brokerable().unwrap_err();
+        assert_eq!(crate::code(&otp_err), Some(ErrorCode::Forbidden));
+
+        assert!(make(false, false, false).ensure_brokerable().is_ok());
     }
 }

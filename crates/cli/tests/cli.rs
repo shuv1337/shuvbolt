@@ -31,7 +31,9 @@ impl Device {
     }
 
     fn cmd(&self, args: &[&str]) -> Command {
-        self.cmd_of(BIN.as_ref(), args)
+        let mut cmd = self.cmd_of(BIN.as_ref(), args);
+        cmd.env("DEADBOLT_UI_BIN", self.path("no-ui"));
+        cmd
     }
 
     /// `cmd` with another copy of deadbolt.
@@ -77,29 +79,34 @@ impl Device {
             return;
         };
         for lock in dirs.flatten().map(|dir| dir.path().join("daemon.lock")) {
-            if !lock.exists() {
-                continue;
-            }
-            let Ok(out) = Command::new("lsof").arg("-t").arg(&lock).output() else {
-                continue;
-            };
-            let pids = String::from_utf8_lossy(&out.stdout)
-                .split_whitespace()
-                .filter_map(|pid| pid.parse::<i32>().ok())
-                .filter(|pid| u32::try_from(*pid).ok() != Some(std::process::id()))
-                .filter_map(rustix::process::Pid::from_raw)
-                .collect::<Vec<_>>();
-            for pid in pids {
-                eprintln!(
-                    "test cleanup: terminating daemon pid {}",
-                    pid.as_raw_nonzero()
-                );
-                if let Err(error) =
-                    rustix::process::kill_process(pid, rustix::process::Signal::TERM)
-                {
-                    eprintln!("test cleanup could not terminate it: {error}");
+            #[cfg(unix)]
+            {
+                if !lock.exists() {
+                    continue;
+                }
+                let Ok(out) = Command::new("lsof").arg("-t").arg(&lock).output() else {
+                    continue;
+                };
+                let pids = String::from_utf8_lossy(&out.stdout)
+                    .split_whitespace()
+                    .filter_map(|pid| pid.parse::<i32>().ok())
+                    .filter(|pid| u32::try_from(*pid).ok() != Some(std::process::id()))
+                    .filter_map(rustix::process::Pid::from_raw)
+                    .collect::<Vec<_>>();
+                for pid in pids {
+                    eprintln!(
+                        "test cleanup: terminating daemon pid {}",
+                        pid.as_raw_nonzero()
+                    );
+                    if let Err(error) =
+                        rustix::process::kill_process(pid, rustix::process::Signal::TERM)
+                    {
+                        eprintln!("test cleanup could not terminate it: {error}");
+                    }
                 }
             }
+            #[cfg(not(unix))]
+            let _ = lock;
         }
     }
 
@@ -314,11 +321,15 @@ for chunk in iter(lambda: s.recv(65536), b""):
     sys.stdout.buffer.flush()
 "#;
 
-/// Starts `shuvbolt join` on `new`: the process, its stdout lines after the
-/// code, and the code.
-fn start_join(new: &Device, device_name: &str) -> (Child, mpsc::Receiver<String>, String) {
-    let mut child = new
-        .cmd(&["join", "--device-name", device_name])
+/// Starts `deadbolt devices add` on `inviter` (into `vault`): the process,
+/// its stdout lines after the code, and the code.
+fn start_add(inviter: &Device, vault: Option<&str>) -> (Child, mpsc::Receiver<String>, String) {
+    let mut args = vec!["devices", "add"];
+    if let Some(vault) = vault {
+        args.extend(["--vault", vault]);
+    }
+    let mut child = inviter
+        .cmd(&args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -337,12 +348,12 @@ fn start_join(new: &Device, device_name: &str) -> (Child, mpsc::Receiver<String>
         .strip_prefix("Code: ")
         .expect("a code line")
         .to_string();
-    assert_eq!(code.split('-').count(), 5, "{code}");
+    assert_eq!(code.split('-').count(), 4, "{code}");
     (child, rx, code)
 }
 
-/// Waits for `join` to finish and returns its stderr.
-fn finish_join(mut child: Child) -> (std::process::ExitStatus, String) {
+/// Waits for `devices add` to finish and returns its stderr.
+fn finish_add(mut child: Child) -> (std::process::ExitStatus, String) {
     let status = wait(&mut child, Duration::from_secs(30));
     let mut err = String::new();
     child
@@ -351,30 +362,23 @@ fn finish_join(mut child: Child) -> (std::process::ExitStatus, String) {
         .unwrap()
         .read_to_string(&mut err)
         .unwrap();
-    eprintln!("join stderr:\n{err}");
+    eprintln!("devices add stderr:\n{err}");
     (status, err)
 }
 
-/// `new` runs `shuvbolt join`, `inviter` runs `shuvbolt approve <code>`.
+/// `inviter` runs `deadbolt devices add`, `new` runs `deadbolt join <code>`.
 fn pair(inviter: &Device, new: &Device, device_name: &str, vault: Option<&str>) {
-    let (child, rx, code) = start_join(new, device_name);
-    let mut args = vec!["approve", &code];
-    if let Some(vault) = vault {
-        args.extend(["--vault", vault]);
-    }
-    let out = inviter.run(&args);
-    assert!(
-        out.starts_with(&format!("✓ added \"{device_name}\" to ")),
-        "{out}"
-    );
-    let (status, err) = finish_join(child);
-    assert!(status.success(), "join failed");
-    assert!(
-        err.contains(&format!("run: shuvbolt approve {code}")),
-        "{err}"
-    );
+    let (child, rx, code) = start_add(inviter, vault);
+    let out = new.run(&["join", &code, "--device-name", device_name]);
+    assert!(out.starts_with("✓ joined \""), "{out}");
+    let (status, err) = finish_add(child);
+    assert!(status.success(), "devices add failed");
+    assert!(err.contains(&format!("run: shuvbolt join {code}")), "{err}");
     let joined = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(joined.starts_with("✓ joined \""), "{joined}");
+    assert!(
+        joined.starts_with(&format!("✓ {device_name} joined ")),
+        "{joined}"
+    );
 }
 
 #[test]
@@ -542,22 +546,22 @@ fn pairing_membership_and_removal() {
     assert!(out.starts_with("alpha\t") && out.contains("\tok "), "{out}");
 
     // Re-pairing gamma into family (from which it was removed) is refused, and
-    // that spends the code; gamma's next code into a's other vault works.
-    let (child, _rx, code) = start_join(&c, "gamma");
-    let err = a.fail(&["approve", &code, "--vault", "family"]);
+    // that spends the code; a's next code into its other vault works.
+    let (child, _rx, code) = start_add(&a, Some("family"));
+    let err = c.fail(&["join", &code, "--device-name", "gamma"]);
+    assert!(err.contains("can't rejoin"), "{err}");
+    let (status, err) = finish_add(child);
+    assert!(!status.success());
     assert!(
         err.contains("that device was removed from family and can't rejoin it"),
         "{err}"
     );
-    let (status, err) = finish_join(child);
-    assert!(!status.success());
-    assert!(err.contains("can't rejoin"), "{err}");
-    let (child, rx, code) = start_join(&c, "gamma");
-    let out = a.run(&["approve", &code, "--vault", "other"]);
-    assert_eq!(out, "✓ added \"gamma\" to other\n");
-    assert!(finish_join(child).0.success());
+    let (child, rx, code) = start_add(&a, Some("other"));
+    let out = c.run(&["join", &code, "--device-name", "gamma"]);
+    assert_eq!(out, "✓ joined \"other\" from alpha\n");
+    assert!(finish_add(child).0.success());
     let joined = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert_eq!(joined, "✓ joined \"other\" from alpha");
+    assert_eq!(joined, "✓ gamma joined other");
     let out = c.run(&["sync", "--vault", "other"]);
     assert!(out.starts_with("alpha\t") && out.contains("\tok "), "{out}");
 
@@ -566,6 +570,75 @@ fn pairing_membership_and_removal() {
     a.run(&["unlock"]);
     assert_eq!(a.devices(), ["alpha", "beta"]);
     assert!(a.run(&["vault", "ls"]).contains("other\t"));
+}
+
+/// A device leaves: its removal reaches the vault's other member, which
+/// drops it, and the vault's files are gone here. Away from everyone it
+/// can only delete here with --force; alone in a vault it deletes with --yes.
+#[test]
+fn leaving_and_deleting_a_vault() {
+    let a = Device::new();
+    let b = Device::new();
+    a.run(&["init", "--device-name", "alpha"]);
+    pair(&a, &b, "beta", None);
+    let id = b.run(&["vault", "ls"]);
+    assert!(id.starts_with("personal	"), "{id}");
+    let vaults = b.path("home").join("v");
+    let held = || {
+        std::fs::read_dir(&vaults)
+            .map(|d| d.flatten().count())
+            .unwrap_or(0)
+    };
+    assert_eq!(held(), 1);
+    assert_eq!(
+        b.run(&["vault", "leave"]),
+        "left personal
+"
+    );
+    assert_eq!(a.devices(), ["alpha"], "a dropped b");
+    assert!(b.run(&["vault", "ls"]).trim().is_empty());
+    assert_eq!(held(), 0, "nothing of the vault is left on b");
+    // a still writes, under a key b never had.
+    a.run(&[
+        "new",
+        "login",
+        "username=sam",
+        "url=github.com",
+        "password=hunter22",
+    ]);
+
+    // Alone in it now: a deletes it only once told to.
+    let err = a.fail(&["vault", "leave"]);
+    assert!(err.contains("--yes"), "{err}");
+    assert_eq!(
+        a.run(&["vault", "leave", "--yes"]),
+        "deleted personal
+"
+    );
+    assert!(a.run(&["vault", "ls"]).trim().is_empty());
+
+    // Nobody to hand the removal to: refused, then deleted with --force.
+    let c = Device::new();
+    let d = Device::new();
+    c.run(&["init", "--device-name", "gamma"]);
+    pair(&c, &d, "delta", None);
+    c.run(&["debug", "daemon", "stop"]);
+    let mut leave = d.cmd(&["vault", "leave"]);
+    leave.env("DEADBOLT_TEST_LEAVE_SECS", "1");
+    let out = d.output(&mut leave);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--force"), "{err}");
+    assert!(
+        d.run(&["vault", "ls"]).starts_with("personal	"),
+        "still held"
+    );
+    assert_eq!(
+        d.run(&["vault", "leave", "--force"]),
+        "deleted personal here; remove this device from another one
+"
+    );
+    assert!(d.run(&["vault", "ls"]).trim().is_empty());
 }
 
 #[test]
@@ -579,14 +652,14 @@ fn second_device_cannot_join_twice_or_pair_unknown_vault() {
     // Joining another vault on an existing device.
     pair(&a, &b, "beta", Some("personal"));
     assert_eq!(b.run(&["vault", "ls"]).lines().count(), 2);
-    let err = a.fail(&["approve", "violin-garden-tiger-lamp-zoo", "--vault", "nope"]);
+    let err = a.fail(&["devices", "add", "--vault", "nope"]);
     assert!(err.contains("no vault named nope"), "{err}");
-    let err = a.fail(&["approve", "DBPAIRAAAA"]);
+    let err = b.fail(&["join", "DBPAIRAAAA"]);
     assert!(err.contains("invalid pairing code"), "{err}");
-    let err = a.fail(&["approve", "violin", "garden", "tiger", "lamp"]);
+    let err = b.fail(&["join", "violin", "garden", "tiger", "lamp", "zoo"]);
     assert!(err.contains("update both devices"), "{err}");
     // Several vaults and no terminal to choose on: name one.
-    let err = a.fail(&["approve", "violin", "garden", "tiger", "lamp", "zoo"]);
+    let err = a.fail(&["devices", "add"]);
     assert!(err.contains("several vaults (personal, work)"), "{err}");
 }
 
@@ -598,27 +671,31 @@ fn codes_are_single_use_and_a_wrong_one_finds_nothing() {
     let b = Device::new();
     let c = Device::new();
     a.run(&["init", "--device-name", "alpha"]);
+    b.run(&["init", "--device-name", "beta"]);
     c.run(&["init", "--device-name", "gamma"]);
-    let (child, _rx, code) = start_join(&b, "beta");
+    let (child, _rx, code) = start_add(&a, None);
 
-    let mut wrong = c.cmd(&["approve", "violin-garden-tiger-lamp-zoo"]);
+    let mut wrong = c.cmd(&["join", "violin-garden-tiger-lamp"]);
     wrong.env("DEADBOLT_TEST_PAIR_FIND_SECS", "1");
     let out = c.output(&mut wrong);
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("no device is waiting for that code"), "{err}");
+    assert!(err.contains("no device is showing that code"), "{err}");
 
-    // c gets there first; a, the legitimate device, hears it was used.
-    assert_eq!(c.run(&["approve", &code]), "✓ added \"beta\" to personal\n");
-    assert!(finish_join(child).0.success());
-    let err = a.fail(&["approve", &code]);
+    // c gets there first; b, the legitimate device, hears it was used.
+    assert_eq!(
+        c.run(&["join", &code]),
+        "✓ joined \"personal\" from alpha\n"
+    );
+    assert!(finish_add(child).0.success());
+    let err = b.fail(&["join", &code]);
     assert!(err.contains("that code was already used"), "{err}");
     assert!(err.contains("someone else may have used it"), "{err}");
-    assert_eq!(a.devices(), ["alpha"]);
+    assert_eq!(a.devices(), ["alpha", "gamma"]);
 }
 
 /// The daemon's side of `join` on a device that isn't set up, as a client
-/// without a passphrase up front sees it: the code, then `joined` asking for
+/// without a passphrase up front sees it: `joined` asking for
 /// the passphrase, and nothing on disk before the answer. Hanging up instead
 /// discards the join; the inviter then lists a device never seen, which
 /// `devices remove` takes out.
@@ -647,9 +724,11 @@ fn a_new_device_asks_for_its_passphrase_last() {
             .spawn()
             .unwrap();
         let mut socket = bridge.stdin.take().unwrap();
+        let (add, _added, code) = start_add(&a, None);
         let request = serde_json::json!({
             "v": deadbolt_proto::daemon::PROTOCOL_VERSION,
             "cmd": "join",
+            "code": code,
             "device_name": "beta",
             "passphrase": null,
         });
@@ -658,15 +737,12 @@ fn a_new_device_asks_for_its_passphrase_last() {
         let mut next = || -> serde_json::Value {
             serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap()
         };
-        let code = next();
-        assert_eq!(code["event"]["event"], "code", "{code}");
-        let code = code["event"]["code"].as_str().unwrap().to_string();
-        assert_eq!(a.run(&["approve", &code]), "✓ added \"beta\" to personal\n");
         let joined = next();
         assert_eq!(joined["event"]["event"], "joined", "{joined}");
         assert_eq!(joined["event"]["vault"], "personal");
         assert_eq!(joined["event"]["inviter"]["name"], "alpha");
         assert_eq!(joined["event"]["passphrase"], true);
+        assert!(finish_add(add).0.success());
         assert_eq!(b.state(), "not set up");
         assert!(!b.path("home").join("device").exists());
         if answer {
@@ -713,32 +789,19 @@ fn a_new_device_join_needs_a_passphrase_source() {
     let a = Device::new();
     let b = Device::new();
     a.run(&["init", "--device-name", "alpha"]);
-    let mut cmd = b.cmd(&["join"]);
+    let mut cmd = b.cmd(&["join", "violin-garden-tiger-lamp"]);
     cmd.env_remove("DEADBOLT_PASSPHRASE");
     let out = b.output(&mut cmd);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).is_empty());
     assert!(String::from_utf8_lossy(&out.stderr).contains("--passphrase-stdin"));
 
-    let mut cmd = b.cmd(&["join", "--passphrase-stdin", "--device-name", "beta"]);
+    let (add, _added, code) = start_add(&a, None);
+    let mut cmd = b.cmd(&["join", &code, "--passphrase-stdin", "--device-name", "beta"]);
     cmd.env_remove("DEADBOLT_PASSPHRASE");
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(b"from stdin\n")
-        .unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    let mut line = String::new();
-    stdout.read_line(&mut line).unwrap();
-    let code = line.trim().strip_prefix("Code: ").unwrap().to_string();
-    a.run(&["approve", &code]);
-    let (status, _) = finish_join(child);
-    assert!(status.success());
+    let out = b.with_stdin(cmd, "from stdin\n");
+    assert!(out.status.success(), "{out:?}");
+    assert!(finish_add(add).0.success());
     b.run(&["lock"]);
     let out = b.try_run_stdin(&["unlock", "--passphrase-stdin"], "from stdin\n");
     assert!(out.status.success());
@@ -875,19 +938,26 @@ fn app_comes_forward_through_the_daemon_instead_of_starting_again() {
 /// only this user can look into, and it says where the daemon's paths are.
 #[test]
 fn the_daemon_log_is_private_and_names_its_paths() {
-    use std::os::unix::fs::PermissionsExt;
-
     let a = Device::new();
     a.run(&["init"]);
     let log = a.log_path().expect("the daemon wrote a log");
-    let mode = std::fs::metadata(&log).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600, "{log:?}");
-    let dir = std::fs::metadata(log.parent().unwrap())
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(dir, 0o700, "the state directory is private");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&log).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "{log:?}");
+        let dir = std::fs::metadata(log.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir, 0o700, "the state directory is private");
+    }
+    #[cfg(windows)]
+    {
+        assert!(deadbolt_os::fs::has_protected_private_dacl(&log).unwrap());
+        assert!(deadbolt_os::fs::has_protected_private_dacl(log.parent().unwrap()).unwrap());
+    }
     let text = a.log();
     assert!(text.contains("daemon started"), "{text}");
     assert!(text.contains("filter="), "{text}");
@@ -991,6 +1061,7 @@ fn the_daemon_answers_under_its_old_name() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
+    #[cfg(unix)]
     eventually("the old socket to answer", || {
         std::os::unix::net::UnixStream::connect(&old).is_ok()
     });
@@ -1191,9 +1262,14 @@ fn run_inject_and_read_resolve_references() {
     assert_eq!(inject(&["--force"]).0, 0);
     let expected = format!("token: {TOKEN}\nkeep: {{{{ other }}}}\n");
     assert_eq!(std::fs::read_to_string(&out_file).unwrap(), expected);
-    use std::os::unix::fs::PermissionsExt;
-    let mode = std::fs::metadata(&out_file).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o600);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&out_file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    #[cfg(windows)]
+    assert!(deadbolt_os::fs::has_protected_private_dacl(&out_file).unwrap());
     assert_eq!(inject(&[]).0, 0, "its own output is replaced");
     std::fs::write(&out_file, "edited").unwrap();
     assert_ne!(inject(&[]).0, 0, "an edited output is not");
@@ -1307,12 +1383,15 @@ fn leaves_a_daemon_of_a_newer_protocol_running() {
         "a newer Shuvbolt daemon is running",
         BIN,
         &format!("pid {pid}"),
-        "shuvbolt debug daemon stop",
+        "Update this copy of Shuvbolt",
+        "reopen Shuvbolt.app",
     ] {
         assert!(error.contains(part), "{error}");
     }
+    assert!(!error.contains("debug daemon stop"), "{error}");
     assert_eq!(a.daemon_pid().unwrap(), pid);
-    // The way out it names works.
+    // Still stoppable by hand, though the error no longer names stopping it:
+    // that advice would lock the vaults of the newer daemon's clients.
     assert_eq!(a.run(&["debug", "daemon", "stop"]), "stopped\n");
     a.run(&["debug", "whoami"]);
     assert_ne!(a.daemon_pid().unwrap(), pid);
@@ -2012,11 +2091,34 @@ impl Host {
     fn reply(&mut self) -> serde_json::Value {
         loop {
             let message = self.recv(Duration::from_secs(30)).expect("a reply");
-            if message["type"] == "changed" {
+            if matches!(message["type"].as_str(), Some("changed" | "login")) {
                 self.pushed.push(message);
             } else {
                 return message;
             }
+        }
+    }
+
+    /// The next `login` push matching `pred`, checking set-aside pushes first.
+    fn login_push(
+        &mut self,
+        mut pred: impl FnMut(&serde_json::Value) -> bool,
+    ) -> serde_json::Value {
+        if let Some(pos) = self
+            .pushed
+            .iter()
+            .position(|m| m["type"] == "login" && pred(m))
+        {
+            return self.pushed.remove(pos);
+        }
+        loop {
+            let message = self
+                .recv(Duration::from_secs(30))
+                .expect("expected login push");
+            if message["type"] == "login" && pred(&message) {
+                return message;
+            }
+            self.pushed.push(message);
         }
     }
 
@@ -2033,8 +2135,8 @@ impl Host {
 
     /// The next `changed` push, from those set aside first.
     fn pushed(&mut self, timeout: Duration) -> Option<serde_json::Value> {
-        if !self.pushed.is_empty() {
-            return Some(self.pushed.remove(0));
+        if let Some(pos) = self.pushed.iter().position(|m| m["type"] == "changed") {
+            return Some(self.pushed.remove(pos));
         }
         let message = self.recv(timeout)?;
         assert_eq!(message["type"], "changed", "{message}");
@@ -2127,7 +2229,8 @@ fn browser_host_lists_and_fills_only_for_the_page_site() {
             "unlock-prompt",
             "open-app",
             "site-recipe",
-            "card-copy"
+            "card-copy",
+            "agent-login"
         ])
     );
 
@@ -3838,9 +3941,14 @@ fn documents_and_attachments() {
     let out = a.path("out.pdf");
     a.run(&["get", "passport", "-o", out.to_str().unwrap()]);
     assert_eq!(std::fs::read(&out).unwrap(), b"%PDF-1.7 scan");
-    use std::os::unix::fs::PermissionsExt;
-    let mode = std::fs::metadata(&out).unwrap().permissions().mode();
-    assert_eq!(mode & 0o777, 0o600);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&out).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    #[cfg(windows)]
+    assert!(deadbolt_os::fs::has_protected_private_dacl(&out).unwrap());
     let piped = a.try_run(&["get", "passport"]);
     assert!(piped.status.success());
     assert_eq!(piped.stdout, b"%PDF-1.7 scan");
@@ -4095,6 +4203,8 @@ fn ssh_key_items() {
 }
 #[path = "cli/broker.rs"]
 mod broker;
+#[path = "cli/browser_fill.rs"]
+mod browser_fill;
 #[path = "cli/enroll.rs"]
 mod enroll;
 #[path = "cli/health.rs"]
@@ -4115,6 +4225,7 @@ mod shared_sites;
 mod taint;
 #[path = "cli/updates.rs"]
 #[cfg(feature = "upstream-update-fixtures")]
+#[cfg(unix)]
 mod updates;
 
 #[cfg(not(feature = "upstream-update-fixtures"))]

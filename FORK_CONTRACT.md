@@ -23,7 +23,7 @@ for counter-bearing credentials).
 | --- | --- |
 | Canonical | Product/display name **Shuvbolt**, executable and command **`shuvbolt`**, UI executable **`shuvbolt-ui`**, **`Shuvbolt.app`**, Linux desktop ID and macOS app bundle/App Group **`dev.shuv.shuvbolt`** (with `.cli`, `.autofill`, and `.enclave` signing identifiers). Root Bun package `@shuvbolt/root`, tracing and telemetry names, native package/archive, browser display and first-run help, CLI/MCP display copy, and README installation instructions follow the fork name. |
 | Compatibility: persistence and cryptography | Keep `DEADBOLT_*`, `$XDG_DATA_HOME/deadbolt`, `$XDG_CONFIG_HOME/deadbolt`, `deadbolt<suffix>` state/runtime directories, `daemon.{sock,lock}`, 8-hex BLAKE3 suffix, and legacy `agent.*` and SSH cleanup. Keep the v2 formats (`DBF2`, `DBLG`, `DBPK`, `DBLS`), v1 migration readers, recovery kit and key derivation, crypto domains (`deadbolt/v2 …`, `deadbolt-enclave/v1`, and legacy domains), and existing persisted keys and metadata. |
-| Compatibility: wire and automation | Keep daemon and browser schemas, `deadbolt/sync/1`, `deadbolt/pair/3`, `deadbolt/send/1`, `deadbolt-pair:` and older wire readers, n0 DNS/pkarr and relay defaults, `deadbolt://`, `<concealed by deadbolt>`, and `https://deadbolt.pw/r` (`DEADBOLT_SEND_URL` can override it). Keep MCP `serverInfo.name = deadbolt` and `deadbolt_status`, `deadbolt_list_vaults`, `deadbolt_list_items`, `deadbolt_health_summary`, `deadbolt_ask` (upstream renamed `deadbolt_broker_hint` in #357); only the title and runnable command change. Preserve existing executable-tool interfaces such as `DEADBOLT_SECRET_SOCKET`. |
+| Compatibility: wire and automation | Keep `deadbolt/sync/1`, the upstream `deadbolt/pair/4` for one-way pairing, `deadbolt/send/1`, `deadbolt-pair:` and older wire readers, n0 DNS/pkarr and relay defaults, `deadbolt://`, `<concealed by deadbolt>`, and `https://deadbolt.pw/r` (`DEADBOLT_SEND_URL` can override it). Shuvbolt's daemon and browser schema versions are documented in `UPSTREAM_SYNC.md`. Keep MCP `serverInfo.name = deadbolt` and `deadbolt_status`, `deadbolt_list_vaults`, `deadbolt_list_items`, `deadbolt_health_summary`, `deadbolt_ask` (upstream renamed `deadbolt_broker_hint` in #357); only the title and runnable command change. Preserve existing executable-tool interfaces such as `DEADBOLT_SECRET_SOCKET`. |
 | Compatibility: browsers and internals | Keep `anomaly.deadbolt.browser`, Chromium ID `jhocodkhpifjndffenppfmdkmiolngal` and its manifest key, `data-deadbolt-ignore`, `deadbolt-site-icons`, `https://deadbolt.invalid/`, other extension storage/message/DOM identifiers, and generated protocol types. Keep `deadbolt-enclave`, `DeadboltAutoFill.appex` and its Swift module, internal `deadbolt-*` Rust package names, modules and symbols, and UniFFI/Swift binding names. |
 | Provenance | Keep Git history and authorship, upstream MIT `LICENSE` and license metadata, `anomalyco/rune` and its pin, attribution and font/icon notices. `docs/`, `changelog/`, and the extension credits preserve upstream designs, history, research, proposals, and release notes, not fork installation instructions. |
 | Incidental: retained upstream distribution and site | `site/`, `.github/release/`, `.github/workflows/release.yml`, `packaging/{homebrew,npm}`, upstream release/signing scripts (`package-npm.sh`, `release-homebrew.sh`, `verify-macos-release.sh`, `set-crate-version.sh`), and updater fixtures may still contain upstream URLs, package names, signing IDs and distribution examples. These are not fork distribution: fork release/site workflows are disabled at GitHub and guarded in YAML, the raw `site/public/install` exits before network access, and the fork updater has no release source. The package-manager and release parsers are retained for debug-only loopback fixtures. |
@@ -35,13 +35,13 @@ The fork preserves vault bytes and wire identities; switching is not a vault
 conversion. Do not move or copy vault files just to rename the product. No
 production vault is used for fork validation.
 
-On macOS and Linux, close browsers and quit upstream UI/AutoFill clients.
+Close browsers and quit upstream UI/AutoFill clients.
 Run `deadbolt debug daemon stop` **with the upstream binary** before starting
 `shuvbolt`. The socket path is intentionally shared, not a way to run two
-daemons on one vault. Run `shuvbolt browser install` before reopening browsers
-on either platform: the shared `anomaly.deadbolt.browser` manifest contains
-an absolute executable path and must point to the fork. On Linux also update
-launcher entries.
+daemons on one vault. For native-host test builds, the shared
+`anomaly.deadbolt.browser` manifest contains an absolute executable path and
+must point to the fork. The regular Chromium extension joins as a separate
+device and needs no native-host setup. On Linux also update launcher entries.
 
 On macOS upstream and fork code-signing identities differ: use a consistently
 signed fork app, CLI and AutoFill build. App Group/Touch ID enrollment is
@@ -63,3 +63,12 @@ upstream package manager. The debug-only, non-default
 Managed apply in fixture builds additionally requires `DEADBOLT_FIXTURE_MANAGER`
 to name the exact stand-in executable by absolute path.
 There is no fork release signing identity configured for automated replacement.
+
+Windows installer code and Scoop/WinGet manifests describe upstream packaging.
+The installer accepts an explicit local archive for its tests and refuses
+release downloads. The upstream Xcode Cloud hook also refuses in this fork.
+
+Existing iOS vault packs and queued saves remain readable. Open Shuvbolt once
+after updating to refresh AutoFill: the new `DBVK` v2 Keychain bundle is issued
+only after validating the pack's credential index. The viewer deliberately
+refuses an old v1 bundle until then.

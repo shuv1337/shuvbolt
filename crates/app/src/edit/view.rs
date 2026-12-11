@@ -14,13 +14,18 @@ use rune_kit::{
     TextArea, TextInput,
 };
 
-use super::generator::{fix_actions, generator};
+use super::generator::{generator, rotate_actions};
 use super::{Conflict, Delete, Field, Form, Input, editable, type_matches};
 use crate::model::{App, title_case};
 use crate::view::theme::{PLUS, REGENERATE, STAR, STAR_FILL, TRASH, kind_icon, kind_name};
 use crate::view::{Notice, Severity};
 use crate::view::{replace, reveal_button, scroll_col};
 
+/// The least height the page holds the form open at, however much its
+/// notices take, so a short window never shuts the fields between the head
+/// and Cancel and Save: a new item's head (its type over its name, 70), room
+/// for a field and a half, and the foot (24), with the gaps between.
+pub const MIN_H: f32 = 70.0 + 16.0 + 96.0 + 16.0 + 24.0;
 /// A shown secret's text area grows to this, then scrolls inside.
 const SECRET_LINES: usize = 12;
 const SECRET_MAX_H: f32 = 200.0;
@@ -474,14 +479,14 @@ fn field(s: &App, k: &Kit, f: &Form, i: usize) -> El {
         .gap(6.0)
         .child(control);
     // The controls show once Generate is pressed, and fold away when the
-    // person types their own; a Fix opens with them, its candidate generated.
-    if generates && (f.fixing || f.generator) {
+    // person types their own.
+    if generates && f.generator {
         value = value.child(generator(s, k, f.saving));
     }
     // Copy current password and the site's page stay once a new one is
     // under way, typed over or not.
-    if generates && f.has_base_password() && (f.fixing || f.generated > 0) {
-        value = value.child(fix_actions(s, k, f));
+    if generates && f.has_base_password() && f.generated > 0 {
+        value = value.child(rotate_actions(s, k, f));
     }
     if let Some(p) = problem_text {
         value = value.child(problem(k, "problem", p));

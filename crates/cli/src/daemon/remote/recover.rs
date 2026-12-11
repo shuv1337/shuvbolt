@@ -67,7 +67,7 @@ impl Daemon {
                 tracing::warn!(vault = %id, "the first sync after recovery failed: {error:#}");
             }
         }
-        self.sync_now.notify_one();
+        self.push_changes();
         Ok(Reply::Vault {
             vault: self.with(|s| Ok(s.vault_info(&id)))?,
         })
@@ -270,6 +270,7 @@ async fn rebuild<S: ObjStore + Sync>(
         };
         let site = PackSite {
             vault,
+            push_records: v.push_record_ids().clone(),
             author: f.author,
             seq: f.seq,
             epoch: f.epoch,

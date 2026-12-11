@@ -114,7 +114,7 @@ const onMenu = (js: string) => `<script>
 
 /**
  * Restyles the menu's host from script, every frame while `when` holds. Its
- * inline \`!important\` styles beat any stylesheet and Deadbolt sets them
+ * inline \`!important\` styles beat any stylesheet and Shuvbolt sets them
  * again each frame, so a page has to keep at it.
  */
 const restyle = (prop: string, value: string, when = "true") =>
@@ -123,7 +123,7 @@ const restyle = (prop: string, value: string, when = "true") =>
 /** Where the menu is, for a sheet over just it (one over the field too would stop the fill anyway). */
 const overMenu = "const r = host.getBoundingClientRect(); const at = `left:${r.left}px;top:${r.top}px;width:${r.width}px;height:${r.height}px`"
 
-/** A sheet in the top layer over the menu, shown `after` ms past it: in the page, or in a shadow root Deadbolt can't watch. */
+/** A sheet in the top layer over the menu, shown `after` ms past it: in the page, or in a shadow root Shuvbolt can't watch. */
 const topCover = (where: "page" | "shadow", clicks: boolean, after = 50) =>
   onMenu(`setTimeout(() => {
     ${overMenu}
@@ -764,7 +764,13 @@ const APPLE_WIDGET = `<!doctype html><html><head><meta charset="utf-8"><title>Si
   password.addEventListener("input", update)
   account.addEventListener("keydown", (e) => { if (e.key === "Enter" && step() && account.value) go.click() })
   go.addEventListener("click", () => {
-    if (!step()) return parent.postMessage({ type: "signed-in", account: account.value }, "*")
+    if (!step()) {
+      if (new URLSearchParams(location.search).has("sms")) {
+        document.querySelector(".signin").innerHTML = '<h1>Two-Factor Authentication</h1><p>Enter the verification code sent to your phone ending in ••89.</p><label for="sms_code">Verification code</label><input id="sms_code" name="code" autocomplete="one-time-code" inputmode="numeric"><button id="verify" type="button">Verify</button>'
+        return
+      }
+      return parent.postMessage({ type: "signed-in", account: account.value }, "*")
+    }
     setTimeout(() => {
       form.classList.remove("hide-password")
       password.tabIndex = 0
@@ -782,8 +788,10 @@ const APPLE_WIDGET = `<!doctype html><html><head><meta charset="utf-8"><title>Si
  * Content-Security-Policy header instead, without allow-same-origin. The
  * frame may call WebAuthn, as Apple's does for its passkey autofill.
  */
-const appleLogin = (port: string, frame: string, via?: string, cover = false, sandbox?: string, tall = false, csp = false) => {
-  const widget = `http://${frame}:${port}/appleauth/auth/signin?widgetKey=e2e&language=en_US`
+const appleLogin = (port: string, frame: string, via?: string, cover = false, sandbox?: string, tall = false, csp = false, sms = false, confirm = false) => {
+  const widget = confirm
+    ? `http://${frame}:${port}/flow/confirm?form=delete`
+    : `http://${frame}:${port}/appleauth/auth/signin?widgetKey=e2e&language=en_US${sms ? "&sms" : ""}`
   const src = via ? `http://${via}:${port}/apple/shell?inner=${encodeURIComponent(widget)}${csp ? "&csp" : ""}` : widget
   const flags = sandbox === undefined ? "" : ` sandbox="${sandbox.replace(/[^a-z -]/g, "")}"`
   return `<h1>App Store Connect</h1><iframe id="aid-auth-widget-iFrame" name="aid-auth-widget" allow="publickey-credentials-get"${flags} src="${src}" style="width:100%;height:${tall ? 1400 : 330}px;border:0"></iframe>
@@ -892,7 +900,7 @@ const server = Bun.serve({
     switch (url.pathname) {
       // Apple's sign-in (see APPLE_WIDGET): ?frame=<host> serves the widget from another host, ?via=<host> through a frame there.
       case "/apple/login":
-        return html("App Store Connect", appleLogin(url.port, url.searchParams.get("frame") ?? "idmsa.apple.test", url.searchParams.get("via") ?? undefined, url.searchParams.has("cover"), url.searchParams.get("sandbox") ?? undefined, url.searchParams.has("tall"), url.searchParams.has("csp")))
+        return html("App Store Connect", appleLogin(url.port, url.searchParams.get("frame") ?? "idmsa.apple.test", url.searchParams.get("via") ?? undefined, url.searchParams.has("cover"), url.searchParams.get("sandbox") ?? undefined, url.searchParams.has("tall"), url.searchParams.has("csp"), url.searchParams.has("sms"), url.searchParams.has("confirm")))
       case "/appleauth/auth/signin":
         return new Response(APPLE_WIDGET, { headers: { "content-type": "text/html; charset=utf-8" } })
       case "/apple/shell": {
@@ -2251,7 +2259,7 @@ async function locked(scheme: Scheme) {
       await shotAround(page, `menu-locked-${scheme}`, menu, "#email")
     }
     const p = await popup(run, site, `popup-locked-${scheme}`)
-    check(((await p.locator("h2").textContent()) ?? "") === "Unlock Shuvbolt", "popup says Unlock Shuvbolt")
+    check(((await p.locator("h2").textContent()) ?? "") === "Shuvbolt is locked", "popup says Shuvbolt is locked")
     check(!(await p.locator("input[type=password]").count()), "popup never asks for the passphrase")
   } catch (err) {
     check(false, `locked threw: ${(err as Error).message.split("\n")[0]}`)
@@ -3671,7 +3679,7 @@ async function pickSignsIn() {
     await open("/flow/nav?narrow")
     await pick()
     await page.waitForURL("**/flow/done", { timeout: 20_000 })
-    check(JSON.stringify(since(before)) === JSON.stringify(["/flow/nav/password", "/flow/nav/next", "/flow/done"]), "a narrow input covered by Deadbolt's own pill still auto-submits all steps")
+    check(JSON.stringify(since(before)) === JSON.stringify(["/flow/nav/password", "/flow/nav/next", "/flow/done"]), "a narrow input covered by Shuvbolt's own pill still auto-submits all steps")
     await Bun.sleep(1000)
     await forgetSignIns(run)
 
@@ -5023,7 +5031,7 @@ const nativeGets = (target: Page | Frame) => target.evaluate(() => ({ under: (wi
 const conditionalState = (target: Page | Frame) => target.evaluate(() => (window as any).__conditional as string)
 
 /**
- * A passkey autofill sign-in (mediation "conditional") where Deadbolt's
+ * A passkey autofill sign-in (mediation "conditional") where Shuvbolt's
  * inline menu opens: the top page, and Apple's sign-in frame in App Store
  * Connect (idmsa inside appstoreconnect, one site). The browser draws its
  * own passkey dropdown in browser UI, over Deadbolt's menu, so Deadbolt
@@ -5117,7 +5125,7 @@ async function deadboltStore() {
     const r = Bun.spawnSync([deadbolt!, ...args], { env: { ...process.env, ...env }, stdin: "ignore" })
     return { ok: r.exitCode === 0, out: `${r.stdout}${r.stderr}` }
   }
-  /** `deadbolt debug approve`: answers the next approval card as Deadbolt's app would; resolves to the card once it's answered. */
+  /** `shuvbolt debug approve`: answers the next approval card as Shuvbolt's app would; resolves to the card once it's answered. */
   const approve = async (deny = false) => {
     const child = Bun.spawn([deadbolt!, "debug", "approve", ...(deny ? ["--deny"] : [])], { env: { ...process.env, ...env }, stdin: "ignore", stdout: "pipe", stderr: "inherit" })
     const lines = child.stdout.pipeThrough(new TextDecoderStream()).getReader()
@@ -5144,7 +5152,7 @@ async function deadboltStore() {
 /**
  * Connects this run's browser profile (docs/autofill.md, "Enrolled
  * profiles"): until then the real host serves it nothing. The popup's
- * "Connect this browser", approved on the card `deadbolt debug approve`
+ * "Connect this browser", approved on the card `shuvbolt debug approve`
  * answers as Deadbolt's app.
  */
 async function connectBrowser(run: Run, store: Awaited<ReturnType<typeof deadboltStore>>, tabPrefix: string) {
@@ -5570,6 +5578,239 @@ async function passkeys() {
   } catch (err) {
     check(false, `passkeys threw: ${(err as Error).message.split("\n")[0]}`)
     await diagnose(run, page, "passkeys")
+  } finally {
+    await close(run)
+    store.cli("debug", "daemon", "stop")
+    await rm(store.dir, { recursive: true, force: true })
+  }
+}
+
+/**
+ * Agent-triggered browser sign-in (`shuvbolt browser-fill`, docs/browser-fill.md)
+ * against a real throwaway daemon, `shuvbolt browser-host`, and `shuvbolt debug approve`:
+ * refuses when no sign-in form shows, honors denial on the card, stops at an
+ * SMS-delivered code step without writing vault TOTP, and completes a 3-step
+ * email + password + authenticator TOTP sign-in with zero secrets on stdout/stderr.
+ */
+async function browserFill() {
+  if (!deadbolt) return void console.log("skip: browserFill needs --deadbolt <path to the deadbolt binary>")
+  const store = await deadboltStore()
+  const init = store.cli("init", "--device-name", "e2e")
+  if (!check(init.ok, "browserFill: a throwaway store is set up")) return void console.log(init.out)
+  const SECRET_PW = "correct horse"
+  const SECRET_OTP = "JBSWY3DPEHPK3PXP"
+  const added = store.cli(
+    "new",
+    "login",
+    "--name",
+    "Acme",
+    "username=alex@acme.test",
+    `url=${site}/flow/nav`,
+    `password=${SECRET_PW}`,
+    `otp=${SECRET_OTP}`,
+  )
+  if (!check(added.ok, "browserFill: synthetic Acme login saved")) return void console.log(added.out)
+  const runCli = async (...args: string[]) => {
+    const child = Bun.spawn([deadbolt!, ...args], {
+      env: { ...process.env, ...store.env },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    const [out, err, code] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ])
+    return { code, out, err }
+  }
+  const run = await launch({ realHost: store.env, offerToSignIn: "default" })
+  const page = await run.context.newPage()
+  try {
+    await page.goto(site)
+    if (!(await connectBrowser(run, store, site))) return
+
+    // 1. No login form on the page: refused with `no_tab` before prompting.
+    await page.goto(`${site}/home`)
+    await Bun.sleep(400)
+    const noTab = await runCli("browser-fill", "--origin", site, "--purpose", "check home", "--json")
+    const noTabJson = JSON.parse(noTab.out)
+    check(
+      noTab.code === 1 && noTabJson.state === "refused" && noTabJson.reason === "no_tab",
+      `browserFill: non-login page refuses with no_tab (${noTab.out.trim()})`,
+    )
+
+    // 2. SMS-delivered 2FA step: fills email + password, stops at SMS step as `needs_2fa` (`delivered_code`), never fills TOTP.
+    await page.goto(`${site}/flow/nav?sms`)
+    await formFound(page)
+    const smsApprover = await store.approve()
+    try {
+      const sms = await runCli("browser-fill", "--origin", site, "--purpose", "sms check", "--wait", "--json")
+      await Promise.race([smsApprover.card, Bun.sleep(15_000).then(() => null)])
+      const smsJson = JSON.parse(sms.out)
+      check(
+        sms.code === 0 && smsJson.state === "needs_2fa" && smsJson.reason === "delivered_code",
+        `browserFill: SMS step settles as needs_2fa / delivered_code (${sms.out.trim()})`,
+      )
+      const digits = await Promise.all([1, 2, 3, 4, 5, 6].map((i) => page.inputValue(`#d${i}`).catch(() => "")))
+      check(digits.every((d) => d === ""), `browserFill: vault TOTP is never written into SMS boxes (${digits.join("")})`)
+    } finally {
+      smsApprover.kill()
+    }
+
+    // 3. Full 3-step sign-in (email -> password -> authenticator TOTP -> /flow/done) with zero secrets on stdout/stderr.
+    await page.goto(`${site}/flow/nav`)
+    await formFound(page)
+    const approver = await store.approve()
+    let requestId = ""
+    try {
+      const ok = await runCli("browser-fill", "--origin", site, "--purpose", "open acme dashboard", "--wait", "--json")
+      const card = await Promise.race([approver.card, Bun.sleep(15_000).then(() => null)])
+      check(
+        !!card && (card.confirm as Record<string, unknown>)?.allow === "Sign in" && String(card.purpose).includes("open acme dashboard"),
+        "browserFill: approval card shows Sign in and the caller's purpose",
+      )
+      const combined = `${ok.out}\n${ok.err}`
+      check(
+        ![SECRET_PW, SECRET_OTP, "alex@acme.test", "Acme"].some((s) => combined.includes(s)),
+        "browserFill: output contains zero secrets, titles or usernames",
+      )
+      const okJson = JSON.parse(ok.out)
+      requestId = String(okJson.request ?? "")
+      check(
+        ok.code === 0 && okJson.state === "signed_in",
+        `browserFill: 3-step TOTP sign-in settles as signed_in (${ok.out.trim()})`,
+      )
+      check(
+        page.url().includes("/flow/done") && (await page.locator("body").innerText()).includes("Signed in as alex@acme.test"),
+        `browserFill: tab landed signed in on /flow/done (${page.url()})`,
+      )
+    } finally {
+      approver.kill()
+    }
+
+    if (requestId) {
+      const st = await runCli("browser-fill-status", requestId, "--json")
+      check(st.code === 0 && JSON.parse(st.out).state === "signed_in", "browserFill: browser-fill-status reports signed_in")
+    }
+
+    // 4. Re-asking on the now-signed-in tab refuses with `already_signed_in` before prompting.
+    const already = await runCli("browser-fill", "--origin", site, "--purpose", "again", "--json")
+    const alreadyJson = JSON.parse(already.out)
+    check(
+      already.code === 1 && alreadyJson.state === "refused" && alreadyJson.reason === "already_signed_in",
+      `browserFill: signed-in tab refuses with already_signed_in (${already.out.trim()})`,
+    )
+
+    // 5. Sign out, then deny the approval card: refused with `denied` (exit 4), nothing written, and 1m anti-spam cooldown holds.
+    await page.locator("a", { hasText: "Sign out" }).click()
+    await formFound(page)
+    const denier = await store.approve(true)
+    try {
+      const denied = await runCli("browser-fill", "--origin", site, "--purpose", "denied sign-in", "--json")
+      await Promise.race([denier.card, Bun.sleep(10_000).then(() => null)])
+      const deniedJson = JSON.parse(denied.out)
+      check(
+        denied.code === 4 && deniedJson.state === "refused" && deniedJson.reason === "denied",
+        `browserFill: denying the card refuses with denied (${denied.out.trim()})`,
+      )
+      check((await page.inputValue("#email")) === "", "browserFill: a denied sign-in leaves the form untouched")
+    } finally {
+      denier.kill()
+    }
+    const cooled = await runCli("browser-fill", "--origin", site, "--purpose", "retry during cooldown", "--json")
+    const cooledJson = JSON.parse(cooled.out)
+    check(
+      cooled.code === 4 && cooledJson.state === "refused" && cooledJson.reason === "denied",
+      `browserFill: 1-minute denial cooldown refuses immediate retry without raising a card (${cooled.out.trim()})`,
+    )
+
+    // 6. Cross-origin framed 2-step login (`appstoreconnect.apple.test` embedding `idmsa.apple.test`):
+    //    refuses framed non-sign-in confirmation, stops cleanly at framed SMS 2FA, and completes the 2-step sign-in to `signed_in`.
+    const appleTop = `http://appstoreconnect.apple.test:${server.port}`
+    const addedFramed = store.cli(
+      "new",
+      "login",
+      "--name",
+      "ApplePortal",
+      "username=alex@acme.test",
+      `url=http://apple.test:${server.port}`,
+      `password=${SECRET_PW}`,
+      `otp=${SECRET_OTP}`,
+    )
+    check(addedFramed.ok, "browserFill: synthetic framed login saved")
+    const openFramed = async (query = "", path = "/appleauth/auth/signin") => {
+      await run.worker.evaluate(() => void (globalThis as unknown as { __seen: string[] }).__seen.splice(0))
+      await page.goto(`${appleTop}/apple/login${query}`)
+      const inner = await until(`framed login iframe loads (${query || "signin"})`, () => page.frames().find((f) => f.url().includes(path)) ?? null)
+      if (inner) {
+        await until(
+          `framed login reports db:page (${path})`,
+          async () => (await run.worker.evaluate(() => (globalThis as unknown as { __seen: string[] }).__seen)).some((s) => s.startsWith("db:page@") && s.endsWith(path)),
+          15_000,
+        )
+      }
+      return inner
+    }
+
+    // 6a. Framed non-sign-in confirmation ("Delete your account" inside cross-origin iframe): preflight refuses with `no_tab`.
+    const confirmFrame = await openFramed("?confirm", "/flow/confirm")
+    if (confirmFrame) {
+      const framedNoSignIn = await runCli("browser-fill", "--origin", appleTop, "--purpose", "framed delete check", "--json")
+      const framedNoSignInJson = JSON.parse(framedNoSignIn.out)
+      check(
+        framedNoSignIn.code === 1 && framedNoSignInJson.state === "refused" && framedNoSignInJson.reason === "no_tab",
+        `browserFill: framed non-sign-in confirmation refuses before prompting (${framedNoSignIn.out.trim()})`,
+      )
+      check((await confirmFrame.inputValue("#email")) === "" && (await confirmFrame.inputValue("#password")) === "", "browserFill: framed non-sign-in form is left untouched")
+    }
+
+    // 6b. Framed 2-step login hitting SMS/device 2FA inside the cross-origin iframe: settles as `needs_2fa` (`delivered_code`), never writes TOTP.
+    const smsFrame = await openFramed("?sms")
+    if (smsFrame) {
+      const framedSmsApprover = await store.approve()
+      try {
+        const framedSms = await runCli("browser-fill", "--origin", appleTop, "--purpose", "framed sms check", "--wait", "--json")
+        await Promise.race([framedSmsApprover.card, Bun.sleep(15_000).then(() => null)])
+        const framedSmsJson = JSON.parse(framedSms.out)
+        check(
+          framedSms.code === 0 && framedSmsJson.state === "needs_2fa" && framedSmsJson.reason === "delivered_code",
+          `browserFill: framed 2-step SMS prompt settles as needs_2fa / delivered_code (${framedSms.out.trim()})`,
+        )
+        check((await smsFrame.inputValue("#sms_code").catch(() => "")) === "", "browserFill: vault TOTP is never written into a framed SMS box")
+      } finally {
+        framedSmsApprover.kill()
+      }
+    }
+
+    // 6c. Full cross-origin framed 2-step sign-in (username -> Continue -> sliding password -> Continue -> redirect to /apple/apps).
+    const signinFrame = await openFramed()
+    if (signinFrame) {
+      const framedApprover = await store.approve()
+      try {
+        const framedOk = await runCli("browser-fill", "--origin", appleTop, "--purpose", "open app portal", "--wait", "--json")
+        await Promise.race([framedApprover.card, Bun.sleep(15_000).then(() => null)])
+        const framedCombined = `${framedOk.out}\n${framedOk.err}`
+        check(
+          ![SECRET_PW, SECRET_OTP, "alex@acme.test", "ApplePortal"].some((s) => framedCombined.includes(s)),
+          "browserFill: framed output contains zero secrets, titles or usernames",
+        )
+        const framedOkJson = JSON.parse(framedOk.out)
+        check(
+          framedOk.code === 0 && framedOkJson.state === "signed_in",
+          `browserFill: cross-origin framed 2-step sign-in settles as signed_in (${framedOk.out.trim()})`,
+        )
+        check(
+          page.url().includes("/apple/apps?u=alex%40acme.test") && (await page.locator("body").innerText()).includes("Signed in as alex@acme.test"),
+          `browserFill: framed sign-in redirected top tab to /apple/apps (${page.url()})`,
+        )
+      } finally {
+        framedApprover.kill()
+      }
+    }
+  } catch (err) {
+    check(false, `browserFill threw: ${(err as Error).message.split("\n")[0]}`)
+    await diagnose(run, page, "browserFill")
   } finally {
     await close(run)
     store.cli("debug", "daemon", "stop")
@@ -6424,8 +6665,13 @@ async function a11y(scheme: Scheme) {
       await audited(`the open save offer (${scheme})`, surface, true)
       // Escape puts it away, as Not now does.
       await surface.locator(".offer-row .btn.primary").focus()
-      await page.keyboard.press("Escape")
+      // Down, then up once the frame is gone. Focus is inside the offer's
+      // frame, which its keydown removes: a keyup sent while that frame is
+      // being torn down can wait forever for an answer (CI hung here, on dev
+      // too), so it goes to the page once the frame has gone.
+      await page.keyboard.down("Escape")
       check(!!(await until("Escape puts the offer away", () => !extensionFrame(page, "menu.html"), 5000)), "Escape puts the offer away")
+      await page.keyboard.up("Escape")
       const withOffer = await popup(run, site)
       await audited(`the popup with the offer (${scheme})`, withOffer)
       await withOffer.close()
@@ -6654,7 +6900,7 @@ async function lifecycle() {
       const q = await popup(run, site)
       const text = (await q.locator("#app").innerText().catch(() => "")) ?? ""
       await q.close()
-      return text.includes("Unlock Shuvbolt")
+      return text.includes("Shuvbolt is locked")
     }, 15_000)
     const locked = await openOn("#first", "the locked menu offers to unlock", "button.row")
     check(!!locked && /Unlock Shuvbolt/.test((await locked.locator("button.row").first().innerText()) ?? ""), "locked, the menu offers Unlock Shuvbolt")
@@ -6741,6 +6987,7 @@ const once: Record<string, () => Promise<void>> = {
   coveredPill,
   backForward,
   passkeys,
+  browserFill,
   formsShapes,
   formsFrames,
   formsTouchId,
@@ -6769,7 +7016,7 @@ if (unknown.length) throw new Error(`Unknown E2E scenarios: ${unknown.join(", ")
 // prints the units and their shards.
 const cost: Record<string, number> = {
   detection: 111, occlusionSweep: 54, signInSessions: 47, pickSignsIn: 59, googleSignIn: 41, quietPages: 67, signUpStep: 16, frameLogins: 38, appleWidget: 14, frameMoves: 2, conditionalHeld: 9, savedInPage: 46, securityPage: 183, coveredMenu: 52, generator: 42, signInOutcomes: 39,
-  signInShapes: 34, savePrompt: 19, topLayer: 15, keyboardEntry: 14, corner: 12, passkeys: 13, rateLimited: 11, signInWith: 7, fillAndTotp: 6, signInOffer: 11,
+  signInShapes: 34, savePrompt: 19, topLayer: 15, keyboardEntry: 14, corner: 12, passkeys: 13, browserFill: 10, rateLimited: 11, signInWith: 7, fillAndTotp: 6, signInOffer: 11,
   coldSave: 7, backForward: 6, narrowing: 5, googleAccount: 7, midFill: 6, coveredPill: 5, viewportResize: 13, locked: 2, notInstalled: 1,
   formsSurface: 42, formsShapes: 47, formsFrames: 28, formsTouchId: 8, learnAndNever: 25, a11y: 15, a11yStates: 3,
   menuReveal: 1, menuScale: 102, menuPosition: 155, menuPositionDpr: 223,

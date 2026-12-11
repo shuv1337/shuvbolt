@@ -105,29 +105,21 @@ fn a_conflict_at_launch_shows_a_notice_that_leads_to_settings() {
     press(&mut rt, "choose");
     assert!(rt.state.settings_open(), "Choose another… opens Settings");
     assert!(rt.find("recorder").is_some(), "with the recorder");
-    press(&mut rt, "settings-trigger");
+    press(&mut rt, "items-trigger");
     assert!(!rt.state.settings_open());
 
     press(&mut rt, "dismiss");
     assert!(rt.find("shortcut-notice").is_none(), "Not now puts it away");
 
-    // Over an unchanged form, Choose another… closes the form for Settings;
-    // over a changed one, it nudges instead of silently failing.
+    // It waits while a form is open, rather than covering it, and comes
+    // back when the form closes.
     let mut rt = main_window(Hotkey::new(Some(default.clone()), vec![default.clone()]));
     rt.update(|s, _| s.edit_selected());
     settle(&mut rt, 0.3);
-    press(&mut rt, "choose");
-    assert!(!rt.state.editing() && rt.state.settings_open());
-
-    let mut rt = main_window(Hotkey::new(Some(default.clone()), vec![default.clone()]));
-    rt.update(|s, _| {
-        s.edit_selected();
-        s.name_mut().replace_text("Renamed");
-    });
-    settle(&mut rt, 0.3);
-    press(&mut rt, "choose");
-    assert!(rt.state.editing() && !rt.state.settings_open());
-    assert!(rt.state.edit.form.as_ref().unwrap().nudge);
+    assert!(rt.find("shortcut-notice").is_none());
+    press(&mut rt, "cancel");
+    assert!(!rt.state.editing());
+    assert!(rt.find("shortcut-notice").is_some());
 }
 
 #[test]

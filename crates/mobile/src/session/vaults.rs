@@ -36,6 +36,9 @@ impl MobileSession {
             .create_vault_with_kit(&name)
             .map_err(MobileError::from_anyhow)?;
         let vault = vault_info_of(&s, s.engine.vault_info(&id))?;
+        drop(s);
+        self.state.refresh_network_membership();
+        self.state.push_changes();
         Ok(MobileVaultCreated {
             vault,
             recovery_kit: words.to_string(),
@@ -56,6 +59,7 @@ impl MobileSession {
         s.engine
             .update(id, |v, a| Ok(v.rename(a, new_name)?))
             .map_err(MobileError::from_anyhow)?;
+        self.state.push_changes();
         vault_info_of(&s, s.engine.vault_info(&id))
     }
 
@@ -127,6 +131,9 @@ impl MobileSession {
                 .update(vid, |v, a| Ok(v.remove(a, target)?))
                 .map_err(MobileError::from_anyhow)?;
         }
+        drop(s);
+        self.state.refresh_network_membership();
+        self.state.push_changes();
         Ok(())
     }
 
@@ -139,7 +146,9 @@ impl MobileSession {
         let target = device_id_from_query(&s.engine, &vid, &device)?;
         s.engine
             .confirm_reinstated(vid, target)
-            .map_err(MobileError::from_anyhow)
+            .map_err(MobileError::from_anyhow)?;
+        self.state.push_changes();
+        Ok(())
     }
 
     pub fn rotate_recovery_kit(
@@ -156,10 +165,13 @@ impl MobileSession {
         let next = RecoverySecret::generate().map_err(|e| MobileError::Io {
             message: e.to_string(),
         })?;
-        s.engine
+        let kit = s
+            .engine
             .rotate_recovery(vid, &words, &next)
             .map(|enc| enc.to_string())
-            .map_err(MobileError::from_anyhow)
+            .map_err(MobileError::from_anyhow)?;
+        self.state.push_changes();
+        Ok(kit)
     }
 
     pub fn get_remote(&self, vault: Option<String>) -> Result<Option<MobileRemoteInfo>> {
@@ -238,7 +250,11 @@ impl MobileSession {
         )?;
         let mut s = self.commit_gen(g)?;
         let adopted = commit_recovered(&mut s.engine, prepared)?;
-        vault_info_of(&s, s.engine.vault_info(&adopted))
+        let info = vault_info_of(&s, s.engine.vault_info(&adopted))?;
+        drop(s);
+        self.state.refresh_network_membership();
+        self.state.push_changes();
+        Ok(info)
     }
 }
 
@@ -251,7 +267,7 @@ fn device_id_from_query(engine: &Engine, vault: &VaultId, query: &str) -> Result
         .map_err(MobileError::from_anyhow)
 }
 
-pub(super) fn vault_info_of(
+pub(crate) fn vault_info_of(
     s: &SessionInner,
     info: deadbolt_proto::daemon::VaultInfo,
 ) -> Result<MobileVaultInfo> {

@@ -24,7 +24,7 @@ use crate::keys::shown;
 use crate::model::{App, Copy, Screen, has_code};
 use theme::CARD_TITLE;
 
-pub(crate) use notice::banner;
+pub(crate) use notice::{INFO, banner};
 pub use notice::{Notice, Severity};
 pub use theme::CHROME;
 pub(crate) use theme::{LIST_EDGE, NOTICE_W, instant, replace, rise, tnum};
@@ -33,7 +33,8 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
     if s.reduced_motion {
         cx.reduced_motion(true);
     }
-    let k = rune_theme_opencode::kit(cx.system_dark());
+    let k = crate::view::theme::kit(cx.system_dark());
+    cx.focus_ring(0.0, 0.0, rune::Color::TRANSPARENT);
     let inset = cx.titlebar_inset();
     let reduced = cx.is_reduced_motion();
     // Read only while the vault's ⌘K is open, which places its card by it:
@@ -261,9 +262,27 @@ pub(crate) fn touch_id_button(s: &App, k: &Kit) -> Option<El> {
     s.quick_unlock_ready().then(|| {
         let label = match (s.unlock_method(), s.touch_id_unlocking) {
             (deadbolt_proto::daemon::UnlockMethod::DeviceSession, true) => "Unlocking…",
-            (deadbolt_proto::daemon::UnlockMethod::DeviceSession, false) => "Unlock with this Mac",
-            (_, true) => "Touch ID…",
-            (_, false) => "Use Touch ID",
+            (deadbolt_proto::daemon::UnlockMethod::DeviceSession, false) => {
+                if cfg!(target_os = "macos") {
+                    "Unlock with this Mac"
+                } else {
+                    "Unlock with this PC"
+                }
+            }
+            (_, true) => {
+                if cfg!(windows) {
+                    "Windows Hello…"
+                } else {
+                    "Touch ID…"
+                }
+            }
+            (_, false) => {
+                if cfg!(windows) {
+                    "Use Windows Hello"
+                } else {
+                    "Use Touch ID"
+                }
+            }
         };
         Button::new(label)
             .variant(ButtonVariant::Neutral)
@@ -275,17 +294,27 @@ pub(crate) fn touch_id_button(s: &App, k: &Kit) -> Option<El> {
     })
 }
 
-/// Shown when the enrolled Touch ID slot was wiped (expired, fingerprint set
-/// changed, or passphrase changed).
-pub const TOUCH_ID_RESET: &str = "Touch ID was reset; enter your passphrase.";
+/// Shown when the enrolled Touch ID / Windows Hello slot was wiped.
+pub const TOUCH_ID_RESET: &str = if cfg!(windows) {
+    "Windows Hello was reset; enter your passphrase."
+} else {
+    "Touch ID was reset; enter your passphrase."
+};
 
-/// Shown when `With this Mac` expired or the Mac restarted.
-pub const SESSION_RESET: &str =
-    "Quick unlock expired or this Mac restarted; enter your passphrase.";
+/// Shown when `With this Mac` / `With this PC` expired or restarted.
+pub const SESSION_RESET: &str = if cfg!(target_os = "macos") {
+    "Quick unlock expired or this Mac restarted; enter your passphrase."
+} else {
+    "Quick unlock expired or this PC restarted; enter your passphrase."
+};
 
-/// Shown when Touch ID is enabled in `config.toml` before a biometric slot has
-/// ever been enrolled.
-pub const TOUCH_ID_FINISH_SETUP: &str = "Enter your passphrase once to finish turning on Touch ID.";
+/// Shown when Touch ID / Windows Hello is enabled in `config.toml` before a
+/// biometric slot has ever been enrolled.
+pub const TOUCH_ID_FINISH_SETUP: &str = if cfg!(windows) {
+    "Enter your passphrase once to finish turning on Windows Hello."
+} else {
+    "Enter your passphrase once to finish turning on Touch ID."
+};
 
 /// Shown when `With this Mac` is enabled before a slot has been enrolled.
 pub const SESSION_FINISH_SETUP: &str =

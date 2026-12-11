@@ -180,7 +180,8 @@ impl Daemon {
                 })
             }
             Command::UnlockBiometric { timeout_secs } => {
-                self.unlock_biometric_for(ctx.conv, timeout_secs, UNLOCK_REASON)
+                let caller_pid = (ctx.caller.pid != 0).then_some(ctx.caller.pid);
+                self.unlock_biometric_for_caller(ctx.conv, timeout_secs, UNLOCK_REASON, caller_pid)
                     .await?;
                 Ok(Reply::Done)
             }
@@ -253,7 +254,7 @@ impl Daemon {
                     })?;
                     Ok(s.vault_info(&id))
                 })?;
-                self.sync_now.notify_one();
+                self.push_changes();
                 Ok(Reply::Vault { vault })
             }
             Command::VaultDefault { vault } => {
@@ -265,6 +266,11 @@ impl Daemon {
                 })?;
                 Ok(Reply::Vault { vault })
             }
+            Command::VaultLeave {
+                vault,
+                force,
+                delete,
+            } => super::leave::leave(&self, vault, force, delete).await,
             Command::Devices { vault } => {
                 let devices = self.with(|s| {
                     let id = s.resolve(vault.as_deref())?;
@@ -295,7 +301,7 @@ impl Daemon {
                     self.refresh(s);
                     Ok((s.vault_info(&id), info))
                 })?;
-                self.sync_now.notify_one();
+                self.push_changes();
                 Ok(Reply::Device { vault, device })
             }
             command @ (Command::DeviceRemoveStolen { .. }
@@ -316,12 +322,12 @@ impl Daemon {
                 })
             }
             Command::Join {
+                code,
                 device_name,
                 passphrase,
-            } => pairing::join(&self, ctx.conv, device_name, passphrase).await,
-            Command::Pair { code, vault } => pairing::pair(&self, ctx.conv, code, vault).await,
-            Command::QrPair { vaults, all, mode } => {
-                crate::mobile_pair::daemon_qr_pair(&self, ctx.conv, vaults, all, mode).await
+            } => pairing::join(&self, ctx.conv, code, device_name, passphrase).await,
+            Command::DeviceAdd { vault, mode } => {
+                pairing::add(&self, ctx.conv, ctx.caller, vault, mode).await
             }
             Command::ItemGet {
                 vault,
@@ -483,7 +489,7 @@ impl Daemon {
                     Ok((report, created))
                 })?;
                 if apply {
-                    self.sync_now.notify_one();
+                    self.push_changes();
                 }
                 Ok(Reply::Import { report, created })
             }
@@ -584,7 +590,7 @@ impl Daemon {
                     s.generated.saved(&password);
                     Ok(saved)
                 })?;
-                self.sync_now.notify_one();
+                self.push_changes();
                 Ok(Reply::SiteSaved { login, created })
             }
             Command::SiteLink {
@@ -610,7 +616,7 @@ impl Daemon {
                     )
                 })?;
                 if created {
-                    self.sync_now.notify_one();
+                    self.push_changes();
                 }
                 Ok(Reply::SiteSaved { login, created })
             }
@@ -622,7 +628,7 @@ impl Daemon {
                 let changed =
                     self.with(|s| autofill::save_recipe(s, &origin, &login, recipe.as_deref()))?;
                 if changed {
-                    self.sync_now.notify_one();
+                    self.push_changes();
                 }
                 Ok(Reply::Done)
             }
@@ -647,9 +653,11 @@ impl Daemon {
             Command::Resolve { refs, purpose } => {
                 self.resolve(ctx.caller, ctx.conv, &refs, purpose).await
             }
-            Command::Ask { broker, purpose } => {
-                self.ask(ctx.caller, ctx.conv, broker, purpose).await
-            }
+            Command::Ask {
+                broker,
+                purpose,
+                no_ui,
+            } => self.ask(ctx.caller, ctx.conv, broker, purpose, no_ui).await,
             Command::AskDecide {
                 id,
                 decision,
@@ -662,6 +670,40 @@ impl Daemon {
             Command::BrowserProfile => self.browser_profile(ctx.caller, ctx.profile),
             Command::BrowserProfiles => self.browser_profiles(),
             Command::BrowserForget { id } => self.browser_forget(&id),
+            Command::BrowserFill {
+                origin,
+                vault,
+                item,
+                match_query,
+                purpose,
+                wait,
+                no_ui,
+            } => {
+                self.browser_fill(
+                    ctx.caller,
+                    ctx.conv,
+                    &origin,
+                    vault.as_deref(),
+                    item.as_deref(),
+                    match_query.as_deref(),
+                    &purpose,
+                    wait,
+                    no_ui,
+                )
+                .await
+            }
+            Command::BrowserFillStatus { request, wait } => {
+                self.browser_fill_status(ctx.conv, &request, wait).await
+            }
+            Command::BrowserFillFocus { request } => self.browser_fill_focus(ctx.caller, &request),
+            Command::BrowserLoginReport { request, report } => {
+                self.browser_login_report(ctx.profile, &request, report)
+            }
+            // Streamed by the connection, before any dispatch.
+            Command::BrowserWatch => Err(super::fail(
+                ErrorCode::Forbidden,
+                "browser-watch streams on the control socket only",
+            )),
             command @ (Command::Health { .. }
             | Command::HealthIgnore { .. }
             | Command::BreachChecksSet { .. }) => self.health_command(command).await,
@@ -688,15 +730,20 @@ impl Daemon {
         f: impl FnOnce(&mut Session) -> Result<crate::protocol::ItemInfo>,
     ) -> Result<Reply> {
         let item = self.with(f)?;
-        self.sync_now.notify_one();
+        self.push_changes();
         Ok(Reply::Item { item })
     }
 
     /// Streams changes to one watcher until it hangs up or the daemon stops.
     /// A watcher that stops reading is dropped after [`watchers::SEND_TIMEOUT`];
     /// publishing never waits for it.
-    pub(super) async fn watch(&self, conv: &Conversation, app: bool) -> Result<()> {
-        let subscription = self.watchers.subscribe(app);
+    /// Streams `subscription`'s changes until the client hangs up or the
+    /// daemon stops.
+    pub(super) async fn watch(
+        &self,
+        conv: &Conversation,
+        subscription: watchers::Subscription<'_>,
+    ) -> Result<()> {
         let send = |change| async move {
             tokio::time::timeout(
                 watchers::SEND_TIMEOUT,

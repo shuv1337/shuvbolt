@@ -6,7 +6,8 @@ append-only on-disk storage (`deadbolt-pack`), direct iroh sync plus optional
 blind HTTP remote sync (`deadbolt-remote`), process-level capability and taint
 isolation (`CapTable`, `TaintTable`, `deadbolt broker`, `deadbolt mcp`), and a
 zero-KDF read-only pack viewer (`deadbolt-viewer`) for mobile AutoFill
-extensions.
+extensions. The browser extension is a full device of its own
+(`crates/ext-core` in wasm, [`docs/extension-device.md`](extension-device.md)).
 
 ## Keys
 
@@ -80,7 +81,14 @@ extensions.
 - **Transport membership gate (`crates/net`):** one check ("is this peer's
   `D_net` a current member?") runs on accept and on dial. When a `Remove`
   arrives, open connections to that device close immediately. On startup,
-  membership syncs with reachable peers before serving data.
+  membership syncs with reachable peers before serving data. The one
+  exception is an *introduction*: a key no held vault names (a member whose
+  `Add` this device hasn't received, because its inviter went away first)
+  may open one inbound session to present the membership frames behind its
+  own `Add`. It is sent nothing but the request, gets its own budget (4 at
+  once, 8 then one per 2 s, 10 s, 1 MiB frames, 2 MiB read, 256 frames), and
+  the frames commit only if, in a private transaction, they admit a member
+  with that key; otherwise nothing it sent is kept.
 
 ## On-disk storage (`deadbolt-pack`, W1–W6)
 
@@ -124,6 +132,24 @@ two-phase rollback anchor.
   connect), bounded
   authenticated sync slots (32 total, 2 per member, 60 s idle close), and
   one-frame sender scratch.
+- **Per-peer push sync (`crates/cli/src/daemon/sync/schedule.rs`):** there
+  are no rounds. Each peer has its own schedule and session: a local write,
+  or frames received from one peer, makes every other reachable peer due at
+  once, and each session commits and forwards the moment it ends, so one
+  away device delays only itself. Frames are signed, self-contained and fold
+  in any order, so nothing needs batching. A peer that can't be reached backs
+  off on its own (2 s doubling to 60 s, ±25% jitter, one session at a time)
+  and is retried at once when it opens a session to us or the computer wakes;
+  every peer also gets a heads exchange every 60 s (±25%) as anti-entropy.
+  A completed session's connection is kept and reused until the peer closes
+  it, so a push to an online peer costs one exchange, not a handshake.
+  The startup barrier is per peer too: it opens once each member completed
+  an exchange or a dial failed (dials get 5 s while it's closed), bounded by
+  30 s overall. `deadbolt sync` still dials everyone and reports on each.
+- **Welcome:** the inviter's `Add` wraps one epoch key; in the same commit
+  it does reader duty (`Rewrap`) for every other epoch that counts, so a
+  device joining while concurrent rotations are unresolved can read
+  everything the moment its welcome lands.
 - **Blind HTTP remote sync (`crates/remote`):** optional four-verb `ObjStore`
   (create-only `PUT`, ranged `GET`, sorted `LIST`, idempotent `DELETE`) over
   S3/R2 (SigV4) or WebDAV. The remote sees only signed/sealed `DBF2` frames and
@@ -137,8 +163,9 @@ two-phase rollback anchor.
 - **Catch-up across interrupted sessions:** sync commits the first complete
   entry immediately, then prefixes of 2, 4, 8, … entries up to batch limits, so
   interrupted sessions on slow links make durable forward progress instead of
-  restarting from the same heads every 15 s round. Admissions and removals wake
-  sync immediately; data forwarding wakes once at `DONE`.
+  restarting from the same heads on every retry. Admissions and removals are
+  pushed to every peer immediately; received data is forwarded to the other
+  peers once its stream reaches `DONE`.
 
 ## Zero-KDF mobile reader (`deadbolt-viewer`)
 
@@ -344,30 +371,46 @@ it (or rely on `unlock_timeout`) when away.**
   `deadbolt_ask` tools over stdio (including stateless `2026-07-28`
   `server/discover` pooling).
 
-## Pairing (`deadbolt/pair/3`)
+## Pairing (`deadbolt/pair/4`)
+
+One direction, one action per device: the device already in the vault shows a
+code (and a QR code for phones), the new device enters it, and that is the
+whole approval.
 
 ```text
-new$ deadbolt join
-Code: violin-garden-tiger-lamp-zoo
-On a device with your vault, run: deadbolt approve violin-garden-tiger-lamp-zoo
+member$ deadbolt devices add
+Code: violin-garden-tiger-lamp
+On the new device, run: deadbolt join violin-garden-tiger-lamp
+✓ beta joined personal
+
+new$ deadbolt join violin-garden-tiger-lamp
+✓ joined "personal" from alpha
 ```
 
-- **Five-word code (55 bits):** drawn from BIP-39's 2,048-word English list
-  (`crates/net/src/words.txt`) via OS CSPRNG; valid once for 5 minutes.
+- **Four-word code (44 bits):** drawn from BIP-39's 2,048-word English list
+  (`crates/net/src/words.txt`) via OS CSPRNG; valid once for 5 minutes, and
+  ended when its sheet (or `devices add`) closes. With one online guess per
+  code, 44 bits leave no room to guess; there is no confirmation step after.
 - **Rendezvous (`crates/net/src/rendezvous.rs`):** derives an Ed25519 key via
-  Argon2id (64 MiB, 6 passes, salt `"deadbolt/pair/3 rendezvous"` + 6-hour UTC
+  Argon2id (64 MiB, 6 passes, salt `"deadbolt/pair/4 rendezvous"` + 6-hour UTC
   bucket; resolver checks current, preceding, and following buckets) and
-  publishes a signed pkarr record with no public nameplate. Five words + 6-hour
+  publishes a signed pkarr record with no public nameplate. The member listens;
+  the new device resolves the record and dials. Four words + 6-hour
   buckets bound offline precomputation while tolerating boundary crossings.
 - **SPAKE2 + TLS exporter (`crates/net/src/pair.rs`):** over authenticated iroh
-  QUIC, both peers bind `K = HMAC-SHA256(SPAKE2, "deadbolt/pair/3" || listener
+  QUIC, both peers bind `K = HMAC-SHA256(SPAKE2, "deadbolt/pair/4" || listener
   || dialer || TLS exporter)` and exchange key confirmations before any vault
   metadata or join consent flows. One failed PAKE confirmation burns the code
-  loudly (`2^-55` online guess chance).
-- **Welcome & passphrase last (`crates/cli/src/daemon/pairing.rs`):** the joiner
-  verifies the streamed genesis and frames in memory before prompting for a new
+  loudly (`2^-44` online guess chance). The member admits the device that
+  proved the code at once and records it in Activity (`device-add`).
+- **Welcome & passphrase last (`crates/cli/src/daemon/pairing.rs`,
+  `crates/ext-core/src/pair.rs`):** the joiner verifies the streamed genesis and frames in memory before prompting for a new
   device passphrase and persisting to disk; interrupted joins after `Add` can
-  complete on retry without a duplicate `Add`.
+  complete on retry without a duplicate `Add`. The mobile core does the same
+  for a phone that isn't set up (`crates/mobile/src/net/pending.rs`,
+  `MobilePendingJoin`): a fresh key pairs on a node that refuses all sync
+  (four words or a `dbjoin1:` invite), and `finish` creates the store on that
+  key once the passphrase is chosen. So does the browser extension (`Fresh`).
 
 ## Removing a device
 
@@ -375,3 +418,13 @@ Signing `Remove(B)` rotates to a fresh clean-tip epoch wrapped only to remaining
 members and the `class = 0` recovery root, closing open connections and blocking
 future sync from `B`. Because revocation cannot erase secrets `B` already
 decrypted before removal, rotate passwords `B` had access to.
+
+A device can leave on its own (`deadbolt vault leave`, Settings' Leave vault):
+it signs `Remove(self)`, hands it to another member in a sync round (it relays
+only its own frames once removed), then deletes the vault locally. An epoch a
+removed device minted is never a clean tip (E4), so the next member to write
+rotates past the key its removal minted. With no member reachable, `--force`
+deletes locally without the hand-off. The local delete drops the vault's
+rollback anchor first, then renames `v/<vault>/` aside in one step (the commit
+point) and clears it, again at the next unlock after a crash. A vault this
+device alone is in is deleted outright, once confirmed.

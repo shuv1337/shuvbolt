@@ -8,11 +8,11 @@ use super::super::passkeys::tests::daemon::{Fixture, conversation, unlocked};
 use super::*;
 use crate::protocol::{AskDecision, Change};
 
-fn secret(byte: u8) -> Secret {
+pub(super) fn secret(byte: u8) -> Secret {
     Secret::new(deadbolt_engine::hex(&[byte; 32]))
 }
 
-fn host() -> CallerInfo {
+pub(super) fn host() -> CallerInfo {
     let mut caller = CallerInfo::unverified("browser host (Brave Browser)");
     caller.identified = true;
     caller.class = CallerClass::BrowserHost;
@@ -30,7 +30,7 @@ fn list() -> Command {
 }
 
 /// Touch ID answers each prompt (counted) with the store's own key.
-fn touch_id(f: &Fixture) -> Arc<AtomicUsize> {
+pub(super) fn touch_id(f: &Fixture) -> Arc<AtomicUsize> {
     let calls = Arc::new(AtomicUsize::new(0));
     let (key, seen) = (f.key, calls.clone());
     *f.daemon.biometric_hook.lock().unwrap() = Some(Arc::new(move |_| {
@@ -67,7 +67,6 @@ fn a_profile_id_is_a_keyed_hash_of_a_well_formed_secret() {
 fn only_status_unlock_watch_and_enrolling_are_open_to_an_unenrolled_profile() {
     for open in [
         Command::Status,
-        Command::UnlockBiometric { timeout_secs: None },
         Command::Watch { app: false },
         Command::AppActivate { token: None },
         Command::BrowserEnroll,
@@ -75,6 +74,14 @@ fn only_status_unlock_watch_and_enrolling_are_open_to_an_unenrolled_profile() {
     ] {
         assert!(open_to_unenrolled(&open), "{}", open.name());
     }
+    #[cfg(not(windows))]
+    assert!(open_to_unenrolled(&Command::UnlockBiometric {
+        timeout_secs: None,
+    }));
+    #[cfg(windows)]
+    assert!(!open_to_unenrolled(&Command::UnlockBiometric {
+        timeout_secs: None,
+    }));
     for gated in [
         list(),
         Command::VaultList,
@@ -207,7 +214,7 @@ async fn without_touch_id_the_approval_card_asks() {
         Some(super::super::biometric::BiometricStatus::default());
     let d = f.daemon.clone();
     let app = d.watchers.subscribe(true);
-    let mut app_caller = CallerInfo::unverified("Deadbolt");
+    let mut app_caller = CallerInfo::unverified("Shuvbolt");
     app_caller.class = CallerClass::App;
     for (byte, decision) in [(5, AskDecision::AllowOnce), (4, AskDecision::Deny)] {
         let enroll = tokio::spawn({
