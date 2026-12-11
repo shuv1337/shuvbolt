@@ -148,7 +148,8 @@ pub enum ItemCommand {
         #[arg(long)]
         auto: bool,
         /// Show what --auto would link without saving.
-        #[arg(long, requires = "auto")]
+        // Clap waives `requires` when a manual operand conflicts with `auto`.
+        #[arg(long, requires = "auto", conflicts_with_all = ["passkey", "login"])]
         dry_run: bool,
     },
     /// Detach a passkey without deleting it.
@@ -750,6 +751,7 @@ pub async fn run(
         ItemCommand::Link {
             passkey: Some(passkey),
             login: Some(login),
+            dry_run: false,
             ..
         } => {
             accounts::link(paths, vault, passkey, Some(login), from_stdin).await?;

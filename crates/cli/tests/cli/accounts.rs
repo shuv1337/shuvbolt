@@ -34,6 +34,14 @@ fn grouped_search_and_default_removal_keep_passkeys_standalone() {
     );
     let first = passkey(&a, "Hardware one", "abcdefgh1-more");
     let second = passkey(&a, "Hardware two", "abcdefgh2-more");
+    for args in [
+        ["link", "Hardware one", "Mailbox", "--dry-run"],
+        ["link", "--dry-run", "Hardware one", "Mailbox"],
+    ] {
+        let out = a.try_run(&args);
+        assert_eq!(out.status.code(), Some(2), "expected a usage error");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--dry-run"));
+    }
     let dry = a.run(&["link", "--auto", "--dry-run"]);
     assert_eq!(dry.matches(&format!("would link to {login}")).count(), 2);
     assert_eq!(a.run(&["ls"]).lines().count(), 3);
@@ -82,7 +90,6 @@ fn grouped_search_and_default_removal_keep_passkeys_standalone() {
     }
     a.run(&["link", &first, &login]);
     a.fail(&["link", &first, &login, "--auto"]);
-    a.fail(&["link", &first, &login, "--dry-run"]);
     a.run(&["unlink", &first]);
     assert!(a.run(&["unlink", &first]).is_empty());
     assert_eq!(a.run(&["ls"]).lines().count(), 2);
