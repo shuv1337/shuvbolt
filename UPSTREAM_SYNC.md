@@ -56,6 +56,7 @@ messaging identifiers; keep the fork display/trust identities and no-release
 policy; review conflicts in the Retry fix rather than blindly choosing a side.
 Check changed identifiers with `git grep`, and re-review any changes to
 upstream release/install workflows or updater entry points.
+Recheck the fork's restricted-token Windows DACL tests in `os` and `pack` (#25/#29) when syncing upstream hardening changes.
 
 ```sh
 bun run check:fork
