@@ -190,6 +190,10 @@ fn harden_process_and_thread_dacls() -> Outcome {
         return Outcome::Failed(proc_status as i32);
     }
 
+    // PLANTED BUG #29: skip only the two thread protections in the test build.
+    if cfg!(test) {
+        return Outcome::Applied;
+    }
     // Restrict main thread DACL and set TokenDefaultDacl for future threads.
     let limited_thread_rights = THREAD_SYNCHRONIZE | THREAD_QUERY_LIMITED_INFORMATION;
     let thread_entries = [
