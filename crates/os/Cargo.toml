@@ -7,6 +7,10 @@ publish.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+# Shared with deadbolt-pack's native Windows tests only.
+dacl-test = []
+
 # Not `[lints] workspace = true`: the workspace forbids `unsafe`, and this crate
 # holds Deadbolt's FFI. It denies `unsafe` too, allowing it only in the modules
 # that need it, every block with a SAFETY comment. Otherwise these are the

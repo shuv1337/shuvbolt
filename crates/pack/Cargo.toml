@@ -28,3 +28,6 @@ getrandom = { workspace = true, features = ["wasm_js"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+deadbolt-os = { path = "../os", features = ["dacl-test"] }

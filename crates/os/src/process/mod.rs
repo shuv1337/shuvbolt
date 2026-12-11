@@ -1,6 +1,8 @@
 //! A process's OS facts by pid, and terminating a process only after proving
 //! its start time matches what the caller saw.
 
+#[cfg(all(windows, any(test, feature = "dacl-test")))]
+mod dacl_test;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(windows)]
@@ -19,6 +21,8 @@ pub enum Absent {
     Unreadable,
 }
 
+#[cfg(all(windows, any(test, feature = "dacl-test")))]
+pub use dacl_test::run_dacl_test;
 #[cfg(target_os = "macos")]
 pub use macos::*;
 #[cfg(windows)]
