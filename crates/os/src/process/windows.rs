@@ -41,9 +41,16 @@ use windows_sys::Win32::System::Threading::{
     QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
 };
 use windows_sys::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
+use windows_sys::Win32::UI::Shell::IsUserAnAdmin;
 
 use super::Absent;
 use crate::fs::acl::OwnedSid;
+
+/// Whether the current Windows token grants administrator rights.
+pub fn is_elevated_administrator() -> bool {
+    // SAFETY: `IsUserAnAdmin` takes no arguments and queries the caller.
+    unsafe { IsUserAnAdmin() != 0 }
+}
 
 /// Converts a raw Win32 handle whose sentinel for failure is `NULL`
 /// (e.g. `OpenProcess`, `OpenProcessToken`) into an [`OwnedHandle`].

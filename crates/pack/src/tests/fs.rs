@@ -570,6 +570,15 @@ mod windows_tests {
 
     #[test]
     fn fs_blocks_windows_preserves_real_acl_denial() {
+        if deadbolt_os::process::is_elevated_administrator() {
+            let mut stderr = std::io::stderr().lock();
+            writeln!(
+                stderr,
+                "skipping same-user file ACL check under an elevated administrator (Shuvbolt #25)"
+            )
+            .unwrap();
+            return;
+        }
         let (dir, blocks) = temp();
         blocks.create_new("gen-1.pack", b"secret").unwrap();
         let target = dir.path().join("v").join("vault").join("gen-1.pack");
