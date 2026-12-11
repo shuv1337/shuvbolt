@@ -55,27 +55,6 @@ impl Daemon {
         mode: biometric::SlotMode,
         transition: tokio::sync::MutexGuard<'a, ()>,
     ) -> Result<(biometric::SealedBiometric, tokio::sync::MutexGuard<'a, ()>)> {
-        let bio = self.refresh_biometric_status().await;
-        match mode {
-            biometric::SlotMode::Biometry if !bio.is_available() => {
-                bail!(if cfg!(windows) {
-                    "Windows Hello is not available on this PC (requires TPM 2.0 and Windows Hello)"
-                } else {
-                    "Touch ID is not available on this Mac"
-                });
-            }
-            biometric::SlotMode::BiometryOrWatch if !bio.is_available_for(mode) => {
-                bail!("Touch ID and companion approval are unavailable; check System Settings");
-            }
-            biometric::SlotMode::DeviceSession if !bio.is_session_available() => {
-                bail!(if cfg!(windows) {
-                    "With this PC requires VBS or TPM 2.0 with BitLocker enabled on both the vault and system drives"
-                } else {
-                    "With this Mac unlock requires a Mac with a Secure Enclave"
-                });
-            }
-            _ => {}
-        }
         let session_info = {
             let guard = lock(&self.session);
             guard.as_ref().map(|s| {
@@ -99,6 +78,27 @@ impl Daemon {
                 )
             });
         };
+        let bio = self.refresh_biometric_status().await;
+        match mode {
+            biometric::SlotMode::Biometry if !bio.is_available() => {
+                bail!(if cfg!(windows) {
+                    "Windows Hello is not available on this PC (requires TPM 2.0 and Windows Hello)"
+                } else {
+                    "Touch ID is not available on this Mac"
+                });
+            }
+            biometric::SlotMode::BiometryOrWatch if !bio.is_available_for(mode) => {
+                bail!("Touch ID and companion approval are unavailable; check System Settings");
+            }
+            biometric::SlotMode::DeviceSession if !bio.is_session_available() => {
+                bail!(if cfg!(windows) {
+                    "With this PC requires VBS or TPM 2.0 with BitLocker enabled on both the vault and system drives"
+                } else {
+                    "With this Mac unlock requires a Mac with a Secure Enclave"
+                });
+            }
+            _ => {}
+        }
         let now = session::now();
         #[cfg(windows)]
         {

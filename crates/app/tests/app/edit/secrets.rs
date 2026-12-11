@@ -7,7 +7,7 @@ use deadbolt_proto::daemon::{AppAction, ErrorCode};
 use rune::{Key, KeyEvent, Mods};
 use zeroize::Zeroizing;
 
-use super::{FRAME, Rig, alt, cmd, ctrl, pairs, rig, shift};
+use super::{FRAME, Rig, alt, cmd, non_primary, pairs, rig, shift};
 
 const NEW_KEY: &str =
     "-----BEGIN OPENSSH PRIVATE KEY-----\nnew\n-----END OPENSSH PRIVATE KEY-----\n";
@@ -381,8 +381,8 @@ fn an_ssh_keys_private_key_is_edited_in_place() {
     assert_eq!(pairs(&r.take_save().3), [("private-key", typed.as_str())]);
 }
 
-/// In a secret's text area ⏎ (and ⇧⏎, ⌥⏎) breaks the line, ⌘⏎ and ⌘S save,
-/// other ⌘ and ⌃ chords do nothing, and esc cancels.
+/// In a secret's text area ⏎ (and ⇧⏎, ⌥⏎) breaks the line, the primary
+/// modifier with Enter or S saves, other chords do nothing, and Esc cancels.
 #[test]
 fn keys_in_a_secret_text_area() {
     let mut r = rig("vault");
@@ -397,7 +397,7 @@ fn keys_in_a_secret_text_area() {
     r.type_text("b");
     assert_eq!(r.value("private-key"), "a\n\n\nb");
     for mods in [
-        ctrl(),
+        non_primary(),
         Mods {
             cmd: true,
             shift: true,

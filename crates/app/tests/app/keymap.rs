@@ -817,7 +817,7 @@ fn the_wheel_closes_a_settings_menu() {
     let mut rt = scene("settings-menu");
     settle(&mut rt, 0.4);
     let field = rect(&rt, "auto-lock-trigger");
-    let (x, y) = rt.find("group-security").expect("the Security card");
+    let (x, y) = rt.find("group-locking").expect("the Locking card");
     rt.wheel(x, y, -120.0);
     settle(&mut rt, 0.4);
     assert_eq!(rt.state.nav.menu, None, "the wheel closed the menu");

@@ -314,6 +314,14 @@ pub(super) fn ctrl() -> Mods {
     }
 }
 
+pub(super) fn non_primary() -> Mods {
+    Mods {
+        ctrl: cfg!(target_os = "macos"),
+        logo: !cfg!(target_os = "macos"),
+        ..Mods::default()
+    }
+}
+
 pub(super) fn info(id: &str, kind: &str, label: &str) -> ItemInfo {
     ItemInfo {
         id: id.into(),
@@ -1066,7 +1074,7 @@ fn enter_chords_in_a_form_never_reach_the_list() {
     let chords = [
         shift(),
         alt(),
-        ctrl(),
+        non_primary(),
         Mods {
             shift: true,
             cmd: true,
