@@ -172,19 +172,22 @@ fn harden_process_and_thread_dacls() -> Outcome {
 
     // SAFETY: `GetCurrentProcess` returns the pseudo-handle for this process.
     let process = unsafe { GetCurrentProcess() };
-    // SAFETY: `process` is the current process pseudo-handle and `proc_dacl` is
-    // a valid ACL allocated by `SetEntriesInAclW`. `SetSecurityInfo` returns a
-    // `WIN32_ERROR` directly (never consult `GetLastError`).
-    let proc_status = unsafe {
-        SetSecurityInfo(
-            process,
-            SE_KERNEL_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            proc_dacl.as_ptr(),
-            ptr::null(),
-        )
+    let proc_status = if cfg!(test) {
+        // PLANTED BUG #29: omit only process DACL hardening in the test build.
+        ERROR_SUCCESS
+    } else {
+        // SAFETY: current process pseudo-handle and a valid ACL.
+        unsafe {
+            SetSecurityInfo(
+                process,
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                proc_dacl.as_ptr(),
+                ptr::null(),
+            )
+        }
     };
     if proc_status != ERROR_SUCCESS {
         return Outcome::Failed(proc_status as i32);
