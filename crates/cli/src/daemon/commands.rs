@@ -404,6 +404,22 @@ impl Daemon {
                     )
                 })?,
             }),
+            Command::AccountList {
+                vault,
+                query,
+                tags,
+                favorites,
+            } => self
+                .with(|s| items::accounts::list(s, vault.as_deref(), &query, &tags, favorites))
+                .map(Reply::Accounts),
+            Command::AutoLinkPasskeys { vault, apply } => {
+                let (decisions, changed) =
+                    self.with(|s| items::accounts::auto_link(s, vault.as_deref(), apply))?;
+                if changed {
+                    self.push_changes();
+                }
+                Ok(Reply::PasskeyLinks { decisions })
+            }
             Command::TagList { vault } => Ok(Reply::Tags {
                 tags: self.with(|s| items::tags(s, vault.as_deref()))?,
             }),
@@ -444,15 +460,30 @@ impl Daemon {
                 query,
                 field,
             } => self.item_write(|s| items::unset(s, vault.as_deref(), &query, &field)),
-            Command::ItemRemove { vault, query } => {
+            Command::ItemRemove {
+                vault,
+                query,
+                delete_linked_passkeys,
+            } => {
                 // Resolve once before consent: a renamed item, default-vault
                 // change or sync during Touch ID must not retarget the delete.
-                let (vault, id, passkey) = self.with(|s| {
+                let (vault, id, prompts) = self.with(|s| {
                     let vault = s.resolve(vault.as_deref())?;
                     let item = items::find_live(s.vault(&vault), &query)?;
-                    Ok((vault, item.id, item.kind == "passkey"))
+                    if !delete_linked_passkeys.is_empty() {
+                        items::accounts::checked_children(
+                            s.vault(&vault),
+                            &item,
+                            &delete_linked_passkeys,
+                        )?;
+                    }
+                    Ok((
+                        vault,
+                        item.id,
+                        usize::from(item.kind == "passkey") + delete_linked_passkeys.len(),
+                    ))
                 })?;
-                if passkey {
+                for _ in 0..prompts {
                     self.verify_user(
                         ctx.conv,
                         crate::protocol::Verify::Preferred,
@@ -461,7 +492,7 @@ impl Daemon {
                     )
                     .await?;
                 }
-                self.item_write(|s| items::remove_id(s, vault, id))
+                self.item_write(|s| items::remove_id(s, vault, id, &delete_linked_passkeys))
             }
             Command::ItemRestore { vault, query } => {
                 self.item_write(|s| items::restore(s, vault.as_deref(), &query))

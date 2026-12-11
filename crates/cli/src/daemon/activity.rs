@@ -601,6 +601,7 @@ mod tests {
         for command in [
             get(),
             Command::ItemRemove {
+                delete_linked_passkeys: vec![],
                 vault: None,
                 query: vec!["github".into()],
             },

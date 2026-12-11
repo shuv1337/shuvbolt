@@ -1647,6 +1647,91 @@ pub(super) mod tests {
         }
 
         #[tokio::test]
+        async fn linked_delete_verifies_each_key_and_rechecks_after_consent() {
+            use deadbolt_core::{Field, FieldType};
+            for mode in ["cancel", "changed", "yes"] {
+                let f = unlocked().await;
+                let (conv, _closed) = conversation();
+                let (login, keys) = f
+                    .daemon
+                    .with(|s| {
+                        let vault = s.resolve(None)?;
+                        let login = s.update(vault, |v, author| {
+                            Ok(v.create_item(
+                                author,
+                                "login",
+                                None,
+                                [
+                                    ("username".into(), Field::new(FieldType::Text, "alex")),
+                                    (
+                                        "url".into(),
+                                        Field::new(FieldType::Url, "https://example.com"),
+                                    ),
+                                ],
+                            )?
+                            .0)
+                        })?;
+                        let keys = (0..2)
+                            .map(|_| {
+                                register(s, "https://example.com", None, "alex")
+                                    .passkey
+                                    .item
+                            })
+                            .collect();
+                        Ok((login.to_string(), keys))
+                    })
+                    .unwrap();
+                let remove = |ids| Command::ItemRemove {
+                    vault: None,
+                    query: vec![login.clone()],
+                    delete_linked_passkeys: ids,
+                };
+                let calls = Arc::new(AtomicUsize::new(0));
+                let seen = calls.clone();
+                let weak = Arc::downgrade(&f.daemon);
+                let key = f.key;
+                *f.daemon.biometric_hook.lock().unwrap() = Some(Arc::new(move |_| {
+                    if seen.fetch_add(1, Ordering::SeqCst) == 1 {
+                        if mode == "cancel" {
+                            return Err(biometric::UnlockError::Cancelled);
+                        }
+                        if mode == "changed" {
+                            weak.upgrade()
+                                .unwrap()
+                                .with(|s| Ok(register(s, "https://example.com", None, "alex")))
+                                .unwrap();
+                        }
+                    }
+                    Ok(Zeroizing::new(key))
+                }));
+                let ctx = ReqCtx::for_tests(&conv);
+                assert!(
+                    f.daemon
+                        .clone()
+                        .run(remove(vec![login.clone()]), &ctx)
+                        .await
+                        .is_err()
+                );
+                assert_eq!(calls.load(Ordering::SeqCst), 0);
+                let result = f.daemon.clone().run(remove(keys), &ctx).await;
+                assert_eq!(result.is_ok(), mode == "yes", "{mode}");
+                assert_eq!(calls.load(Ordering::SeqCst), 2);
+                let remaining = f
+                    .daemon
+                    .with(|s| Ok(s.vault(&s.resolve(None)?).items().len()))
+                    .unwrap();
+                assert_eq!(
+                    remaining,
+                    match mode {
+                        "yes" => 0,
+                        "changed" => 4,
+                        _ => 3,
+                    }
+                );
+            }
+        }
+
+        #[tokio::test]
         async fn deleting_a_passkey_requires_native_consent_when_available() {
             let f = unlocked().await;
             let (conv, _closed) = conversation();
@@ -1655,6 +1740,7 @@ pub(super) mod tests {
                 .with(|s| Ok(register(s, "https://example.com", None, "alex")))
                 .unwrap();
             let remove = || Command::ItemRemove {
+                delete_linked_passkeys: vec![],
                 vault: Some(made.passkey.vault.clone()),
                 query: vec![made.passkey.item.clone()],
             };
@@ -1702,7 +1788,7 @@ pub(super) mod tests {
                     daemon
                         .with(|s| {
                             if vanished {
-                                super::super::super::items::remove_id(s, vault, id)?;
+                                super::super::super::items::remove_id(s, vault, id, &[])?;
                             }
                             // Both names collide with the strings the old delete
                             // path would search again after consent.
@@ -1722,6 +1808,7 @@ pub(super) mod tests {
                     .clone()
                     .run(
                         Command::ItemRemove {
+                            delete_linked_passkeys: vec![],
                             vault: Some(made.passkey.vault),
                             query: vec![made.passkey.item],
                         },

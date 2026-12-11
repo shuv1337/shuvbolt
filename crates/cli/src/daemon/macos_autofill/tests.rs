@@ -207,6 +207,7 @@ async fn autofill_extension_is_confined_to_its_narrow_command_set() {
         },
         Command::TagList { vault: None },
         Command::ItemRemove {
+            delete_linked_passkeys: vec![],
             vault: None,
             query: vec![gh.item.clone()],
         },

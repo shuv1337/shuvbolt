@@ -614,7 +614,7 @@ impl Daemon {
                     s.check_passkey_epoch(epoch)?;
                     not_excluded(s)?;
                     let created = crate::import::onepassword::date(now);
-                    let made = shared_passkeys::register_hash(&new, verified, &created)
+                    let mut made = shared_passkeys::register_hash(&new, verified, &created)
                         .map_err(map_passkey_error)?;
                     let vault = s.resolve(None)?;
                     if verified && vault != target_vault {
@@ -626,6 +626,7 @@ impl Daemon {
                     if verified && !unlocked_by_touch_id {
                         s.record_passkey_verification(vault, self.passkey_verify_grace());
                     }
+                    deadbolt_engine::passkeys::link_registration(s.vault(&vault), &mut made.create);
                     let entry = s.update(vault, |v, author| {
                         Ok(v.create_items(author, vec![made.create.clone()])?.0)
                     })?;

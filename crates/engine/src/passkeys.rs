@@ -103,6 +103,24 @@ pub fn check_create(
     Ok(new)
 }
 
+/// Attach the unique login to the registration itself, including the
+/// hash-only macOS path. Use the normalized username saved in the op.
+pub fn link_registration(vault: &deadbolt_core::Vault, create: &mut deadbolt_core::DataOp) {
+    use deadbolt_core::accounts::{LINK, LoginMatch, match_login};
+    use deadbolt_core::{DataOp, Field, FieldType};
+
+    if let DataOp::Create { fields, .. } = create
+        && let (Some(rp), Some(user)) = (fields.get("rp-id"), fields.get("username"))
+        && let LoginMatch::Unique(id) = match_login(
+            &vault.iter_items_of_kind("login").collect::<Vec<_>>(),
+            &rp.value,
+            &user.value,
+        )
+    {
+        fields.insert(LINK.into(), Field::new(FieldType::Text, id.to_string()));
+    }
+}
+
 pub struct Created {
     pub passkey: LoginRef,
     pub credential_id: String,
@@ -124,9 +142,10 @@ pub fn create_passkey(
 ) -> Result<Created> {
     check_excluded(s, &new.rp_id, &new.exclude)?;
     let created = nearest_date(now);
-    let made = shared::register(new, verified, &created).map_err(shared_error)?;
+    let mut made = shared::register(new, verified, &created).map_err(shared_error)?;
 
     let vault = s.resolve(None)?;
+    link_registration(s.vault(&vault), &mut made.create);
     let (ids, _) = s.update(vault, |v, author| {
         Ok(v.create_items(author, vec![made.create])?)
     })?;

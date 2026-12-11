@@ -577,6 +577,7 @@ async fn local_item_commands_work_immediately_after_unlock_with_offline_peers() 
             by_vault: false,
         },
         Command::ItemRemove {
+            delete_linked_passkeys: vec![],
             vault: None,
             query: vec!["offline-login".into()],
         },
