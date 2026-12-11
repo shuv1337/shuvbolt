@@ -153,7 +153,8 @@ pub enum ItemCommand {
     },
     /// Detach a passkey without deleting it.
     Unlink { passkey: String },
-    /// Delete an item. Linked passkeys are kept unless explicitly confirmed.
+    /// Delete an item. It can be brought back with `restore`.
+    /// Linked passkeys are kept unless explicitly confirmed.
     Rm {
         #[arg(required = true, value_name = "QUERY")]
         query: Vec<String>,
@@ -758,8 +759,7 @@ pub async fn run(
             accounts::link(paths, vault, passkey, None, from_stdin).await?;
         }
         ItemCommand::Rm { query } => {
-            let command = accounts::removal(paths, vault, query, from_stdin).await?;
-            println!("{}", item(paths, command, from_stdin).await?.short);
+            accounts::remove(paths, vault, query, from_stdin).await?;
         }
         ItemCommand::Restore { query } => {
             let command = Command::ItemRestore { vault, query };

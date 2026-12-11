@@ -655,6 +655,10 @@ pub fn set_with(
     });
     let mut ops: Vec<DataOp> = set
         .iter()
+        .filter(|(name, field)| {
+            !deadbolt_core::accounts::is_link(&item.kind, name)
+                || item.fields.get(name) != Some(field)
+        })
         .cloned()
         .map(|(name, field)| DataOp::set(item.id, name, field))
         .collect();
@@ -733,6 +737,7 @@ pub fn set_with(
         }
     }
     let nothing_given = ops.is_empty()
+        && set.is_empty()
         && unset.is_empty()
         && favorite.is_none()
         && added.is_empty()
@@ -746,8 +751,8 @@ pub fn set_with(
     info(s, vault, &item.id)
 }
 
-/// Removes one field the item has; a field it doesn't have is an error
-/// here, where [`set`] skips it. The same edit as a `set` that unsets it, so
+/// Removes one field the item has; except for idempotent passkey unlinking,
+/// a missing field is an error here. The same edit as a `set` that unsets it, so
 /// an SSH key's `public-key` and `fingerprint` follow a removed `comment`
 /// or `passphrase`.
 pub fn unset(
@@ -759,6 +764,9 @@ pub fn unset(
     let id = s.resolve(vault)?;
     let item = find_live(s.vault(&id), query)?;
     if !item.fields.contains_key(field) {
+        if deadbolt_core::accounts::is_link(&item.kind, field) {
+            return Ok(live_summary(s.vault(&id), &item));
+        }
         bail!("{} has no field {field}", label(&item));
     }
     let unset = [field.to_string()];

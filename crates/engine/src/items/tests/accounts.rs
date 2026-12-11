@@ -95,6 +95,15 @@ fn dry_run_and_repeated_apply_are_read_only_and_delete_is_atomic() {
     assert_eq!(frames(&s), before);
     assert!(auto_link(&mut s, None, true).unwrap().1);
     assert!(!auto_link(&mut s, None, true).unwrap().1);
+    set(
+        &mut s,
+        None,
+        &words(&a),
+        vec![input(LINK, &parent)],
+        None,
+        &[],
+    )
+    .unwrap();
     assert_eq!(frames(&s), before + 1);
     let group = list(&s, None, &[], &[], false).unwrap();
     assert_eq!(group.heads.len(), 1);
@@ -117,6 +126,7 @@ fn dry_run_and_repeated_apply_are_read_only_and_delete_is_atomic() {
     );
     let before = frames(&s);
     remove(&mut s, None, &words(&parent)).unwrap();
+    unset(&mut s, None, &words(&a), LINK).unwrap();
     assert_eq!(frames(&s), before + 1);
     restore(&mut s, None, &words(&parent)).unwrap();
     assert_eq!(list(&s, None, &[], &[], false).unwrap().heads.len(), 3);

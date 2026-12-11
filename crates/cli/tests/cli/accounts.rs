@@ -18,7 +18,7 @@ fn passkey(a: &Device, name: &str, credential: &str) -> String {
 }
 
 #[test]
-fn grouped_search_and_safe_removal_leave_raw_credentials_addressable() {
+fn grouped_search_and_default_removal_keep_passkeys_standalone() {
     let a = Device::new();
     a.run(&["init"]);
     let login = new(
@@ -70,18 +70,49 @@ fn grouped_search_and_safe_removal_leave_raw_credentials_addressable() {
         "abcdefgh1-more"
     );
     a.fail(&["get", "Hardware"]);
-    a.fail(&["link", "Hardware", &login]);
-    a.fail(&["link", &first, &login]);
+    for error in [
+        a.fail(&["rm", "Hardware"]),
+        a.fail(&["link", "Hardware", &login]),
+        a.fail(&["unlink", "Hardware"]),
+    ] {
+        assert!(error.contains("matches 2 items"));
+        for row in a.run(&["ls", "--type", "passkey"]).lines() {
+            assert!(error.contains(row), "{error}");
+        }
+    }
+    a.run(&["link", &first, &login]);
     a.fail(&["link", &first, &login, "--auto"]);
     a.fail(&["link", &first, &login, "--dry-run"]);
     a.run(&["unlink", &first]);
+    assert!(a.run(&["unlink", &first]).is_empty());
     assert_eq!(a.run(&["ls"]).lines().count(), 2);
     a.run(&["link", &first, "Mailbox"]);
-    let (status, _, preview) = piped_code(&a, &["rm", &login], "yes\n");
+    let (status, _, preview) = piped_code(&a, &["rm", &login], "");
     assert_eq!(status, 0, "{preview}");
     assert!(preview.contains("abcdefgh1") && preview.contains("abcdefgh2"));
+    assert!(preview.contains("Kept 2 passkeys as standalone"));
     assert_eq!(a.run(&["ls"]).lines().count(), 2);
     assert_eq!(a.run(&["ls", "--deleted"]).lines().count(), 1);
     a.run(&["restore", "Mailbox"]);
     assert_eq!(a.run(&["ls"]).lines().count(), 3);
+}
+
+#[test]
+fn passkey_previews_cannot_inject_terminal_commands_or_fake_rows() {
+    let a = Device::new();
+    a.run(&["init"]);
+    let login = new(&a, &["login", "--name", "Mailbox"]);
+    let key = passkey(&a, "Foreign", "a\nb\tc");
+    a.run(&["set", &key, "rp-id=site\u{1b}[2J\nfake"]);
+    a.run(&["link", &key, &login]);
+    let another = new(&a, &["login", "--name", "Other"]);
+    assert!(a.fail(&["link", &key, &another]).contains("unlink"));
+    let shown = a.run(&["show", &login]);
+    let (status, _, preview) = piped_code(&a, &["rm", &login], "");
+    assert_eq!(status, 0);
+    for text in [shown, preview] {
+        assert!(!text.contains('\u{1b}'));
+        assert!(text.contains(r"site\u{1b}[2J\nfake"), "{text}");
+        assert!(text.contains(r"a\nb\tc"), "{text}");
+    }
 }

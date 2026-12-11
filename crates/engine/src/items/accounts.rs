@@ -72,7 +72,10 @@ pub(super) fn validate_link(
     if kind == "passkey"
         && let Some((_, value)) = set.iter().find(|(n, _)| n == LINK)
     {
-        if item.is_some_and(|i| i.fields.contains_key(LINK)) {
+        if item
+            .and_then(|i| i.fields.get(LINK))
+            .is_some_and(|existing| existing != value)
+        {
             bail!("unlink this passkey before changing its login");
         }
         let id = ItemId::from_bytes(deadbolt_core::unhex(&value.value)?);

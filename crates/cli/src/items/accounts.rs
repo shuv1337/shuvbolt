@@ -72,9 +72,9 @@ pub(super) fn summary(key: &LinkedPasskey) -> String {
     format!(
         "passkey\t{}\t{}\t{}\t{}",
         key.item.short,
-        key.rp_id,
-        key.created.as_deref().unwrap_or("—"),
-        key.credential_short
+        key.rp_id.escape_debug(),
+        key.created.as_deref().unwrap_or("—").escape_debug(),
+        key.credential_short.escape_debug()
     )
 }
 
@@ -94,31 +94,31 @@ async fn resolve(
         tags: vec![],
         favorites: false,
     };
-    let mut items = crate::request(paths, cmd, stdin)
-        .await?
-        .items()?
-        .into_iter();
+    let mut items = crate::request(paths, cmd, stdin).await?.items()?;
     let label = query.join(" ");
-    let first = items
-        .next()
-        .ok_or_else(|| anyhow!("no {} matches {label:?}", kind.unwrap_or("item")))?;
-    if items.len() != 0 {
+    if items.len() > 1 {
+        let mut lines: Vec<_> = items.iter().map(line).collect();
+        lines.sort();
         bail!(
-            "{label:?} matches {} items; add words or use the id",
-            items.len() + 1
+            "{label:?} matches {} items; add words or use the id:\n{}",
+            items.len(),
+            lines.join("\n")
         );
     }
-    Ok(first)
+    items
+        .pop()
+        .ok_or_else(|| anyhow!("no {} matches {label:?}", kind.unwrap_or("item")))
 }
 
-pub(super) async fn removal(
+pub(super) async fn remove(
     paths: &Paths,
     mut vault: Option<String>,
     query: Vec<String>,
     stdin: bool,
-) -> Result<Command> {
+) -> Result<()> {
     let target = resolve(paths, &vault, query, None, stdin).await?;
     let mut delete_linked_passkeys = vec![];
+    let mut kept = 0;
     if target.kind == "login" {
         let (resolved, keys) = children(paths, vault, &target.id, stdin).await?;
         vault = Some(resolved);
@@ -130,13 +130,20 @@ pub(super) async fn removal(
             && prompt::confirm(&format!("Also delete these {} passkeys?", keys.len()))?
         {
             delete_linked_passkeys = keys.into_iter().map(|k| k.item.id).collect();
+        } else {
+            kept = keys.len();
         }
     }
-    Ok(Command::ItemRemove {
+    let cmd = Command::ItemRemove {
         vault,
         query: vec![target.id],
         delete_linked_passkeys,
-    })
+    };
+    println!("{}", item(paths, cmd, stdin).await?.short);
+    if kept > 0 {
+        eprintln!("Kept {kept} passkeys as standalone");
+    }
+    Ok(())
 }
 
 pub(super) async fn link(
@@ -148,14 +155,14 @@ pub(super) async fn link(
 ) -> Result<()> {
     let key = resolve(paths, &vault, vec![key], Some("passkey"), stdin).await?;
     let query = vec![key.id];
-    let cmd = if let Some(login) = login {
+    if let Some(login) = login {
         let vault = Some(
             accounts(paths, vault, &query, &[], false, stdin)
                 .await?
                 .vault,
         );
         let target = resolve(paths, &vault, vec![login], Some("login"), stdin).await?;
-        Command::ItemSet {
+        let cmd = Command::ItemSet {
             vault,
             query,
             fields: vec![FieldInput {
@@ -168,15 +175,16 @@ pub(super) async fn link(
             favorite: None,
             add_tags: vec![],
             remove_tags: vec![],
-        }
+        };
+        println!("{}", item(paths, cmd, stdin).await?.short);
     } else {
-        Command::ItemUnset {
+        let cmd = Command::ItemUnset {
             vault,
             query,
             field: LINK.into(),
-        }
-    };
-    println!("{}", item(paths, cmd, stdin).await?.short);
+        };
+        item(paths, cmd, stdin).await?;
+    }
     Ok(())
 }
 
