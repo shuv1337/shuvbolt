@@ -569,18 +569,17 @@ mod windows_tests {
     }
 
     #[test]
-    fn fs_blocks_windows_preserves_real_acl_denial() {
-        if deadbolt_os::process::is_elevated_administrator() {
-            let mut stderr = std::io::stderr().lock();
-            writeln!(
-                stderr,
-                "skipping same-user file ACL check under an elevated administrator (Shuvbolt #25)"
-            )
-            .unwrap();
-            return;
-        }
+    fn fs_blocks_windows_preserves_real_acl_denial() -> std::io::Result<()> {
+        deadbolt_os::process::run_dacl_test(
+            "tests::fs::windows_tests::fs_blocks_windows_preserves_real_acl_denial",
+            check_file_denial,
+        )
+    }
+
+    fn check_file_denial() {
         let (dir, blocks) = temp();
         blocks.create_new("gen-1.pack", b"secret").unwrap();
+        assert_eq!(blocks.read_all("gen-1.pack").unwrap(), b"secret");
         let target = dir.path().join("v").join("vault").join("gen-1.pack");
 
         let _restore = RestoreDenyAce(target.clone());

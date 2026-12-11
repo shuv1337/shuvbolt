@@ -612,7 +612,8 @@ mod tests {
         let worker_tid = tid_rx.recv().unwrap();
 
         let mut stdout = std::io::stdout().lock();
-        writeln!(stdout, "{main_tid} {worker_tid}").unwrap();
+        // Start a fresh line even when serial libtest prints a test name first.
+        writeln!(stdout, "\n{main_tid} {worker_tid}").unwrap();
         stdout.flush().unwrap();
 
         let mut rest = Vec::new();
@@ -622,13 +623,14 @@ mod tests {
     }
 
     #[test]
-    fn hardened_child_denies_open_thread_all_access_and_process_vm_read() {
-        // An elevated administrator can bypass a kernel object's DACL with
-        // SeDebugPrivilege. This test exercises the ordinary same-user case.
-        if crate::process::is_elevated_administrator() {
-            eprintln!("skipping same-user DACL checks under an elevated administrator");
-            return;
-        }
+    fn hardened_child_denies_open_thread_all_access_and_process_vm_read() -> std::io::Result<()> {
+        crate::process::run_dacl_test(
+            "mem::windows::tests::hardened_child_denies_open_thread_all_access_and_process_vm_read",
+            check_hardened_child,
+        )
+    }
+
+    fn check_hardened_child() {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
