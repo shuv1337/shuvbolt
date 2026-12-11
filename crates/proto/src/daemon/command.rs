@@ -254,6 +254,17 @@ pub enum Command {
         #[serde(default)]
         favorites: bool,
     },
+    /// Live account heads with linked passkeys. Not available to Meta callers.
+    AccountList {
+        vault: Option<String>,
+        query: Vec<String>,
+        tags: Vec<String>,
+        favorites: bool,
+    },
+    AutoLinkPasskeys {
+        vault: Option<String>,
+        apply: bool,
+    },
     /// Lists every tag in `vault` with how many items match it; replies `tags`.
     TagList {
         vault: Option<String>,
@@ -284,6 +295,9 @@ pub enum Command {
     ItemRemove {
         vault: Option<String>,
         query: Vec<String>,
+        /// Empty keeps the keys. Otherwise must equal the live child set.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        delete_linked_passkeys: Vec<String>,
     },
     /// Brings back the one deleted item `query` matches, as it was when it
     /// was deleted; replies `item`.
@@ -885,6 +899,8 @@ impl Command {
             | Self::DeviceAdd { .. }
             | Self::ItemGet { .. }
             | Self::ItemList { .. }
+            | Self::AccountList { .. }
+            | Self::AutoLinkPasskeys { .. }
             | Self::TagList { .. }
             | Self::ItemUnset { .. }
             | Self::ItemRemove { .. }
@@ -964,6 +980,8 @@ impl Command {
             Self::ItemGet { .. } => "item-get",
             Self::ItemCode { .. } => "item-code",
             Self::ItemList { .. } => "item-list",
+            Self::AccountList { .. } => "account-list",
+            Self::AutoLinkPasskeys { .. } => "auto-link-passkeys",
             Self::TagList { .. } => "tag-list",
             Self::ItemSet { .. } => "item-set",
             Self::ItemUnset { .. } => "item-unset",
