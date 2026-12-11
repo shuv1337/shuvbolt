@@ -6,23 +6,25 @@ use std::io::{self, Write};
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::ptr;
 
-use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::Security::{
     CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, SID_AND_ATTRIBUTES, TOKEN_ASSIGN_PRIMARY,
     TOKEN_DUPLICATE, TOKEN_QUERY, WinBuiltinAdministratorsSid,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, INFINITE, OpenProcessToken,
-    PROCESS_INFORMATION, STARTUPINFOW, WaitForSingleObject,
+    CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken,
+    PROCESS_INFORMATION, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 
 use super::windows::{handle_or_null, is_elevated_administrator};
 use crate::fs::acl::OwnedSid;
 use crate::fs::windows::to_wide_nul;
 
-/// Run `check` inline or re-enter this exact libtest case with a restricted
+/// Test support only. Run `check` inline or re-enter this exact libtest case with a restricted
 /// primary token, so any helpers it spawns also run as the same ordinary user.
+#[doc(hidden)]
 pub fn run_dacl_test(name: &str, check: fn()) -> io::Result<()> {
+    const CHILD_TIMEOUT_MS: u32 = 120_000;
     // Use argv[0] as a child marker; the executable path is passed separately.
     const CHILD: &str = "restricted-dacl-test";
     // libtest exits zero even if --exact matched nothing. Only the test body
@@ -71,8 +73,16 @@ pub fn run_dacl_test(name: &str, check: fn()) -> io::Result<()> {
     // SAFETY: the initial thread handle is independent of the process handle.
     drop(unsafe { handle_or_null(child.hThread) }?);
     // SAFETY: the process handle stays live until after exit status retrieval.
-    if unsafe { WaitForSingleObject(process.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
-        return Err(io::Error::last_os_error());
+    match unsafe { WaitForSingleObject(process.as_raw_handle(), CHILD_TIMEOUT_MS) } {
+        WAIT_OBJECT_0 => {}
+        WAIT_TIMEOUT => {
+            // SAFETY: we own the handle returned for this test child.
+            if unsafe { TerminateProcess(process.as_raw_handle(), 1) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        _ => return Err(io::Error::last_os_error()),
     }
     let mut code = 0;
     // SAFETY: the process has exited and `code` is writable.
