@@ -5,8 +5,8 @@ security fixes). Keep `dev` an exact mirror of `upstream/dev`; never develop on
 it. The fork base was `anomalyco/deadbolt` at `9e76cf2`; preserve `74b0257` in
 fork ancestry even if upstream later takes an equivalent fix.
 
-Latest synced upstream `dev`: `467751770b513bcd51e78467aaead0fa6195357b`
-(#428–#474).
+Latest synced upstream `dev`: `d337f66cd5df674649696e03019c81b0c0a4b5c4`
+(#428–#475).
 
 Shuvbolt's daemon and browser schemas reserve protocol versions starting at
 1,000,000. Continue bumping them independently when their respective schemas
