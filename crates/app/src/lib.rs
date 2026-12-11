@@ -2,7 +2,6 @@
 //! the same socket protocol as the CLI. See docs/app.md.
 
 pub mod activity;
-pub mod appearance;
 pub mod binary;
 pub mod cache;
 pub mod daemon;
@@ -106,11 +105,6 @@ pub fn run(argv: Vec<String>) {
     // main window brings the icon back (`Windows::open_main`).
     let accessory = live && (panel_first || ask_host);
     let shortcut_file = live.then(|| Paths::get().config.with_file_name("app-shortcut"));
-    let theme_file = live.then(|| Paths::get().config.with_file_name("app-theme"));
-    let theme = theme_file
-        .as_deref()
-        .map(appearance::load)
-        .unwrap_or_default();
     let chosen = shortcut_file
         .as_deref()
         .map_or_else(|| Some(shortcut::default()), shortcut::load);
@@ -160,8 +154,6 @@ pub fn run(argv: Vec<String>) {
                 if wired {
                     app.windows = Some(main_windows);
                 }
-                app.theme = theme;
-                app.theme_file = theme_file;
                 app.reduced_motion = reduced_motion;
                 app
             })
@@ -207,7 +199,6 @@ pub fn run(argv: Vec<String>) {
                         panel.phase = panel::Phase::Hidden;
                     }
                 }
-                app.theme = theme;
                 app.reduced_motion = reduced_motion;
                 app
             })

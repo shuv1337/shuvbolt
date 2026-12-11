@@ -938,15 +938,20 @@ fn an_update_names_its_version_and_no_command() {
     );
 }
 
-/// Control (macOS) or Alt plus 1–4 goes to the rail's sections in its order.
+/// ⌃1–⌃4 go to the rail's sections in its order, as macOS sends ⌃ (a digit
+/// typed with Control) and as Linux and Windows do (Control is ⌘ there too).
 /// From Activity, Esc goes back to Items, and typing searches there.
 /// Recently Deleted is in Items, the rail's Items lit while it shows.
 #[test]
-fn section_shortcuts_go_to_the_rails_sections() {
+fn control_digits_go_to_the_rails_sections() {
     let mut rt = scene("vault");
-    let section_mods = Mods {
-        ctrl: cfg!(target_os = "macos"),
-        alt: !cfg!(target_os = "macos"),
+    let mac = Mods {
+        ctrl: true,
+        ..Mods::default()
+    };
+    let other = Mods {
+        cmd: true,
+        ctrl: true,
         ..Mods::default()
     };
     for (digit, section) in ['2', '3', '4', '1'].into_iter().zip([
@@ -955,20 +960,20 @@ fn section_shortcuts_go_to_the_rails_sections() {
         Section::Settings,
         Section::Items,
     ]) {
-        press(&mut rt, Key::Text(digit.into()), section_mods);
-        assert_eq!(rt.state.pane.section(), section, "section {digit}");
+        press(&mut rt, Key::Text(digit.into()), mac);
+        assert_eq!(rt.state.pane.section(), section, "⌃{digit}");
         command(&mut rt, ',');
         command(&mut rt, ',');
-        press(&mut rt, Key::Command(digit), section_mods);
-        assert_eq!(rt.state.pane.section(), section, "section command {digit}");
+        press(&mut rt, Key::Command(digit), other);
+        assert_eq!(rt.state.pane.section(), section, "Ctrl+{digit}");
     }
     assert!(rt.state.search.focused, "Items has the keys again");
 
-    press(&mut rt, Key::Text("3".into()), section_mods);
+    press(&mut rt, Key::Text("3".into()), mac);
     assert!(rt.state.activity_open());
     tap(&mut rt, Key::Escape);
     assert_eq!(rt.state.pane.section(), Section::Items);
-    press(&mut rt, Key::Text("3".into()), section_mods);
+    press(&mut rt, Key::Text("3".into()), mac);
     text(&mut rt, "g");
     assert_eq!(rt.state.pane.section(), Section::Items);
     assert_eq!(rt.state.search.text, "g");

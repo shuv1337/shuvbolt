@@ -36,9 +36,8 @@ Shuvbolt's desktop UI (`crates/app`, binary `shuvbolt-ui`), built in
   and current TOTP codes, never secret values. Secret copies go through
   `Tx::copy_secret` (`org.nspasteboard.ConcealedType` on macOS) and clear after
   the configured timeout (10 s–5 min, default 30 s), on lock, or on quit.
-- **Look & layout.** Uses S2Code Dark by default in dark mode, with OpenCode
-  available in Settings. Uses Inter and IBM Plex
-  Mono) in `rune_kit::shell::SplitView` (`crates/app/src/vault.rs`,
+- **Look & layout.** Uses the OpenCode theme (Inter and IBM Plex Mono)
+  in `rune_kit::shell::SplitView` (`crates/app/src/vault.rs`,
   `crates/app/src/vault/page.rs`): immediate state changes (`Tx::instant`),
   ~0.15 s motion only where elements travel, no hover fades or focus rings, and
   zero layout reflow when async data arrives.
@@ -68,8 +67,7 @@ Shuvbolt's desktop UI (`crates/app`, binary `shuvbolt-ui`), built in
   an explicit `⌘L` or frontmost idle lock. Explains expired or reset slots in
   place.
 - **Rail:** A fixed column of sections (`model/pane.rs` `Section`): Items,
-  Devices, Activity and Settings; Control+1–4 on macOS or Alt+1–4 elsewhere
-  opens them. Items shows its list
+  Devices, Activity and Settings; Control+1–4 opens them. Items shows its list
   beside the item's page (or Recently Deleted in its place); the others fill
   the card, titled in its toolbar.
 - **List & search:** Search-first, the search in Items' toolbar. With nothing
@@ -110,7 +108,7 @@ Shuvbolt's desktop UI (`crates/app`, binary `shuvbolt-ui`), built in
   name typed when this device alone is in it, both `Command::VaultLeave`
   from `leave.rs`), then Locking (Quick unlock, Apple Watch where available,
   passphrase cadence, auto-lock, sleep and screen lock, and passkey grace),
-  Privacy (Clear copied secrets), Appearance (S2Code Dark or OpenCode), and
+  Privacy (Clear copied secrets), and
   Quick access (the quick panel's shortcut recorder and `shuvbolt` command).
   A choice is a field with a menu
   (`↵` opens it, `←→` step it closed); only the keys draw the row they're on.
@@ -158,8 +156,8 @@ and Ctrl for the same primary bindings on Linux and Windows:
 | `⌘D` | Toggle favorite on selected item or open form |
 | `⌘K` / `?` | Open Actions palette (including `Filter by tag…`) / shortcut sheet |
 | `⇧⌘H` / `⌘,` / `⇧⌘⌫` | Security / Settings / Recently Deleted |
-| `⌃1–4` (macOS) / `Alt+1–4` | Items / Devices / Activity / Settings |
-| `⌃0` (macOS) / `Alt+0` | Vault switcher |
+| `⌃1–4` | Items / Devices / Activity / Settings |
+| `⌃0` | Vault switcher |
 | `⇧⌘B`, `⌃⌘S` | Toggle the rail |
 | `⇧⌘I` | Import Passwords… |
 | `⌘N` / `⌘E` / `⌘⌫` | New item (`⌃⇥`/`⌘T` switch type) / Edit item / Delete item |

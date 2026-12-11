@@ -407,9 +407,7 @@ impl App {
 
 /// ⇧⌘I, Import Passwords…'s key.
 pub fn is_shortcut(ev: &KeyEvent) -> bool {
-    crate::keys::primary(rune::ChordKey::Char('i'))
-        .with(rune::ChordMod::Shift)
-        .matches(ev)
+    ev.is_command('i') && ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl
 }
 
 /// Whether the window takes this file from a drag.

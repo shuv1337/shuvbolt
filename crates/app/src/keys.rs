@@ -4,7 +4,7 @@
 //! Deleted, ⌃1–⌃4 the rail's sections, and Esc backs out of each. `SHORTCUTS` is the map the ? sheet and Settings show.
 
 use deadbolt_proto::daemon::FieldInfo;
-use rune::{Chord, ChordKey, ChordMod, Key, KeyEvent, Tx};
+use rune::{Key, KeyEvent, Tx};
 
 use crate::daemon::Job;
 use crate::model::{App, Screen, Section, VaultPane, is_secret};
@@ -78,20 +78,7 @@ pub(crate) fn plain(ev: &KeyEvent) -> bool {
 }
 
 pub(crate) fn chord(ev: &KeyEvent, c: char) -> bool {
-    primary(ChordKey::Char(c)).matches(ev)
-}
-
-pub(crate) fn primary(key: ChordKey) -> Chord {
-    Chord::new(key).with(ChordMod::Primary)
-}
-
-pub(crate) fn section_modifier() -> ChordMod {
-    // Ctrl is already the primary modifier off macOS; its digits jump to items.
-    if cfg!(target_os = "macos") {
-        ChordMod::Ctrl
-    } else {
-        ChordMod::Alt
-    }
+    ev.is_command(c) && !ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl
 }
 
 /// J and K, ↑ and ↓: -1, 1 or none.
@@ -219,7 +206,10 @@ impl App {
             return Some(true);
         }
         if let Key::Command(c @ '1'..='9') = ev.key
-            && chord(ev, c)
+            && ev.mods.cmd
+            && !ev.mods.shift
+            && !ev.mods.alt
+            && !ev.mods.ctrl
         {
             let at = c as usize - '1' as usize;
             if let Some(id) = self.visible().get(at).map(|i| i.id.clone()) {
@@ -326,7 +316,11 @@ impl App {
                 if chord(ev, 'n')
                     || chord(ev, 'e')
                     || crate::import::is_shortcut(ev)
-                    || primary(ChordKey::Backspace).matches(ev)
+                    || (ev.key == Key::Backspace
+                        && ev.mods.cmd
+                        && !ev.mods.shift
+                        && !ev.mods.alt
+                        && !ev.mods.ctrl)
                 {
                     self.nav.field = None;
                 }
@@ -642,21 +636,24 @@ impl App {
     }
 }
 
-/// Control (macOS) or Alt plus 1–4 opens the rail's sections in order.
+/// ⌃1–⌃4: the rail's sections, in its order. Off macOS Ctrl is ⌘ too, so
+/// these never reach ⌘1–⌘9's items there.
 pub(crate) fn section_shortcut(ev: &KeyEvent) -> Option<Section> {
-    ('1'..='4').zip(Section::ALL).find_map(|(digit, section)| {
-        Chord::new(ChordKey::Char(digit))
-            .with(section_modifier())
-            .matches(ev)
-            .then_some(section)
-    })
+    if !ev.mods.ctrl || ev.mods.shift || ev.mods.alt {
+        return None;
+    }
+    let digit = match &ev.key {
+        Key::Command(c) => *c,
+        Key::Text(t) => t.chars().next().filter(|_| t.chars().count() == 1)?,
+        _ => return None,
+    };
+    let at = digit.to_digit(10)?.checked_sub(1)?;
+    Section::ALL.get(at as usize).copied()
 }
 
 /// ⇧⌘⌫: Recently Deleted.
 pub(crate) fn is_trash_shortcut(ev: &KeyEvent) -> bool {
-    primary(ChordKey::Backspace)
-        .with(ChordMod::Shift)
-        .matches(ev)
+    ev.key == Key::Backspace && ev.mods.cmd && ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl
 }
 
 pub(crate) fn is_question(ev: &KeyEvent) -> bool {

@@ -114,8 +114,6 @@ pub struct App {
     pub edit: crate::edit::Edit,
     /// The rail's pane in the vault's shell: its width and whether it shows.
     pub sidebar: rune_kit::shell::PaneState,
-    pub theme: crate::appearance::Theme,
-    pub theme_file: Option<std::path::PathBuf>,
     /// `--reduced-motion`; otherwise Rune follows the system's setting.
     pub reduced_motion: bool,
     /// Set in the quick panel's `App` only.
@@ -188,8 +186,6 @@ impl App {
             edit: crate::edit::Edit::default(),
             sidebar: rune_kit::shell::PaneState::new(crate::vault::RAIL_W)
                 .range(crate::vault::RAIL_W, crate::vault::RAIL_W),
-            theme: crate::appearance::Theme::default(),
-            theme_file: None,
             reduced_motion: false,
             panel: None,
             ask: None,

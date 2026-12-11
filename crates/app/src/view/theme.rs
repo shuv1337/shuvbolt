@@ -10,13 +10,11 @@ use crate::model::BAR_W;
 
 /// The theme's kit without keyboard focus rings: the app marks the keyboard's
 /// place with row fills, never an outline.
-pub(crate) fn kit(dark: bool, appearance: crate::appearance::Theme) -> &'static Kit {
-    static KITS: [OnceLock<Kit>; 8] = [const { OnceLock::new() }; 8];
-    let appearance_index = usize::from(appearance == crate::appearance::Theme::S2Dark);
-    let index =
-        usize::from(dark) * 4 + appearance_index * 2 + usize::from(rune::theme::blends_srgb());
-    KITS[index].get_or_init(|| {
-        let mut k = super::s2::kit(dark, appearance).clone();
+pub(crate) fn kit(dark: bool) -> &'static Kit {
+    static LIGHT: OnceLock<Kit> = OnceLock::new();
+    static DARK: OnceLock<Kit> = OnceLock::new();
+    (if dark { &DARK } else { &LIGHT }).get_or_init(|| {
+        let mut k = rune_theme_opencode::kit(dark).clone();
         k.c.border_focus = Color::TRANSPARENT;
         k
     })

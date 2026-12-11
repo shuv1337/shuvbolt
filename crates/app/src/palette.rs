@@ -449,11 +449,9 @@ pub(crate) fn type_into(edit: &mut TextEdit, ev: &KeyEvent) -> bool {
     match &ev.key {
         Key::Text(t) if !mods.cmd && !mods.ctrl && !mods.alt => edit.insert(t),
         Key::Backspace if edit.text.is_empty() => return false,
-        Key::Backspace
-            if plain(ev) || crate::keys::primary(rune::ChordKey::Backspace).matches(ev) =>
-        {
+        Key::Backspace if plain(ev) || (mods.cmd && !mods.shift && !mods.alt && !mods.ctrl) => {
             let mut text = edit.text.clone();
-            if !plain(ev) {
+            if mods.cmd {
                 text.clear();
             } else {
                 text.pop();
@@ -485,7 +483,7 @@ fn shortcut_action(ev: &KeyEvent) -> Option<Action> {
             (false, true) => Some(Action::Code),
             _ => None,
         },
-        Key::Backspace if crate::keys::primary(rune::ChordKey::Backspace).matches(ev) => {
+        Key::Backspace if ev.mods.cmd && !ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl => {
             Some(Action::Delete)
         }
         _ if chord(ev, 'o') => Some(Action::Open),

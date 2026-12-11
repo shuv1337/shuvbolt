@@ -863,7 +863,7 @@ impl App {
         }
         if self.deleting() {
             // Only locking, the sidebar and the quick panel get past "Deleting…".
-            let through = crate::keys::chord(ev, 'l')
+            let through = ev.is_command('l')
                 || rune_kit::shell::is_sidebar_toggle(ev)
                 || crate::panel::window::is_shortcut(ev);
             return (!through).then_some(true);
@@ -871,7 +871,8 @@ impl App {
         if !self.edits() {
             return None;
         }
-        let chord = |c| crate::keys::chord(ev, c);
+        let plain = !ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl;
+        let chord = |c| ev.is_command(c) && plain;
         if self.editing() {
             // The type list's keys, wherever focus is while it shows.
             if self.types_key(ev, tx) {
@@ -885,14 +886,14 @@ impl App {
                 }
                 _ if chord('o') => self.open_form_site(tx),
                 Key::Escape => self.cancel_edit(),
-                Key::Tab if kind_chord(ev) => {
+                Key::Tab if ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt => {
                     self.step_kind(if ev.mods.shift { -1 } else { 1 }, tx);
                 }
                 _ if chord('s') => self.save(),
                 // Every Enter is the form's: ⌘⏎ saves, and ⏎ does outside the
                 // search; other chords do nothing rather than reach the list.
                 Key::Enter => {
-                    if crate::keys::primary(rune::ChordKey::Enter).matches(ev)
+                    if (ev.mods.cmd && plain)
                         || (ev.mods == rune::Mods::default() && !self.search.focused)
                     {
                         self.save();
@@ -920,7 +921,7 @@ impl App {
         }
         // In the search, ⌘⌫ clears what's typed first.
         let typing = self.search.focused && !self.search.text.is_empty();
-        if crate::keys::primary(rune::ChordKey::Backspace).matches(ev) && !typing {
+        if ev.key == Key::Backspace && ev.mods.cmd && plain && !typing {
             self.ask_delete();
             return Some(true);
         }
@@ -942,7 +943,7 @@ impl App {
     /// to the clipboard concealed and clears with the countdown, as a copied
     /// item's password does.
     pub fn copy_secret_input(&mut self, field: usize, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        if !crate::keys::chord(ev, 'c') {
+        if !ev.is_command('c') || ev.mods.shift || ev.mods.alt || ev.mods.ctrl {
             return false;
         }
         let Some(form) = self.edit.form.as_ref() else {
@@ -972,37 +973,32 @@ impl App {
             self.copy_base_password(tx);
             return true;
         }
-        let chord = |c| crate::keys::chord(ev, c);
-        if chord('o') {
+        let plain = !ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl;
+        if ev.is_command('o') && plain {
             self.open_form_site(tx);
             return true;
         }
-        let cmd_enter = crate::keys::primary(rune::ChordKey::Enter).matches(ev);
+        let cmd_enter = ev.mods.cmd && plain;
         match (&ev.key, field) {
             (Key::Escape, _) => self.cancel_edit(),
-            (Key::Tab, _) if kind_chord(ev) => {
+            (Key::Tab, _) if ev.mods.ctrl && !ev.mods.cmd && !ev.mods.alt => {
                 self.step_kind(if ev.mods.shift { -1 } else { 1 }, tx)
             }
-            // A secret's text area submits Primary+Enter itself. Only
-            // plain, Shift, and Alt Enter should reach its line-break path.
+            // A secret's text area submits ⌘⏎ itself (its `on_submit` saves);
+            // other ⌘ and ⌃ chords would submit too, so they do nothing.
             (Key::Enter, Field::SecretLines) if cmd_enter => return false,
-            (Key::Enter, Field::SecretLines) if ev.mods.cmd || ev.mods.ctrl || ev.mods.logo => {}
+            (Key::Enter, Field::SecretLines) if ev.mods.cmd || ev.mods.ctrl => {}
             (Key::Enter, Field::SecretLines) => return false,
             (Key::Enter, _) if cmd_enter => self.save(),
             (Key::Enter, Field::Line | Field::Wrapped) if ev.mods != rune::Mods::default() => {}
             // A one-line value in a text area: ⏎ saves rather than breaking it.
             (Key::Enter, Field::Wrapped) => self.save(),
-            _ if chord('s') => self.save(),
-            _ if chord('d') => self.toggle_form_favorite(),
-            _ if chord('n') => self.new_item(),
-            _ if chord('t') => self.toggle_types(),
+            _ if ev.is_command('s') && plain => self.save(),
+            _ if ev.is_command('d') && plain => self.toggle_form_favorite(),
+            _ if ev.is_command('n') && plain => self.new_item(),
+            _ if ev.is_command('t') && plain => self.toggle_types(),
             _ => return false,
         }
         true
     }
-}
-
-fn kind_chord(ev: &KeyEvent) -> bool {
-    let chord = rune::Chord::new(rune::ChordKey::Tab).with(rune::ChordMod::Ctrl);
-    chord.matches(ev) || chord.with(rune::ChordMod::Shift).matches(ev)
 }

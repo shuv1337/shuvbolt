@@ -66,7 +66,6 @@ pub fn available_methods(s: &App) -> Vec<UnlockMethod> {
 /// them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Row {
-    Appearance,
     /// The current vault's name, typed over to rename it.
     VaultName,
     /// Leave vault…, or Delete vault… when this device alone is in it.
@@ -86,7 +85,6 @@ pub enum Row {
 impl Row {
     pub fn key(self) -> &'static str {
         match self {
-            Row::Appearance => "appearance",
             Row::VaultName => "vault-name",
             Row::Leave => "leave",
             Row::QuickUnlock => "quick-unlock",
@@ -106,8 +104,7 @@ impl Row {
     pub(crate) fn is_choice(self) -> bool {
         matches!(
             self,
-            Row::Appearance
-                | Row::QuickUnlock
+            Row::QuickUnlock
                 | Row::PassphraseAfter
                 | Row::AutoLock
                 | Row::PasskeyGrace
@@ -137,7 +134,6 @@ pub fn rows(s: &App) -> Vec<Row> {
     rows.push(Row::LockOnScreenLock);
     rows.push(Row::PasskeyGrace);
     rows.push(Row::Clear);
-    rows.push(Row::Appearance);
     rows.push(Row::Shortcut);
     if s.installer.is_some() {
         rows.push(Row::Command);
@@ -148,7 +144,6 @@ pub fn rows(s: &App) -> Vec<Row> {
 /// One value a choice row's menu offers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Pick {
-    Appearance(crate::appearance::Theme),
     Method(UnlockMethod),
     Cadence(Option<u64>),
     Timeout(Option<u64>),
@@ -160,7 +155,6 @@ impl Pick {
     /// The value as the menu and the row's control say it.
     pub(crate) fn words(self, s: &App) -> String {
         match self {
-            Pick::Appearance(theme) => theme.name().to_owned(),
             Pick::Method(m) => method_words(s, m).to_owned(),
             Pick::Cadence(secs) => cadence_words(s.unlock_method(), secs),
             Pick::Timeout(secs) => timeout_words(secs),
@@ -174,10 +168,6 @@ impl Pick {
 /// What a choice row's menu offers, in order; empty for any other row.
 pub(crate) fn picks(s: &App, row: Row) -> Vec<Pick> {
     match row {
-        Row::Appearance => crate::appearance::Theme::ALL
-            .into_iter()
-            .map(Pick::Appearance)
-            .collect(),
         Row::QuickUnlock => available_methods(s).into_iter().map(Pick::Method).collect(),
         Row::PassphraseAfter => cadence_steps(s.unlock_method())
             .iter()
@@ -195,7 +185,6 @@ pub(crate) fn picks(s: &App, row: Row) -> Vec<Pick> {
 /// its menu doesn't offer; the row still says it.
 pub(crate) fn picked(s: &App, row: Row) -> Option<Pick> {
     match row {
-        Row::Appearance => Some(Pick::Appearance(s.theme)),
         Row::QuickUnlock => Some(Pick::Method(s.unlock_method())),
         Row::PassphraseAfter => Some(Pick::Cadence(s.passphrase_after_secs())),
         Row::AutoLock => Some(Pick::Timeout(s.unlock_timeout_secs())),
@@ -345,7 +334,6 @@ impl App {
     /// ← and → on a row that steps through values.
     fn adjust(&mut self, row: Option<Row>, by: isize) {
         match row {
-            Some(Row::Appearance) => self.step_theme(by as i32),
             Some(Row::QuickUnlock) => self.step_unlock_method(by),
             Some(Row::PassphraseAfter) => self.step_passphrase_after(by),
             Some(Row::AutoLock) => self.step_unlock_timeout(by),
@@ -419,7 +407,6 @@ impl App {
             return;
         };
         match pick {
-            Pick::Appearance(theme) => self.set_theme(theme),
             Pick::Method(next) => self.set_unlock_method(next),
             Pick::Cadence(next) => self.set_passphrase_after(next),
             Pick::Timeout(next) => self.set_unlock_timeout(next),

@@ -197,8 +197,6 @@ pub fn page(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     let control = choice(s, k, layer, Row::Clear, "Clear copied secrets");
     let clear = p.row(Row::Clear, "Clear copied secrets", "", Vec::new(), control);
 
-    let theme = choice(s, k, layer, Row::Appearance, "Dark theme");
-    let appearance = p.row(Row::Appearance, "Dark theme", "", Vec::new(), theme);
     let (problems, recorder) = crate::shortcut::setting(s, k);
     let mut access = vec![p.row(
         Row::Shortcut,
@@ -238,7 +236,6 @@ pub fn page(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
         .children(update(s, k).map(|row| group(k, "Updates", vec![row])))
         .child(group(k, "Locking", locking))
         .child(group(k, "Privacy", vec![clear]))
-        .child(group(k, "Appearance", vec![appearance]))
         .child(group(k, "Quick access", access));
     col().key("settings").w_full().h_full().min_h(0.0).child(
         scroll_col("settings-scroll")

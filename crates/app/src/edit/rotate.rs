@@ -31,9 +31,7 @@ impl Form {
 }
 
 pub(crate) fn is_copy_current_shortcut(ev: &KeyEvent) -> bool {
-    crate::keys::primary(rune::ChordKey::Char('c'))
-        .with(rune::ChordMod::Shift)
-        .matches(ev)
+    ev.is_command('c') && ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl
 }
 
 impl App {

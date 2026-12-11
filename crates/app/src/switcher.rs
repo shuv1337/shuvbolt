@@ -44,9 +44,14 @@ impl Switcher {
 
 /// ⌃0: the vault menu, above ⌃1–⌃4's sections.
 pub(crate) fn is_shortcut(ev: &KeyEvent) -> bool {
-    rune::Chord::new(rune::ChordKey::Char('0'))
-        .with(crate::keys::section_modifier())
-        .matches(ev)
+    if !ev.mods.ctrl || ev.mods.shift || ev.mods.alt {
+        return false;
+    }
+    match &ev.key {
+        rune::Key::Command(c) => *c == '0',
+        rune::Key::Text(t) => t == "0",
+        _ => false,
+    }
 }
 
 impl App {

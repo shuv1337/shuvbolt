@@ -47,7 +47,7 @@ fn is_default_shortcut(ev: &KeyEvent, macos: bool) -> bool {
     let (primary, other) = if macos {
         (ev.mods.cmd, ev.mods.ctrl)
     } else {
-        (ev.mods.ctrl, ev.mods.logo)
+        (ev.mods.ctrl, ev.mods.cmd)
     };
     ev.key == Key::Text(" ".into()) && primary && !other && ev.mods.shift && !ev.mods.alt
 }
@@ -165,13 +165,6 @@ impl Windows {
     /// Tells the panel whether ⇧⌘Space inside it still closes it.
     pub fn shortcut_fallback(&self, on: bool) {
         self.panel.update(move |s, _| s.shortcut_fallback = on);
-    }
-
-    pub fn set_theme(&self, theme: crate::appearance::Theme) {
-        self.panel.update(move |s, tx| {
-            tx.instant();
-            s.theme = theme;
-        });
     }
 
     /// Shows `shortcut` beside the menus' "Open Quick Panel".
@@ -340,9 +333,8 @@ mod tests {
             for extra in [
                 Mods { alt: true, ..own },
                 Mods {
-                    cmd: macos,
+                    cmd: true,
                     ctrl: true,
-                    logo: !macos,
                     ..own
                 },
                 Mods {
