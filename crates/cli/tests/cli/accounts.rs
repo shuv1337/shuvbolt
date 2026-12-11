@@ -1,0 +1,87 @@
+use super::*;
+
+fn passkey(a: &Device, name: &str, credential: &str) -> String {
+    new(
+        a,
+        &[
+            "passkey",
+            "--name",
+            name,
+            "rp-id=example.org",
+            "username=Alex",
+            &format!("credential-id={credential}"),
+            "private-key=key-material",
+            "user-handle=opaque-handle",
+            "created=2026-01-11",
+        ],
+    )
+}
+
+#[test]
+fn grouped_search_and_safe_removal_leave_raw_credentials_addressable() {
+    let a = Device::new();
+    a.run(&["init"]);
+    let login = new(
+        &a,
+        &[
+            "login",
+            "--name",
+            "Mailbox",
+            "url=auth.example.org",
+            "username=alex",
+            "password=private-password",
+        ],
+    );
+    let first = passkey(&a, "Hardware one", "abcdefgh1-more");
+    let second = passkey(&a, "Hardware two", "abcdefgh2-more");
+    let dry = a.run(&["link", "--auto", "--dry-run"]);
+    assert_eq!(dry.matches(&format!("would link to {login}")).count(), 2);
+    assert_eq!(a.run(&["ls"]).lines().count(), 3);
+    a.run(&["link", "--auto"]);
+    assert_eq!(
+        a.run(&["link", "--auto"]).matches("already linked").count(),
+        2
+    );
+    let rows = a.run(&["ls", "Hardware"]);
+    assert_eq!(rows.lines().count(), 1);
+    assert!(rows.contains("Mailbox") && rows.contains("[passkey ×2]"));
+    assert_eq!(a.run(&["items"]), rows);
+    assert_eq!(a.run(&["ls", "--type", "passkey"]).lines().count(), 2);
+    assert!(a.run(&["ls", &first]).contains("Hardware one"));
+    a.run(&["set", &first, "--tag", "token"]);
+    a.run(&["set", &login, "--favorite"]);
+    assert!(a.run(&["ls", "--tag", "token"]).contains("Mailbox"));
+    assert!(a.run(&["ls", "--tag", "token", "--favorites"]).is_empty());
+    let shown = a.run(&["show", &login]);
+    for (id, credential) in [(&first, "abcdefgh1"), (&second, "abcdefgh2")] {
+        assert!(shown.contains(&format!(
+            "passkey\t{id}\texample.org\t2026-01-11\t{credential}"
+        )));
+    }
+    for secret in ["-more", "opaque-handle", "key-material", "private-password"] {
+        assert!(!shown.contains(secret) && !rows.contains(secret) && !dry.contains(secret));
+    }
+    assert!(
+        !a.run(&["show", &first, "--reveal"])
+            .contains("key-material")
+    );
+    assert_eq!(
+        a.run(&["get", &first, "-f", "credential-id"]).trim(),
+        "abcdefgh1-more"
+    );
+    a.fail(&["get", "Hardware"]);
+    a.fail(&["link", "Hardware", &login]);
+    a.fail(&["link", &first, &login]);
+    a.fail(&["link", &first, &login, "--auto"]);
+    a.fail(&["link", &first, &login, "--dry-run"]);
+    a.run(&["unlink", &first]);
+    assert_eq!(a.run(&["ls"]).lines().count(), 2);
+    a.run(&["link", &first, "Mailbox"]);
+    let (status, _, preview) = piped_code(&a, &["rm", &login], "yes\n");
+    assert_eq!(status, 0, "{preview}");
+    assert!(preview.contains("abcdefgh1") && preview.contains("abcdefgh2"));
+    assert_eq!(a.run(&["ls"]).lines().count(), 2);
+    assert_eq!(a.run(&["ls", "--deleted"]).lines().count(), 1);
+    a.run(&["restore", "Mailbox"]);
+    assert_eq!(a.run(&["ls"]).lines().count(), 3);
+}
