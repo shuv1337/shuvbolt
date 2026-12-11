@@ -143,7 +143,7 @@ describe("LocalVault", () => {
   const ceremony = { origin: "https://example.com", challenge: "AAECAwQFBgcICQoLDA0ODw", userVerification: "required" } as const
   const create = { ...ceremony, type: "passkey-create" as const, user: { id: "YQ", name: "Ada" }, exclude: [] }
   const get = { ...ceremony, type: "passkey-get" as const, ref: "a".repeat(64) + ":" + "b".repeat(32) }
-  const wrong = { code: "wrong_passphrase", message: "wrong passphrase" }
+  const wrong = { code: "wrong_passphrase", message: "wrong passphrase" } as const
 
   test("unlock and passkey guesses share delays across worker restarts; only a successful check resets them", async () => {
     const { off, asked } = offscreen(
@@ -156,13 +156,16 @@ describe("LocalVault", () => {
           ? { ...data, type: "passkey-created", ref: get.ref, attestationObject: "YQ", publicKey: "YQ" }
           : { ...data, type: "passkey-assertion", signature: "YQ", userHandle: "YQ" }
       },
-      (body) => body.passphrase === "bad" ? { error: wrong } : { ok: body.passphrase === "right" },
+      (body) => body.passphrase === "bad"
+        ? { error: { code: "wrong_passphrase", message: "wrong passphrase" } }
+        : { ok: body.passphrase === "right" },
     )
     const clock = spyOn(Date, "now").mockReturnValue(10_000)
     try {
       const vault = new LocalVault(off)
       const unlock = { type: "unlock", passphrase: "right" }
-      await vault.page({ ...unlock, passphrase: "bad" })
+      expect(await vault.page({ ...unlock, passphrase: "bad" })).toEqual({ error: wrong })
+      expect(fake.session["deadbolt.passphraseTries"]).toEqual({ fails: 1, at: 10_000 })
       await expect(vault.send({ ...create, passphrase: "bad" })).rejects.toMatchObject(wrong)
       expect(fake.session["deadbolt.passphraseTries"]).toEqual({ fails: 2, at: 10_000 })
       await vault.page({ ...unlock, passphrase: "already open" })

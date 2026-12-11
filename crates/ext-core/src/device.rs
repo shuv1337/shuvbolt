@@ -688,6 +688,12 @@ fn schemas() -> Value {
 
 /// A page's error as it goes back: its code (`wrong_passphrase`, ...) and words.
 pub fn page_error(error: &anyhow::Error) -> Value {
-    let code = deadbolt_engine::code(error).map_or(Value::Null, |c| json!(c));
+    let code = match deadbolt_engine::code(error) {
+        // Unlock shares the browser ceremonies' wrong-passphrase counter.
+        Some(ErrorCode::WrongPassphrase) => {
+            json!(deadbolt_proto::browser::ErrorCode::WrongPassphrase)
+        }
+        other => json!(other),
+    };
     json!({ "code": code, "message": format!("{error:#}") })
 }
