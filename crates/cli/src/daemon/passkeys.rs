@@ -1257,8 +1257,9 @@ pub(super) mod tests {
             );
 
             // Install a device-session fixture for the mocked unseal.
-            let mut token = b"DBSE\x01\x02".to_vec();
-            token.extend_from_slice(&session::now().to_le_bytes());
+            let mut token =
+                biometric::encode_header_with_flags(biometric::FLAG_DEVICE_SESSION, session::now())
+                    .to_vec();
             token.push(16);
             token.extend_from_slice(&daemon.biometric_status().boot_uuid.unwrap());
             token.extend_from_slice(b"payload");
@@ -1281,6 +1282,7 @@ pub(super) mod tests {
                     .await
                     .unwrap()
             );
+            assert!(daemon.status().unlocked);
             assert!(
                 daemon
                     .with(|s| Ok(s.passkey_verified_at.is_empty()))
@@ -1289,6 +1291,7 @@ pub(super) mod tests {
             daemon.lock().await;
         }
 
+        #[cfg(target_os = "macos")]
         #[tokio::test]
         async fn watch_approval_starts_passkey_grace_after_opt_in() {
             let f = unlocked().await;
@@ -1544,12 +1547,12 @@ pub(super) mod tests {
                 .run(passphrase_create(Verify::Required, "bob", None), &ctx)
                 .await
                 .unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("enter your passphrase or enable Touch ID"),
-                "{error}"
-            );
+            let expected = if cfg!(windows) {
+                "enter your passphrase or enable Windows Hello"
+            } else {
+                "enter your passphrase or enable Touch ID"
+            };
+            assert!(error.to_string().contains(expected), "{error}");
             assert_eq!(count(&f.daemon), 1, "nothing stored");
             assert!(
                 f.daemon
