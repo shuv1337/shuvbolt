@@ -192,7 +192,12 @@ impl Session {
         deadbolt_core::webauthn::challenge(&get.challenge)
             .map_err(|e| Refusal::bad(e.to_string()))?;
         self.read(|s| passkeys::find(s, &passkey, &rp).map(drop))?;
-        let verified = self.verify(get.user_verification, get.passphrase.as_ref())?;
+        let verify = if get.fresh_verification {
+            Verify::Required
+        } else {
+            get.user_verification
+        };
+        let verified = self.verify(verify, get.passphrase.as_ref())?;
         let signed = self.with(|s| {
             let signed = passkeys::sign(s, &get.origin, &rp, &passkey, &get.challenge, verified)?;
             passkeys::confirm(s, &passkey, &rp, signed.next_sign_count)?;

@@ -358,6 +358,17 @@ async fn passkeys_register_and_sign_with_the_passphrase_as_verification() {
     };
     assert_eq!(signed.credential_id, made.credential_id);
     assert!(!signed.verified, "no passphrase: not verified");
+    let Body::Error { code, .. } = f
+        .device
+        .browser(request(json!({
+            "type": "passkey-get", "origin": origin, "ref": made.passkey,
+            "challenge": challenge, "userVerification": "preferred", "freshVerification": true,
+        })))
+        .await
+    else {
+        panic!("an automatic assertion needs fresh verification");
+    };
+    assert_eq!(code, deadbolt_proto::browser::ErrorCode::Forbidden);
 
     // A synced imported counter must advance even when the browser is its
     // own device. Also exercise the fork's maximum challenge through this host.
