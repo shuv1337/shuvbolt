@@ -7,12 +7,14 @@ use std::time::Duration;
 
 use anyhow::Result;
 use deadbolt_engine::generate::Pending;
+use deadbolt_engine::store::get_json;
 use deadbolt_engine::{Clock, Engine, VaultStore};
 use deadbolt_net::schedule::Signals;
 use n0_future::time::{Instant, SystemTime};
 use tokio::sync::{Notify, watch};
 
-use crate::store::ExtStore;
+use crate::passkey_grace::{self, PasskeyGrace, Sample};
+use crate::store::{ExtStore, closed};
 use crate::{Event, Events, NetConfig};
 
 /// The engine's wall clock: the browser's `Date` in a worker.
@@ -37,6 +39,10 @@ impl WallClock {
     /// Unix seconds now.
     pub fn now_secs(&self) -> u64 {
         Clock::now(self).as_secs()
+    }
+
+    pub(crate) fn sample(&self) -> Sample {
+        (Instant::now(), self.now())
     }
 }
 
@@ -83,6 +89,7 @@ pub struct Session {
     engine: Mutex<Engine>,
     pub(crate) generated: Mutex<Pending>,
     pub(crate) limits: Mutex<crate::browser::Limits>,
+    pub(crate) passkey_grace: Mutex<PasskeyGrace>,
     started: Instant,
     pub(crate) events: Events,
     pub(crate) net_config: NetConfig,
@@ -111,6 +118,7 @@ impl Session {
             engine: Mutex::new(engine),
             generated: Mutex::default(),
             limits: Mutex::default(),
+            passkey_grace: Mutex::default(),
             started: Instant::now(),
             events,
             net_config,
@@ -170,6 +178,21 @@ impl Session {
         self.started.elapsed()
     }
 
+    pub(crate) fn passkey_grace_seconds(&self) -> u64 {
+        get_json(self.store.as_ref(), passkey_grace::SETTING)
+            .ok()
+            .flatten()
+            .filter(|&seconds| passkey_grace::valid_seconds(seconds))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn check_open(&self) -> Result<()> {
+        if self.is_closed() {
+            return Err(closed());
+        }
+        Ok(())
+    }
+
     pub(crate) fn signal_sync(&self, f: impl FnOnce(&mut Signals)) {
         f(&mut lock(&self.signals));
         self.wake.notify_one();
@@ -187,7 +210,9 @@ impl Session {
         if let Some(net) = lock(&self.net).take() {
             net.shutdown();
         }
-        lock(&self.engine).lock();
+        let mut engine = lock(&self.engine);
+        lock(&self.passkey_grace).clear();
+        engine.lock();
         self.store.close();
     }
 

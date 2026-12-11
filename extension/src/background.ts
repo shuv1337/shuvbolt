@@ -38,7 +38,7 @@ import { providerOrigins } from "./signin"
 // the bundle.
 declare const DEADBOLT_NATIVE: boolean
 const host: Host | LocalVault = DEADBOLT_NATIVE ? new Host() : new LocalVault()
-const autoLock = host instanceof LocalVault ? new AutoLocker(() => host.lock()) : undefined
+const autoLock = host instanceof LocalVault ? new AutoLocker(() => host.lock(), () => host.clearPasskeyGrace()) : undefined
 if (host instanceof LocalVault && autoLock) {
   host.used = () => autoLock.used()
   host.listen()
@@ -331,6 +331,8 @@ async function handle(message: ToBackground, sender: chrome.runtime.MessageSende
     case "db:vault":
       if (!(host instanceof LocalVault) || !(fromExtensionPage(sender, VAULT_PAGE) || fromExtensionPage(sender, "popup.html"))) return null
       if (typeof message.request?.type !== "string") return null
+      if (message.request.type === "clear-passkey-grace") return null
+      if (["passkey-grace", "set-passkey-grace"].includes(message.request.type) && !fromExtensionPage(sender, VAULT_PAGE)) return null
       if (message.request.type === "lock") return host.lock().then(() => ({ ok: null }))
       return host.page(message.request)
     case "db:auto-lock":

@@ -12,6 +12,7 @@
 // passphrase KDF, otherwise the extension as it ships.
 
 import { chromium, type BrowserContext, type Page } from "playwright-core"
+import { generateAuthenticationOptions, generateRegistrationOptions, verifyAuthenticationResponse, verifyRegistrationResponse, type AuthenticationResponseJSON, type RegistrationResponseJSON } from "@simplewebauthn/server"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -94,6 +95,78 @@ async function setPassphrase(page: Page, passphrase: string, submit: string) {
   await page.getByRole("button", { name: submit }).click()
 }
 
+async function grace(page: Page, seconds: number) {
+  await page.getByRole("button", { name: "Settings" }).click()
+  await page.getByLabel("Passkey verification grace").selectOption(String(seconds))
+  await until("the grace setting was saved", async () => JSON.stringify((await ask(page, { type: "passkey-grace" })).ok) === JSON.stringify({ seconds }), 5_000)
+}
+
+async function approvePasskey(page: Page, action: "Save" | "Sign in", passphrase?: string) {
+  const menu = () => page.frames().find((f) => f.url().startsWith(`chrome-extension://${ID}/menu.html`))
+  await until("the passkey prompt appeared", async () => (await menu()?.locator(".passkey-prompt").isVisible()) === true, 15_000)
+  const prompt = menu()!.locator(".passkey-prompt")
+  const field = prompt.locator("#passkey-passphrase")
+  if ((await field.isVisible()) !== (passphrase !== undefined)) throw new Error(`unexpected passphrase prompt for ${action}`)
+  if (passphrase !== undefined) await field.fill(passphrase)
+  // The menu only accepts input after its frame has settled.
+  const frame = await menu()!.frameElement()
+  let previous = ""
+  let moved = Date.now()
+  await until("the passkey prompt settled", async () => {
+    const box = JSON.stringify(await frame.boundingBox())
+    if (box !== previous) {
+      previous = box
+      moved = Date.now()
+    }
+    return Date.now() - moved > 650
+  }, 5_000)
+  await prompt.getByRole("button", { name: action, exact: true }).click()
+}
+
+async function passkeyGrace(a: Page, b: Page, first: Page, second: Page) {
+  await grace(first, 300)
+  await a.goto(`${site}/passkey`)
+  const registration = await generateRegistrationOptions({
+    rpID: "localhost", rpName: "Grace test", userName: "grace@example.com", supportedAlgorithmIDs: [-7],
+    authenticatorSelection: { residentKey: "required", userVerification: "required" },
+  })
+  const created = a.evaluate(async (options) => {
+    const publicKey = PublicKeyCredential.parseCreationOptionsFromJSON({ ...options, extensions: undefined })
+    return (await navigator.credentials.create({ publicKey }) as PublicKeyCredential).toJSON() as RegistrationResponseJSON
+  }, registration)
+  void created.catch(() => {})
+  await approvePasskey(a, "Save", "correct horse battery staple")
+  const verified = await verifyRegistrationResponse({
+    response: await created, expectedOrigin: site, expectedRPID: "localhost",
+    expectedChallenge: registration.challenge, requireUserVerification: true,
+  })
+  if (!verified.verified) throw new Error("required-UV registration failed")
+  const { credential } = verified.registrationInfo
+
+  const sign = async (page: Page, passphrase?: string) => {
+    await page.goto(`${site}/passkey`)
+    const options = await generateAuthenticationOptions({
+      rpID: "localhost", userVerification: "required", allowCredentials: [{ id: credential.id }],
+    })
+    const assertion = page.evaluate(async (options) => {
+      const publicKey = PublicKeyCredential.parseRequestOptionsFromJSON({ ...options, extensions: undefined })
+      return (await navigator.credentials.get({ publicKey }) as PublicKeyCredential).toJSON() as AuthenticationResponseJSON
+    }, options)
+    void assertion.catch(() => {})
+    await approvePasskey(page, "Sign in", passphrase)
+    const checked = await verifyAuthenticationResponse({
+      response: await assertion, credential, expectedOrigin: site, expectedRPID: "localhost",
+      expectedChallenge: options.challenge, requireUserVerification: true,
+    })
+    if (!checked.verified) throw new Error("required-UV assertion failed")
+  }
+  await sign(a)
+  await until("the passkey arrived on B", async () => (await items(second)).includes("localhost"))
+  await sign(b, "another good passphrase")
+  await grace(first, 0)
+  await sign(a, "correct horse battery staple")
+}
+
 try {
   const a = await browser("a")
   const b = await browser("b")
@@ -160,6 +233,9 @@ try {
   await ask(second, { type: "item-new", kind: "login", name: "From B", fields: [{ name: "username", kind: null, value: "bob" }, { name: "password", kind: null, value: "pa55word!!" }] })
   await until("B's login on A", async () => (await items(first)).includes("From B"))
 
+  step("Passkey verification grace: A reuses UV; B and A after disabling prompt again")
+  await passkeyGrace(await a.newPage(), await b.newPage(), first, second)
+
   step("B: lock, then unlock")
   await ask(second, { type: "lock" })
   await second.getByText("Shuvbolt is locked").waitFor()
@@ -167,7 +243,7 @@ try {
   await second.getByRole("button", { name: "Unlock" }).click()
   await second.getByRole("heading", { name: "Items" }).waitFor()
   if (!(await items(second)).includes("Example")) throw new Error("the vault is still there after unlocking")
-  console.log("ok: create, add device, join, replicate, fill, lock and unlock")
+  console.log("ok: create, add device, join, replicate, fill, passkey grace, lock and unlock")
 } finally {
   server.stop(true)
   for (const c of contexts) await c.close().catch(() => {})

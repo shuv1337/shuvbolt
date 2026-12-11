@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Result, anyhow, bail};
 use deadbolt_core::listing::{KINDS, primary_field};
 use deadbolt_core::{DeviceId, schema, site_password};
+use deadbolt_engine::store::set_json;
 use deadbolt_engine::{Engine, fail, items};
 use deadbolt_net::PairingOptions;
 use deadbolt_proto::browser::{Body, HostStatus, Request};
@@ -26,8 +27,9 @@ use crate::browser::Refusal;
 use crate::files::Files;
 use crate::kdf::KdfParams;
 use crate::pair::{Fresh, join_fresh};
+use crate::passkey_grace;
 use crate::session::{Session, Shared, WallClock, lock};
-use crate::store::{ExtStore, is_initialized};
+use crate::store::{ExtStore, closed, is_initialized};
 use crate::{Event, Events, NetConfig};
 
 /// The first vault a new device makes, as the desktop app names it.
@@ -128,6 +130,11 @@ pub enum Page {
         current: Secret,
         passphrase: Secret,
     },
+    PasskeyGrace,
+    SetPasskeyGrace {
+        seconds: u64,
+    },
+    ClearPasskeyGrace,
     SyncNow,
     /// Erases everything this device holds. Only when it isn't unlocked, or
     /// with its passphrase.
@@ -237,8 +244,8 @@ impl Device {
     fn unlocked(&self) -> Result<Arc<Session>> {
         match &*lock(&self.phase) {
             Phase::Unlocked(session) => Ok(session.clone()),
-            Phase::Locked => Err(fail(ErrorCode::Locked, "Deadbolt is locked")),
-            _ => Err(fail(ErrorCode::NotInitialized, "Deadbolt isn't set up yet")),
+            Phase::Locked => Err(closed()),
+            _ => Err(fail(ErrorCode::NotInitialized, "Shuvbolt isn't set up yet")),
         }
     }
 
@@ -287,6 +294,9 @@ impl Device {
                     request => session.browser(request),
                 };
                 session.durable().await;
+                if session.is_closed() {
+                    return Refusal::from(closed()).body();
+                }
                 answer.unwrap_or_else(Refusal::body)
             }
         }
@@ -393,7 +403,7 @@ impl Device {
         match &*lock(&self.phase) {
             Phase::Unlocked(_) => return Ok(Value::Null),
             Phase::Locked => {}
-            _ => return Err(fail(ErrorCode::NotInitialized, "Deadbolt isn't set up yet")),
+            _ => return Err(fail(ErrorCode::NotInitialized, "Shuvbolt isn't set up yet")),
         }
         let store = Arc::new(ExtStore::unlock(
             &self.files,
@@ -401,6 +411,13 @@ impl Device {
         )?);
         let engine = Engine::open(Box::new(Shared(store.clone())), Box::new(WallClock))?;
         let session = Session::new(store, engine, self.events.clone(), self.net_config.clone());
+        session.read(|engine| {
+            lock(&session.passkey_grace).record(
+                engine.vaults.keys().copied(),
+                session.passkey_grace_seconds(),
+                WallClock.sample(),
+            );
+        });
         session.durable().await;
         self.open(session);
         Ok(Value::Null)
@@ -541,8 +558,9 @@ impl Device {
             Page::ChangePassphrase {
                 current,
                 passphrase,
-            } => {
+            } => session.with(|_| {
                 check_new(&passphrase)?;
+                session.check_open()?;
                 if !session
                     .store
                     .verify_passphrase(current.expose().as_bytes())?
@@ -552,8 +570,30 @@ impl Device {
                 session
                     .store
                     .change_passphrase(passphrase.expose().as_bytes(), self.params)?;
+                lock(&session.passkey_grace).clear();
                 Ok(Value::Null)
-            }
+            }),
+            Page::PasskeyGrace => session.read(|_| {
+                session.check_open()?;
+                Ok(json!({ "seconds": session.passkey_grace_seconds() }))
+            }),
+            Page::SetPasskeyGrace { seconds } => session.with(|_| {
+                session.check_open()?;
+                if !passkey_grace::valid_seconds(seconds) {
+                    bail!("Choose Off, 1 min, 5 min, 15 min, or 1 h.");
+                }
+                let changed = seconds != session.passkey_grace_seconds();
+                set_json(session.store.as_ref(), passkey_grace::SETTING, &seconds)?;
+                if changed {
+                    lock(&session.passkey_grace).clear();
+                }
+                Ok(json!({ "seconds": seconds }))
+            }),
+            Page::ClearPasskeyGrace => session.with(|_| {
+                session.check_open()?;
+                lock(&session.passkey_grace).clear();
+                Ok(Value::Null)
+            }),
             Page::SyncNow => {
                 session.ensure_network().await?;
                 session.sync_now();

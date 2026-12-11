@@ -22,7 +22,7 @@ pub fn apply(stored: &mut Stored, op: Op) {
     }
 }
 
-fn reload(stored: &Stored) -> Files {
+pub(super) fn reload(stored: &Stored) -> Files {
     Files::load(
         stored
             .iter()
@@ -30,7 +30,7 @@ fn reload(stored: &Stored) -> Files {
     )
 }
 
-fn flush(files: &Files, stored: &mut Stored) {
+pub(super) fn flush(files: &Files, stored: &mut Stored) {
     let (ops, written) = files.take();
     for op in ops {
         apply(stored, op);
