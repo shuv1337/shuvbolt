@@ -1677,7 +1677,7 @@ pub(super) mod tests {
                                     .passkey
                                     .item
                             })
-                            .collect();
+                            .collect::<Vec<_>>();
                         Ok((login.to_string(), keys))
                     })
                     .unwrap();
@@ -1713,8 +1713,26 @@ pub(super) mod tests {
                         .is_err()
                 );
                 assert_eq!(calls.load(Ordering::SeqCst), 0);
-                let result = f.daemon.clone().run(remove(keys), &ctx).await;
+                let command = remove(keys.clone());
+                let activity =
+                    deadbolt_engine::activity::draft(&command, CallerClass::Caller).unwrap();
+                let result = f.daemon.clone().run(command, &ctx).await;
                 assert_eq!(result.is_ok(), mode == "yes", "{mode}");
+                if mode == "yes" {
+                    let entry = activity.finish(ctx.caller.clone(), 1, &result);
+                    let ids: Vec<_> = entry
+                        .items
+                        .iter()
+                        .map(|i| i.id.as_deref().unwrap())
+                        .collect();
+                    assert_eq!(ids[0], login);
+                    assert_eq!(&ids[1..], keys);
+                    assert!(
+                        entry.items[1..]
+                            .iter()
+                            .all(|i| i.title.starts_with("Passkey "))
+                    );
+                }
                 assert_eq!(calls.load(Ordering::SeqCst), 2);
                 let remaining = f
                     .daemon
