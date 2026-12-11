@@ -1,5 +1,6 @@
 //! Candidate metadata never enters a caller reply. Only app-authenticated
 //! watchers see it; selection is checked against the exact offered identities.
+use super::flow::{Relock, RelockKind};
 use super::*;
 use deadbolt_core::{
     FieldType, VaultId,
@@ -27,12 +28,14 @@ impl Daemon {
                     continue;
                 }
                 for item in v.items_without_files().into_iter().filter(|i| !i.deleted) {
-                    // Secret fields when the item has any, else its usable text and OTPs.
+                    // Secret fields when the item has any, else its usable text fields (never OTPs or SSH private material).
                     let offer = |secret_only: bool| -> Vec<String> {
                         let wanted = |kind: &FieldType| match kind {
                             FieldType::Secret => true,
-                            FieldType::Otp => !secret_only,
-                            FieldType::Text => !secret_only && item.kind != "login",
+                            FieldType::Text => {
+                                !secret_only
+                                    && !matches!(item.kind.as_str(), "login" | "ssh" | "passkey")
+                            }
                             _ => false,
                         };
                         item.fields
@@ -41,6 +44,7 @@ impl Daemon {
                                 wanted(&f.kind)
                                     && !f.value.is_empty()
                                     && !deadbolt_engine::passkeys::private(&item, n)
+                                    && !deadbolt_engine::ssh_keys::private(&item, n)
                             })
                             .map(|(n, _)| n.clone())
                             .collect()
@@ -81,21 +85,17 @@ impl Daemon {
             let mut out = Vec::new();
             for ranked in rank_candidates(&specs[0], &summaries, 5) {
                 let c = ranked.candidate;
-                let Some(field) = field_hint
-                    .as_ref()
-                    .and_then(|fh| {
-                        c.field_names
-                            .iter()
-                            .find(|n| n.eq_ignore_ascii_case(fh))
-                            .cloned()
-                    })
-                    .or_else(|| {
-                        ["credential", "password", "secret", "notes"]
-                            .iter()
-                            .find_map(|p| c.field_names.iter().find(|n| n == p).cloned())
-                    })
-                    .or_else(|| c.field_names.first().cloned())
-                else {
+                let Some(field) = (match field_hint.as_ref() {
+                    Some(fh) => c
+                        .field_names
+                        .iter()
+                        .find(|n| n.eq_ignore_ascii_case(fh))
+                        .cloned(),
+                    None => ["credential", "password", "secret", "notes"]
+                        .iter()
+                        .find_map(|p| c.field_names.iter().find(|n| n == p).cloned())
+                        .or_else(|| c.field_names.first().cloned()),
+                }) else {
                     continue;
                 };
                 out.push(AskCandidate {
@@ -106,6 +106,7 @@ impl Daemon {
                     },
                     title: clean_text(&c.title, 80, "credential"),
                     vault_name: clean_text(s.vault(&c.vault).name(), 80, ""),
+                    detail: String::new(),
                 });
             }
             Ok(out)
@@ -169,6 +170,7 @@ impl Daemon {
         conv: &Conversation,
         broker: AskBroker,
         purpose: String,
+        no_ui: bool,
     ) -> Result<Reply> {
         if broker.matches.len() != 1 || !broker.refs.is_empty() {
             bail!("a fuzzy ask takes one match and no exact references");
@@ -251,22 +253,43 @@ impl Daemon {
             }
         }
 
-        let vault_hint = match &broker.vault {
-            Some(v) => match self.with(|s| s.resolve(Some(v.trim()))) {
-                Ok(id) => Some(id),
-                Err(e) if crate::client::code(&e) == Some(ErrorCode::Locked) => None,
-                Err(e) => return Err(scrub_pre_approval_error(e)),
-            },
-            None => None,
+        let mut unlocked = self.ask.unlocked.subscribe();
+        let seen = *unlocked.borrow_and_update();
+
+        let resolve_vault_hint = || match &broker.vault {
+            Some(v) => self.with(|s| s.resolve(Some(v.trim()))).map(Some),
+            None => Ok(None),
         };
-        let allowed = vault_hint.map(|id| vec![id]);
-        let candidates = match self.candidates_in(&specs, allowed.as_deref()) {
-            Ok(c) => Some(c),
-            Err(e) if crate::client::code(&e) == Some(ErrorCode::Locked) => None,
+        let mut locked_start = false;
+        let vault_hint = match resolve_vault_hint() {
+            Ok(hint) => hint,
+            Err(e) if crate::client::code(&e) == Some(ErrorCode::Locked) => {
+                if !self.can_prompt_unlock(no_ui) {
+                    return Err(e);
+                }
+                locked_start = true;
+                None
+            }
             Err(e) => return Err(scrub_pre_approval_error(e)),
         };
+        let candidates = if locked_start {
+            None
+        } else {
+            let allowed = vault_hint.map(|id| vec![id]);
+            match self.candidates_in(&specs, allowed.as_deref()) {
+                Ok(c) => Some(c),
+                Err(e) if crate::client::code(&e) == Some(ErrorCode::Locked) => {
+                    if !self.can_prompt_unlock(no_ui) {
+                        return Err(e);
+                    }
+                    locked_start = true;
+                    None
+                }
+                Err(e) => return Err(scrub_pre_approval_error(e)),
+            }
+        };
 
-        let (id, mut rx, leader) = self.ask.enter(key.clone(), candidates.is_none(), None)?;
+        let (id, mut rx, leader) = self.ask.enter(key.clone(), locked_start, None)?;
         let _guard = AskGuard {
             daemon: &self,
             id: id.clone(),
@@ -290,31 +313,56 @@ impl Daemon {
         };
 
         if leader {
-            let fanned_out = self.fanout_ask(&id, vault_hint, &fanout).await;
-            let local = candidates.unwrap_or_default();
-            if local.is_empty() && !fanned_out {
-                return Err(fail(
-                    ErrorCode::InteractionRequired,
-                    "no matching credential approved; check Shuvbolt and try again",
-                ));
-            }
-            if !local.is_empty() {
-                self.ask.offer_candidates(&id, local.clone());
-                if !self.deliver_prompt_to_app(card.choose(local)).await && !fanned_out {
+            if locked_start {
+                let mut prompt =
+                    card.prompt("credential".into(), Vec::new(), String::new(), Vec::new());
+                prompt.locked = true;
+                if !self.deliver_prompt_to_app(prompt).await {
+                    self.settle_ask(&id, Outcome::Cancelled);
+                    return Err(fail(ErrorCode::Locked, "locked: run `shuvbolt unlock`"));
+                }
+            } else {
+                let fanned_out = self.fanout_ask(&id, vault_hint, &fanout).await;
+                let local = candidates.unwrap_or_default();
+                if local.is_empty() && !fanned_out {
                     return Err(fail(
                         ErrorCode::InteractionRequired,
-                        "Shuvbolt's desktop app isn't running to select a credential; open Shuvbolt and retry",
+                        "no matching credential approved; check Shuvbolt and try again",
                     ));
+                }
+                if !local.is_empty() {
+                    self.ask.offer_candidates(&id, local.clone());
+                    if !self.deliver_prompt_to_app(card.choose(local)).await && !fanned_out {
+                        return Err(fail(
+                            ErrorCode::InteractionRequired,
+                            "Shuvbolt's desktop app isn't running to select a credential; open Shuvbolt and retry",
+                        ));
+                    }
                 }
             }
         }
 
-        let settled = self.wait_for_settlement(conv, &id, &mut rx, None).await?;
+        let relock = Relock {
+            unlocked,
+            seen,
+            kind: RelockKind::Fuzzy {
+                vault: broker.vault.as_deref(),
+            },
+            key: &key,
+            card: &card,
+            fanout: &fanout,
+        };
+        let settled = self
+            .wait_for_settlement(conv, &id, &mut rx, Some(relock))
+            .await?;
         self.finish_local(&settled, key, &scope, None, |s| {
             if s.chosen.len() != 1 {
                 return Err(fail(ErrorCode::Cancelled, "no credential selected"));
             }
-            self.resolve_chosen(&s.chosen, allowed.as_deref())
+            let fresh_allowed = resolve_vault_hint()
+                .map_err(scrub_pre_approval_error)?
+                .map(|id| vec![id]);
+            self.resolve_chosen(&s.chosen, fresh_allowed.as_deref())
         })
     }
 }

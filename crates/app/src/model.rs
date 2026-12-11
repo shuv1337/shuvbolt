@@ -15,7 +15,7 @@ mod tests;
 pub use copy::{BAR_W, CLEAR_AFTER, Copy};
 pub use favorite::{sort_items, tag_token};
 pub use otp::{CODE_BAR, CODE_SLACK, Otp, group_code, has_code};
-pub use pane::VaultPane;
+pub use pane::{Section, VaultPane};
 pub use selection::HOLD;
 
 use deadbolt_proto::daemon::{AppAction, Change, FieldInfo, ItemInfo, Status, code_field};
@@ -39,7 +39,7 @@ pub enum Screen {
 pub struct App {
     pub installer: Option<crate::install::Installer>,
     /// What shows in the item's place: the item, Settings, Recently
-    /// Deleted, Security, the install page or the import view.
+    /// Deleted, the install page or the import view.
     pub pane: VaultPane,
     /// Where the keys are past the search: a field, ⌘K's actions, the ? sheet.
     pub nav: crate::keys::Nav,
@@ -61,9 +61,10 @@ pub struct App {
     pub recovery_lost: bool,
     pub screen: Screen,
     pub status: Option<Status>,
+    /// The vault the window shows, and the rail's menu of the others.
+    pub switcher: crate::switcher::Switcher,
     pub passphrase: TextEdit,
     pub onboarding: Onboarding,
-    pub pair_iphone: crate::pair::PairIphone,
     pub unlocking: bool,
     pub unlock_error: Option<String>,
     /// Whether the main window currently has focus.
@@ -103,14 +104,18 @@ pub struct App {
     pub notice: Option<String>,
     pub import: crate::import::Import,
     pub activity: crate::activity::Activity,
+    /// Devices: the vault's devices, and adding one or a vault.
+    pub devices: crate::devices::Devices,
+    pub leave: crate::leave::Leave,
     /// Recently Deleted, in the item's place (⇧⌘⌫).
     pub trash: crate::trash::Trash,
-    pub health: crate::health::Health,
     pub ssh: crate::ssh::Ssh,
     /// Adding, changing or deleting an item.
     pub edit: crate::edit::Edit,
-    /// The list's pane in the vault's shell: its width and whether it shows.
+    /// The rail's pane in the vault's shell: its width and whether it shows.
     pub sidebar: rune_kit::shell::PaneState,
+    pub theme: crate::appearance::Theme,
+    pub theme_file: Option<std::path::PathBuf>,
     /// `--reduced-motion`; otherwise Rune follows the system's setting.
     pub reduced_motion: bool,
     /// Set in the quick panel's `App` only.
@@ -149,9 +154,9 @@ impl App {
             recovery_lost: false,
             screen: Screen::Connecting,
             status: None,
+            switcher: crate::switcher::Switcher::default(),
             passphrase: TextEdit::new("").secure(),
             onboarding: Onboarding::new(Worker::offline()),
-            pair_iphone: crate::pair::PairIphone::default(),
             unlocking: false,
             unlock_error: None,
             window_focused: false,
@@ -176,13 +181,15 @@ impl App {
             notice: None,
             import: crate::import::Import::default(),
             activity: crate::activity::Activity::default(),
+            devices: crate::devices::Devices::default(),
+            leave: crate::leave::Leave::default(),
             trash: crate::trash::Trash::default(),
-            health: crate::health::Health::default(),
             ssh: crate::ssh::Ssh::default(),
             edit: crate::edit::Edit::default(),
-            // Narrow enough to leave the toolbar its search field and Lock at
-            // the window's smallest.
-            sidebar: rune_kit::shell::PaneState::new(272.0).range(200.0, 312.0),
+            sidebar: rune_kit::shell::PaneState::new(crate::vault::RAIL_W)
+                .range(crate::vault::RAIL_W, crate::vault::RAIL_W),
+            theme: crate::appearance::Theme::default(),
+            theme_file: None,
             reduced_motion: false,
             panel: None,
             ask: None,
@@ -211,7 +218,7 @@ impl App {
             changed = true;
         }
         changed |= self.poll_onboarding(now, tx);
-        changed |= self.poll_pair_iphone(now, tx);
+        changed |= self.poll_devices(now, tx);
         changed |= self.tick_copy(now, tx);
         self.tick_code(now, tx);
         changed |= self.tick_import(now, tx);
@@ -315,19 +322,16 @@ impl App {
                 Err(failure) => self.notice = Some(crate::onboarding::sentence(&failure.message)),
             },
             Done::Activity { seq, result } => self.on_activity(seq, result, tx),
+            Done::Devices { seq, result } => self.on_devices(seq, result, tx),
+            Done::DeviceRemoved { result } => self.on_device_removed(result, tx),
             Done::Trash { seq, result } => self.on_trash(seq, result, tx),
             Done::TrashItem { seq, result } => self.on_trash_item(seq, result, tx),
-            Done::Health { ask, seq, result } => self.on_health(ask, seq, result, tx),
-            Done::BreachChecksSet {
-                seq,
-                enabled,
-                result,
-            } => self.on_breach_checks_set(seq, enabled, result, tx),
             Done::SettingsSet { key, result } => self.on_settings_set(key, result, tx),
             Done::TouchIdSet { key, result } => {
                 self.touch_id_busy = false;
                 self.on_settings_set(key, result, tx);
             }
+            Done::VaultLeft { result } => self.on_vault_left(result, tx),
             Done::Reported => {}
             Done::AskDecided {
                 id,
@@ -363,9 +367,12 @@ impl App {
                 self.daemon.send(Job::Status);
                 self.refresh();
             }
-            Change::Devices { .. } => self.daemon.send(Job::Status),
+            Change::Devices { .. } => {
+                self.daemon.send(Job::Status);
+                self.on_devices_changed();
+            }
             Change::Activity => self.on_activity_changed(),
-            Change::Health => self.request_health(false),
+            Change::Health => {}
             Change::Update => self.daemon.send(Job::Status),
             Change::Items { vault } if self.shows(&vault) => {
                 self.refresh();
@@ -396,7 +403,10 @@ impl App {
                     }
                 }
             }
-            Change::Locked | Change::Unlocked | Change::Items { .. } => {}
+            Change::Locked
+            | Change::Unlocked
+            | Change::Items { .. }
+            | Change::BrowserLogin { .. } => {}
         }
     }
 
@@ -406,13 +416,10 @@ impl App {
         self.screen == Screen::Vault && !self.panel_inert()
     }
 
-    /// Whether the list shows `vault`: the default vault, or any when that
+    /// Whether the list shows `vault`: the current vault, or any when that
     /// isn't known.
     fn shows(&self, vault: &str) -> bool {
-        self.status
-            .as_ref()
-            .and_then(|s| s.vaults.iter().find(|v| v.default))
-            .is_none_or(|v| v.id == vault)
+        self.current_vault().is_none_or(|v| v.id == vault)
     }
 
     /// Refetches the list, and with it the selected item. What the cache
@@ -454,9 +461,6 @@ impl App {
         let before = self.selected.clone();
         self.items = items;
         self.loaded = true;
-        if self.panel.is_none() {
-            self.request_health(false);
-        }
         self.edit_items_landed();
         self.keep_selection_visible();
         if before.is_some() && self.selected != before {
@@ -495,19 +499,7 @@ impl App {
         }
     }
 
-    pub(crate) fn on_status(&mut self, mut status: Status, tx: &mut Tx) {
-        let previous_breach = self.status.as_ref().map(|prev| prev.breach_checks_enabled);
-        if self.health.setting_busy
-            && let Some(prev) = previous_breach
-        {
-            status.breach_checks_enabled = prev;
-        }
-        if !self.health.setting_busy
-            && self.health.setting_error.is_some()
-            && previous_breach.is_some_and(|prev| prev != status.breach_checks_enabled)
-        {
-            self.health.setting_error = None;
-        }
+    pub(crate) fn on_status(&mut self, status: Status, tx: &mut Tx) {
         // The clipboard time is the daemon's, in either window.
         self.clear_after = status.clipboard_clear_secs as f64;
         let ready = status.initialized;
@@ -522,6 +514,7 @@ impl App {
         };
         let was = self.screen.clone();
         self.status = Some(status);
+        self.sync_vault();
         // A row the new status took away (quick unlock turned off from the
         // CLI) takes its open menu with it.
         if self.open_menu().is_none() {
@@ -563,7 +556,14 @@ impl App {
             (_, Screen::Locked) => {
                 self.forget_onboarding();
                 self.show(Screen::Locked);
-                self.passphrase.focused = !self.panel_hidden();
+                self.passphrase.focused =
+                    !self.panel_hidden() && (self.panel.is_none() || self.window_focused);
+                if self.panel.is_some() && !self.panel_hidden() && self.shown_ask().is_some() {
+                    tx.resize_window_instant((
+                        crate::panel::window::ASK_WINDOW_W,
+                        crate::panel::SIZE.1,
+                    ));
+                }
             }
             _ => self.show(screen),
         }
@@ -586,11 +586,25 @@ impl App {
         self.screen = screen;
     }
 
-    pub(crate) fn enter_vault(&mut self, _tx: &mut Tx) {
+    pub(crate) fn enter_vault(&mut self, tx: &mut Tx) {
         self.recovery_lost = false;
         self.forget_onboarding();
         self.show(Screen::Vault);
         self.search.focused = self.ask.is_none() && !self.panel_hidden();
+        if self.panel.is_some() && self.ask.is_some() {
+            if let Some(ask) = &mut self.ask
+                && ask.awaiting_unlock_refresh()
+            {
+                ask.reset_timer(self.clock);
+            }
+            self.arm_ask(tx);
+            if !self.panel_hidden() {
+                tx.resize_window_instant((
+                    crate::panel::window::ASK_WINDOW_W,
+                    crate::panel::SIZE.1,
+                ));
+            }
+        }
     }
 
     pub(super) fn on_failure(&mut self, failure: Failure, tx: &mut Tx) {
@@ -643,9 +657,6 @@ impl App {
         if let Some(ask) = &mut self.ask {
             ask.deciding = None;
         }
-        // A lock drops the replies these switches waited on: a busy switch
-        // left set would never take another change.
-        self.health.setting_busy = false;
         self.settings_error = None;
         // A lock while the main window is frontmost (⌘L, Lock button, or idle
         // timeout) stays at rest until the user asks for Touch ID or leaves and
@@ -660,7 +671,7 @@ impl App {
     /// and typed, and hang up a join.
     pub fn close(&mut self, tx: &mut Tx) {
         self.cancel_pending_ask();
-        self.pair_iphone.stop();
+        self.devices.stop();
         self.forget_vault(tx);
         self.passphrase.clear();
         self.forget_onboarding();
@@ -670,8 +681,6 @@ impl App {
     fn forget_vault(&mut self, tx: &mut Tx) {
         self.clear_clipboard(tx);
         self.forget_items();
-        // Any setting reply on its way is for a vault that's gone.
-        self.health.setting_busy = false;
         self.settings_error = None;
     }
 
@@ -697,11 +706,10 @@ impl App {
         self.notice = None;
         self.forget_import();
         self.forget_edit();
-        self.pair_iphone.cancel();
         self.set_pane(VaultPane::Item);
         self.activity.forget();
         self.trash.forget();
-        self.health.forget();
+        self.devices.forget();
     }
 
     /// Replaces the shown values, wiping the old ones. Revealed fields stay

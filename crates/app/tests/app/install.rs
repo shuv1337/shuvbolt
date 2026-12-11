@@ -98,14 +98,12 @@ fn the_offer_and_settings_live_in_the_vault_only() {
 }
 
 #[test]
-fn lock_and_settings_stay_in_the_narrowest_window() {
+fn settings_and_new_item_stay_in_the_narrowest_window() {
     let mut rt = runtime("command-offer");
     rt.set_viewport((640.0, 540.0), 1.0);
     settle(&mut rt, 0.5);
     let elements = rt.elements();
-    // Off macOS the hint bar also opens the quick panel (macOS has its menus).
-    let panel = (!cfg!(target_os = "macos")).then_some("Quick panel");
-    for label in panel.into_iter().chain(["Lock", "Settings"]) {
+    for label in ["Settings", "New item"] {
         let e = elements
             .iter()
             .rfind(|e| e.text.as_deref() == Some(label) || e.label.as_deref() == Some(label))
@@ -156,13 +154,17 @@ fn settings_takes_keys_before_the_focused_search() {
     assert!(rt.state.copy.is_none(), "Enter didn't copy");
     assert_eq!(rt.state.search.text, "", "typing didn't search");
 
-    // ↓ showed the first row and ↵ opened its menu: Escape closes that, and
-    // the next one Settings.
-    assert!(rt.state.nav.menu.is_some(), "Enter was the row's");
+    // ↓ showed the first row, the vault's name, and ↵ went into its field:
+    // Escape leaves that, and the next one Settings.
+    assert!(rt.state.switcher.name.focused, "Enter was the row's");
     settle(&mut rt, 0.3);
     rt.key(key(Key::Escape));
     settle(&mut rt, 0.3);
-    assert!(rt.state.nav.menu.is_none() && rt.state.settings_open());
+    assert!(!rt.state.switcher.name.focused && rt.state.settings_open());
+    assert_eq!(
+        rt.state.switcher.name.text, "personal",
+        "Escape put the name back"
+    );
     rt.key(key(Key::Escape));
     settle(&mut rt, 0.3);
     assert!(!rt.state.settings_open(), "Escape closed Settings");
@@ -282,4 +284,55 @@ fn the_manual_path_stays_under_the_title_bar() {
         panel[1] + panel[3] <= 420.0,
         "and ends in the window: {panel:?}"
     );
+}
+
+/// The button, and the key the button advertises, both return to the vault.
+#[test]
+fn installed_leads_back_to_the_vault() {
+    let mut rt = runtime("command-installed");
+    settle(&mut rt, 0.6);
+    assert!(rt.state.installing());
+    assert!(shows(&rt, "Command installed"));
+    press(&mut rt, "back-to-vault");
+    assert!(!rt.state.installing());
+    assert_eq!(rt.state.pane, VaultPane::Item);
+    assert!(shows(&rt, "github.com"), "the vault is back");
+}
+
+/// Enter and Escape both close the installed page.
+#[test]
+fn enter_and_escape_leave_the_installed_page() {
+    for leave in [Key::Enter, Key::Escape] {
+        let label = format!("{leave:?}");
+        let mut rt = runtime("command-installed");
+        settle(&mut rt, 0.6);
+        rt.key(key(leave));
+        settle(&mut rt, 0.5);
+        assert!(!rt.state.installing(), "{label} left the installed page");
+        assert_eq!(rt.state.pane, VaultPane::Item);
+    }
+}
+
+/// The hero, title and button all fit the smallest windows the app allows.
+#[test]
+fn the_installed_page_fits_the_smallest_windows() {
+    let mut rt = runtime("command-installed");
+    for size in [(640.0, 420.0), (700.0, 450.0)] {
+        rt.set_viewport(size, 1.0);
+        settle(&mut rt, 0.6);
+        for name in ["ashes", "title", "back-to-vault"] {
+            let (rect, opacity) = rt
+                .presented(name)
+                .unwrap_or_else(|| panic!("{name} is on screen at {size:?}"));
+            assert!(opacity > 0.99, "{name} is faded at {size:?}");
+            assert!(
+                rect[0] >= 0.0 && rect[1] >= 48.0,
+                "{name} starts under the title bar at {size:?}: {rect:?}"
+            );
+            assert!(
+                rect[0] + rect[2] <= size.0 + 0.5 && rect[1] + rect[3] <= size.1 + 0.5,
+                "{name} is clipped at {size:?}: {rect:?}"
+            );
+        }
+    }
 }

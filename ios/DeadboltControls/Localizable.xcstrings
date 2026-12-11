@@ -1,0 +1,42 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "Shuvbolt is locked." : {
+
+    },
+    "Generate Password" : {
+
+    },
+    "Lock Shuvbolt" : {
+
+    },
+    "Locks your vaults on this device." : {
+
+    },
+    "Open Password Generator" : {
+
+    },
+    "Opens Shuvbolt to search your items." : {
+
+    },
+    "Opens Shuvbolt's password generator." : {
+
+    },
+    "Opens Shuvbolt's scanner to add a verification code to a login." : {
+
+    },
+    "Opens Shuvbolt's scanner to add a verification code." : {
+
+    },
+    "Opens the password generator in Shuvbolt." : {
+
+    },
+    "Scan Verification Code" : {
+
+    },
+    "Search Shuvbolt" : {
+
+    }
+  },
+  "version" : "1.0"
+}

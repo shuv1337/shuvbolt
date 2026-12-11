@@ -92,7 +92,14 @@ async fn follow(paths: &Paths, app: bool, post: &Post, delay: &mut Duration) -> 
     }
 }
 
-pub(super) fn work(paths: Paths, launch: Launch, requests: Receiver<Job>, main: Post) {
+pub(super) fn work(
+    paths: Paths,
+    launch: Launch,
+    vault: Arc<Mutex<Option<String>>>,
+    requests: Receiver<Job>,
+    main: Post,
+) {
+    let vault = || vault.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -123,14 +130,14 @@ pub(super) fn work(paths: Paths, launch: Launch, requests: Receiver<Job>, main: 
                 return all(
                     &runtime,
                     jobs,
-                    |job| run(&paths, &launch, job),
+                    |job| run(&paths, &launch, vault(), job),
                     |done| main.send(done),
                 );
             }
             let Some(job) = jobs.pop() else {
                 return true;
             };
-            main.send(runtime.block_on(run(&paths, &launch, job)))
+            main.send(runtime.block_on(run(&paths, &launch, vault(), job)))
         }));
         match next {
             Ok(true) => {}
@@ -172,7 +179,7 @@ fn all<'a, F: Future<Output = Done> + 'a>(
     live
 }
 
-async fn run(paths: &Paths, launch: &Launch, job: Job) -> Done {
+async fn run(paths: &Paths, launch: &Launch, vault: Option<String>, job: Job) -> Done {
     match job {
         Job::Connect => Done::Connected(
             deadbolt_client::ensure_running(paths, launch)
@@ -218,7 +225,7 @@ async fn run(paths: &Paths, launch: &Launch, job: Job) -> Done {
         ),
         Job::List { generation } => {
             let command = Command::ItemList {
-                vault: None,
+                vault: vault.clone(),
                 query: Vec::new(),
                 kind: None,
                 deleted: false,
@@ -234,20 +241,20 @@ async fn run(paths: &Paths, launch: &Launch, job: Job) -> Done {
         }
         Job::Get { id, seq, .. } => Done::Item {
             seq,
-            result: values(paths, id, true).await,
+            result: values(paths, vault, id, true).await,
         },
         Job::Peek { id, epoch, .. } => Done::Peeked {
             id: id.clone(),
             epoch,
-            result: values(paths, id, false).await,
+            result: values(paths, vault, id, false).await,
         },
         Job::Code { id, seq } => Done::Code {
             seq,
-            result: code(paths, id).await,
+            result: code(paths, vault, id).await,
         },
         Job::Import { path, apply, seq } => {
             let mut applied = false;
-            let result = import(paths, &path, apply, &mut applied).await;
+            let result = import(paths, vault, &path, apply, &mut applied).await;
             Done::Imported {
                 seq,
                 applied,
@@ -255,12 +262,14 @@ async fn run(paths: &Paths, launch: &Launch, job: Job) -> Done {
             }
         }
         Job::Activity { seq } => crate::activity::list(paths, seq).await,
+        Job::Devices { seq } => crate::devices::list(paths, vault, seq).await,
+        Job::RemoveDevice { device } => crate::devices::remove(paths, vault, device).await,
         Job::Report {
             action,
             item,
             title,
             field,
-        } => crate::activity::report(paths, action, item, title, field).await,
+        } => crate::activity::report(paths, vault, action, item, title, field).await,
         Job::AskDecide {
             id,
             decision,
@@ -283,18 +292,12 @@ async fn run(paths: &Paths, launch: &Launch, job: Job) -> Done {
                 result,
             }
         }
-        Job::Trash { seq, restore } => crate::trash::run(paths, seq, restore).await,
-        Job::TrashItem { id, seq } => crate::trash::item(paths, id, seq).await,
-        Job::Health { seq, online } => crate::health::load(paths, seq, online).await,
-        Job::HealthIgnore {
-            id,
-            kind,
-            ignored,
-            seq,
-        } => crate::health::set_ignored(paths, id, kind, ignored, seq).await,
-        Job::BreachChecksSet { enabled, seq } => {
-            crate::health::set_breach_checks(paths, enabled, seq).await
+        Job::BrowserFillFocus { request } => {
+            drop(deadbolt_client::simple(paths, Command::BrowserFillFocus { request }).await);
+            Done::Reported
         }
+        Job::Trash { seq, restore } => crate::trash::run(paths, vault, seq, restore).await,
+        Job::TrashItem { id, seq } => crate::trash::item(paths, vault, id, seq).await,
         Job::SettingsSet {
             key,
             unlock_timeout_secs,
@@ -323,6 +326,28 @@ async fn run(paths: &Paths, launch: &Launch, job: Job) -> Done {
             .await
             .map_err(|(failure, _)| failure),
         },
+        Job::VaultLeave {
+            vault,
+            force,
+            delete,
+        } => {
+            let command = Command::VaultLeave {
+                vault: Some(vault),
+                force,
+                delete,
+            };
+            Done::VaultLeft {
+                result: status_after(paths, None, command, false)
+                    .await
+                    .map_err(|(failure, _)| failure),
+            }
+        }
+        Job::VaultRename { vault, name } => Done::SettingsSet {
+            key: crate::settings::Row::VaultName.key(),
+            result: status_after(paths, None, Command::VaultRename { vault, name }, false)
+                .await
+                .map_err(|(failure, _)| failure),
+        },
         Job::Create {
             kind,
             name,
@@ -332,7 +357,7 @@ async fn run(paths: &Paths, launch: &Launch, job: Job) -> Done {
             seq,
         } => {
             let command = Command::ItemNew {
-                vault: None,
+                vault: vault.clone(),
                 kind,
                 name,
                 fields,
@@ -355,7 +380,7 @@ async fn run(paths: &Paths, launch: &Launch, job: Job) -> Done {
             seq,
         } => {
             let command = Command::ItemSet {
-                vault: None,
+                vault: vault.clone(),
                 query: vec![id],
                 fields,
                 name,
@@ -371,7 +396,7 @@ async fn run(paths: &Paths, launch: &Launch, job: Job) -> Done {
         }
         Job::Favorite { id, favorite, seq } => {
             let command = Command::ItemSet {
-                vault: None,
+                vault: vault.clone(),
                 query: vec![id],
                 fields: Vec::new(),
                 name: None,
@@ -391,7 +416,7 @@ async fn run(paths: &Paths, launch: &Launch, job: Job) -> Done {
             field,
             path,
         } => {
-            let result = save_file(paths, id.clone(), &field, &path).await;
+            let result = save_file(paths, vault, id.clone(), &field, &path).await;
             Done::FileSaved {
                 id,
                 title,
@@ -401,7 +426,7 @@ async fn run(paths: &Paths, launch: &Launch, job: Job) -> Done {
         }
         Job::Remove { id, seq } => {
             let command = Command::ItemRemove {
-                vault: None,
+                vault: vault.clone(),
                 query: vec![id],
             };
             Done::Removed {
@@ -511,9 +536,14 @@ fn ssh_key(reply: Reply) -> Option<crate::ssh::SshGeneratedKey> {
 }
 
 /// One item with its values, and its one-time code if it has one.
-async fn values(paths: &Paths, id: String, ssh_private: bool) -> Result<Values, Failure> {
+async fn values(
+    paths: &Paths,
+    vault: Option<String>,
+    id: String,
+    ssh_private: bool,
+) -> Result<Values, Failure> {
     let command = Command::ItemGet {
-        vault: None,
+        vault: vault.clone(),
         query: vec![id.clone()],
         otp: false,
         ssh_private,
@@ -522,16 +552,22 @@ async fn values(paths: &Paths, id: String, ssh_private: bool) -> Result<Values, 
     };
     let got = item(paths, command).await?;
     if code_field(&got.fields).is_some() {
-        Ok(Values::with_code(got, code(paths, id).await))
+        Ok(Values::with_code(got, code(paths, vault, id).await))
     } else {
         Ok(Values::new(got))
     }
 }
 
 /// Writes the item's file field `field` to `path`, and says its name.
-async fn save_file(paths: &Paths, id: String, field: &str, path: &Path) -> Result<String, Failure> {
+async fn save_file(
+    paths: &Paths,
+    vault: Option<String>,
+    id: String,
+    field: &str,
+    path: &Path,
+) -> Result<String, Failure> {
     let command = Command::ItemGet {
-        vault: None,
+        vault: vault.clone(),
         query: vec![id],
         otp: false,
         ssh_private: false,
@@ -565,6 +601,7 @@ async fn item(paths: &Paths, command: Command) -> Result<ItemInfo, Failure> {
 /// otherwise this previews it again.
 async fn import(
     paths: &Paths,
+    vault: Option<String>,
     path: &Path,
     apply: Option<blake3::Hash>,
     applied: &mut bool,
@@ -574,7 +611,7 @@ async fn import(
     let changed = apply.is_some_and(|previewed| previewed != digest);
     *applied = apply.is_some() && !changed;
     let command = Command::Import {
-        vault: None,
+        vault: vault.clone(),
         export: export.text.into(),
         files: export.files,
         apply: *applied,
@@ -597,9 +634,9 @@ async fn import(
     })
 }
 
-async fn code(paths: &Paths, id: String) -> Result<Code, Failure> {
+async fn code(paths: &Paths, vault: Option<String>, id: String) -> Result<Code, Failure> {
     let command = Command::ItemCode {
-        vault: None,
+        vault: vault.clone(),
         query: vec![id],
     };
     call(paths, command, |r| match r {
@@ -617,15 +654,28 @@ const MAX_SSH_KEY_BYTES: usize = 256 * 1024;
 /// single-threaded daemon worker, and zeroizes temporary buffers on drop.
 fn read_ssh_key_file(path: &Path) -> Result<Zeroizing<String>, Failure> {
     use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
     use zeroize::Zeroize;
 
     let err = |e: std::io::Error| Failure::new(e.to_string());
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
-        .open(path)
-        .map_err(err)?;
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+            .open(path)
+            .map_err(err)?
+    };
+    #[cfg(windows)]
+    let file = deadbolt_os::fs::open_read_no_follow(path).map_err(|e| {
+        if deadbolt_os::fs::is_filesystem_loop(&e) {
+            Failure::new(format!("{} is not a regular file", path.display()))
+        } else {
+            err(e)
+        }
+    })?;
+    #[cfg(not(any(unix, windows)))]
+    let file = deadbolt_os::fs::open_read_no_follow(path).map_err(err)?;
     let metadata = file.metadata().map_err(err)?;
     if !metadata.is_file() {
         return Err(Failure::new(format!(
@@ -697,13 +747,16 @@ mod tests {
         let err = read_ssh_key_file(&bad_utf8).unwrap_err();
         assert!(err.message.contains("UTF-8"), "{err:?}");
 
-        let fifo = dir.path().join("pipe");
-        let status = std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .expect("mkfifo");
-        assert!(status.success());
-        let err = read_ssh_key_file(&fifo).unwrap_err();
-        assert!(err.message.contains("regular file"), "{err:?}");
+        #[cfg(unix)]
+        {
+            let fifo = dir.path().join("pipe");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("mkfifo");
+            assert!(status.success());
+            let err = read_ssh_key_file(&fifo).unwrap_err();
+            assert!(err.message.contains("regular file"), "{err:?}");
+        }
     }
 }

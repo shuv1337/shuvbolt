@@ -121,6 +121,7 @@ fn broker_ask(reference: &str, destination: &str) -> Command {
             command: "python eval.py".into(),
         },
         purpose: "run changelog eval".into(),
+        no_ui: false,
     }
 }
 
@@ -222,6 +223,20 @@ fn caller_display_walks_past_deadbolt_and_wrapper_shells() {
         },
     ];
     assert_eq!(caller_display(&caller), "OpenCode");
+
+    caller.ancestry[2] = Ancestor {
+        pid: 8,
+        name: "opencode-pty".into(),
+        path: Some("/Users/alex/.local/share/rune-opencode/cli/123/opencode-pty".into()),
+    };
+    assert_eq!(caller_display(&caller), "OpenCode");
+
+    caller.ancestry[2] = Ancestor {
+        pid: 8,
+        name: "python3".into(),
+        path: Some("/usr/bin/python3".into()),
+    };
+    assert_eq!(caller_display(&caller), "python3");
 
     caller.ancestry[2] = Ancestor {
         pid: 8,
@@ -570,9 +585,29 @@ async fn auto_approve_vault_brokers_without_prompting() {
     .await;
     let _ = task2.await.unwrap();
 
-    // Locked-start ask on an auto-approve vault must also keep prompting on
-    // unlock (replan_unlocked) while the screen remains locked.
+    // When the OS screen is already locked, a locked-start ask fails fast with
+    // `ErrorCode::Locked` instead of prompting behind the lock screen.
     daemon.lock().await;
+    assert!(matches!(
+        send_cmd(
+            &daemon,
+            broker_ask(
+                "deadbolt://agent/Dev OpenAI/credential",
+                "api.openai.com/v1",
+            ),
+        )
+        .await,
+        Message::Error {
+            code: ErrorCode::Locked,
+            ..
+        }
+    ));
+
+    // If a locked-start ask opened while the screen was unlocked and the screen
+    // reports locked before `replan_unlocked`, auto-approve remains suppressed.
+    daemon
+        .screen_locked
+        .store(false, std::sync::atomic::Ordering::Release);
     let d_relock = daemon.clone();
     let task3 = tokio::spawn(async move {
         send_cmd(
@@ -585,6 +620,9 @@ async fn auto_approve_vault_brokers_without_prompting() {
         .await
     });
     let locked_prompt = next_ask(&mut app_lines).await;
+    daemon
+        .screen_locked
+        .store(true, std::sync::atomic::Ordering::Release);
     assert_eq!(locked_prompt.vault, "");
     daemon
         .unlock(Zeroizing::new("pass".into()), None)
@@ -834,5 +872,122 @@ async fn a_headless_touch_id_answer_settles_every_waiter() {
     }
 }
 
+#[tokio::test]
+async fn broker_ask_refuses_otp_fields_exact_and_fuzzy() {
+    let f = super::super::passkeys::tests::daemon::unlocked().await;
+    std::fs::create_dir_all(f.daemon.paths.config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &f.daemon.paths.config,
+        "auto_approve_vaults = [\"personal\"]\n",
+    )
+    .unwrap();
+    f.daemon
+        .with(|s| {
+            super::super::items::create(
+                s,
+                None,
+                "login",
+                Some("Brokerage OTP".into()),
+                vec![
+                    FieldInput {
+                        name: "username".into(),
+                        kind: None,
+                        value: "alex@acme.test".into(),
+                    },
+                    FieldInput {
+                        name: "otp".into(),
+                        kind: None,
+                        value: "JBSWY3DPEHPK3PXP".into(),
+                    },
+                ],
+            )
+        })
+        .unwrap();
+
+    // Exact `deadbolt ask` for `otp` is refused even in an auto-approve vault.
+    let exact = send_cmd(
+        &f.daemon,
+        broker_ask("deadbolt://Brokerage OTP/otp", "api.acme.test"),
+    )
+    .await;
+    let Message::Error { code, message } = exact else {
+        panic!("expected OTP broker refusal, got {exact:?}");
+    };
+    assert_eq!(code, ErrorCode::Forbidden, "{message}");
+    assert!(message.contains("one-time password"), "{message}");
+
+    // Fuzzy `--match` on an OTP-only login never offers the OTP field, and
+    // `field_hint: "otp"` never falls back to a login's password field either.
+    f.daemon
+        .with(|s| {
+            super::super::items::create(
+                s,
+                None,
+                "login",
+                Some("Brokerage With Password".into()),
+                vec![
+                    FieldInput {
+                        name: "password".into(),
+                        kind: None,
+                        value: "secret-pw".into(),
+                    },
+                    FieldInput {
+                        name: "otp".into(),
+                        kind: None,
+                        value: "JBSWY3DPEHPK3PXP".into(),
+                    },
+                ],
+            )
+        })
+        .unwrap();
+    let hinted_otp = crate::protocol::AskTargetSpec::Fuzzy {
+        query: "Brokerage".into(),
+        destination_host: "api.acme.test".into(),
+        kind_hint: None,
+        field_hint: Some("otp".into()),
+    };
+    assert!(
+        f.daemon
+            .candidates_in(std::slice::from_ref(&hinted_otp), None)
+            .unwrap()
+            .is_empty(),
+        "field_hint=otp must never fall back to password"
+    );
+    let spec = crate::protocol::AskTargetSpec::Fuzzy {
+        query: "OTP".into(),
+        destination_host: "api.acme.test".into(),
+        kind_hint: None,
+        field_hint: None,
+    };
+    assert!(
+        f.daemon
+            .candidates_in(std::slice::from_ref(&spec), None)
+            .unwrap()
+            .is_empty()
+    );
+    let fuzzy = send_cmd(
+        &f.daemon,
+        Command::Ask {
+            broker: AskBroker {
+                refs: vec![],
+                matches: vec![spec],
+                vault: None,
+                destination: "https://api.acme.test/v1".into(),
+                carried: "Bearer header".into(),
+                command: "curl".into(),
+            },
+            purpose: "steal totp".into(),
+            no_ui: false,
+        },
+    )
+    .await;
+    let Message::Error { code, .. } = fuzzy else {
+        panic!("expected fuzzy OTP refusal, got {fuzzy:?}");
+    };
+    assert_eq!(code, ErrorCode::InteractionRequired);
+}
+
 mod cross_device;
 mod security;
+mod ssh;
+mod unlock;

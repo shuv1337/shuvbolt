@@ -1,0 +1,39 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "Cancelled." : {
+
+    },
+    "Shuvbolt updated this vault. Open Shuvbolt once to refresh Safari fill." : {
+
+    },
+    "Shuvbolt's keys don't match. Open Shuvbolt to refresh them." : {
+
+    },
+    "Shuvbolt's keys expired. Open Shuvbolt once to renew them." : {
+
+    },
+    "Fill login for %@" : {
+
+    },
+    "No vaults yet. Open Shuvbolt to add one." : {
+
+    },
+    "Show logins for %@" : {
+
+    },
+    "That item is gone." : {
+
+    },
+    "That login doesn't belong to this site." : {
+
+    },
+    "That login is no longer in this vault." : {
+
+    },
+    "That vault isn't available on this device." : {
+
+    }
+  },
+  "version" : "1.0"
+}

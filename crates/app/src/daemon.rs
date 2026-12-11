@@ -18,8 +18,8 @@ use std::sync::{Arc, Mutex};
 use deadbolt_client::export::ExportError;
 use deadbolt_client::{Error, Launch, Paths};
 use deadbolt_proto::daemon::{
-    ActivityEntry, AppAction, AskDecision, Change, Code, ErrorCode, FieldInput, FindingKind,
-    HealthReport, ImportReport, ItemInfo, SshKeyKind, Status,
+    ActivityEntry, AppAction, AskDecision, Change, Code, DeviceInfo, ErrorCode, FieldInput,
+    ImportReport, ItemInfo, SshKeyKind, Status,
 };
 use rune::Waker;
 use tokio::sync::oneshot;
@@ -129,23 +129,6 @@ pub enum Job {
         url: Option<String>,
         seq: u64,
     },
-    /// Password health findings and counts (`health::Health`).
-    Health {
-        seq: u64,
-        online: bool,
-    },
-    /// Silences or restores a finding on `id`.
-    HealthIgnore {
-        id: String,
-        kind: FindingKind,
-        ignored: bool,
-        seq: u64,
-    },
-    /// Turns Have I Been Pwned breach checks on or off in `config.toml`.
-    BreachChecksSet {
-        enabled: bool,
-        seq: u64,
-    },
     /// Changes the idle timeout, locking on sleep, or the clipboard clear
     /// time in the daemon's `config.toml`. `key` names the Settings row the
     /// change came from, for its error.
@@ -158,6 +141,18 @@ pub enum Job {
         clipboard_clear_secs: Option<u64>,
         unlock_method: Option<deadbolt_proto::daemon::UnlockMethod>,
         passphrase_after_secs: Option<u64>,
+    },
+    /// Renames `vault`; answers as a Settings change keyed `vault-name`.
+    VaultRename {
+        vault: String,
+        name: String,
+    },
+    /// Takes this device out of `vault` (by id) and deletes it here
+    /// (`Command::VaultLeave`), then reads the status.
+    VaultLeave {
+        vault: String,
+        force: bool,
+        delete: bool,
     },
     /// A new SSH key pair from the daemon's generator.
     SshGenerate {
@@ -174,6 +169,14 @@ pub enum Job {
     /// The newest Activity entries (`activity::Activity`).
     Activity {
         seq: u64,
+    },
+    /// The default vault's devices (`devices`).
+    Devices {
+        seq: u64,
+    },
+    /// Takes `device` out of the default vault.
+    RemoveDevice {
+        device: String,
     },
     /// Recently Deleted: restores `restore` if asked, then lists the
     /// deleted items (`trash::Trash`).
@@ -198,6 +201,10 @@ pub enum Job {
         id: String,
         decision: AskDecision,
         chosen: Vec<deadbolt_proto::daemon::ChosenTarget>,
+    },
+    /// Brings a pending `browser-fill` prompt's candidate tab forward (`Open tab`).
+    BrowserFillFocus {
+        request: String,
     },
 }
 
@@ -273,6 +280,13 @@ pub enum Done {
         seq: u64,
         result: Result<Vec<ActivityEntry>, Failure>,
     },
+    Devices {
+        seq: u64,
+        result: Result<Vec<DeviceInfo>, Failure>,
+    },
+    DeviceRemoved {
+        result: Result<(), Failure>,
+    },
     Trash {
         seq: u64,
         result: Result<crate::trash::Listing, Failure>,
@@ -281,17 +295,6 @@ pub enum Done {
         seq: u64,
         result: Result<Values, Failure>,
     },
-    Health {
-        /// Which ask this answers: each has its own tag.
-        ask: crate::health::Ask,
-        seq: u64,
-        result: Result<HealthReport, Failure>,
-    },
-    BreachChecksSet {
-        seq: u64,
-        enabled: bool,
-        result: Result<(), Failure>,
-    },
     /// The status after a settings change, or why it failed.
     SettingsSet {
         key: &'static str,
@@ -299,6 +302,10 @@ pub enum Done {
     },
     TouchIdSet {
         key: &'static str,
+        result: Result<Status, Failure>,
+    },
+    /// The vault was left (or deleted) here, and the status after.
+    VaultLeft {
         result: Result<Status, Failure>,
     },
     /// A report went, or didn't: nothing waits on it.
@@ -446,7 +453,9 @@ pub(crate) fn error_chain(error: &dyn std::error::Error) -> String {
     message
 }
 
-pub struct Daemon(Mode);
+/// The worker, and the vault its item, Devices and Recently Deleted requests
+/// name (`None`: the default).
+pub struct Daemon(Mode, Arc<Mutex<Option<String>>>);
 
 enum Mode {
     Offline,
@@ -535,12 +544,6 @@ pub fn prune<T>(queue: &mut VecDeque<T>, job: impl Fn(&T) -> &Job) {
             _ => None,
         })
         .max();
-    // Passive refreshes coalesce with each other; an online check is never
-    // dropped, and its own tag isn't comparable with theirs.
-    let keep_health = newest_at(&|j| match j {
-        Job::Health { seq, online: false } => Some((*seq, false)),
-        _ => None,
-    });
     let mut i = 0;
     queue.retain(|item| {
         let at = i;
@@ -550,7 +553,6 @@ pub fn prune<T>(queue: &mut VecDeque<T>, job: impl Fn(&T) -> &Job) {
             Job::List { .. } => keep_list == Some(at),
             Job::Code { .. } => keep_code == Some(at),
             Job::Peek { batch, .. } => newest_batch.is_none_or(|n| *batch >= n),
-            Job::Health { online: false, .. } => keep_health == Some(at),
             _ => true,
         }
     });
@@ -560,7 +562,7 @@ pub fn prune<T>(queue: &mut VecDeque<T>, job: impl Fn(&T) -> &Job) {
 fn pick<'a>(jobs: impl Iterator<Item = &'a Job>) -> Option<usize> {
     let rank = |j: &Job| match j {
         Job::Peek { .. } => 1,
-        Job::Get { cached: true, .. } | Job::Health { online: false, .. } => 2,
+        Job::Get { cached: true, .. } => 2,
         _ => 0,
     };
     jobs.enumerate()
@@ -601,6 +603,8 @@ impl Daemon {
         };
         let watch_post = post.clone();
         let worker_post = post.clone();
+        let vault: Arc<Mutex<Option<String>>> = Arc::default();
+        let worker_vault = vault.clone();
         let watch_paths = paths.clone();
         std::thread::Builder::new()
             .name("deadbolt-watch".into())
@@ -608,33 +612,39 @@ impl Daemon {
             .expect("spawning the watch thread");
         std::thread::Builder::new()
             .name("deadbolt-daemon".into())
-            .spawn(move || work(paths, launch, requests, worker_post))
+            .spawn(move || work(paths, launch, worker_vault, requests, worker_post))
             .expect("spawning the daemon thread");
-        Daemon(Mode::Channel {
-            jobs,
-            results: post.results,
-            inbox,
-            waker,
-            _watching: Some(watching),
-        })
+        Daemon(
+            Mode::Channel {
+                jobs,
+                results: post.results,
+                inbox,
+                waker,
+                _watching: Some(watching),
+            },
+            vault,
+        )
     }
 
     /// A connection that never answers, for scenes and snapshots.
     pub fn offline() -> Daemon {
-        Daemon(Mode::Offline)
+        Daemon(Mode::Offline, Arc::default())
     }
 
     /// A daemon `answer` answers, each request taking `cost` seconds of the
     /// app's clock, for scenes and tests that need replies without a socket.
     pub fn loopback(answer: fn(Job) -> Option<Done>, cost: f64) -> Daemon {
-        Daemon(Mode::Loopback(RefCell::new(Loopback {
-            queue: VecDeque::new(),
-            answer,
-            cost,
-            free_at: 0.0,
-            last: 0.0,
-            most: 0,
-        })))
+        Daemon(
+            Mode::Loopback(RefCell::new(Loopback {
+                queue: VecDeque::new(),
+                answer,
+                cost,
+                free_at: 0.0,
+                last: 0.0,
+                most: 0,
+            })),
+            Arc::default(),
+        )
     }
 
     /// A loopback's requests still waiting, and the most that ever were.
@@ -653,14 +663,22 @@ impl Daemon {
     pub fn scripted() -> (Daemon, Receiver<Job>, Sender<Done>) {
         let (jobs, requests) = channel();
         let (results, inbox) = channel();
-        let daemon = Daemon(Mode::Channel {
-            jobs,
-            results: results.clone(),
-            inbox,
-            waker: Arc::default(),
-            _watching: None,
-        });
+        let daemon = Daemon(
+            Mode::Channel {
+                jobs,
+                results: results.clone(),
+                inbox,
+                waker: Arc::default(),
+                _watching: None,
+            },
+            Arc::default(),
+        );
         (daemon, requests, results)
+    }
+
+    /// Names `vault` on the requests sent from now on.
+    pub fn set_vault(&self, vault: Option<String>) {
+        *self.1.lock().unwrap_or_else(|e| e.into_inner()) = vault;
     }
 
     pub fn is_live(&self) -> bool {
@@ -735,7 +753,18 @@ impl Daemon {
 /// another daemon checks its own helper against its own pin.
 pub fn launch() -> Launch {
     let exe = std::env::current_exe().ok().map(crate::binary::resolved);
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let home = std::env::var_os("HOME")
+        .or_else(|| {
+            cfg!(windows)
+                .then(|| std::env::var_os("USERPROFILE"))
+                .flatten()
+        })
+        .or_else(|| {
+            cfg!(windows)
+                .then(|| std::env::var_os("LOCALAPPDATA"))
+                .flatten()
+        })
+        .map(std::path::PathBuf::from);
     let search = crate::binary::search_dirs(
         &std::env::var_os("PATH").unwrap_or_default(),
         home.as_deref(),
@@ -750,7 +779,12 @@ pub fn launch() -> Launch {
     deadbolt_client::set_daemon_check(Box::new(move |socket| {
         use deadbolt_client::peer::{Accepted, check};
         if check(&socket, &expected)? == Accepted::Expected {
-            crate::enclave::verify(&expected.with_file_name("deadbolt-enclave"))?;
+            let helper_name = if cfg!(windows) {
+                "deadbolt-hello.exe"
+            } else {
+                "deadbolt-enclave"
+            };
+            crate::enclave::verify(&expected.with_file_name(helper_name))?;
         }
         Ok(())
     }));

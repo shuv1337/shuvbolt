@@ -142,6 +142,40 @@ pub struct MobileDeviceInfo {
     pub last_seen: Option<u64>,
 }
 
+/// State of the direct (iroh) network for the unlocked session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct MobileNetworkStatus {
+    pub running: bool,
+    pub endpoint_id: Option<String>,
+    pub relay_url: Option<String>,
+    pub direct_addrs: Vec<String>,
+    pub connected_peers: u32,
+    pub known_peers: u32,
+    pub pending_approvals: u32,
+    /// Inbound P2P entries committed since the last `sync_peers()` drain
+    /// (reset by `sync_peers` and `lock`). A non-zero value means a live
+    /// push already landed, so a UI can reload from `network_status()`
+    /// without dialing peers.
+    pub pending_received: u64,
+    /// Monotonic sequence counter of inbound P2P entries committed since
+    /// unlock (reset by `lock`). It only ever advances, so a UI comparing
+    /// it against the previous value detects live pushes even after
+    /// `sync_peers()` drained `pending_received`.
+    pub received_seq: u64,
+}
+
+/// Outcome of one peer-to-peer sync attempt in `sync_peers`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct MobilePeerSyncResult {
+    pub device_id: String,
+    pub device_name: Option<String>,
+    pub sent: u32,
+    pub received: u32,
+    pub error: Option<String>,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct MobileField {
@@ -363,6 +397,8 @@ pub struct MobileRemoteInfo {
     pub prefix: String,
     pub username: Option<String>,
     pub has_credentials: bool,
+    pub path_style: bool,
+    pub has_session_token: bool,
     pub anchored_streams: u32,
     pub last_sync: Option<u64>,
 }
@@ -467,6 +503,15 @@ pub struct MobilePairVaultPreview {
     pub has_remote: bool,
 }
 
+/// What a join on a device that isn't set up yet brought: the vaults waiting
+/// in memory for this device's passphrase, and the device that sent them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct MobilePendingJoinInfo {
+    pub vaults: Vec<String>,
+    pub inviter_name: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Record))]
 pub struct MobilePairPreview {
@@ -522,4 +567,7 @@ pub struct MobilePendingApproval {
     pub exact_items: Vec<MobileApprovalCandidate>,
     pub issued_unix: u64,
     pub expires_unix: u64,
+    /// Request arrived over `deadbolt/approve/1` rather than a mailbox.
+    #[cfg_attr(feature = "ffi", uniffi(default = false))]
+    pub via_p2p: bool,
 }

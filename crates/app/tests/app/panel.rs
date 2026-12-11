@@ -573,6 +573,15 @@ fn focus_loss_while_closing_keeps_the_copy() {
 fn its_window_asks_macos_for_no_shadow() {
     let options = format!("{:?}", panel::window::options());
     assert!(options.contains("shadow: Some(false)"), "{options}");
+    assert!(
+        options.contains(&format!(
+            "level: Some({})",
+            panel::window::MACOS_FLOATING_LEVEL
+        )),
+        "{options}"
+    );
+    let spec = panel::window::spec(rune::App::new(panel::spec()));
+    assert!(spec.options.always_on_top);
 }
 
 #[test]
@@ -1290,7 +1299,15 @@ fn scrolling_under_a_pressed_row_cancels_it() {
     let items = many_items();
     for (name, mut rt) in [("panel", runtime("empty", true)), ("main", main_window())] {
         answer_list(&mut rt, &items);
-        rt.update(|s, _| s.selected = s.visible().first().map(|i| i.id.clone()));
+        rt.update(|s, _| {
+            // The main window lists every item for a search, not with
+            // nothing typed.
+            if s.panel.is_none() {
+                s.search = rune::TextEdit::new("site");
+                s.search.focused = true;
+            }
+            s.selected = s.visible().first().map(|i| i.id.clone());
+        });
         frames(&mut rt, 10);
         let selected = rt.state.selected.clone();
         let (x, y) = rt.find(&format!("item-{}", items[2].id)).unwrap();
@@ -1314,7 +1331,15 @@ fn a_selected_row_stops_clear_of_the_lists_fade() {
     let items = many_items();
     for (name, mut rt) in [("panel", runtime("empty", true)), ("main", main_window())] {
         answer_list(&mut rt, &items);
-        rt.update(|s, _| s.selected = s.visible().first().map(|i| i.id.clone()));
+        rt.update(|s, _| {
+            // The main window lists every item for a search, not with
+            // nothing typed.
+            if s.panel.is_none() {
+                s.search = rune::TextEdit::new("site");
+                s.search.focused = true;
+            }
+            s.selected = s.visible().first().map(|i| i.id.clone());
+        });
         frames(&mut rt, 10);
         let list = find(&rt, "list").expect("the list").0;
         let row = |rt: &Runtime<App>| {
@@ -1625,8 +1650,10 @@ fn press(rt: &mut Runtime<App>, k: Key) {
 fn an_ask_takes_the_card_and_its_keys() {
     let mut rt = runtime("ask-broker", true);
     assert!(shows(&rt, "Use OpenAI API"));
-    assert!(shows(&rt, "Local broker"));
+    assert!(!shows(&rt, "Local broker"), "no redundant local badge");
     assert!(shows(&rt, "api.openai.com/v1"));
+    assert!(shows(&rt, "Bearer header"));
+    assert!(shows(&rt, "credential"));
     assert!(shows(&rt, "python eval.py"));
     assert!(shows(&rt, "“Run changelog eval”"), "the purpose, quoted");
     assert!(shows(&rt, "Allow 15 min"));
@@ -1675,6 +1702,7 @@ fn live_ask_prompt(id: &str) -> deadbolt_proto::daemon::AskPrompt {
     deadbolt_proto::daemon::AskPrompt {
         origin_device: None,
         remote: false,
+        locked: false,
         candidates: vec![],
         id: id.into(),
         caller: "OpenCode".into(),
@@ -1821,27 +1849,100 @@ fn locked_ask_escape_from_focused_passphrase_sends_deny_not_cancel() {
     );
 }
 
-/// Clicking away cancels the daemon `Ask` immediately (keeping the card's Ask
-/// view during its fade-out), and a late unlock update for that `id` cannot
-/// resurrect the dismissed card.
+/// While any approval card (`browser-fill`, `browser-enroll`, local/remote `ask`,
+/// or `ask-locked`) is pending, losing window focus or clicking outside the card
+/// in the panel's transparent margin MUST NOT hide, cancel, or deny it — whereas
+/// the normal Quick Panel search still hides on blur, and explicit close (`⌘W`,
+/// `dismiss_ask`) still cancels immediately and resists stale updates.
 #[test]
-fn clicking_away_from_ask_cancels_immediately_and_resists_late_updates() {
-    use deadbolt_proto::daemon::AskDecision;
+fn pending_approval_stays_floating_on_blur_and_outside_click_until_answered() {
+    use deadbolt_app::daemon::Failure;
+    use deadbolt_proto::daemon::{AskDecision, ErrorCode};
 
-    let mut rt = runtime("ask-broker", true);
+    // 1. Every approval variant stays open and undecided across window blur and
+    //    clicks in the transparent margin around/below the intrinsic-height card.
+    for (scene, expected_primary) in [
+        ("ask-browser-fill", "Sign in"),
+        ("ask-browser-fill-picker", "Sign in"),
+        ("ask-browser-enroll", "Connect"),
+        ("ask-broker", "Allow once"),
+        ("ask-remote-exact", "Allow once"),
+        ("ask-remote-fuzzy", "Allow once"),
+        ("ask-locked", "Unlock"),
+    ] {
+        let mut rt = runtime(scene, true);
+        let (daemon, jobs, _replies) = Daemon::scripted();
+        rt.state.daemon = daemon;
+        rt.update(|s, _| s.ask.as_mut().unwrap().id = Some(format!("id-{scene}")));
+        frames(&mut rt, 2);
+        assert_eq!(footer(&rt), expected_primary, "{scene}");
+
+        // Blur the panel window (user clicked another app/window).
+        rt.update(|s, tx| s.panel_focus(false, tx));
+        rt.frame(FRAME);
+        assert_eq!(phase(&rt), Phase::Open, "{scene}: blur keeps card open");
+        assert!(!rt.state.window_focused);
+
+        // Click in the transparent margin outside and below the card.
+        let card_rect = find(&rt, "card").expect("card").0;
+        let below_y = (card_rect[1] + card_rect[3] + 10.0).min(panel::SIZE.1 - 2.0);
+        for (px, py) in [(2.0, 2.0), (panel::SIZE.0 - 2.0, below_y)] {
+            rt.pointer_down(px, py);
+            rt.pointer_up(px, py);
+            rt.frame(FRAME);
+            assert_eq!(
+                phase(&rt),
+                Phase::Open,
+                "{scene}: outside click at ({px}, {py}) keeps card open"
+            );
+        }
+
+        assert_eq!(
+            jobs.try_iter()
+                .filter(|j| matches!(j, Job::AskDecide { .. }))
+                .count(),
+            0,
+            "{scene}: blur/outside-click sends neither Cancel nor Deny"
+        );
+    }
+
+    // 2. First Allow click on an unfocused floating card focuses and arms it without
+    //    approving; only a deliberate click after ARM_DELAY approves, whereas Deny works at once.
+    let mut rt = runtime("ask-browser-fill", true);
     let (daemon, jobs, _replies) = Daemon::scripted();
     rt.state.daemon = daemon;
-    rt.update(|s, _| s.ask.as_mut().unwrap().id = Some("ask-away".into()));
+    rt.update(|s, tx| {
+        s.ask.as_mut().unwrap().id = Some("ask-unfocused-click".into());
+        s.panel_focus(false, tx);
+    });
     frames(&mut rt, 2);
-
-    rt.update(|s, tx| s.panel_focus(false, tx));
+    assert_eq!(phase(&rt), Phase::Open);
+    assert!(!rt.state.window_focused);
+    let (btn, _) = find(&rt, "footer-line").expect("Sign in button");
+    rt.pointer_down(btn[0] + btn[2] / 2.0, btn[1] + btn[3] / 2.0);
+    rt.pointer_up(btn[0] + btn[2] / 2.0, btn[1] + btn[3] / 2.0);
     rt.frame(FRAME);
-    assert!(matches!(phase(&rt), Phase::Closing { .. }));
     assert!(
-        shows(&rt, "Use OpenAI API"),
-        "Ask stays mounted while fading out"
+        rt.state.window_focused,
+        "first click focuses the floating card"
     );
-
+    assert_eq!(phase(&rt), Phase::Open, "first click must not approve");
+    // Immediate second click inside ARM_DELAY (< 0.4s) is also rejected.
+    rt.pointer_down(btn[0] + btn[2] / 2.0, btn[1] + btn[3] / 2.0);
+    rt.pointer_up(btn[0] + btn[2] / 2.0, btn[1] + btn[3] / 2.0);
+    rt.frame(FRAME);
+    assert_eq!(
+        jobs.try_iter()
+            .filter(|j| matches!(j, Job::AskDecide { .. }))
+            .count(),
+        0,
+        "clicks within ARM_DELAY must not approve"
+    );
+    // Once ARM_DELAY elapses, clicking Sign in approves cleanly.
+    rt.frame(0.5);
+    rt.pointer_down(btn[0] + btn[2] / 2.0, btn[1] + btn[3] / 2.0);
+    rt.pointer_up(btn[0] + btn[2] / 2.0, btn[1] + btn[3] / 2.0);
+    rt.frame(FRAME);
     let decisions: Vec<_> = jobs
         .try_iter()
         .filter_map(|j| match j {
@@ -1851,12 +1952,116 @@ fn clicking_away_from_ask_cancels_immediately_and_resists_late_updates() {
         .collect();
     assert_eq!(
         decisions,
-        vec![("ask-away".to_owned(), AskDecision::Cancel)],
-        "cancelled as soon as close starts, without waiting 300ms"
+        vec![("ask-unfocused-click".to_owned(), AskDecision::AllowOnce)]
+    );
+    assert!(matches!(phase(&rt), Phase::Closing { .. }));
+
+    // Unfocused Deny works immediately on the first click.
+    let mut deny_rt = runtime("ask-browser-fill", true);
+    let (daemon, deny_jobs, _replies) = Daemon::scripted();
+    deny_rt.state.daemon = daemon;
+    deny_rt.update(|s, tx| {
+        s.ask.as_mut().unwrap().id = Some("ask-unfocused-deny".into());
+        s.panel_focus(false, tx);
+    });
+    frames(&mut deny_rt, 2);
+    let (deny_btn, _) = find(&deny_rt, "h-deny").expect("Deny button");
+    deny_rt.pointer_down(
+        deny_btn[0] + deny_btn[2] / 2.0,
+        deny_btn[1] + deny_btn[3] / 2.0,
+    );
+    deny_rt.pointer_up(
+        deny_btn[0] + deny_btn[2] / 2.0,
+        deny_btn[1] + deny_btn[3] / 2.0,
+    );
+    deny_rt.frame(FRAME);
+    let deny_decisions: Vec<_> = deny_jobs
+        .try_iter()
+        .filter_map(|j| match j {
+            Job::AskDecide { id, decision, .. } => Some((id, decision)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        deny_decisions,
+        vec![("ask-unfocused-deny".to_owned(), AskDecision::Deny)]
     );
 
-    // An in-flight daemon update with the same id during the fade must be ignored.
-    let prompt = live_ask_prompt("ask-away");
+    // 3. On `ask-locked`, blurring hides the active passphrase caret and a cancelled Touch ID
+    //    prompt while unfocused keeps the pending Ask open without drawing a phantom active caret.
+    let mut locked_rt = runtime("ask-locked", true);
+    let locked_status = locked_rt.state.status.clone().unwrap();
+    locked_rt.update(|s, tx| {
+        if let Some(st) = &mut s.status {
+            st.quick_unlock_ready = false;
+            st.touch_id_ready = false;
+        }
+        s.ask.as_mut().unwrap().id = Some("ask-locked-bio".into());
+        s.panel_focus(false, tx);
+        s.apply(
+            Done::UnlockedBiometric(Err((
+                Failure {
+                    code: Some(ErrorCode::Cancelled),
+                    message: "Touch ID cancelled".into(),
+                },
+                Some(Box::new(locked_status)),
+            ))),
+            tx,
+        );
+    });
+    locked_rt.frame(FRAME);
+    assert_eq!(
+        phase(&locked_rt),
+        Phase::Open,
+        "failed biometric unlock while unfocused preserves pending Ask card"
+    );
+    assert!(
+        !locked_rt.state.passphrase.focused,
+        "unfocused locked card must not show an active passphrase caret"
+    );
+
+    // 4. Normal non-approval Quick Panel screens still dismiss on blur as before.
+    for normal_scene in ["empty", "filtering", "locked"] {
+        let mut normal = runtime(normal_scene, true);
+        frames(&mut normal, 2);
+        normal.update(|s, tx| s.panel_focus(false, tx));
+        normal.frame(FRAME);
+        assert!(
+            matches!(phase(&normal), Phase::Closing { .. }),
+            "{normal_scene}: non-approval panel dismisses on blur"
+        );
+    }
+
+    // 5. Explicit `⌘W` cancels immediately and resists late updates for the closed id;
+    //    `dismiss_ask` (`Change::AskGone`) keeps the Ask mounted during its fade-out.
+    let mut rt = runtime("ask-broker", true);
+    let (daemon, jobs, _replies) = Daemon::scripted();
+    rt.state.daemon = daemon;
+    rt.update(|s, _| s.ask.as_mut().unwrap().id = Some("ask-cmd-w".into()));
+    frames(&mut rt, 2);
+    rt.key(KeyEvent {
+        key: Key::Command('w'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(FRAME);
+    assert!(matches!(phase(&rt), Phase::Closing { .. }));
+    assert!(
+        shows(&rt, "Use OpenAI API"),
+        "Ask stays mounted while fading out"
+    );
+    let closed: Vec<_> = jobs
+        .try_iter()
+        .filter_map(|j| match j {
+            Job::AskDecide { id, decision, .. } => Some((id, decision)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(closed, vec![("ask-cmd-w".to_owned(), AskDecision::Cancel)]);
+
+    let prompt = live_ask_prompt("ask-cmd-w");
     rt.update(move |s, tx| s.summon_ask(prompt, tx));
     rt.frame(FRAME);
     assert!(
@@ -1867,20 +2072,432 @@ fn clicking_away_from_ask_cancels_immediately_and_resists_late_updates() {
     assert_eq!(phase(&rt), Phase::Hidden);
     assert!(rt.state.ask.is_none());
 
-    // `dismiss_ask` (`Change::AskGone`) also keeps the Ask view mounted during fade-out.
     let mut rt = runtime("ask-broker", true);
     rt.update(|s, _| s.ask.as_mut().unwrap().id = Some("ask-gone".into()));
     frames(&mut rt, 2);
     rt.update(|s, tx| s.dismiss_ask("ask-gone", tx));
     rt.frame(FRAME);
     assert!(matches!(phase(&rt), Phase::Closing { .. }));
-    assert!(
-        shows(&rt, "Use OpenAI API"),
-        "dismiss_ask fades the Ask card rather than snapping to search mid-fade"
-    );
+    assert!(shows(&rt, "Use OpenAI API"));
     frames(&mut rt, 30);
     assert_eq!(phase(&rt), Phase::Hidden);
     assert!(rt.state.ask.is_none());
+}
+
+/// Browser sign-in (`browser-fill`) and profile enrollment (`browser-enroll`)
+/// cards deduplicate repeated origins, tag caller purpose as `unverified`, omit
+/// 15-minute leases and broker localhost notes, and fit cleanly in both themes.
+#[test]
+fn browser_confirm_cards_render_clean_facts_and_enforce_confirm_invariants() {
+    for dark in [true, false] {
+        // 1. browser-fill
+        let mut fill = runtime("ask-browser-fill", dark);
+        frames(&mut fill, 2);
+        assert!(shows(&fill, "Sign in to example.com"));
+        assert!(shows(&fill, "OpenCode"));
+        assert!(shows(&fill, "Acme Work"));
+        assert!(shows(&fill, "“Verify staging deployment”"));
+        assert!(shows(&fill, "unverified"));
+        assert_eq!(footer(&fill), "Sign in");
+        assert!(!shows(&fill, "Approval"), "no redundant Approval badge");
+        assert!(
+            !shows(&fill, "https://example.com"),
+            "standard HTTPS origin already in headline is not repeated"
+        );
+        assert!(
+            !shows(&fill, "Allow 15 min"),
+            "no 15-min lease on confirm cards"
+        );
+        assert!(
+            !shows(&fill, "Brokered locally · caller never sees the secret."),
+            "confirm card shows daemon note, never broker placeholder copy"
+        );
+        let fill_rect = find(&fill, "card").expect("browser-fill card").0;
+        assert!(fill_rect[3] <= panel::SIZE.1 - panel::MARGIN * 2.0);
+
+        // 2. browser-enroll
+        let mut enroll = runtime("ask-browser-enroll", dark);
+        frames(&mut enroll, 2);
+        assert!(shows(&enroll, "Connect Brave Browser · profile 1a2b3c"));
+        assert!(shows(&enroll, "Requested by"));
+        assert!(shows(&enroll, "Brave Browser"));
+        assert!(!shows(&enroll, "Browser extension on this Mac"));
+        assert_eq!(footer(&enroll), "Connect");
+        assert!(!shows(&enroll, "Approval"));
+        assert!(!shows(&enroll, "this computer"));
+        assert!(!shows(&enroll, "Allow 15 min"));
+        let enroll_rect = find(&enroll, "card").expect("browser-enroll card").0;
+        assert!(enroll_rect[3] <= panel::SIZE.1 - panel::MARGIN * 2.0);
+    }
+
+    // Pressing ⌘⏎ / ⌃⏎ (the 15-min lease chord) on a confirm card is a no-op.
+    let mut rt = runtime("ask-browser-fill", true);
+    let (daemon, jobs, _replies) = Daemon::scripted();
+    rt.state.daemon = daemon;
+    rt.update(|s, _| s.ask.as_mut().unwrap().id = Some("confirm-no-lease".into()));
+    frames(&mut rt, 2);
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods {
+            cmd: cfg!(target_os = "macos"),
+            ctrl: !cfg!(target_os = "macos"),
+            ..Mods::default()
+        },
+    });
+    rt.frame(FRAME);
+    let decisions: Vec<_> = jobs
+        .try_iter()
+        .filter_map(|j| match j {
+            Job::AskDecide { decision, .. } => Some(decision),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        decisions.is_empty(),
+        "lease chord must not approve a confirm card"
+    );
+    assert_eq!(phase(&rt), Phase::Open);
+}
+
+/// (label rect, value rect) of the Ask fact row keyed `row`.
+fn fact(rt: &Runtime<App>, row: &str) -> ([f32; 4], [f32; 4]) {
+    let elements = rt.elements();
+    let at = elements
+        .iter()
+        .rposition(|e| e.key.as_deref() == Some(row))
+        .unwrap_or_else(|| panic!("missing {row}"));
+    let child = |key: &str| {
+        elements
+            .iter()
+            .find(|e| e.parent == Some(at) && e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("{row} has no {key}"))
+            .rect
+    };
+    (child("name"), child("value"))
+}
+
+/// An Ask card's label column fits the labels it shows: a lone `Login` sits
+/// beside its value instead of a fixed column away, no label is cut (the
+/// unverified ones are set in by their well's padding), and verified and
+/// unverified values share one spine.
+#[test]
+fn ask_facts_fit_their_labels_and_share_one_value_spine() {
+    let k = rune_theme_opencode::kit(true);
+    let width = |label: &str| rune::text::measure(label, &[], k.ty.text_xsmall, None).0;
+    for dark in [true, false] {
+        let mut fill = runtime("ask-browser-fill", dark);
+        frames(&mut fill, 40);
+        let (name, value) = fact(&fill, "fact-Login");
+        assert!(name[2] + 0.5 >= width("Login"), "Login is never cut");
+        assert!(
+            value[0] - name[0] <= width("Login") + 16.0,
+            "the value sits beside a lone short label ({name:?} {value:?})"
+        );
+
+        let mut broker = runtime("ask-broker", dark);
+        frames(&mut broker, 40);
+        let (_, spine) = fact(&broker, "fact-Destination");
+        for row in ["fact-Vault", "fact-Carried", "fact-Command", "fact-Purpose"] {
+            let (name, value) = fact(&broker, row);
+            assert!(
+                (value[0] - spine[0]).abs() < 0.5,
+                "{row} shares the value spine ({value:?} vs {spine:?})"
+            );
+            let label = row.trim_start_matches("fact-");
+            assert!(
+                name[2] + 0.5 >= width(label),
+                "{label} is never cut ({name:?})"
+            );
+        }
+        let (command, _) = fact(&broker, "fact-Command");
+        let (destination, _) = fact(&broker, "fact-Destination");
+        assert!(
+            command[0] > destination[0],
+            "unverified labels sit inside their well"
+        );
+    }
+}
+
+/// Every Ask card at its standard size (a three-candidate cross-device pick
+/// is the tallest) fits the body's scroll height, so none scrolls or fades its
+/// last line under the footer.
+#[test]
+fn ask_cards_never_scroll_at_their_standard_size() {
+    for scene in [
+        "ask-browser-fill",
+        "ask-browser-fill-brand",
+        "ask-browser-fill-subdomain",
+        "ask-browser-fill-picker",
+        "ask-browser-enroll",
+        "ask-broker",
+        "ask-remote-exact",
+        "ask-remote-fuzzy",
+        "ask-locked",
+    ] {
+        let mut rt = runtime(scene, true);
+        frames(&mut rt, 40);
+        let viewport = find(&rt, "ask-body-scroll").expect("the body's scroll").0;
+        let body = find(&rt, "ask-body")
+            .or_else(|| find(&rt, "ask-locked-body"))
+            .expect("the body")
+            .0;
+        assert!(
+            body[3] <= viewport[3] + 0.5,
+            "{scene}: body {} pt overflows its {} pt scroll",
+            body[3],
+            viewport[3]
+        );
+    }
+}
+
+/// Covers unverified non-browser callers on `browser-enroll`, 65+ character
+/// phishing hostnames preserving the registrable `eTLD+1`, plain HTTP warning
+/// badges, timed pop-up / card-swap / post-unlock `ARM_DELAY` guards, and max
+/// content + Touch ID footer bounds inside the 448pt window budget.
+#[test]
+fn ask_arming_origin_overflow_and_enroll_caller_security_guards() {
+    use deadbolt_proto::daemon::{
+        AskCandidate, AskConfirm, AskDecision, AskPrompt, AskPromptItem, ChosenTarget,
+    };
+
+    // 1. Unverified non-browser process requesting browser-enroll shows its real caller + unverified chip.
+    let mut enroll = runtime("empty", true);
+    let enroll_prompt = AskPrompt {
+        id: "enroll-script".into(),
+        origin_device: None,
+        remote: false,
+        locked: false,
+        candidates: vec![],
+        caller: "python3 · unverified".into(),
+        purpose: String::new(),
+        service: "python3 · unverified · profile 9f8e7d".into(),
+        items: vec![AskPromptItem {
+            title: "python3 · unverified · profile 9f8e7d".into(),
+            field: "browser profile".into(),
+        }],
+        vault: String::new(),
+        destination: "this computer".into(),
+        carried: String::new(),
+        command: String::new(),
+        expires_secs: 60,
+        confirm: Some(AskConfirm {
+            title: "Connect python3 · unverified · profile 9f8e7d".into(),
+            note: "This browser profile can list and fill your logins until you run shuvbolt browser forget.".into(),
+            allow: "Connect".into(),
+            username: None,
+            saved_host: None,
+            open_tab: None,
+        }),
+    };
+    enroll.update(move |s, tx| s.summon_ask(enroll_prompt, tx));
+    frames(&mut enroll, 2);
+    assert!(shows(&enroll, "Requested by"));
+    assert!(shows(&enroll, "python3"));
+    assert!(shows(&enroll, "unverified"));
+    assert!(!shows(&enroll, "Browser extension on this Mac"));
+
+    // 2. 65+ character hostname keeps the registrable domain visible in both headline and Origin row,
+    //    and plain HTTP origins show an explicit encryption warning.
+    let mut phish = runtime("empty", true);
+    let phish_prompt = AskPrompt {
+        id: "phish-fill".into(),
+        origin_device: None,
+        remote: false,
+        locked: false,
+        candidates: vec![],
+        caller: "OpenCode".into(),
+        purpose: String::new(),
+        service: "Portal · attacker.example".into(),
+        items: vec![AskPromptItem {
+            title: "Portal · attacker.example".into(),
+            field: "sign-in".into(),
+        }],
+        vault: String::new(),
+        destination: "http://accounts.google.com.login-verify-session-portal.attacker.example:8080"
+            .into(),
+        carried: String::new(),
+        command: String::new(),
+        expires_secs: 60,
+        confirm: Some(AskConfirm {
+            title: "Sign in to …login-verify-session-portal.attacker.example".into(),
+            note: "Shuvbolt fills your saved login in your browser.".into(),
+            allow: "Sign in".into(),
+            username: None,
+            saved_host: None,
+            open_tab: None,
+        }),
+    };
+    phish.update(move |s, tx| s.summon_ask(phish_prompt, tx));
+    frames(&mut phish, 2);
+    let origin_text = phish
+        .elements()
+        .into_iter()
+        .filter_map(|e| e.text)
+        .find(|t| t.starts_with("http://"))
+        .expect("rendered Origin value");
+    assert!(
+        origin_text.ends_with("attacker.example:8080"),
+        "Origin preserves registrable domain and port: {origin_text}"
+    );
+    assert!(shows(&phish, "HTTP · not encrypted"));
+
+    // 3. Timed pop-up, swap-under-cursor, and Locked -> Vault unlock transitions enforce ARM_DELAY.
+    let mut arm_rt = runtime("empty", true);
+    let (daemon, jobs, _replies) = Daemon::scripted();
+    arm_rt.state.daemon = daemon;
+    let prompt_a = live_ask_prompt("ask-a");
+    arm_rt.update(move |s, tx| s.summon_ask(prompt_a, tx));
+    frames(&mut arm_rt, 2);
+    press(&mut arm_rt, Key::Enter);
+    assert_eq!(
+        jobs.try_iter()
+            .filter(|j| matches!(j, Job::AskDecide { .. }))
+            .count(),
+        0,
+        "timed pop-up ignores Enter within ARM_DELAY"
+    );
+    arm_rt.frame(0.5);
+    // Swap card A for card B right under the cursor: immediate click must not approve card B.
+    let prompt_b = live_ask_prompt("ask-b");
+    arm_rt.update(move |s, tx| s.summon_ask(prompt_b, tx));
+    frames(&mut arm_rt, 2);
+    let (allow_btn, _) = find(&arm_rt, "footer-line").expect("Allow once");
+    arm_rt.pointer_down(
+        allow_btn[0] + allow_btn[2] / 2.0,
+        allow_btn[1] + allow_btn[3] / 2.0,
+    );
+    arm_rt.pointer_up(
+        allow_btn[0] + allow_btn[2] / 2.0,
+        allow_btn[1] + allow_btn[3] / 2.0,
+    );
+    arm_rt.frame(FRAME);
+    let swap_decisions: Vec<_> = jobs
+        .try_iter()
+        .filter_map(|j| match j {
+            Job::AskDecide { id, decision, .. } => Some((id, decision)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        swap_decisions,
+        vec![("ask-a".to_owned(), AskDecision::Cancel)],
+        "card A cancelled on swap, card B not yet approved"
+    );
+    arm_rt.frame(0.5);
+    press(&mut arm_rt, Key::Enter);
+    let settled: Vec<_> = jobs
+        .try_iter()
+        .filter_map(|j| match j {
+            Job::AskDecide { id, decision, .. } => Some((id, decision)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(settled, vec![("ask-b".to_owned(), AskDecision::AllowOnce)]);
+
+    // Locked -> Vault transition also arms ARM_DELAY so post-Touch-ID clicks cannot blindly approve.
+    let mut unlock_rt = runtime("ask-locked", true);
+    let (daemon, unlock_jobs, _replies) = Daemon::scripted();
+    unlock_rt.state.daemon = daemon;
+    let mut unlocked_status = unlock_rt.state.status.clone().unwrap();
+    unlocked_status.unlocked = true;
+    unlock_rt.update(move |s, tx| {
+        s.ask.as_mut().unwrap().id = Some("ask-post-unlock".into());
+        s.apply(Done::Status(Some(unlocked_status)), tx);
+    });
+    frames(&mut unlock_rt, 2);
+    assert_eq!(unlock_rt.state.screen, Screen::Vault);
+    press(&mut unlock_rt, Key::Enter);
+    assert_eq!(
+        unlock_jobs
+            .try_iter()
+            .filter(|j| matches!(j, Job::AskDecide { .. }))
+            .count(),
+        0,
+        "immediate Enter right after Locked -> Vault unlock is blocked by ARM_DELAY"
+    );
+    unlock_rt.frame(0.5);
+    press(&mut unlock_rt, Key::Enter);
+    let post_unlock: Vec<_> = unlock_jobs
+        .try_iter()
+        .filter_map(|j| match j {
+            Job::AskDecide { id, decision, .. } => Some((id, decision)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        post_unlock,
+        vec![("ask-post-unlock".to_owned(), AskDecision::AllowOnce)]
+    );
+
+    // 4. Max-height remote fuzzy card (5 candidates + 140-char purpose + 140-char error + Touch ID…)
+    //    scrolls its body so the card stays <= 400pt and every footer button fits inside the card width.
+    let mut tall = runtime("empty", true);
+    let cands: Vec<AskCandidate> = (0..5)
+        .map(|i| AskCandidate {
+            target: ChosenTarget {
+                vault: "v-ops".into(),
+                item_id: format!("item-{i}"),
+                field: "credential".into(),
+            },
+            title: format!("Production API Credential {i}"),
+            vault_name: "Infrastructure".into(),
+            detail: String::new(),
+        })
+        .collect();
+    let tall_prompt = AskPrompt {
+        id: "tall-fuzzy".into(),
+        origin_device: Some("workstation".into()),
+        remote: true,
+        locked: false,
+        candidates: cands,
+        caller: "OpenCode".into(),
+        purpose: "Deploy production edge worker across us-east, eu-west, and ap-northeast regions and verify canary health checks before promoting traffic".into(),
+        service: "Choose credential".into(),
+        items: vec![],
+        vault: "Infrastructure".into(),
+        destination: "https://api.cloudflare.com/client/v4/accounts/deployments".into(),
+        carried: "Bearer header".into(),
+        command: "wrangler deploy --env production --compatibility-date 2026-12-09".into(),
+        expires_secs: 90,
+        confirm: None,
+    };
+    tall.update(move |s, tx| {
+        s.summon_ask(tall_prompt, tx);
+        if let Some(ask) = &mut s.ask {
+            ask.deciding = Some(AskDecision::AllowOnce);
+            ask.error = Some(
+                "Touch ID verification timed out while waiting for the Secure Enclave helper; press Allow once to retry or Esc to deny.".into(),
+            );
+        }
+    });
+    frames(&mut tall, 2);
+    let card_r = find(&tall, "card").expect("tall card").0;
+    assert!(
+        card_r[3] <= panel::SIZE.1 - panel::MARGIN * 2.0,
+        "tall card height {} exceeds 400pt budget",
+        card_r[3]
+    );
+    let (lead_r, _) = find(&tall, "timer-lead").expect("timer-lead");
+    let (deny_r, _) = find(&tall, "h-deny").expect("h-deny");
+    let (sess_r, _) = find(&tall, "h-session").expect("h-session");
+    let (prim_r, _) = find(&tall, "footer-line").expect("footer-line");
+    assert!(lead_r[0] >= card_r[0]);
+    assert!(
+        lead_r[0] + lead_r[2] <= deny_r[0] + 0.5,
+        "timer overlaps Deny"
+    );
+    assert!(
+        deny_r[0] + deny_r[2] <= sess_r[0] + 0.5,
+        "Deny overlaps Allow 15 min"
+    );
+    assert!(
+        sess_r[0] + sess_r[2] <= prim_r[0] + 0.5,
+        "Allow 15 min overlaps Touch ID…"
+    );
+    assert!(
+        prim_r[0] + prim_r[2] <= card_r[0] + card_r[2] + 0.5,
+        "primary button overflows card right edge"
+    );
 }
 
 /// Clicking `Allow once`, `Allow 15m`, and `Deny` in the Ask footer dispatches
@@ -2045,7 +2662,7 @@ fn remote_exact_and_fuzzy_asks_render_trusted_fields_and_survive_touch_id_retry(
 
     // Card stays open in verifying state until Touch ID completes!
     assert_eq!(phase(&rt), Phase::Open);
-    assert!(shows(&rt, "Verifying Touch ID…"));
+    assert!(shows(&rt, "Touch ID…"));
     assert_eq!(
         rt.state.ask.as_ref().unwrap().id.as_deref(),
         Some("ask-remote-1")
@@ -2135,6 +2752,7 @@ fn remote_exact_and_fuzzy_asks_render_trusted_fields_and_survive_touch_id_retry(
         id: "ask-remote-2".into(),
         origin_device: Some("iphone".into()),
         remote: true,
+        locked: false,
         candidates: vec![
             AskCandidate {
                 target: ChosenTarget {
@@ -2144,6 +2762,7 @@ fn remote_exact_and_fuzzy_asks_render_trusted_fields_and_survive_touch_id_retry(
                 },
                 title: "First Key".into(),
                 vault_name: "Personal".into(),
+                detail: String::new(),
             },
             AskCandidate {
                 target: ChosenTarget {
@@ -2153,6 +2772,7 @@ fn remote_exact_and_fuzzy_asks_render_trusted_fields_and_survive_touch_id_retry(
                 },
                 title: "Second Key".into(),
                 vault_name: "Personal".into(),
+                detail: String::new(),
             },
         ],
         caller: "agent\u{202e}spoof".into(),
@@ -2179,7 +2799,7 @@ fn remote_exact_and_fuzzy_asks_render_trusted_fields_and_survive_touch_id_retry(
     let (x, y) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
-    rt.frame(FRAME);
+    rt.frame(0.5);
     assert_eq!(rt.state.ask.as_ref().unwrap().selected, 1);
 
     let (btn, _) = find(&rt, "h-session").expect("Allow 15 min button");
@@ -2216,6 +2836,7 @@ fn remote_exact_and_fuzzy_asks_render_trusted_fields_and_survive_touch_id_retry(
         id: "ask-multi-10".into(),
         origin_device: Some("workstation".into()),
         remote: true,
+        locked: false,
         candidates: vec![],
         caller: "OpenCode".into(),
         purpose: String::new(),
@@ -2257,7 +2878,7 @@ fn a_remote_card_splits_caller_claims_and_closes_when_withdrawn() {
     assert_eq!(footer(&rt), "Allow once");
 
     press(&mut rt, Key::Enter);
-    assert!(shows(&rt, "Verifying Touch ID…"));
+    assert!(shows(&rt, "Touch ID…"));
     rt.update(|s, tx| {
         s.apply(
             Done::AskDecided {
@@ -2289,7 +2910,7 @@ fn ask_deciding_does_not_trap_panel_on_lock_or_disconnect() {
     frames(&mut rt, 2);
 
     press(&mut rt, Key::Enter);
-    assert!(shows(&rt, "Verifying Touch ID…"));
+    assert!(shows(&rt, "Touch ID…"));
     let _ = jobs.try_iter().count();
 
     // Daemon locks mid-UV: deciding clears and Esc denies + dismisses cleanly.
@@ -2338,6 +2959,7 @@ fn ask_candidates_sanitize_display_but_keep_raw_chosen_target() {
         id: "ask-sanitize".into(),
         origin_device: Some("devbox".into()),
         remote: false,
+        locked: false,
         candidates: vec![AskCandidate {
             target: ChosenTarget {
                 vault: "v-raw\n1".into(),
@@ -2346,6 +2968,7 @@ fn ask_candidates_sanitize_display_but_keep_raw_chosen_target() {
             },
             title: "Prod\u{202e}Key\nEvil".into(),
             vault_name: "Ops\x1b[31mVault".into(),
+            detail: "ops\u{202e}@evil.test".into(),
         }],
         caller: "OpenCode".into(),
         purpose: String::new(),
@@ -2372,6 +2995,7 @@ fn ask_candidates_sanitize_display_but_keep_raw_chosen_target() {
             .is_none_or(|t| !t.contains('\u{202e}') && !t.contains('\x1b'))
     }));
 
+    rt.frame(0.5);
     press(&mut rt, Key::Enter);
     let chosen = jobs
         .try_iter()
@@ -2388,4 +3012,538 @@ fn ask_candidates_sanitize_display_but_keep_raw_chosen_target() {
     assert_eq!(chosen[0].vault, "v-raw\n1");
     assert_eq!(chosen[0].item_id, "i-raw\t1");
     assert_eq!(chosen[0].field, raw_field);
+}
+
+/// Covers site brand marks vs monogram/globe fallbacks (strictly from the
+/// verified destination host, never spoofed by login title), account title +
+/// username + `Saved for <host>` callout, caller-attributed purpose caption,
+/// and the non-approving `Open tab` button in both dark and light themes.
+#[test]
+fn browser_fill_card_brand_monogram_saved_host_and_non_approving_open_tab() {
+    use deadbolt_proto::daemon::{AskConfirm, AskPrompt, AskPromptItem};
+
+    for dark in [true, false] {
+        // 1. Branded site (`stripe.com`) renders Simple Icons brand mark, username, and `Open tab`.
+        let mut brand_rt = runtime("ask-browser-fill-brand", dark);
+        frames(&mut brand_rt, 2);
+        assert!(find(&brand_rt, "ask-brand").is_some(), "branded mark shown");
+        assert!(find(&brand_rt, "ask-monogram").is_none());
+        assert!(shows(&brand_rt, "Sign in to stripe.com"));
+        assert!(shows(&brand_rt, "Stripe Production"));
+        assert!(shows(&brand_rt, "alex@acme.test"));
+        assert!(shows(&brand_rt, "From OpenCode"));
+        assert!(shows(&brand_rt, "unverified"));
+        assert!(shows(&brand_rt, "Open tab"));
+        assert!(!shows(&brand_rt, "https://www.stripe.com"));
+
+        // 2. Sibling-subdomain monogram site (`secure.acme-bank.test`) renders `'A'` monogram
+        //    and `Saved for portal.acme-bank.test` callout, with footer buttons inside bounds.
+        let mut sub_rt = runtime("ask-browser-fill-subdomain", dark);
+        frames(&mut sub_rt, 2);
+        assert!(find(&sub_rt, "ask-brand").is_none());
+        assert!(find(&sub_rt, "ask-monogram").is_some());
+        assert!(shows(&sub_rt, "A"));
+        assert!(shows(&sub_rt, "Sign in to secure.acme-bank.test"));
+        assert!(shows(&sub_rt, "Acme Personal"));
+        assert!(shows(&sub_rt, "alex@acme.test"));
+        assert!(shows(&sub_rt, "Saved for portal.acme-bank.test"));
+
+        let card_r = find(&sub_rt, "card").expect("card").0;
+        let (lead_r, _) = find(&sub_rt, "timer-lead").expect("timer-lead");
+        let (deny_r, _) = find(&sub_rt, "h-deny").expect("h-deny");
+        let (open_r, _) = find(&sub_rt, "h-open-tab").expect("h-open-tab");
+        let (prim_r, _) = find(&sub_rt, "footer-line").expect("footer-line");
+        assert!(lead_r[0] + lead_r[2] <= deny_r[0] + 0.5);
+        assert!(deny_r[0] + deny_r[2] <= open_r[0] + 0.5);
+        assert!(open_r[0] + open_r[2] <= prim_r[0] + 0.5);
+        assert!(prim_r[0] + prim_r[2] <= card_r[0] + card_r[2] + 0.5);
+    }
+
+    // 3. Anti-phishing: a login titled "GitHub" on an unbranded host MUST NOT render GitHub's mark,
+    //    and IP literals fall back to `ask-globe`.
+    let mut spoof_rt = runtime("empty", true);
+    let spoof_prompt = AskPrompt {
+        id: "spoof-title".into(),
+        origin_device: None,
+        remote: false,
+        locked: false,
+        candidates: vec![],
+        caller: "OpenCode · unverified".into(),
+        purpose: "Sign in".into(),
+        service: "GitHub".into(),
+        items: vec![AskPromptItem {
+            title: "GitHub".into(),
+            field: "sign-in".into(),
+        }],
+        vault: String::new(),
+        destination: "https://portal.acme.test".into(),
+        carried: String::new(),
+        command: String::new(),
+        expires_secs: 60,
+        confirm: Some(AskConfirm {
+            title: "Sign in to portal.acme.test".into(),
+            note: "Fills in your browser · caller gets the signed-in tab, never the password."
+                .into(),
+            allow: "Sign in".into(),
+            username: Some("alex@acme.test".into()),
+            saved_host: None,
+            open_tab: Some("req-spoof-open".into()),
+        }),
+    };
+    spoof_rt.update(move |s, tx| s.summon_ask(spoof_prompt, tx));
+    frames(&mut spoof_rt, 2);
+    assert!(
+        find(&spoof_rt, "ask-brand").is_none(),
+        "login title must never spoof brand mark on another domain"
+    );
+    assert!(find(&spoof_rt, "ask-monogram").is_some());
+
+    // 4. Clicking `Open tab` sends `Job::BrowserFillFocus` without approving or closing the card,
+    //    even immediately inside `ARM_DELAY` or while unfocused.
+    let (daemon, jobs, _replies) = Daemon::scripted();
+    spoof_rt.state.daemon = daemon;
+    spoof_rt.update(|s, tx| s.panel_focus(false, tx));
+    frames(&mut spoof_rt, 1);
+    let (open_btn, _) = find(&spoof_rt, "h-open-tab").expect("Open tab button");
+    spoof_rt.pointer_down(
+        open_btn[0] + open_btn[2] / 2.0,
+        open_btn[1] + open_btn[3] / 2.0,
+    );
+    spoof_rt.pointer_up(
+        open_btn[0] + open_btn[2] / 2.0,
+        open_btn[1] + open_btn[3] / 2.0,
+    );
+    spoof_rt.frame(FRAME);
+    assert_eq!(
+        phase(&spoof_rt),
+        Phase::Open,
+        "card stays open after Open tab"
+    );
+    let sent: Vec<_> = jobs.try_iter().collect();
+    assert!(
+        sent.iter()
+            .any(|j| matches!(j, Job::BrowserFillFocus { request } if request == "req-spoof-open")),
+        "expected Job::BrowserFillFocus"
+    );
+    assert!(
+        !sent.iter().any(|j| matches!(j, Job::AskDecide { .. })),
+        "Open tab must never send AskDecide"
+    );
+}
+/// Multi-login `browser-fill` picker cards render titles with `username · Vault`
+/// subtitles (keeping `· Vault` visible even on long usernames, suppressing
+/// redundant `sign-in` and duplicate `detail == title`), scroll `> 3` candidates
+/// into view on `↑`/`↓`, omit the single-login `Login` row and 15-minute lease,
+/// and dispatch the picked `ChosenTarget` on `AllowOnce`.
+#[test]
+fn browser_fill_login_picker_selects_candidate_and_preserves_confirm_invariants() {
+    use deadbolt_proto::daemon::{AskCandidate, AskConfirm, AskDecision, AskPrompt, ChosenTarget};
+
+    for dark in [true, false] {
+        let mut rt = runtime("ask-browser-fill-picker", dark);
+        frames(&mut rt, 2);
+        assert!(shows(&rt, "Sign in to example.com"));
+        assert!(shows(&rt, "Acme Personal"));
+        assert!(shows(&rt, "sam@personal.example"));
+        assert!(shows(&rt, "· Personal"));
+        assert!(shows(&rt, "Acme Work"));
+        assert!(shows(&rt, "sam@acme.example"));
+        assert!(shows(&rt, "· Work"));
+        assert!(shows(&rt, "“Verify staging deployment”"));
+        assert_eq!(footer(&rt), "Sign in");
+        assert!(
+            find(&rt, "fact-Login").is_none(),
+            "picker replaces single-login Login row"
+        );
+        assert!(
+            !shows(&rt, "Allow 15 min"),
+            "confirm picker never offers a 15-min lease"
+        );
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|t| t.contains("sign-in"))),
+            "picker rows show username · Vault, not redundant sign-in field name"
+        );
+    }
+
+    // Keyboard ↓ + Enter, >3 candidate scrolling, long username keeping `· Vault` visible,
+    // ⌘⏎ no-op, ARM_DELAY, and duplicate `detail == title` deduplication.
+    let mut rt = runtime("empty", true);
+    let (daemon, jobs, _replies) = Daemon::scripted();
+    rt.state.daemon = daemon;
+    let long_user = "extremely.long.service.account.identity@corporate.department.example";
+    let prompt = AskPrompt {
+        id: "fill-picker-1".into(),
+        origin_device: None,
+        remote: false,
+        locked: false,
+        candidates: vec![
+            AskCandidate {
+                target: ChosenTarget {
+                    vault: "v-personal".into(),
+                    item_id: "i-personal".into(),
+                    field: "sign-in".into(),
+                },
+                title: "sam@personal.example".into(),
+                vault_name: "Personal".into(),
+                detail: "sam@personal.example".into(),
+            },
+            AskCandidate {
+                target: ChosenTarget {
+                    vault: "v-work".into(),
+                    item_id: "i-work".into(),
+                    field: "sign-in".into(),
+                },
+                title: "Apple Developer".into(),
+                vault_name: "Work".into(),
+                detail: "dev\u{202e}@acme.example".into(),
+            },
+            AskCandidate {
+                target: ChosenTarget {
+                    vault: "v-staging".into(),
+                    item_id: "i-staging".into(),
+                    field: "sign-in".into(),
+                },
+                title: "Apple Staging".into(),
+                vault_name: "Staging".into(),
+                detail: long_user.into(),
+            },
+            AskCandidate {
+                target: ChosenTarget {
+                    vault: "v-qa".into(),
+                    item_id: "i-qa".into(),
+                    field: "sign-in".into(),
+                },
+                title: "Apple QA".into(),
+                vault_name: "QA".into(),
+                detail: "qa@acme.example".into(),
+            },
+            AskCandidate {
+                target: ChosenTarget {
+                    vault: "v-release".into(),
+                    item_id: "i-release".into(),
+                    field: "sign-in".into(),
+                },
+                title: "Apple Release".into(),
+                vault_name: "Release".into(),
+                detail: long_user.into(),
+            },
+        ],
+        caller: "OpenCode".into(),
+        purpose: "Upload archive".into(),
+        service: "appstoreconnect.apple.com".into(),
+        items: Vec::new(),
+        vault: String::new(),
+        destination: "https://appstoreconnect.apple.com".into(),
+        carried: String::new(),
+        command: String::new(),
+        expires_secs: 60,
+        confirm: Some(AskConfirm {
+            title: "Sign in to appstoreconnect.apple.com".into(),
+            note: "Fills in your browser · caller gets the signed-in tab, never the password."
+                .into(),
+            allow: "Sign in".into(),
+            username: None,
+            saved_host: None,
+            open_tab: Some("fill-picker-1".into()),
+        }),
+    };
+    rt.update(move |s, tx| s.summon_ask(prompt, tx));
+    frames(&mut rt, 2);
+
+    // Row 0 has `detail == title`, so right-hand metadata shows only `Personal` (no `· Personal`).
+    assert!(shows(&rt, "sam@personal.example"));
+    assert!(shows(&rt, "Personal"));
+    assert!(!shows(&rt, "· Personal"));
+    // Row 1 sanitizes bidi control characters in `detail` and shows `dev@acme.example` + `· Work`.
+    assert!(shows(&rt, "dev@acme.example"));
+    assert!(shows(&rt, "· Work"));
+    // Row 2 has a 68-char username, yet `· Staging` still renders inside the row with non-zero width.
+    let staging_tail = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.text.as_deref() == Some("· Staging"))
+        .expect("vault tail stays visible beside long username");
+    assert!(staging_tail.rect[2] > 20.0);
+
+    // Immediate Enter inside 400ms ARM_DELAY does not approve.
+    press(&mut rt, Key::Enter);
+    assert_eq!(
+        jobs.try_iter()
+            .filter(|j| matches!(j, Job::AskDecide { .. }))
+            .count(),
+        0,
+        "ARM_DELAY guards multi-login confirm picker"
+    );
+
+    // Pressing ↓ down to candidate 4 (5th row) scrolls `ask-cand-scroll` so `cand-4` is visible.
+    let scroll_vp = find(&rt, "ask-cand-scroll").expect("cand scroll").0;
+    for _ in 0..4 {
+        press(&mut rt, Key::Down);
+    }
+    frames(&mut rt, 30);
+    assert_eq!(rt.state.ask.as_ref().unwrap().selected, 4);
+    let cand4_vis = rt
+        .elements()
+        .into_iter()
+        .rfind(|e| e.key.as_deref() == Some("cand-4"))
+        .expect("cand-4")
+        .visible;
+    assert!(
+        cand4_vis[3] >= 20.0 && cand4_vis[1] + cand4_vis[3] <= scroll_vp[1] + scroll_vp[3] + 1.0,
+        "cand-4 scrolled into view ({cand4_vis:?} inside {scroll_vp:?})"
+    );
+
+    // Move back up to row 1 and approve after ARM_DELAY.
+    for _ in 0..3 {
+        press(&mut rt, Key::Up);
+    }
+    frames(&mut rt, 10);
+    assert_eq!(rt.state.ask.as_ref().unwrap().selected, 1);
+
+    // ⌘⏎ / ⌃⏎ is still a no-op on confirm cards, while Enter sends AllowOnce with candidate 1.
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods {
+            cmd: cfg!(target_os = "macos"),
+            ctrl: !cfg!(target_os = "macos"),
+            ..Mods::default()
+        },
+    });
+    rt.frame(FRAME);
+    assert_eq!(phase(&rt), Phase::Open);
+
+    press(&mut rt, Key::Enter);
+    let decisions: Vec<_> = jobs
+        .try_iter()
+        .filter_map(|j| match j {
+            Job::AskDecide {
+                id,
+                decision,
+                chosen,
+            } => Some((id, decision, chosen)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].0, "fill-picker-1");
+    assert_eq!(decisions[0].1, AskDecision::AllowOnce);
+    assert_eq!(decisions[0].2.len(), 1);
+    assert_eq!(decisions[0].2[0].vault, "v-work");
+    assert_eq!(decisions[0].2[0].item_id, "i-work");
+}
+/// A `browser-fill` prompt arriving while Deadbolt is locked renders the
+/// zero-leak `Unlock to sign in to <host>` card without auto-prompting Touch ID,
+/// sends `Deny` on `Esc`, holds `Allow` disabled (`Checking…`) across unlock
+/// until preflight delivers the resolved `Sign in` card, resets the 60s timer
+/// and 400ms `ARM_DELAY` on that swap, and then dispatches `AllowOnce`.
+#[test]
+fn locked_browser_fill_card_waits_for_human_unlock_then_transitions_to_sign_in() {
+    use deadbolt_proto::daemon::{AskConfirm, AskDecision, AskPrompt, AskPromptItem};
+
+    let locked_prompt = |id: &str, dest: &str, host: &str| AskPrompt {
+        id: id.into(),
+        origin_device: None,
+        remote: false,
+        locked: true,
+        candidates: Vec::new(),
+        caller: "OpenCode".into(),
+        purpose: "Verify staging deployment".into(),
+        service: host.into(),
+        items: Vec::new(),
+        vault: String::new(),
+        destination: dest.into(),
+        carried: String::new(),
+        command: String::new(),
+        expires_secs: 60,
+        confirm: Some(AskConfirm {
+            title: format!("Unlock to sign in to {host}"),
+            note: "Unlock Shuvbolt to check your browser tab and review this sign-in.".into(),
+            allow: "Sign in".into(),
+            username: None,
+            saved_host: None,
+            open_tab: None,
+        }),
+    };
+
+    // 1. `Esc` on a locked `browser-fill` card dispatches `AskDecision::Deny`.
+    let mut deny_rt = runtime("locked", true);
+    let (daemon, deny_jobs, _replies) = Daemon::scripted();
+    deny_rt.state.daemon = daemon;
+    let p_deny = locked_prompt(
+        "fill-locked-deny",
+        "http://staging.example:8080",
+        "staging.example",
+    );
+    deny_rt.update(move |s, tx| s.summon_ask(p_deny, tx));
+    frames(&mut deny_rt, 2);
+    assert!(shows(&deny_rt, "Unlock to sign in to staging.example"));
+    assert!(shows(&deny_rt, "http://staging.example:8080"));
+    assert!(shows(&deny_rt, "HTTP · not encrypted"));
+    assert!(
+        !deny_rt.state.should_auto_prompt_touch_id(),
+        "locked browser-fill card never auto-prompts Touch ID without human action"
+    );
+    press(&mut deny_rt, Key::Escape);
+    let denied: Vec<_> = deny_jobs
+        .try_iter()
+        .filter_map(|j| match j {
+            Job::AskDecide { id, decision, .. } => Some((id, decision)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        denied,
+        vec![("fill-locked-deny".to_owned(), AskDecision::Deny)]
+    );
+
+    // 2. Locked -> human unlock -> `Checking…` preflight guard -> resolved `Sign in` card.
+    let mut rt = runtime("locked", true);
+    let (daemon, jobs, _replies) = Daemon::scripted();
+    rt.state.daemon = daemon;
+    let p_locked = locked_prompt("fill-locked-1", "https://example.com", "example.com");
+    rt.update(move |s, tx| s.summon_ask(p_locked, tx));
+    frames(&mut rt, 2);
+    assert!(shows(&rt, "Unlock to sign in to example.com"));
+    assert!(shows(&rt, "Requested by"));
+    assert!(shows(&rt, "OpenCode"));
+    assert!(shows(&rt, "“Verify staging deployment”"));
+    assert!(
+        find(&rt, "fact-Origin").is_none(),
+        "normal https://example.com omits redundant Origin row while locked"
+    );
+    assert!(
+        find(&rt, "fact-Login").is_none(),
+        "zero saved login titles shown while locked"
+    );
+    assert_eq!(footer(&rt), "Unlock");
+
+    // Quick unlock (`With this Mac`) on `ask-locked` enforces focus-first when unfocused
+    // and ARM_DELAY when newly focused so a card popping under the cursor cannot auto-unseal.
+    rt.update(|s, tx| {
+        if let Some(st) = &mut s.status {
+            st.quick_unlock_ready = true;
+        }
+        s.panel_focus(false, tx);
+    });
+    rt.frame(FRAME);
+    let (unlock_btn, _) = find(&rt, "footer-line").expect("Unlock button");
+    let (ux, uy) = (
+        unlock_btn[0] + unlock_btn[2] / 2.0,
+        unlock_btn[1] + unlock_btn[3] / 2.0,
+    );
+    rt.pointer_down(ux, uy);
+    rt.pointer_up(ux, uy);
+    rt.frame(FRAME);
+    assert!(
+        rt.state.window_focused,
+        "first click on unfocused ask-locked focuses the card"
+    );
+    assert_eq!(
+        jobs.try_iter()
+            .filter(|j| matches!(j, Job::UnlockBiometric))
+            .count(),
+        0,
+        "unfocused click must not unseal quick unlock"
+    );
+    press(&mut rt, Key::Enter);
+    assert_eq!(
+        jobs.try_iter()
+            .filter(|j| matches!(j, Job::UnlockBiometric))
+            .count(),
+        0,
+        "Enter inside ARM_DELAY after focus must not unseal quick unlock"
+    );
+
+    // Late unlock at 58s resets the countdown immediately on `Locked -> Vault`,
+    // so a multi-second browser preflight during `Checking…` never self-cancels.
+    rt.frame(58.0);
+    assert!(rt.state.ask.as_ref().unwrap().left <= 3);
+
+    let mut unlocked_status = rt.state.status.clone().unwrap();
+    unlocked_status.unlocked = true;
+    rt.update(move |s, tx| s.apply(Done::Status(Some(unlocked_status)), tx));
+    frames(&mut rt, 2);
+    assert_eq!(rt.state.screen, Screen::Vault);
+    assert!(shows(&rt, "Sign in to example.com"));
+    assert_eq!(footer(&rt), "Checking…");
+    assert!(
+        rt.state.ask.as_ref().unwrap().left >= 59,
+        "timer resets on Locked -> Vault before multi-second preflight"
+    );
+
+    // Even after 1.0s of browser preflight (past the initial 400ms), Enter cannot
+    // approve before the resolved `Sign in` card naming the saved login arrives.
+    rt.frame(1.0);
+    press(&mut rt, Key::Enter);
+    assert_eq!(
+        jobs.try_iter()
+            .filter(|j| matches!(j, Job::AskDecide { .. }))
+            .count(),
+        0,
+        "cannot approve before preflight delivers the resolved login card"
+    );
+
+    // Daemon delivers the post-preflight resolved `Sign in` card on the same id.
+    let p_unlocked = AskPrompt {
+        id: "fill-locked-1".into(),
+        origin_device: None,
+        remote: false,
+        locked: false,
+        candidates: Vec::new(),
+        caller: "OpenCode".into(),
+        purpose: "Verify staging deployment".into(),
+        service: "Acme Work".into(),
+        items: vec![AskPromptItem {
+            title: "Acme Work".into(),
+            field: "sign-in".into(),
+        }],
+        vault: String::new(),
+        destination: "https://example.com".into(),
+        carried: String::new(),
+        command: String::new(),
+        expires_secs: 60,
+        confirm: Some(AskConfirm {
+            title: "Sign in to example.com".into(),
+            note: "Fills in your browser · caller gets the signed-in tab, never the password."
+                .into(),
+            allow: "Sign in".into(),
+            username: Some("alex@acme.test".into()),
+            saved_host: None,
+            open_tab: Some("fill-locked-1".into()),
+        }),
+    };
+    rt.update(move |s, tx| s.summon_ask(p_unlocked, tx));
+    frames(&mut rt, 2);
+    assert_eq!(footer(&rt), "Sign in");
+    assert!(shows(&rt, "Acme Work"));
+    assert!(
+        rt.state.ask.as_ref().unwrap().left >= 59,
+        "post-unlock approval card gets a fresh 60s review timer"
+    );
+
+    // Immediate Enter right after the resolved card swaps in is blocked by ARM_DELAY.
+    press(&mut rt, Key::Enter);
+    assert_eq!(
+        jobs.try_iter()
+            .filter(|j| matches!(j, Job::AskDecide { .. }))
+            .count(),
+        0,
+        "fresh ARM_DELAY protects the newly swapped post-unlock card"
+    );
+
+    rt.frame(0.5);
+    press(&mut rt, Key::Enter);
+    let approved: Vec<_> = jobs
+        .try_iter()
+        .filter_map(|j| match j {
+            Job::AskDecide { id, decision, .. } => Some((id, decision)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        approved,
+        vec![("fill-locked-1".to_owned(), AskDecision::AllowOnce)]
+    );
 }

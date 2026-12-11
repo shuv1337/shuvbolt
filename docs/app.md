@@ -46,22 +46,36 @@ Shuvbolt's desktop UI (`crates/app`, binary `shuvbolt-ui`), built in
 ## Screens
 
 - **First run (`crates/app/src/onboarding.rs`):** Create or Join on a dedicated
-  worker thread. Create sets device name, vault name, and passphrase (checked
-  with `zxcvbn` via `deadbolt_proto::daemon::passphrase_strength`; `< 8`
-  characters refused). Each passphrase field has an eye that shows or hides
-  it. Join sets up the device first, displays the single-use
-  5-minute five-word pairing code and copyable `shuvbolt approve <code>`
-  command (cleared from clipboard on pair, cancel, or close), and syncs the
-  vault.
+  worker thread, one thing per step and one line under each title. The device
+  takes this computer's name and a first vault is `personal`; both are
+  renamed later. Create asks for a passphrase twice (a 3-bar strength meter
+  from `zxcvbn` via `deadbolt_proto::daemon::passphrase_strength`; `< 8`
+  characters refused), then shows the recovery kit once. Join takes the
+  four-word code another device's **Add device** (or `deadbolt devices add`)
+  shows, in one large field with Join inside it (a pasted whole code joins at
+  once), with App / Mobile / CLI tabs saying where to get one. The vault
+  arrives first and waits in the daemon's memory (`Command::Join` with no
+  passphrase; "Welcome & passphrase last" in docs/design.md) while this
+  device's passphrase is chosen, the same two fields and meter as Create;
+  cancelling before it saves nothing. A failure is one calm line under the
+  field, and a wrong code keeps its words. Each passphrase field has an eye
+  that shows or hides it. The browser extension's first run is the same
+  (`extension/src/vault/onboarding.ts`, docs/extension-device.md).
 - **Unlock:** Passphrase field plus **Use Touch ID** or **Unlock with this Mac**
   when quick unlock is ready ([`docs/touch-id.md`](touch-id.md)). Auto-prompts
   once on focused launch, quick-panel summon, refocus after a background lock,
   or screen unlock while frontmost (`Change::ScreenUnlocked`), never right after
   an explicit `⌘L` or frontmost idle lock. Explains expired or reset slots in
   place.
-- **List & search:** Search-first virtualized 46 pt rows showing kind icon,
-  label, muted star for favorites, detail line, active risk dot, and `⌘1–9` on
-  the selected row. Supports `#tag` (matching `tag` and `tag/*`), `#"tag with
+- **Rail:** A fixed column of sections (`model/pane.rs` `Section`): Items,
+  Devices, Activity and Settings; `⌃1–⌃4` go to them. Items shows its list
+  beside the item's page (or Recently Deleted in its place); the others fill
+  the card, titled in its toolbar.
+- **List & search:** Search-first, the search in Items' toolbar. With nothing
+  typed it lists only Favorites and Recent (`App::recent`: the items Activity
+  named at unlock, then each selection the search is cleared on); typing lists
+  every match in virtualized 46 pt rows showing kind icon, label, muted star
+  for favorites and detail line. Supports `#tag` (matching `tag` and `tag/*`), `#"tag with
   spaces"`, and `is:favorite` queries; favorites sort first.
 - **Item detail (`crates/app/src/vault/page.rs`):** Schema-ordered fields,
   masked secrets (`Show` reveals in place via secure read-only labels), per-row
@@ -83,6 +97,7 @@ Shuvbolt's desktop UI (`crates/app`, binary `shuvbolt-ui`), built in
   1Password `.1pux`/`.csv` (including idempotent in-place re-import updates),
   Apple Passwords `.csv`, or Bitwarden `.json` with a secret-free dry-run
   preview before committing.
+- **Install the command (`crates/app/src/install.rs`):** links the bundle's helper and, once linked, raises a WGSL `>_` out of ember and ash; **Back to Vault** (`↵` or `Esc`) returns.
 - **Security (`crates/app/src/health.rs`, [`docs/password-health.md`](password-health.md)):**
   `⇧⌘H`, `⌘K › Security`, or the header risk count swaps in category tabs
   (`1`–`6` plus `7 Ignored`: Risks, Breached, Reused, Weak, 2FA, Passkeys),
@@ -90,16 +105,33 @@ Shuvbolt's desktop UI (`crates/app`, binary `shuvbolt-ui`), built in
   `Ignore` (`I`).
 - **Settings (`crates/app/src/settings.rs`):** `⌘,` edits `config.toml`
   settings via `Command::SettingsSet`, in titled cards (`settings/view.rs`):
-  Security (Quick unlock, Apple Watch approval where available, passphrase
-  cadence, auto-lock, lock on sleep, passkey verification grace), Privacy
-  (Clear copied secrets, HIBP breach
+  the switcher's vault first (Name; Leave vault…, or Delete vault… with its
+  name typed when this device alone is in it, both `Command::VaultLeave`
+  from `leave.rs`), then Locking (Quick unlock: Off / Touch ID / With this Mac, Ask for passphrase,
+  Auto-lock, Lock on sleep), Privacy (Clear copied secrets, HIBP breach
   checks), Quick access (the quick panel's shortcut recorder,
-  `shortcut/recorder.rs`, and the `shuvbolt` command), Appearance, Devices,
-  Activity (`crates/app/src/activity.rs`), and Keyboard. A choice is a field with a menu
+  `shortcut/recorder.rs`, and the `deadbolt` command) and Updates. A choice is a field with a menu
   (`↵` opens it, `←→` step it closed); only the keys draw the row they're on.
-- **Recently Deleted (`crates/app/src/trash.rs`):** `⇧⌘⌫` lists soft-deleted
+- **Devices (`crates/app/src/devices.rs`):** The default vault's devices
+  (`Command::Devices`: this one, online, or when last seen), **Add device**
+  (`Command::DeviceAdd` on its own thread: a single-use four-word code and a
+  QR code for a phone, inside a ring that drains over the code's 5 minutes,
+  then a new code). The device that enters it is in: no approval step. The
+  sheet says "<name> joined" with a quiet **Remove** (`Command::DeviceRemove`)
+  and closes itself after 3 s; closing it earlier ends the code. **Join a
+  vault** (`Command::Join` with another device's code) and **New vault**
+  (`Command::VaultCreate`, its recovery kit saved as onboarding saves it) are
+  sheets of their own. Any device but this one shows a quiet **Remove…**
+  while hovered or the keys are on it; it asks first ("Remove <name>?")
+  and removes it with `Command::DeviceRemove` from the selected vault. `↑↓`
+  move along the devices, `⌫` or `↵` on one asks to remove it, `↵` with none
+  adds a device, `Esc` closes a sheet.
+- **Recently Deleted (`crates/app/src/trash.rs`):** `⇧⌘⌫`, `⌘K`, or the quiet row
+  under Items' list (nothing typed) shows, in the item page's place, soft-deleted
   items newest first, opens them read-only, and restores with `⌘R` across all
   synced devices.
+- **Activity (`crates/app/src/activity.rs`):** What callers asked the vaults
+  for and what the app showed or copied, newest first. Never values.
 
 Under **Settings → Security**, **Passkey verification grace** controls how
 long browser passkeys can reuse a recent passphrase or Touch ID check. It
@@ -120,11 +152,12 @@ and Ctrl for the same primary bindings on Linux, including Ctrl+W to close:
 | `↵` / `⇧↵` / `⌥↵` | Copy primary field / login username / current TOTP code |
 | `O`, `⌘O` | Open item's `http(s)` URL or passkey RP |
 | `⇥` | Step into item fields (`↑↓` move, `↵` copy, `Space` show/hide, `Esc` back) |
-| `⌘F` | Focus search (and reopen a hidden sidebar) |
+| `⌘F` | Focus search (from any section) |
 | `⌘D` | Toggle favorite on selected item or open form |
 | `⌘K` / `?` | Open Actions palette (including `Filter by tag…`) / shortcut sheet |
 | `⇧⌘H` / `⌘,` / `⇧⌘⌫` | Security / Settings / Recently Deleted |
-| `⇧⌘B`, `⌃⌘S` | Toggle sidebar |
+| `⌃1–4` | Items / Devices / Activity / Settings |
+| `⇧⌘B`, `⌃⌘S` | Toggle the rail |
 | `⇧⌘I` | Import Passwords… |
 | `⌘N` / `⌘E` / `⌘⌫` | New item (`⌃⇥`/`⌘T` switch type) / Edit item / Delete item |
 | `⌘S`, `⌘⏎`, `⏎` | Save form (`⏎` inserts newline in multi-line fields); `Esc` cancels |
@@ -218,14 +251,18 @@ without fighting:
 | Running daemon protocol | Client action |
 | --- | --- |
 | Matches `DAEMON_PROTOCOL_VERSION` | Reuses the running daemon regardless of which install started it |
-| Older | Stops it cleanly, then starts this client's `shuvbolt` binary |
-| Newer | Refuses without stopping it and advises updating this client or running `shuvbolt debug daemon stop` |
+| Older | Stops it cleanly, then starts this client's `deadbolt` binary |
+| Newer | Refuses without stopping it and advises updating or reopening this client |
 
 Once unlocked, if no `shuvbolt` CLI is on `PATH` (or a bundle symlink broke
 after moving the app), a quiet card in the vault offers **Install…** /
 **Repair…** (`crates/app/src/install.rs`), linking `Contents/Helpers/shuvbolt`
 into writable `~/.local/bin`, `/opt/homebrew/bin`, or `/usr/local/bin` (or
 showing the exact `sudo ln -sfh` command without ever invoking `sudo`).
+It and the unavailable-shortcut card are nudges: toast cards floating in the
+window's bottom-right corner (rune-kit's `ToastRegion`: 32 pt from the
+right, 48 from the bottom), one at a time, over the page instead of in its
+flow, and waiting while a form is open.
 
 ## Building the app bundle
 

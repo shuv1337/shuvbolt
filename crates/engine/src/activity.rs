@@ -39,7 +39,10 @@ pub fn tier(command: &Command) -> Tier {
         | C::RunTaint
         | C::RunUntaint { .. }
         | C::AskDecide { .. }
-        | C::BrowserProfile => Tier::Always,
+        | C::BrowserFillFocus { .. }
+        | C::BrowserProfile
+        | C::BrowserFillStatus { .. }
+        | C::BrowserWatch => Tier::Always,
         C::Setup { .. }
         | C::Unlock { .. }
         | C::UnlockBiometric { .. }
@@ -48,6 +51,7 @@ pub fn tier(command: &Command) -> Tier {
         | C::VaultCreate { .. }
         | C::VaultRename { .. }
         | C::VaultDefault { .. }
+        | C::VaultLeave { .. }
         | C::DeviceRemove { .. }
         | C::DeviceRemoveStolen { .. }
         | C::VaultConfirmReinstated { .. }
@@ -56,8 +60,7 @@ pub fn tier(command: &Command) -> Tier {
         | C::RemoteRemove { .. }
         | C::Recover { .. }
         | C::Join { .. }
-        | C::Pair { .. }
-        | C::QrPair { .. }
+        | C::DeviceAdd { .. }
         | C::ItemRemove { .. }
         | C::Import { .. }
         | C::BreachChecksSet { .. }
@@ -104,12 +107,13 @@ pub fn tier(command: &Command) -> Tier {
         | C::AutofillList { .. }
         | C::AutofillFill { .. }
         | C::AutofillPasskeyGet { .. }
-        | C::AutofillPasskeyCreate { .. } => Tier::Browser,
+        | C::AutofillPasskeyCreate { .. }
+        | C::BrowserLoginReport { .. } => Tier::Browser,
         C::Resolve { purpose, .. } => match purpose {
             Purpose::Run | Purpose::Inject => Tier::Use,
             Purpose::Read => Tier::Read,
         },
-        C::Ask { .. } => Tier::Use,
+        C::Ask { .. } | C::BrowserFill { .. } => Tier::Use,
     }
 }
 
@@ -195,7 +199,12 @@ fn fill_name(fill: &Fill) -> String {
 /// request. Reading Activity is never an entry, so a client that reads it on
 /// every change can't feed itself.
 pub fn draft(command: &Command, class: CallerClass) -> Option<Draft> {
-    if matches!(command, Command::ActivityList { .. }) {
+    // Adding a device is an entry once one joins ([`admitted`]), whoever
+    // asked, and not before: a code that ends unused added no one.
+    if matches!(
+        command,
+        Command::ActivityList { .. } | Command::DeviceAdd { .. }
+    ) {
         return None;
     }
     // Secrets for commands are entries from anyone.
@@ -216,6 +225,8 @@ pub fn draft(command: &Command, class: CallerClass) -> Option<Draft> {
                 | Command::SiteGenerateCheck { .. }
                 | Command::SiteGenerateDrop { .. }
                 | Command::BrowserProfile
+                | Command::BrowserWatch
+                | Command::BrowserLoginReport { .. }
         ),
         CallerClass::AutoFill => matches!(
             command,
@@ -232,6 +243,7 @@ pub fn draft(command: &Command, class: CallerClass) -> Option<Draft> {
                 | Command::Watch { .. }
                 | Command::AppActivate { .. }
                 | Command::BrowserProfile
+                | Command::BrowserFillStatus { .. }
         ),
     };
     if quiet && !daemon {
@@ -420,7 +432,8 @@ pub fn draft(command: &Command, class: CallerClass) -> Option<Draft> {
         Command::SiteGenerate { origin, .. }
         | Command::SiteGenerateKeep { origin, .. }
         | Command::SiteGenerateCheck { origin, .. }
-        | Command::SiteGenerateDrop { origin, .. } => (titled(origin), vec!["password".into()]),
+        | Command::SiteGenerateDrop { origin, .. }
+        | Command::BrowserFill { origin, .. } => (titled(origin), vec!["password".into()]),
         _ => (Vec::new(), Vec::new()),
     };
     Some(Draft {
@@ -455,6 +468,15 @@ impl Draft {
         result: &Result<Reply>,
     ) -> ActivityEntry {
         let outcome = match result {
+            Ok(Reply::BrowserFill { status })
+                if status.state == deadbolt_proto::daemon::FillState::Refused =>
+            {
+                match status.reason {
+                    Some(deadbolt_proto::daemon::FillReason::Locked) => Outcome::Locked,
+                    Some(deadbolt_proto::daemon::FillReason::Denied) => Outcome::Refused,
+                    _ => Outcome::Failed,
+                }
+            }
             Ok(reply) => {
                 self.learn(reply);
                 Outcome::Allowed
@@ -569,6 +591,25 @@ impl Draft {
     }
 }
 
+/// The entry for a device `device-add` admitted into `vault`, named `device`.
+pub fn admitted(caller: CallerInfo, time: u64, vault: String, device: String) -> ActivityEntry {
+    ActivityEntry {
+        id: 0,
+        time,
+        caller,
+        tier: Tier::Never,
+        command: "device-add".into(),
+        items: vec![ActivityItem {
+            vault: Some(vault),
+            id: None,
+            title: device,
+        }],
+        fields: Vec::new(),
+        outcome: Outcome::Allowed,
+        more: 0,
+    }
+}
+
 /// The entry for something the app showed or copied.
 pub fn reported(
     caller: CallerInfo,
@@ -617,6 +658,7 @@ mod tests {
                 command: "python eval.py".into(),
             },
             purpose: "run eval".into(),
+            no_ui: false,
         };
         let pending = draft(&cmd, CallerClass::Caller).unwrap();
         let reply = Ok(Reply::Asked {

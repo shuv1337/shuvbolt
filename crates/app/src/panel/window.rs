@@ -2,14 +2,14 @@
 //! Quick Panel", `--panel`, the main window's hint off macOS) and how its
 //! window opens, closes and is placed.
 //! The window is Rune's launcher panel: it takes keys without activating
-//! Deadbolt, opens under the pointer, and clicking away dismisses it. The
-//! shortcut itself is `crate::shortcut`.
+//! Deadbolt and opens under the pointer. Clicking away dismisses the search
+//! picker, while pending approval cards stay floating and shrink the window
+//! tightly to the card. The shortcut itself is `crate::shortcut`.
 
 use rune::{
-    Align, AppHandle, ConfiguredWindowOptions, DisplayTarget, El, Key, KeyEvent, MenuError,
-    MenuItem, OverlayPlacement, ScreenEdge, Shortcut, WindowOptions,
+    Align, AppHandle, ConfiguredWindowOptions, DisplayTarget, Key, KeyEvent, MenuError, MenuItem,
+    OverlayPlacement, ScreenEdge, Shortcut, WindowOptions,
 };
-use rune_kit::Kit;
 
 use deadbolt_proto::daemon::AskPrompt;
 
@@ -47,20 +47,42 @@ fn is_default_shortcut(ev: &KeyEvent, macos: bool) -> bool {
     let (primary, other) = if macos {
         (ev.mods.cmd, ev.mods.ctrl)
     } else {
-        (ev.mods.ctrl, ev.mods.cmd)
+        (ev.mods.ctrl, ev.mods.logo)
     };
     ev.key == Key::Text(" ".into()) && primary && !other && ev.mods.shift && !ev.mods.alt
 }
 
+/// macOS `NSFloatingWindowLevel` (3): floats above normal app windows when
+/// unfocused while staying below system Touch ID and menu-bar sheets.
+pub const MACOS_FLOATING_LEVEL: isize = 3;
+
+/// Tight window width around a floating `Ask` card (`ASK_W + 2 * MARGIN`), so
+/// transparent side margins don't swallow clicks to windows beside the card.
+pub const ASK_WINDOW_W: f32 = super::view::ASK_W + super::MARGIN * 2.0;
+
 /// Borderless, transparent and non-activating: it takes keys while the app
-/// you were in stays frontmost, and gets them back when it hides.
+/// you were in stays frontmost, and stays floating above normal windows when
+/// an approval card waits on the person while they click elsewhere.
 ///
 /// Without macOS's own window shadow: the window is a transparent margin
 /// around the card, and macOS draws a window's shadow and rim around its
 /// whole frame, a rectangle well outside the card. The card casts its own
 /// (`view::elevate_card`).
 pub fn options() -> ConfiguredWindowOptions {
-    WindowOptions::launcher_panel().macos(|m| m.shadow(false))
+    WindowOptions::launcher_panel().macos(|m| m.shadow(false).level(MACOS_FLOATING_LEVEL))
+}
+
+/// Builds the panel's `WindowSpec` with floating / always-on-top semantics
+/// and content-fitted height (`ResizeAnchor::Top`) so floating approval cards
+/// leave no transparent dead zone below or beside the card.
+pub fn spec(app: rune::App<App>) -> rune::WindowSpec<App> {
+    let mut spec = rune::WindowSpec::from_app("panel", app)
+        .configured_options(options())
+        .fit_content_height()
+        .resize_anchor(rune::ResizeAnchor::Top)
+        .float_on_open();
+    spec.options.always_on_top = true;
+    spec
 }
 
 /// Both windows, so each can reach the other (`App::windows`; in the main
@@ -143,6 +165,13 @@ impl Windows {
     /// Tells the panel whether ⇧⌘Space inside it still closes it.
     pub fn shortcut_fallback(&self, on: bool) {
         self.panel.update(move |s, _| s.shortcut_fallback = on);
+    }
+
+    pub fn set_theme(&self, theme: crate::appearance::Theme) {
+        self.panel.update(move |s, tx| {
+            tx.instant();
+            s.theme = theme;
+        });
     }
 
     /// Shows `shortcut` beside the menus' "Open Quick Panel".
@@ -273,26 +302,6 @@ pub fn import_shortcut() -> Shortcut {
     "shift+super+i".parse().expect("parses")
 }
 
-/// The main window's way in off macOS, where there are no native menus: the
-/// hint bar shows the shortcut, and a click opens the panel.
-pub fn entry(s: &App, k: &Kit) -> Option<El> {
-    if cfg!(target_os = "macos") {
-        return None;
-    }
-    let keys = s
-        .hotkey
-        .shortcut
-        .as_ref()
-        .map(rune::Shortcut::keycaps)
-        .unwrap_or_default();
-    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
-    Some(
-        crate::view::hint(k, "h-panel", &keys, "Quick panel")
-            .label("Open quick panel")
-            .on_press(|s: &mut App| s.open_panel()),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use rune::{Key, KeyEvent, Mods, Shortcut};
@@ -331,8 +340,9 @@ mod tests {
             for extra in [
                 Mods { alt: true, ..own },
                 Mods {
-                    cmd: true,
+                    cmd: macos,
                     ctrl: true,
+                    logo: !macos,
                     ..own
                 },
                 Mods {

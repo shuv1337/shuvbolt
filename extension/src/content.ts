@@ -18,9 +18,10 @@ import { manualFields, withManual } from "./content/manual"
 import { fillable, ownValue, rendered, trackUserInput } from "./content/fill"
 import { generatedId } from "./content/generate"
 import { closeMenu, initMenu, markSubmitted, menuHost, noteSubmitGesture, ownPill, refreshMenu, send, stepped } from "./content/inline"
+import { matchesFilledForm } from "./content/inline/fill"
 import { arrive, arrivedLate, atEnd, ended, scoped } from "./content/lifetime"
 import { initLearn, learnScanned } from "./content/learn"
-import { formFailed, noteSubmitShell, pageFacts } from "./content/outcome"
+import { agentFacts, formFailed, noteSubmitShell, pageFacts } from "./content/outcome"
 import { initPasskeyChannel } from "./content/passkeys"
 import { chainActive, initProviderChain } from "./content/provider-chain"
 import { deepActiveElement, eventTarget, openRoots } from "./content/shadow"
@@ -297,7 +298,7 @@ const onMessage = (message: ToContent, _sender: chrome.runtime.MessageSender, re
   if ((message?.type === "db:fill" && message.automatic) || message?.type === "db:provider-act") submittedForm = undefined
   if (message?.type === "db:auth-probe") {
     if (!isTop || !offerSignIn) return void respond(null)
-    return void respond(authReport(state, message.fresh === true))
+    return void respond(authReport(state, message.fresh === true, message.agent === true))
   }
   if (message?.type === "db:signin-retry") {
     clearTimeout(retryTimer)
@@ -344,11 +345,20 @@ const onMessage = (message: ToContent, _sender: chrome.runtime.MessageSender, re
     return true
   }
   if (message?.type === "db:probe") {
-    if (!isTop) return void respond(null)
+    let sandboxed = self.origin === "null"
+    if (!sandboxed && !isTop) {
+      try { sandboxed = window.frameElement?.hasAttribute("sandbox") === true } catch {}
+    }
+    if (sandboxed || (!isTop && (message.agent !== true || innerWidth <= 0 || innerHeight <= 0))) return void respond(null)
     try {
       refresh()
       const effectiveKind = kind ?? (manual.length ? "login" : null)
-      respond(pageFacts(effectiveKind, fields, typeof message.username === "string" ? message.username : undefined, provider, message.shell === true))
+      const username = typeof message.username === "string" ? message.username : undefined
+      respond(
+        message.agent === true
+          ? agentFacts(effectiveKind, fields, username, provider, isTop && message.shell === true)
+          : pageFacts(effectiveKind, fields, username, provider, message.shell === true),
+      )
     } catch {
       respond(null)
     }
@@ -623,6 +633,7 @@ function stepSubmitted() {
 
 /** The step (formId) an automatic session last submitted here: each is submitted once. */
 let sessionSubmitted = -1
+let sessionSubmittedAsk = -1
 let sessionSubmitting = -1
 
 /**
@@ -632,32 +643,36 @@ let sessionSubmitting = -1
  * script-generated submits still can't advance a session.
  */
 async function sessionSubmit(message: Extract<ToContent, { type: "db:signin-submit" }>): Promise<boolean> {
-  if (sessionSubmitting === message.form) return false
+  if (sessionSubmitting === message.form || sessionSubmittedAsk === message.form) return false
   const currentStep = (): SubmitStep | null => {
     refresh()
-    if (!offerSignIn || document.hidden || formId !== message.form || sessionSubmitted === formId) return null
+    const matched = formId === message.form || matchesFilledForm(message.form, fields)
+    if (!offerSignIn || document.hidden || !matched || sessionSubmitted === formId || sessionSubmittedAsk === message.form) return null
     return { kind, fields, submit: submitControl, first: message.first === true, account: message.account, ours: ownPill() }
   }
+  const verifyResolved = (p: SubmitPlan) => formId === message.form || matchesFilledForm(message.form, fields, p.form)
   const plan = (): SubmitPlan | null => {
     const s = currentStep()
     if (!s) return null
     const p = submitPlan(s)
     if (typeof p === "string") {
-      console.info(`Deadbolt: sign-in submit skipped (${p})`)
+      console.info(`Shuvbolt: sign-in submit skipped (${p})`)
       return null
     }
-    return p
+    return verifyResolved(p) ? p : null
   }
   sessionSubmitting = message.form
   try {
     const first = await readyPlan(currentStep)
     if (!first || typeof first === "string") {
-      if (typeof first === "string") console.info(`Deadbolt: sign-in submit skipped (${first})`)
+      if (typeof first === "string") console.info(`Shuvbolt: sign-in submit skipped (${first})`)
       return false
     }
+    if (!verifyResolved(first)) return false
     // The page submitted the form itself as the last value went in: that's the step's submit.
     if (first.form && submittedForm === first.form) {
       sessionSubmitted = formId
+      sessionSubmittedAsk = message.form
       stepSubmitted()
       tapEcho(first.button)
       return true
@@ -666,6 +681,7 @@ async function sessionSubmit(message: Extract<ToContent, { type: "db:signin-subm
     const after = await settledPlan(first, plan)
     if (!after) return false
     sessionSubmitted = formId
+    sessionSubmittedAsk = message.form
     captured()
     stepSubmitted()
     if (!after.form || submittedForm !== after.form) after.button.click()

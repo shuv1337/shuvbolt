@@ -1,6 +1,3 @@
-#[cfg(not(unix))]
-compile_error!("shuvbolt currently supports Unix platforms only");
-
 #[cfg(all(feature = "upstream-update-fixtures", not(debug_assertions)))]
 compile_error!("upstream-update-fixtures is debug-only");
 
@@ -46,13 +43,15 @@ use deadbolt_net::PairingCode;
 use deadbolt_proto::daemon as protocol;
 
 use crate::paths::Paths;
-use crate::protocol::{Answer, Command, DeviceInfo, ErrorCode, Event, Reply, Secret, VaultInfo};
+use crate::protocol::{
+    Answer, Command, DeviceInfo, ErrorCode, Event, QrPairMode, Reply, Secret, VaultInfo,
+};
 use crate::reply::ReplyExt;
 use deadbolt_client::telemetry;
 
 /// Counts the heap in dev builds, so `procwatch`'s lines say how much of
 /// the footprint is Rust's own.
-#[cfg(debug_assertions)]
+#[cfg(all(unix, debug_assertions))]
 #[global_allocator]
 static ALLOC: procwatch::alloc::Counting = procwatch::alloc::Counting::system();
 
@@ -73,7 +72,7 @@ struct Cli {
     /// DEADBOLT_PASSPHRASE (init, join, unlock).
     #[arg(long, global = true)]
     passphrase_stdin: bool,
-    /// Vault to act on (default: this device's default vault; repeatable or comma-separated with `pair --qr`).
+    /// Vault to act on (default: this device's default vault).
     #[arg(short, long, global = true, action = clap::ArgAction::Append, value_delimiter = ',')]
     vault: Vec<String>,
     #[command(subcommand)]
@@ -106,39 +105,20 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Join a vault from one of your other devices: shows a code, then
-    /// waits until `shuvbolt approve <code>` runs on a device with the vault.
+    /// Join a vault: type the code `deadbolt devices add` (or Add device in
+    /// the app) shows on a device with the vault.
     ///
     /// Codes work once, for 5 minutes. On a device that isn't set up yet,
     /// the passphrase for this device is asked once it has joined (or taken
     /// from DEADBOLT_PASSPHRASE or --passphrase-stdin), and nothing is saved
     /// before then.
     Join {
+        /// The code, such as violin-garden-tiger-lamp.
+        #[arg(required = true, num_args = 1.., value_name = "CODE")]
+        code: Vec<String>,
         /// This device's name, shown to your other devices (default: hostname).
         #[arg(long)]
         device_name: Option<String>,
-    },
-    /// Approve a device into a vault: pass the code from `shuvbolt join`, or
-    /// `--qr` (`shuvbolt pair --qr`) to display a QR code for Shuvbolt on iOS.
-    #[command(visible_alias = "pair")]
-    Approve {
-        /// Display a 5-minute QR code for Deadbolt on iOS (`dbjoin1:...`).
-        #[arg(long)]
-        qr: bool,
-        /// Pair all unlocked vaults where this device is an active member.
-        #[arg(long, requires = "qr", conflicts_with = "vault")]
-        all: bool,
-        /// Serve the QR pairing exchange over a 1-shot LAN HTTP listener instead
-        /// of the vault's configured remote store.
-        #[arg(long, requires = "qr", conflicts_with = "local")]
-        lan: bool,
-        /// Serve the QR pairing exchange on an explicit local address (such as
-        /// `127.0.0.1:0` for iOS Simulator).
-        #[arg(long, value_name = "ADDR", requires = "qr")]
-        local: Option<String>,
-        /// The code, such as violin-garden-tiger-lamp-zoo.
-        #[arg(required_unless_present = "qr", conflicts_with = "qr", num_args = 1.., value_name = "CODE")]
-        code: Vec<String>,
     },
     /// List the devices in a vault.
     Devices(DevicesArgs),
@@ -202,8 +182,8 @@ enum Commands {
     /// starts it.
     #[command(name = "agent", hide = true)]
     OldDaemon,
-    /// Enable, disable or check Touch ID unlock on macOS.
-    #[command(name = "touchid", visible_alias = "touch-id")]
+    /// Enable, disable or check Touch ID (macOS) or Windows Hello (Windows) unlock.
+    #[command(name = "touchid", visible_aliases = ["touch-id", "hello"])]
     TouchId {
         #[command(subcommand)]
         command: Option<TouchIdCommand>,
@@ -362,6 +342,11 @@ enum Commands {
     /// Connect Shuvbolt's browser extension to this computer's Shuvbolt.
     #[command(subcommand)]
     Browser(BrowserCommand),
+    /// Ask Shuvbolt to sign in to ORIGIN in your visible browser tab, printing
+    /// only how it went (never a credential, title or username).
+    BrowserFill(browser::fill::BrowserFillArgs),
+    /// Check where a `shuvbolt browser-fill` sign-in stands.
+    BrowserFillStatus(browser::fill::BrowserFillStatusArgs),
     /// Self-update is disabled in Shuvbolt; rebuild from the fork source.
     Update(update::UpdateArgs),
     /// Serve AI coding agents over MCP (stdin/stdout): vault and item
@@ -380,7 +365,12 @@ enum Commands {
     /// Serve the browser extension at ORIGIN over stdin/stdout. Browsers
     /// run this; `shuvbolt browser install` sets it up.
     #[command(hide = true)]
-    BrowserHost { origin: String },
+    BrowserHost {
+        origin: String,
+        /// Windows Chromium passes `--parent-window=<digits>` after the origin.
+        #[arg(long)]
+        parent_window: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -406,6 +396,9 @@ enum DebugCommand {
         /// How many cards to answer before exiting.
         #[arg(long, default_value_t = 1)]
         count: usize,
+        /// Candidate index to pick when a card offers multiple choices.
+        #[arg(long, default_value_t = 0)]
+        choose: usize,
     },
     /// Show whether the background daemon is running and locked, or stop it.
     Daemon {
@@ -485,6 +478,19 @@ struct DevicesArgs {
 
 #[derive(Subcommand)]
 enum DevicesCommand {
+    /// Add a device to the vault: shows a code to type on it with
+    /// `deadbolt join` and a QR code a phone scans, then waits. The first
+    /// device to use either joins.
+    Add {
+        /// Serve the QR exchange over a 1-shot LAN HTTP listener instead of
+        /// the vault's configured remote store.
+        #[arg(long, conflicts_with = "local")]
+        lan: bool,
+        /// Serve the QR exchange on an explicit local address (such as
+        /// `127.0.0.1:0` for iOS Simulator).
+        #[arg(long, value_name = "ADDR")]
+        local: Option<String>,
+    },
     /// Remove a device from the vault (by name or id).
     Remove {
         device: String,
@@ -510,6 +516,18 @@ enum VaultCommand {
     /// Confirm that a removed device, now back, belongs: the vault stops
     /// being parked on it.
     ConfirmReinstated { device: String },
+    /// Take this device out of a vault and delete it here. Another member
+    /// gets this device's removal first. A vault only this device is in is
+    /// deleted, items and all (asks to type its name unless --yes).
+    Leave {
+        /// Delete it here without handing the removal to another device;
+        /// remove this device from another one later.
+        #[arg(long)]
+        force: bool,
+        /// Delete a vault only this device is in without asking.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -574,10 +592,15 @@ fn install_subscriber(default: &'static str) {
         Ok(filter) => (asked, filter),
         Err(_) => (default.to_owned(), default.into()),
     };
+    #[cfg(windows)]
+    let ansi =
+        std::io::stderr().is_terminal() && deadbolt_os::console::enable_virtual_terminal_stderr();
+    #[cfg(not(windows))]
+    let ansi = std::io::stderr().is_terminal();
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
-        .with_ansi(std::io::stderr().is_terminal())
+        .with_ansi(ansi)
         .init();
     drop(FILTER.set(taken));
 }
@@ -601,21 +624,29 @@ fn run_main() -> ExitCode {
     if args.get(1).is_some_and(|a| a == app::UI) {
         return app::run_ui(&args[2..]);
     }
-    // A browser runs a native messaging host with the caller's origin as its
-    // only argument, which can't name a subcommand.
-    if args.len() == 2
-        && args[1]
-            .to_str()
-            .is_some_and(|a| a.starts_with("chrome-extension://"))
-    {
+    // A browser runs a native messaging host with the caller's origin (and on
+    // Windows Chromium, an additional `--parent-window=<digits>`), which can't
+    // name a subcommand.
+    let is_native_host = args
+        .get(1)
+        .and_then(|a| a.to_str())
+        .is_some_and(|a| a.starts_with("chrome-extension://"))
+        && match args.len() {
+            2 => true,
+            3 => args[2].to_str().is_some_and(daemon::is_parent_window_arg),
+            _ => false,
+        };
+    if is_native_host {
         args.insert(1, "browser-host".into());
     }
     // Bare `shuvbolt` from an app launcher opens the app; from a terminal,
     // or when the app can't be opened, it prints usage as before.
     if args.len() == 1
-        && app::bare_opens_app(app::from_terminal(), cfg!(target_os = "macos"), |name| {
-            config::env(name).ok()
-        })
+        && app::bare_opens_app(
+            app::from_terminal(),
+            cfg!(any(target_os = "macos", windows)),
+            |name| config::env(name).ok(),
+        )
         && open_app()
     {
         return ExitCode::SUCCESS;
@@ -631,6 +662,7 @@ fn run_main() -> ExitCode {
     // Commands die quietly when piped into `head`. The daemon and the browser
     // host keep Rust's ignored SIGPIPE: a client hanging up mid-reply must
     // not kill them before they clean up.
+    #[cfg(unix)]
     if !daemon && !matches!(cli.command, Commands::BrowserHost { .. }) {
         sigpipe::reset();
     }
@@ -641,7 +673,11 @@ fn run_main() -> ExitCode {
     } else {
         "warn"
     });
-    let runtime = match tokio::runtime::Runtime::new() {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(4 * 1024 * 1024)
+        .build()
+    {
         Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("error: {error}");
@@ -649,7 +685,7 @@ fn run_main() -> ExitCode {
         }
     };
     let result = runtime.block_on(async {
-        let result = run(cli).await;
+        let result = Box::pin(run(cli)).await;
         if notice {
             update::notice(&Paths::get()).await;
         }
@@ -668,6 +704,68 @@ fn run_main() -> ExitCode {
     }
 }
 
+/// `deadbolt vault leave`: a vault only this device is in is deleted, once
+/// its name is typed (or `--yes`); any other hands this device's removal to
+/// another member first, unless `--force`.
+async fn leave_vault(
+    paths: &Paths,
+    vault: Option<String>,
+    force: bool,
+    yes: bool,
+    from_stdin: bool,
+) -> Result<()> {
+    let vaults = request(paths, Command::VaultList, from_stdin)
+        .await?
+        .vaults()?;
+    let held = match &vault {
+        Some(query) => vaults
+            .iter()
+            .find(|v| v.name == *query || v.id.starts_with(query.as_str())),
+        None => vaults.iter().find(|v| v.default),
+    };
+    let sole = held.is_some_and(|v| v.member && v.members == 1);
+    if sole && !yes {
+        let name = held.map(|v| v.name.clone()).unwrap_or_default();
+        if !prompt::interactive() {
+            bail!(
+                "this device is the only member of {name}; pass --yes to delete it and its items"
+            );
+        }
+        eprintln!(
+            "This device is the only member of {name}. Deleting it deletes its items, unless a sync store holds a copy."
+        );
+        let typed = prompt::ask_value(&format!("Type {name} to delete it"), false)?;
+        if typed.trim() != name {
+            bail!("not deleted");
+        }
+    }
+    let command = Command::VaultLeave {
+        vault,
+        force,
+        delete: sole,
+    };
+    let reply = match request(paths, command, from_stdin).await {
+        Err(error) if client::code(&error) == Some(ErrorCode::Unreachable) => {
+            bail!("{error:#}; run again with --force to delete it here anyway")
+        }
+        reply => reply?,
+    };
+    let Reply::VaultLeft { vault, handed_off } = reply else {
+        bail!("unexpected reply");
+    };
+    if sole {
+        println!("deleted {}", vault.name);
+    } else if handed_off {
+        println!("left {}", vault.name);
+    } else {
+        println!(
+            "deleted {} here; remove this device from another one",
+            vault.name
+        );
+    }
+    Ok(())
+}
+
 /// Whether `--vault` names what `command` acts on. Every other command
 /// refuses it, so a vault given by mistake is an error rather than silently
 /// dropped.
@@ -679,11 +777,13 @@ fn takes_vault(command: &Commands) -> bool {
         | Commands::Remote(_)
         | Commands::Recovery(_)
         | Commands::Sync
-        | Commands::Approve { .. }
         | Commands::Devices(_)
         | Commands::Health(_)
         | Commands::Ask(_)
-        | Commands::Vault(VaultCommand::ConfirmReinstated { .. }) => true,
+        | Commands::BrowserFill(_)
+        | Commands::Vault(VaultCommand::ConfirmReinstated { .. } | VaultCommand::Leave { .. }) => {
+            true
+        }
         Commands::Send(args) => !args.manages(),
         _ => false,
     }
@@ -704,6 +804,8 @@ fn notices_updates(command: &Commands) -> bool {
             | Commands::App
             | Commands::Run(_)
             | Commands::Ask(_)
+            | Commands::BrowserFill(_)
+            | Commands::BrowserFillStatus(_)
             | Commands::Mcp
     )
 }
@@ -728,11 +830,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     if !vaults.is_empty() && !takes_vault(&cli.command) {
         bail!("--vault does not apply to this command");
     }
-    let is_qr_approve = matches!(cli.command, Commands::Approve { qr: true, .. });
-    if vaults.len() > 1 && !is_qr_approve {
+    if vaults.len() > 1 {
         bail!("--vault may only be given once for this command");
     }
-    let vault = if is_qr_approve { None } else { vaults.pop() };
+    let vault = vaults.pop();
     caller::install();
     match cli.command {
         // DELETABLE(v1-migrate)
@@ -811,7 +912,19 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             browser: _,
             extension_dir: Some(dir),
         }) => browser::unregister_extension_dir(&dir, &paths.config)?,
-        Commands::BrowserHost { origin } => browser::host::run(paths, &origin).await?,
+        Commands::BrowserFill(args) => return browser::fill::run(&paths, args, vault).await,
+        Commands::BrowserFillStatus(args) => return browser::fill::status(&paths, args).await,
+        Commands::BrowserHost {
+            origin,
+            parent_window,
+        } => {
+            if let Some(window) = parent_window.as_deref()
+                && (window.is_empty() || !window.bytes().all(|b| b.is_ascii_digit()))
+            {
+                bail!("invalid --parent-window value");
+            }
+            browser::host::run(paths, &origin).await?;
+        }
         Commands::Debug(DebugCommand::Daemon {
             command: Some(DaemonCommand::Stop),
         }) => {
@@ -842,7 +955,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     };
                     let reply = request(&paths, command, from_stdin).await?;
                     reply::done(reply)?;
-                    if watch {
+                    if cfg!(windows) {
+                        println!("Windows Hello unlock enabled");
+                    } else if watch {
                         println!(
                             "Quick unlock enabled with approval from an Apple Watch (or other paired companion device)"
                         );
@@ -852,7 +967,11 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 }
                 TouchIdCommand::Off => {
                     request(&paths, Command::TouchIdSet { enabled: false }, from_stdin).await?;
-                    println!("Touch ID unlock disabled");
+                    if cfg!(windows) {
+                        println!("Windows Hello unlock disabled");
+                    } else {
+                        println!("Touch ID unlock disabled");
+                    }
                 }
                 TouchIdCommand::Status => {
                     let state = if !status.touch_id_available {
@@ -909,11 +1028,13 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 );
             }
         }
-        Commands::Join { device_name } => {
+        Commands::Join { code, device_name } => {
+            let code = code.join(" ");
+            code.parse::<PairingCode>()?;
             let status = client::ensure_running(&paths).await?;
             // A new device gets its passphrase last, once it has joined. One
             // supplied up front goes with the request; without one and without
-            // a terminal to ask on, fail before a code is spent.
+            // a terminal to ask on, fail before the code is spent.
             let passphrase = if status.initialized {
                 None
             } else {
@@ -926,37 +1047,27 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 supplied.map(|p| Secret::new(p.as_str()))
             };
             let command = Command::Join {
+                code,
                 device_name: Some(prompt::device_name(device_name)),
                 passphrase,
             };
             join(&paths, command, from_stdin).await?.vault()?;
         }
-        Commands::Approve {
-            qr,
-            all,
-            lan,
-            local,
-            code,
-        } => {
-            if qr {
-                mobile_pair::run(&paths, vaults, all, lan, local, from_stdin).await?;
-            } else {
-                let code = code.join(" ");
-                code.parse::<PairingCode>()?;
-                client::ensure_running(&paths).await?;
-                let vault = match vault {
-                    Some(vault) => Some(vault),
-                    None => choose_vault(&paths, from_stdin).await?,
-                };
-                let (vault, device) = request(&paths, Command::Pair { code, vault }, from_stdin)
-                    .await?
-                    .device()?;
-                println!("✓ added \"{}\" to {}", device_name(&device), vault.name);
-            }
-        }
         Commands::Devices(args) => {
             client::ensure_running(&paths).await?;
             match args.command {
+                Some(DevicesCommand::Add { lan, local }) => {
+                    let mode = match (lan, local) {
+                        (_, Some(addr)) => QrPairMode::Local { addr },
+                        (true, None) => QrPairMode::Lan,
+                        (false, None) => QrPairMode::Auto,
+                    };
+                    let vault = match vault {
+                        Some(vault) => Some(vault),
+                        None => choose_vault(&paths, from_stdin).await?,
+                    };
+                    add_device(&paths, Command::DeviceAdd { vault, mode }, from_stdin).await?;
+                }
                 None => {
                     let devices = request(&paths, Command::Devices { vault }, from_stdin)
                         .await?
@@ -1018,6 +1129,9 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                     let vault = request(&paths, command, from_stdin).await?.vault()?;
                     println!("default vault {}", vault.name);
                 }
+                VaultCommand::Leave { force, yes } => {
+                    leave_vault(&paths, vault, force, yes, from_stdin).await?;
+                }
             }
         }
         Commands::Unlock { timeout } => {
@@ -1051,8 +1165,12 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Commands::Activity { since, limit, json } => {
             caller::activity(&paths, since, limit, json, from_stdin).await?;
         }
-        Commands::Debug(DebugCommand::Approve { deny, count }) => {
-            debug::approve(&paths, deny, count).await?;
+        Commands::Debug(DebugCommand::Approve {
+            deny,
+            count,
+            choose,
+        }) => {
+            debug::approve(&paths, deny, count, choose).await?;
         }
         Commands::Debug(DebugCommand::Watch) => {
             client::ensure_running(&paths).await?;
@@ -1206,17 +1324,10 @@ async fn request_with(
 }
 
 /// Runs `join`: the code and the outcome go to stdout, what to do with the
-/// code to stderr. A device that isn't set up is asked for its passphrase
 /// once it has joined, unless the request carries one.
 async fn join(paths: &Paths, command: Command, from_stdin: bool) -> Result<Reply> {
     request_with(paths, command, from_stdin, &mut |event| {
         Ok(match event {
-            Event::Code { code } => {
-                println!("Code: {code}");
-                eprintln!("On a device with your vault, run: shuvbolt approve {code}");
-                eprintln!("waiting…");
-                None
-            }
             Event::Joined {
                 vault,
                 inviter,
@@ -1236,7 +1347,39 @@ async fn join(paths: &Paths, command: Command, from_stdin: bool) -> Result<Reply
     .await
 }
 
-/// The vault `approve` adds to when `--vault` isn't given: the only one, else
+/// Runs `devices add`: the code (and, on a terminal, the QR code a phone
+/// scans) to stdout, then who joined.
+async fn add_device(paths: &Paths, command: Command, from_stdin: bool) -> Result<()> {
+    let terminal = std::io::stdout().is_terminal();
+    let (vault, device) = request_with(paths, command, from_stdin, &mut |event| {
+        match event {
+            Event::Code { code, .. } => {
+                println!("Code: {code}");
+                eprintln!("On the new device, run: shuvbolt join {code}");
+            }
+            // The QR code is a secret too: only a terminal shows it.
+            Event::QrReady(ready) if terminal => {
+                let rendered = zeroize::Zeroizing::new(deadbolt_net::render_qr(
+                    ready.uri.expose(),
+                    deadbolt_net::QrStyle::DarkOnLight,
+                )?);
+                println!("{}", *rendered);
+                eprintln!(
+                    "Or scan it with Shuvbolt on a phone. Codes work for 5 minutes. Waiting…"
+                );
+            }
+            Event::QrReady(_) => {}
+            other => bail!("unexpected event {other:?}"),
+        }
+        Ok(None)
+    })
+    .await?
+    .device()?;
+    println!("✓ {} joined {}", device_name(&device), vault.name);
+    Ok(())
+}
+
+/// The vault `devices add` adds to when `--vault` isn't given: the only one, else
 /// asked on a terminal (the default first), else an error.
 async fn choose_vault(paths: &Paths, from_stdin: bool) -> Result<Option<String>> {
     let mut vaults: Vec<VaultInfo> = request(paths, Command::VaultList, from_stdin)

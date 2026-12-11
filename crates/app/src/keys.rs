@@ -1,13 +1,13 @@
 //! The vault's keyboard: everything without a mouse. The search has the keys
 //! first; ⇥ moves into the item's fields and back out, ⌘K opens the actions
 //! for the item, ? lists every shortcut, ⌘, has Settings, ⇧⌘⌫ Recently
-//! Deleted, and Esc backs out of each. `SHORTCUTS` is the map the ? sheet and Settings show.
+//! Deleted, ⌃1–⌃4 the rail's sections, and Esc backs out of each. `SHORTCUTS` is the map the ? sheet and Settings show.
 
 use deadbolt_proto::daemon::FieldInfo;
-use rune::{Key, KeyEvent, Tx};
+use rune::{Chord, ChordKey, ChordMod, Key, KeyEvent, Tx};
 
 use crate::daemon::Job;
-use crate::model::{App, Screen, VaultPane, is_secret};
+use crate::model::{App, Screen, Section, VaultPane, is_secret};
 
 /// Every shortcut, as the ? sheet and Settings list them.
 pub const SHORTCUTS: &[(&[&str], &str)] = &[
@@ -27,8 +27,9 @@ pub const SHORTCUTS: &[(&[&str], &str)] = &[
     (&["⌘", "D"], "Favorite"),
     (&["⌘", "⌫"], "Delete"),
     (&["⇧", "⌘", "⌫"], "Recently deleted"),
-    (&["⇧", "⌘", "H"], "Security"),
     (&["⌘", ","], "Settings"),
+    (&["⌃", "1–4"], "Sections"),
+    (&["⌃", "0"], "Vaults"),
     (&["⌘", "L"], "Lock"),
     (&["⇧", "⌘", "Space"], "Quick panel"),
     (&["⇧", "⌘", "I"], "Import"),
@@ -77,7 +78,20 @@ pub(crate) fn plain(ev: &KeyEvent) -> bool {
 }
 
 pub(crate) fn chord(ev: &KeyEvent, c: char) -> bool {
-    ev.is_command(c) && !ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl
+    primary(ChordKey::Char(c)).matches(ev)
+}
+
+pub(crate) fn primary(key: ChordKey) -> Chord {
+    Chord::new(key).with(ChordMod::Primary)
+}
+
+pub(crate) fn section_modifier() -> ChordMod {
+    // Ctrl is already the primary modifier off macOS; its digits jump to items.
+    if cfg!(target_os = "macos") {
+        ChordMod::Ctrl
+    } else {
+        ChordMod::Alt
+    }
 }
 
 /// J and K, ↑ and ↓: -1, 1 or none.
@@ -137,6 +151,15 @@ impl App {
                 true
             });
         }
+        if crate::switcher::is_shortcut(ev) && !self.hotkey.recorder.is_recording() {
+            tx.instant();
+            self.toggle_vault_menu();
+            return Some(true);
+        }
+        // The open menu takes ↑↓, ↵ and Esc.
+        if self.switcher.open {
+            return Some(false);
+        }
         if self.nav.sheet {
             if matches!(ev.key, Key::Escape | Key::Enter) || is_question(ev) {
                 self.nav.sheet = false;
@@ -158,12 +181,24 @@ impl App {
             self.toggle_trash();
             return Some(true);
         }
-        if crate::health::is_shortcut(ev) && !self.hotkey.recorder.is_recording() {
+        if let Some(section) = section_shortcut(ev)
+            && !self.hotkey.recorder.is_recording()
+        {
             tx.instant();
-            self.toggle_security();
+            if section == Section::Settings {
+                tx.blur();
+            }
+            self.open_section(section);
             return Some(true);
         }
-        if matches!(self.pane, VaultPane::Settings | VaultPane::Trash) {
+        if self.pane.replaces_item() {
+            // ⌘F leaves for Items' search.
+            if chord(ev, 'f') && !self.hotkey.recorder.is_recording() {
+                tx.instant();
+                self.open_section(Section::Items);
+                self.focus_search();
+                return Some(true);
+            }
             return None;
         }
         // The form and the import view have keys of their own.
@@ -171,30 +206,20 @@ impl App {
         if !free || self.edit.delete.is_some() {
             return None;
         }
-        // The Security view has the item's place: the palette's item actions
-        // and ⌘D would only no-op there, so its own keys keep them.
-        if !self.security_open() {
-            if chord(ev, 'k') {
-                self.open_palette();
-                return Some(true);
-            }
-            if chord(ev, 'd') {
-                self.toggle_favorite(tx);
-                return Some(true);
-            }
+        if chord(ev, 'k') {
+            self.open_palette();
+            return Some(true);
+        }
+        if chord(ev, 'd') {
+            self.toggle_favorite(tx);
+            return Some(true);
         }
         if is_question(ev) && (!self.typing() || self.search.text.is_empty()) {
             self.nav.sheet = true;
             return Some(true);
         }
-        if self.security_open() {
-            return None;
-        }
         if let Key::Command(c @ '1'..='9') = ev.key
-            && ev.mods.cmd
-            && !ev.mods.shift
-            && !ev.mods.alt
-            && !ev.mods.ctrl
+            && chord(ev, c)
         {
             let at = c as usize - '1' as usize;
             if let Some(id) = self.visible().get(at).map(|i| i.id.clone()) {
@@ -301,11 +326,7 @@ impl App {
                 if chord(ev, 'n')
                     || chord(ev, 'e')
                     || crate::import::is_shortcut(ev)
-                    || (ev.key == Key::Backspace
-                        && ev.mods.cmd
-                        && !ev.mods.shift
-                        && !ev.mods.alt
-                        && !ev.mods.ctrl)
+                    || primary(ChordKey::Backspace).matches(ev)
                 {
                     self.nav.field = None;
                 }
@@ -321,11 +342,9 @@ impl App {
         self.search.focused = true;
     }
 
-    /// ↑↓, J and K on the list: the item replaces at once, and a hidden list
-    /// opens to show where the selection went.
+    /// ↑↓, J and K on the list: the item replaces at once.
     pub(crate) fn move_selection(&mut self, by: isize, tx: &mut Tx) {
         tx.instant();
-        self.sidebar.set_open(true);
         self.step(by);
         if let Some(id) = &self.selected {
             tx.scroll_into_view(format!("item-{id}"));
@@ -359,11 +378,10 @@ impl App {
 
     /// The vault's keys wherever focus is, after overlays and the import view
     /// (`on_key`): the list's, ⌘F to the search, and typing into it from
-    /// anywhere, the list hidden or not.
+    /// anywhere.
     pub(crate) fn vault_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if chord(ev, 'f') {
             self.nav.field = None;
-            self.sidebar.set_open(true);
             self.focus_search();
             return true;
         }
@@ -455,7 +473,10 @@ impl App {
         if let Some(handled) = self.close_key(ev, tx) {
             return Some(handled);
         }
-        if let Some(handled) = self.pair_iphone_key(ev, tx) {
+        if let Some(handled) = self.leave_key(ev, tx) {
+            return Some(handled);
+        }
+        if let Some(handled) = self.devices_sheet_key(ev, tx) {
             return Some(handled);
         }
         if let Some(handled) = self.nav_key(ev, tx) {
@@ -474,8 +495,8 @@ impl App {
     /// is the Window menu's Close, which Rune runs once no key handler takes
     /// the key: so none here does, whatever is showing, unless the window
     /// may not close yet (`may_close`). The quick panel has no title bar to
-    /// close; it goes away as a click outside sends it, which cancels an Ask
-    /// it shows rather than denying it. `None` for any other key, and while
+    /// close; `⌘W` explicitly dismisses it, cancelling any pending `Ask`
+    /// rather than denying it. `None` for any other key, and while
     /// Settings records a shortcut, which may be ⌘W.
     pub(crate) fn close_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
         if !chord(ev, 'w') || self.hotkey.recorder.is_recording() {
@@ -510,8 +531,8 @@ impl App {
             }
             self.onboarding.notice = Some(Notice::new(
                 Severity::Caution,
-                "Save your recovery kit first",
-                "Shuvbolt won’t show these 24 words again once this window closes.",
+                "Save your recovery kit first. It won’t show again once this window closes.",
+                "",
             ));
             return false;
         }
@@ -549,15 +570,46 @@ impl App {
         match pane {
             VaultPane::Settings => return Some(self.settings_key(ev, tx)),
             VaultPane::Trash => return Some(self.trash_key(ev, tx)),
-            VaultPane::Security => return Some(self.security_key(ev, tx)),
+            VaultPane::Activity => return Some(self.page_key(ev, tx)),
+            VaultPane::Devices => return Some(self.devices_key(ev, tx)),
             VaultPane::Install | VaultPane::Item | VaultPane::Import => {}
         }
         match ev.key {
             Key::Escape => self.close_installer(),
+            // An installed command is the page's end: ↵ leads back, as the button says.
+            Key::Enter
+                if pane == VaultPane::Install
+                    && self.installer.as_ref().is_some_and(|i| i.installed()) =>
+            {
+                self.close_installer()
+            }
             Key::Tab => return Some(false),
             _ => {}
         }
         Some(true)
+    }
+
+    /// The keys on a section's page that has none of its own: Esc goes back
+    /// to Items, and typing goes there to search. Nothing else reaches the
+    /// items behind it.
+    pub(crate) fn page_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        match &ev.key {
+            Key::Escape if plain(ev) => {
+                tx.instant();
+                self.open_section(Section::Items);
+            }
+            Key::Text(t)
+                if !ev.mods.cmd && !ev.mods.alt && !ev.mods.ctrl && !t.trim().is_empty() =>
+            {
+                tx.instant();
+                self.open_section(Section::Items);
+                self.search.set_caret(self.search.text.len());
+                self.search.insert(t);
+                self.search_changed();
+            }
+            _ => {}
+        }
+        true
     }
 
     /// App-level keys: before the focused field when there is none, after it
@@ -590,9 +642,21 @@ impl App {
     }
 }
 
+/// Control (macOS) or Alt plus 1–4 opens the rail's sections in order.
+pub(crate) fn section_shortcut(ev: &KeyEvent) -> Option<Section> {
+    ('1'..='4').zip(Section::ALL).find_map(|(digit, section)| {
+        Chord::new(ChordKey::Char(digit))
+            .with(section_modifier())
+            .matches(ev)
+            .then_some(section)
+    })
+}
+
 /// ⇧⌘⌫: Recently Deleted.
 pub(crate) fn is_trash_shortcut(ev: &KeyEvent) -> bool {
-    ev.key == Key::Backspace && ev.mods.cmd && ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl
+    primary(ChordKey::Backspace)
+        .with(ChordMod::Shift)
+        .matches(ev)
 }
 
 pub(crate) fn is_question(ev: &KeyEvent) -> bool {

@@ -19,6 +19,7 @@
 
 mod clipboard;
 mod learn;
+mod logins;
 mod protocol;
 mod unlock;
 mod watch;
@@ -61,6 +62,10 @@ const UNLOCKS: (u32, Duration) = (3, Duration::from_secs(2));
 
 /// Serves the extension at `origin` until stdin closes.
 pub async fn run(paths: Paths, origin: &str) -> Result<()> {
+    // Prevent spawned children (such as an auto-started daemon) from
+    // inheriting Chrome's native-messaging stdin/stdout pipes and blocking EOF.
+    #[cfg(windows)]
+    drop(deadbolt_os::console::clear_stdio_inherit());
     if origin != extension_origin() {
         bail!(
             "refusing {origin:?}: only the Shuvbolt extension ({EXTENSION_ID}) may use this host"
@@ -125,12 +130,19 @@ pub async fn run(paths: Paths, origin: &str) -> Result<()> {
 /// Stdin, readable without a blocking thread when it's a pipe (as a
 /// browser runs the host), so the host can stop while a read waits.
 fn stdin() -> Result<Box<dyn AsyncRead + Unpin + Send>> {
-    use std::os::fd::AsFd;
-    let fd = std::io::stdin().as_fd().try_clone_to_owned()?;
-    Ok(match tokio::net::unix::pipe::Receiver::from_owned_fd(fd) {
-        Ok(pipe) => Box::new(pipe),
-        Err(_) => Box::new(tokio::io::stdin()),
-    })
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        let fd = std::io::stdin().as_fd().try_clone_to_owned()?;
+        Ok(match tokio::net::unix::pipe::Receiver::from_owned_fd(fd) {
+            Ok(pipe) => Box::new(pipe),
+            Err(_) => Box::new(tokio::io::stdin()),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(Box::new(tokio::io::stdin()))
+    }
 }
 
 pub(super) async fn call(paths: &Paths, command: Command) -> Result<Reply, Refusal> {
@@ -140,7 +152,7 @@ pub(super) async fn call(paths: &Paths, command: Command) -> Result<Reply, Refus
 }
 
 /// The daemon answered `request`, so it must have said `done`.
-fn done(reply: Reply, request: &'static str) -> Result<(), Refusal> {
+pub(super) fn done(reply: Reply, request: &'static str) -> Result<(), Refusal> {
     match reply {
         Reply::Done => Ok(()),
         _ => Err(unexpected(request)),
@@ -166,30 +178,54 @@ struct Host {
 
 /// This connection's browser profile, pinned by the first hello that names
 /// one, as it's read: a passkey ceremony read right behind it carries it.
+#[derive(Default)]
+struct PinInner {
+    secret: Option<Secret>,
+    logins: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for PinInner {
+    fn drop(&mut self) {
+        if let Some(task) = self.logins.take() {
+            task.abort();
+        }
+    }
+}
+
 #[derive(Clone, Default)]
-struct Pin(Arc<std::sync::Mutex<Option<Secret>>>);
+struct Pin(Arc<std::sync::Mutex<PinInner>>);
 
 impl Pin {
-    /// Pins `profile`, which every daemon request carries from then on. A
-    /// hello naming another later is refused: one profile per connection.
-    fn set(&self, profile: &Secret) -> Result<(), Refusal> {
+    /// Pins `profile`, which every daemon request carries from then on, and
+    /// spawns `start` once when new. A hello naming another later is refused:
+    /// one profile per connection.
+    fn set(
+        &self,
+        profile: &Secret,
+        start: impl FnOnce() -> tokio::task::JoinHandle<()>,
+    ) -> Result<(), Refusal> {
         let secret = profile_secret(profile)?;
         let mut held = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        match &*held {
+        match &held.secret {
             Some(known) if *known != secret => {
                 Err(Refusal::bad("this connection already has a profile"))
             }
             Some(_) => Ok(()),
             None => {
                 deadbolt_client::carry_profile(secret.clone());
-                *held = Some(secret);
+                held.secret = Some(secret);
+                held.logins = Some(start());
                 Ok(())
             }
         }
     }
 
     fn is_set(&self) -> bool {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .secret
+            .is_some()
     }
 }
 
@@ -361,6 +397,7 @@ impl Host {
     /// The answer to one request, or `None` for a passkey ceremony that
     /// answers on `frames` when it's done.
     #[cfg(test)]
+    #[cfg(unix)]
     async fn answer(
         &mut self,
         body: &[u8],
@@ -407,7 +444,10 @@ async fn triage(
     if let Request::Hello {
         profile: Some(profile),
     } = &request
-        && let Err(refusal) = pin.set(profile)
+        && let Err(refusal) = pin.set(profile, || {
+            // Named: agents' sign-ins can reach this browser now.
+            tokio::spawn(logins::forward(paths.clone(), frames.downgrade()))
+        })
     {
         return Triage::Now(refuse(id, refusal));
     }
@@ -897,6 +937,10 @@ impl Serial {
                 )?;
                 Ok(Body::NoteUsed)
             }
+            Request::LoginReport { request, report } => {
+                logins::report(&self.paths, request, report).await?;
+                Ok(Body::LoginReport)
+            }
         }
     }
 }
@@ -924,4 +968,5 @@ async fn form_refs(paths: &Paths, origin: &str, kind: FormKind) -> Result<Vec<Lo
 }
 
 #[cfg(test)]
+#[cfg(unix)]
 mod tests;

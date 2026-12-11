@@ -24,6 +24,9 @@ pub fn columns(s: &App, k: &Kit) -> El {
                     Some(chords) if *label == "Quick panel" => {
                         chords.iter().map(String::as_str).collect()
                     }
+                    _ if !cfg!(target_os = "macos") && matches!(*label, "Sections" | "Vaults") => {
+                        vec!["Alt", caps[1]]
+                    }
                     _ => caps.to_vec(),
                 };
                 c.child(

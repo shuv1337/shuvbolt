@@ -84,6 +84,21 @@ mod test_registry {
 #[cfg(test)]
 pub(crate) use test_registry::{register_faulty_store, register_mem_store, register_slow_store};
 
+/// The one Tokio runtime every mobile network task runs on: approved sync,
+/// pairing and approval work all share its two worker threads.
+pub(crate) fn shared_runtime() -> Result<&'static tokio::runtime::Runtime> {
+    static RT: OnceLock<std::result::Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())
+    })
+    .as_ref()
+    .map_err(|e| MobileError::Io { message: e.clone() })
+}
+
 /// Runs an async future on a shared Tokio runtime from a fresh OS thread so
 /// synchronous UniFFI calls never panic even when invoked inside `#[tokio::test]`.
 pub(crate) fn run_async<F, T>(fut: F) -> Result<T>
@@ -91,17 +106,7 @@ where
     F: std::future::Future<Output = Result<T>> + Send,
     T: Send,
 {
-    static RT: OnceLock<std::result::Result<tokio::runtime::Runtime, String>> = OnceLock::new();
-    let rt = RT
-        .get_or_init(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .map_err(|e| e.to_string())
-        })
-        .as_ref()
-        .map_err(|e| MobileError::Io { message: e.clone() })?;
+    let rt = shared_runtime()?;
     std::thread::scope(|s| {
         s.spawn(|| rt.block_on(fut)).join().unwrap_or_else(|_| {
             Err(MobileError::Io {
@@ -480,45 +485,24 @@ pub(crate) fn build_remote_info(
     saved: &SavedRemote,
     anchor: &SyncAnchor,
 ) -> MobileRemoteInfo {
-    let (kind, url, bucket, region, prefix, username, has_credentials) = match &saved.remote {
-        MobileRemoteConfig::S3 {
-            endpoint,
-            bucket,
-            region,
-            prefix,
-            ..
-        } => (
-            "s3",
-            endpoint.clone(),
-            Some(bucket.clone()),
-            Some(region.clone()),
-            prefix.clone(),
-            None,
-            true,
-        ),
+    let (kind, url, bucket, region, prefix, path_style) = remote_target_key(&saved.remote);
+    let (username, has_credentials, has_session_token) = match &saved.remote {
+        MobileRemoteConfig::S3 { session_token, .. } => (None, true, session_token.is_some()),
         MobileRemoteConfig::Webdav {
-            url,
-            username,
-            password,
-        } => (
-            "webdav",
-            url.clone(),
-            None,
-            None,
-            String::new(),
-            username.clone(),
-            password.is_some(),
-        ),
+            username, password, ..
+        } => (username.clone(), password.is_some(), false),
     };
     MobileRemoteInfo {
         vault_id: vault.to_string(),
-        kind: kind.into(),
+        kind,
         url,
         bucket,
         region,
         prefix,
         username,
         has_credentials,
+        path_style,
+        has_session_token,
         anchored_streams: anchor.seen.len() as u32,
         last_sync: saved.last_sync,
     }

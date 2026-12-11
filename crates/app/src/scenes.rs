@@ -20,7 +20,7 @@ use fixtures::{
     kind_scene, locked, locked_error, locked_touch_id, locked_touch_id_reset, new_of,
     other_shortcut, panel_ask_remote_exact, panel_ask_remote_fuzzy, panel_vault, recovery,
     settings_touch_id, show_preview, status, trash, trash_item, typed, vault, vault_243,
-    vault_info, vault_with_health, vault_with_offered_installer, welcome, working,
+    vault_info, vault_with_offered_installer, welcome, working,
 };
 
 pub(crate) type Scene = (&'static str, fn(&mut App));
@@ -32,6 +32,33 @@ fn staged(s: &mut App, copy: fn(&mut App, &mut Tx)) {
     if let Some(c) = &mut s.copy {
         c.copied = Some(SecretCopy::pending());
     }
+}
+
+/// Both of the vault's nudges at once: ⇧⌘Space is taken, and there's no
+/// `deadbolt` command yet.
+fn nudges(s: &mut App) {
+    vault(s);
+    s.installer = Some(install::Installer::fixture());
+    s.hotkey = shortcut::Hotkey::new(Some(shortcut::default()), vec![shortcut::default()]);
+    s.start_shortcut(false);
+}
+
+/// A join under way on a device that isn't set up.
+fn joining_from(s: &mut App) {
+    welcome(s);
+    s.onboarding.step = Step::Working(Flow::Join);
+    s.onboarding.plan = vec![Stage::Joining];
+    s.onboarding.stage = Some(Stage::Joining);
+}
+
+/// A join whose vault waits for this device's passphrase.
+fn join_passphrase(s: &mut App) {
+    joining_from(s);
+    s.onboarding.pairing = Some(Pairing {
+        vault: "personal".into(),
+        inviter: "studio".into(),
+    });
+    s.onboarding.step = Step::Passphrase;
 }
 
 fn failed(s: &mut App) {
@@ -59,6 +86,7 @@ pub(crate) const SCENES: &[Scene] = &[
     ("connecting", |_| {}),
     ("vault-243", vault_243),
     ("welcome", welcome),
+    // Set up, but holding no vault: the same welcome.
     ("welcome-set-up", |s| {
         welcome(s);
         s.onboarding.device_ready = true;
@@ -71,13 +99,11 @@ pub(crate) const SCENES: &[Scene] = &[
         s.onboarding.passphrase.focused = false;
         s.onboarding.repeat.focused = true;
     }),
+    // The first typed, the repeat focused and still empty.
     ("create-ready", |s| {
         form(s, Flow::Create);
         s.onboarding
             .passphrase
-            .replace_text("correct horse battery staple");
-        s.onboarding
-            .repeat
             .replace_text("correct horse battery staple");
         s.onboarding.passphrase.focused = false;
         s.onboarding.repeat.focused = true;
@@ -96,16 +122,15 @@ pub(crate) const SCENES: &[Scene] = &[
     }),
     ("create-invalid", |s| {
         form(s, Flow::Create);
-        s.onboarding.vault = rune::TextEdit::new("My Vault");
         s.onboarding.passphrase.replace_text("hunter2");
         s.submit_create();
     }),
     ("create-failed", |s| {
         form(s, Flow::Create);
         s.onboarding.notice = Some(Notice::new(
-            Severity::Danger,
-            "Couldn’t create the vault",
-            "Connecting to the daemon: connection refused. Try again.",
+            Severity::Neutral,
+            "Couldn’t create the vault. Connecting to the daemon: connection refused.",
+            "",
         ));
     }),
     // Creating, then created at 1.2 s: the moment, then the empty vault at 2.7 s.
@@ -122,62 +147,92 @@ pub(crate) const SCENES: &[Scene] = &[
     }),
     ("recovery", recovery),
     ("join", |s| form(s, Flow::Join)),
+    // The other device's code, typed: Join lights up.
     ("code", |s| {
-        welcome(s);
-        s.onboarding.device_ready = true;
-        s.onboarding.step = Step::Code;
-        s.onboarding.code = Some(zeroize::Zeroizing::new(fixture_pairing_code()));
+        form(s, Flow::Join);
+        s.onboarding
+            .code
+            .replace_text(fixture_pairing_code().replace('-', " "));
     }),
-    // The other device paired: the code is gone and the vault is on its way.
+    // Where to get a code, from a terminal.
+    ("code-cli", |s| {
+        form(s, Flow::Join);
+        s.onboarding.source = crate::onboarding::Source::Cli;
+    }),
+    // Joining: the other device found.
     ("pairing", |s| {
-        welcome(s);
-        s.onboarding.device_ready = true;
-        s.onboarding.step = Step::Code;
-        s.onboarding.code = None;
+        joining_from(s);
         s.onboarding.pairing = Some(Pairing {
             vault: "personal".into(),
             inviter: "studio".into(),
         });
     }),
-    // The other device paired at 0.4 s; the vault arrives at 0.6 s.
+    // Joined: the vault waits for this device's passphrase.
+    ("join-passphrase", |s| {
+        join_passphrase(s);
+        s.onboarding
+            .passphrase
+            .replace_text("correct horse battery staple");
+        s.onboarding.passphrase.focused = false;
+        s.onboarding.repeat.focused = true;
+    }),
+    // The repeat doesn't match.
+    ("join-passphrase-wrong", |s| {
+        join_passphrase(s);
+        s.onboarding
+            .passphrase
+            .replace_text("correct horse battery staple");
+        s.onboarding
+            .repeat
+            .replace_text("correct horse battery stable");
+        s.onboarding.passphrase.focused = false;
+        s.onboarding.repeat.focused = true;
+    }),
+    // The other device admits this one at 0.4 s; the vault arrives at 0.6 s.
     ("joining", |s| {
-        welcome(s);
-        s.onboarding.device_ready = true;
-        s.onboarding.step = Step::Code;
-        s.onboarding.code = Some(zeroize::Zeroizing::new(fixture_pairing_code()));
+        joining_from(s);
         s.onboarding.worker = Worker::scripted(vec![
             (
                 0.4,
                 Progress::Paired {
                     vault: "personal".into(),
                     inviter: inviter(),
+                    passphrase: false,
                 },
             ),
             (0.6, Progress::Joined(Ok(vault_info("personal")))),
         ]);
     }),
+    // Joined personal from studio: the bolt thrown, before the vault opens.
+    ("joined", |s| {
+        joining_from(s);
+        s.onboarding.pairing = Some(Pairing {
+            vault: "personal".into(),
+            inviter: "studio".into(),
+        });
+        s.onboarding.worker =
+            Worker::scripted(vec![(0.0, Progress::Joined(Ok(vault_info("personal"))))]);
+    }),
     ("join-wrong-code", |s| {
-        join_notice(
-            s,
-            Severity::Caution,
-            "Someone tried a wrong code",
-            "Nothing was shared, and that code no longer works. Make a new one. If you didn’t try one yourself, someone may be trying to get in.",
-        );
+        join_notice(s, Severity::Neutral, "No device is showing that code.", "");
+        s.onboarding
+            .code
+            .replace_text(fixture_pairing_code().replace('-', " "));
     }),
     ("join-cancelled", |s| {
         join_notice(
             s,
             Severity::Neutral,
-            "Join cancelled",
-            "Nothing was shared. Make a new code when you’re ready.",
+            "Join cancelled. Nothing was saved.",
+            "",
         );
     }),
     ("join-failed", |s| {
         join_notice(
             s,
-            Severity::Danger,
-            "Couldn’t join",
-            "The daemon stopped. Try again.",
+            Severity::Neutral,
+            "Couldn’t join. The daemon stopped.",
+            "",
         );
     }),
     ("failed", failed),
@@ -210,7 +265,8 @@ pub(crate) const SCENES: &[Scene] = &[
         kind_scene(s, "passkey");
         s.ask_delete();
     }),
-    ("search", |s| {
+    // "git" typed: what matches, the first of it selected beside them.
+    ("vault-search", |s| {
         vault(s);
         s.search = rune::TextEdit::new("git");
         s.search.focused = true;
@@ -475,6 +531,13 @@ pub(crate) const SCENES: &[Scene] = &[
         s.hotkey = shortcut::Hotkey::new(Some(shortcut::default()), vec![shortcut::default()]);
         s.start_shortcut(false);
     }),
+    ("nudges", nudges),
+    // ⌘N under both nudges: they wait while the form is open.
+    ("new-login-nudges", |s| {
+        nudges(s);
+        s.new_item();
+        s.close_types();
+    }),
     // ⇧⌘Space was taken at launch: Settings says so and offers to try again.
     ("settings-unavailable", |s| {
         vault(s);
@@ -484,46 +547,6 @@ pub(crate) const SCENES: &[Scene] = &[
     }),
     // Settings on a Mac with Touch ID enabled.
     ("settings-touch-id", settings_touch_id),
-    ("pair-iphone-choose", |s| {
-        vault(s);
-        s.open_settings();
-        s.open_pair_iphone(&mut Tx::default());
-    }),
-    ("pair-iphone-qr", |s| {
-        vault(s);
-        s.open_settings();
-        if let Ok(qr) = crate::view::qr::QrMatrix::encode("dbjoin1:synthetic-scene-invite") {
-            s.pair_iphone.step = Some(crate::pair::Step::Qr {
-                qr,
-                fingerprint: "a1b2c3d4".into(),
-                transport_label: "Local Wi-Fi".into(),
-                listen_hint: "Same Wi-Fi · 192.168.1.42:51234".into(),
-                vaults: vec!["personal".into(), "work".into()],
-                left: 298,
-                until: None,
-            });
-        }
-    }),
-    ("pair-iphone-confirm", |s| {
-        vault(s);
-        s.open_settings();
-        s.pair_iphone.step = Some(crate::pair::Step::Confirm {
-            device_id: "0123456789abcdef0123456789abcdef".into(),
-            device_name: "Sam's iPhone".into(),
-            fingerprint: "a1b2c3d4".into(),
-            vaults: vec!["personal".into(), "work".into()],
-            approving: false,
-            decide: None,
-        });
-    }),
-    ("pair-iphone-done", |s| {
-        vault(s);
-        s.open_settings();
-        s.pair_iphone.step = Some(crate::pair::Step::Done {
-            device_name: "Sam's iPhone".into(),
-            vaults: vec!["personal".into(), "work".into()],
-        });
-    }),
     // The card, selected.
     ("card", |s| {
         vault(s);
@@ -569,20 +592,6 @@ pub(crate) const SCENES: &[Scene] = &[
         vault(s);
         s.nav.sheet = true;
     }),
-    // Password health: the Security view, an item's risk callout, and its Fix form.
-    ("security", |s| {
-        vault_with_health(s);
-        s.open_security();
-    }),
-    ("vault-risk", vault_with_health),
-    ("fix-password", |s| {
-        vault_with_health(s);
-        if let Some(id) = s.selected.clone() {
-            s.fix_finding(&id, None, &mut Tx::default());
-            generated(s);
-            s.copy = None;
-        }
-    }),
     // ⌘, on a Mac with Touch ID, the keys on its second row.
     ("settings-page", |s| {
         settings_touch_id(s);
@@ -594,16 +603,151 @@ pub(crate) const SCENES: &[Scene] = &[
         s.focus_row(crate::settings::Row::AutoLock);
         s.nav.menu = Some(crate::settings::Row::AutoLock);
     }),
-    // Recent activity shown, the keys on its row.
-    ("settings-activity", |s| {
-        settings_touch_id(s);
-        s.focus_row(crate::settings::Row::Activity);
-        s.activity.open = true;
+    // Devices, beside the rail: this one, one online and one away.
+    ("devices", devices),
+    // Add device: its code and QR code, two thirds of the code's life left.
+    ("devices-add", devices_add),
+    // Add device, the new device in: who joined, and a quiet Remove.
+    ("devices-joined", |s| {
+        devices_add(s);
+        s.devices.code = None;
+        s.devices.qr = None;
+        let romulus = deadbolt_proto::daemon::DeviceInfo {
+            id: "9b1c".repeat(16),
+            name: Some("romulus".into()),
+            this: false,
+            connected: true,
+            last_seen: None,
+        };
+        s.devices.joined = Some((romulus, s.clock));
+    }),
+    // Join a vault, from the vault switcher: the code field.
+    ("devices-join", |s| {
+        devices(s);
+        s.devices_mode(crate::devices::Mode::Join, &mut Tx::default());
+    }),
+    // New vault, from the vault switcher: its name typed.
+    ("devices-create", |s| {
+        devices(s);
+        s.devices_mode(crate::devices::Mode::Create, &mut Tx::default());
+        s.devices.field.replace_text("Work");
+    }),
+    // The keys on Chrome: its row lit, Remove… where its time would be.
+    ("devices-selected", |s| {
+        devices(s);
+        s.devices.row = Some(1);
+    }),
+    // Removing serenity, asked first.
+    ("devices-remove", |s| {
+        devices(s);
+        let id = "e5f6".repeat(16);
+        s.confirm_remove(&id, &mut Tx::default());
+    }),
+    // The rail's vault switcher, on Personal of two.
+    ("vault-switcher", two_vaults),
+    // Its menu open: the vaults, then New vault… and Join a vault….
+    ("vault-switcher-open", |s| {
+        two_vaults(s);
+        s.toggle_vault_menu();
+    }),
+    // Settings, the current vault's group first.
+    ("settings-vault", |s| {
+        two_vaults(s);
+        s.open_settings();
+    }),
+    // Leave Personal?, which three devices are in.
+    ("settings-leave", |s| {
+        two_vaults(s);
+        if let Some(status) = &mut s.status {
+            status.vaults[0].members = 3;
+        }
+        s.open_settings();
+        s.ask_leave(&mut Tx::default());
+    }),
+    // Leaving, and no other device took the removal.
+    ("settings-leave-unreachable", |s| {
+        two_vaults(s);
+        if let Some(status) = &mut s.status {
+            status.vaults[0].members = 3;
+        }
+        s.open_settings();
+        s.ask_leave(&mut Tx::default());
+        s.leave.unreachable = true;
+    }),
+    // Delete Personal?, this device alone in it: the name half typed.
+    ("settings-delete-vault", |s| {
+        two_vaults(s);
+        if let Some(status) = &mut s.status {
+            status.vaults[0].members = 1;
+        }
+        s.open_settings();
+        s.ask_leave(&mut Tx::default());
+        s.leave.field.replace_text("Pers");
+    }),
+    // Activity, beside the rail.
+    ("activity", |s| {
+        vault(s);
+        s.open_activity();
+        s.activity.loading = false;
         s.activity.entries = activity(crate::activity::now());
     }),
 ];
 
-/// What Settings' Recent activity lists: a terminal's read, the browser's
+/// The vault scene with a second vault, Work, beside Personal.
+fn two_vaults(s: &mut App) {
+    vault(s);
+    if let Some(status) = &mut s.status {
+        status.vaults[0].name = "Personal".into();
+        status.vaults.push(deadbolt_proto::daemon::VaultInfo {
+            id: "v2".into(),
+            name: "Work".into(),
+            default: false,
+            members: 2,
+            member: true,
+            error: None,
+        });
+    }
+    s.sync_vault();
+}
+
+/// Devices with Add device's sheet up: a code with 234 of its 300 seconds left.
+fn devices_add(s: &mut App) {
+    devices(s);
+    s.devices.mode = crate::devices::Mode::Add;
+    let expires = crate::activity::now() + 234;
+    s.devices.code = Some((
+        zeroize::Zeroizing::new("violin-garden-tiger-lamp".into()),
+        expires,
+    ));
+    s.devices.qr = crate::view::qr::QrMatrix::encode(
+        "dbjoin1:AQAB3f7c9a2e5d1b4c8a0f6e2d9b7a5c3e1f0d8b6a4c2e0f9d7b5a3c1e9f7d5b3a",
+    )
+    .ok();
+}
+
+/// Devices with the default vault's devices listed.
+fn devices(s: &mut App) {
+    use deadbolt_proto::daemon::DeviceInfo;
+    vault(s);
+    s.open_devices();
+    let now = crate::activity::now();
+    let device = |id: &str, name: &str, this, connected, ago: Option<u64>| DeviceInfo {
+        id: id.repeat(16),
+        name: Some(name.into()),
+        this,
+        connected,
+        last_seen: ago.map(|ago| now - ago),
+    };
+    s.devices.list = vec![
+        device("a1b2", "apollo", true, true, None),
+        device("c3d4", "Chrome", false, true, Some(60)),
+        device("e5f6", "serenity", false, false, Some(37 * 86400)),
+        device("f7a8", "Dax’s iPhone", false, false, Some(2 * 86400)),
+    ];
+    s.devices.loaded = true;
+}
+
+/// What Activity lists: a terminal's read, the browser's
 /// fill, this app's copy and a refused request, newest first.
 fn activity(now: u64) -> Vec<deadbolt_proto::daemon::ActivityEntry> {
     use deadbolt_proto::daemon::{ActivityEntry, ActivityItem, CallerInfo, Outcome, Tier};
@@ -708,6 +852,36 @@ pub(crate) const PANEL_SCENES: &[Scene] = &[
         s.select(None);
     }),
     ("failed", failed),
+    // An agent asks to fill a saved login in the browser without getting the password.
+    ("ask-browser-fill", |s| {
+        panel_vault(s);
+        s.search.focused = false;
+        s.ask = Some(Ask::fixture_browser_fill());
+    }),
+    // Branded site (`stripe.com`) browser-fill approval card.
+    ("ask-browser-fill-brand", |s| {
+        panel_vault(s);
+        s.search.focused = false;
+        s.ask = Some(Ask::fixture_browser_fill_brand());
+    }),
+    // Monogram fallback + sibling-subdomain (`Saved for …`) browser-fill approval card.
+    ("ask-browser-fill-subdomain", |s| {
+        panel_vault(s);
+        s.search.focused = false;
+        s.ask = Some(Ask::fixture_browser_fill_subdomain());
+    }),
+    // Multiple saved logins match the site: the person picks which one right on the card.
+    ("ask-browser-fill-picker", |s| {
+        panel_vault(s);
+        s.search.focused = false;
+        s.ask = Some(Ask::fixture_browser_fill_picker());
+    }),
+    // A browser profile asks to connect to Deadbolt for the first time.
+    ("ask-browser-enroll", |s| {
+        panel_vault(s);
+        s.search.focused = false;
+        s.ask = Some(Ask::fixture_browser_enroll());
+    }),
     // An agent asks to run one command with the OpenAI key brokered.
     ("ask-broker", |s| {
         panel_vault(s);

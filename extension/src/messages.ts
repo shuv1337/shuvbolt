@@ -1,12 +1,14 @@
 export type { CredentialSignal } from "./protocol"
 
-// Messages inside the extension: content scripts, the inline menu and the
-// popup all talk to the background worker, which alone talks to the native
-// host. Secrets appear only in FillValues, sent by the background to the one
-// document and form the user chose to fill, and in a capture, sent by a
-// content script after the user submitted a login form.
+// Messages inside the extension: content scripts, the inline menu, the
+// popup and the vault page all talk to the background worker, which alone
+// talks to the vault (bg/local.ts). Secrets appear only in FillValues, sent
+// by the background to the one document and form the user chose to fill, in
+// a capture, sent by a content script after the user submitted a login form,
+// and in the vault page's own requests.
 
 import type { LearnSession, LearnStep, TimelineEvent } from "./learn"
+import type { AutoLock } from "./bg/auto-lock"
 import type { StoredIcon } from "./ui/icon-store"
 import type { Account, CardCopyField, CardField, Change, FieldRules, FormCard, FormField as HostField, FormIdentity, FormKind, HostStatus, IdentityField } from "./protocol"
 
@@ -136,8 +138,12 @@ export type Status =
   /** The daemon went away (quit, or restarting for an update): nothing is locked, there's nothing to ask. The host says `started` when one is back. */
   | { state: "stopped" }
   /** `touchId`: locked, and Touch ID can unlock it now. `enroll` (with locked): unlocked, but this browser profile isn't connected yet; the unlock row connects it. */
-  | { state: Exclude<HostStatus, "ready">; detail?: string; touchId?: boolean; enroll?: true }
-  | { state: "ready"; version: string }
+  /** `device`: the vault is this extension's own (bg/local.ts): it's set up, unlocked and locked here. */
+  | { state: Exclude<HostStatus, "ready">; detail?: string; touchId?: boolean; enroll?: true; device?: true }
+  | { state: "ready"; version: string; device?: true }
+
+/** Whether the status is of this extension's own vault (bg/local.ts). */
+export const ownVault = (status: Status): boolean => "device" in status && status.device === true
 
 /** Value-free provider step; its opaque handle fixes the controls before an RPC. */
 export interface ProviderReport {
@@ -229,7 +235,7 @@ export type ToBackground =
   | { type: "db:menu-load"; token: string; parent: string }
   | { type: "db:menu-pick"; token: string; ref: string }
   | { type: "db:menu-generate"; token: string }
-  /** The user picked "Unlock Deadbolt" in the locked menu (see bg/unlock.ts). Answers with a PickReply. */
+  /** The user picked "Unlock Shuvbolt" in the locked menu (see bg/unlock.ts). Answers with a PickReply. */
   | { type: "db:menu-unlock"; token: string }
   /** The user picked a "Sign in with …" row: point at the site's button for it (see SignInReply). */
   | { type: "db:menu-signin"; token: string; ref: string }
@@ -263,10 +269,15 @@ export type ToBackground =
   | { type: "db:popup-learn"; tabId: number; on: boolean }
   /** The tab's finished recording: its log for Download (a RecordedReply), or Delete it, or put it away. */
   | { type: "db:popup-recorded"; tabId: number; action: "download" | "delete" | "dismiss" }
-  /** "Open Deadbolt": bring the app's window forward (bg/host.ts). Answers whether it opened. */
+  /** "Open Shuvbolt": bring the app's window forward (bg/host.ts). Answers whether it opened. */
   | { type: "db:open-app" }
-  /** "Unlock Deadbolt" from the locked toolbar popup: triggers quick unlock or opens the app. */
+  /** "Unlock Shuvbolt" from the locked toolbar popup: triggers quick unlock or opens the app. */
   | { type: "db:popup-unlock" }
+  // the extension's own vault (bg/local.ts), from the vault page and the popup
+  /** One request for the vault (crates/ext-core's `Page`). Answers with a PageReply. */
+  | { type: "db:vault"; request: { type: string; [key: string]: unknown } }
+  /** The auto-lock setting (bg/auto-lock.ts), changed when `set` is given. Answers with it. */
+  | { type: "db:auto-lock"; set?: AutoLock }
   // passkeys (bg/passkeys.ts): the content script relays the page's hook
   /** `request`: the hook's id for the call; `options`: the page's options, checked in the background. */
   | { type: "pk:get" | "pk:create"; request: number; options: unknown; allowed: boolean }
@@ -298,7 +309,7 @@ export type ToContent =
    * daemon once the page has it. `notice`: a sign-in session's step filled
    * without a pick shows a pill on the field, with this token for its frame.
    */
-  | { type: "db:fill"; values: FillValues; form: number; approval: string; generated?: string; intoPassword?: true; notice?: string; automatic?: true }
+  | { type: "db:fill"; values: FillValues; form: number; approval: string; generated?: string; intoPassword?: true; notice?: string; automatic?: true; agent?: true; account?: string }
   /** The daemon kept the generated password filled under this id: a submit names it by id from now on. */
   | { type: "db:generated"; generated: string }
   /**
@@ -317,7 +328,7 @@ export type ToContent =
    * `shell`: the submit hasn't failed and this is the document that made
    * it, so a single-page app's signed-in shell may count (see pageFacts).
    */
-  | { type: "db:probe"; username?: string; shell?: true }
+  | { type: "db:probe"; username?: string; shell?: true; agent?: true }
   /**
    * Point at the site's own "Sign in with <provider>" button, if one shows;
    * answers whether it found one. The user clicks it, never Deadbolt.
@@ -331,7 +342,7 @@ export type ToContent =
   | { type: "db:resize-menu"; token: string; height: number; width?: number; mode?: SurfaceMode }
   /**
    * The user asked for the account menu (the fill shortcut, or with
-   * `context`, "Fill with Deadbolt" in a field's context menu; see
+   * `context`, "Fill with Shuvbolt" in a field's context menu; see
    * bg/doors.ts): on the focused field, or the one the context menu was for.
    */
   | { type: "db:manual-open"; context?: boolean }
@@ -357,7 +368,7 @@ export type ToContent =
    * nothing as fully visible while anything shows in the top layer. Answers
    * whether nothing of Deadbolt's shows now; asked about another token (or
    * ""), it touches nothing, unless told to `clear`: then a menu or sign-in
-   * offer of Deadbolt's own closes first ("menus"), and a save offer too
+   * offer of Shuvbolt's own closes first ("menus"), and a save offer too
    * ("all", the toolbar popup's Fill). Never a passkey prompt, never a pill.
    */
   | { type: "db:hold"; token: string; hold: boolean; clear?: "menus" | "all"; keep?: true }
@@ -372,7 +383,7 @@ export type ToContent =
   | { type: "db:signin-offer"; token: string }
   /** Multi-step automatic sign-in progress forwarded to the active corner pill (see bg/corner-pill.ts). */
   | { type: "db:menu-flow"; token: string; state: FlowState; message?: string }
-  | { type: "db:auth-probe"; fresh?: boolean }
+  | { type: "db:auth-probe"; fresh?: boolean; agent?: true }
   | { type: "db:signin-go"; action: string; account?: string }
   | { type: "db:signin-retry" }
   /**
@@ -421,6 +432,22 @@ export interface PageFacts {
   loginish: boolean
 }
 
+/** `db:probe` with `agent: true`: value-free second-factor and safety flags for `bg/agent.ts`. */
+export interface AgentFacts extends PageFacts {
+  /** `document.hidden` in the top document. */
+  hidden: boolean
+  /** A visible one-time code input (`role === "otp"`) shows on the page. */
+  code: boolean
+  /** That code input's prompt describes SMS, email, call or push delivery (`deliveredCode`). */
+  delivered: boolean
+  /** The page asks for an app-push / mobile notification approval rather than SMS/email code entry. */
+  appPush: boolean
+  /** The page asks for a passkey or security-key second factor. */
+  passkey: boolean
+  /** The page or form scope matches `NOT_SIGN_IN` (payment, transfer, delete, disable 2FA, re-authenticate). */
+  notSignIn: boolean
+}
+
 /** A rectangle in a frame's viewport, in CSS pixels. */
 export interface Box {
   left: number
@@ -465,6 +492,8 @@ export interface FillAck {
   filled: FieldRole[]
   /** A generated password a new-password box's `pattern` doesn't take: nothing was written. */
   rejected?: boolean
+  /** A field skipped because the saved value exceeds its `maxlength` attribute (page-declared limit, never the secret's length). */
+  tooLong?: { role: FieldRole; maxLength: number }
   /** A sign-in session's step in a frame: where the last field written shows in the frame's viewport, for its pill in the top page. */
   box?: Box
 }
@@ -511,7 +540,7 @@ export type MenuLoadReply =
    * opens the icon store from here (see ui/icon-store.ts). Off, rows show no icon.
    * `reveal`: those hosts whose icon no menu has dithered in yet this browser session.
    */
-  /** `teach`: the fields are ones the user asked to fill by hand, and a pick teaches Deadbolt the form (bg/recipes.ts). */
+  /** `teach`: the fields are ones the user asked to fill by hand, and a pick teaches Shuvbolt the form (bg/recipes.ts). */
   /** `fillsOnly`: a corner offer for a sign-in framed in the page (bg/universal.ts): a pick fills that frame and submits nothing. */
   | { kind: "accounts"; site: string; accounts: Account[]; focused: FieldRole; passkeys?: MenuPasskey[]; continueAs?: boolean; universal?: boolean; fillsOnly?: boolean; signsIn?: string[]; icons?: Record<string, StoredIcon | null>; reveal?: string[]; teach?: boolean }
   | { kind: "generate"; site: string }
@@ -525,7 +554,7 @@ export type MenuLoadReply =
   | { kind: "forms"; form: FormKind; site: string; identities: FormIdentity[]; cards: FormCard[]; into?: string; verify: boolean; passphrase?: boolean; fills?: Record<string, string[]> }
   /** A pill on a field a sign-in session's step just filled ("Password filled"). */
   | { kind: "notice"; label: string; title: string }
-  /** `unlock`: the row unlocks from here ("Unlock Deadbolt", see bg/unlock.ts) rather than only saying it's locked. `site`: the corner offer's page, which its locked row names. */
+  /** `unlock`: the row unlocks from here ("Unlock Shuvbolt", see bg/unlock.ts) rather than only saying it's locked. `site`: the corner offer's page, which its locked row names. */
   | { kind: "status"; status: Status; unlock?: boolean; universal?: boolean; site?: string }
   /**
    * The save offer's surface: what it may show. Never the password, a card's
@@ -534,14 +563,14 @@ export type MenuLoadReply =
    */
   | { kind: "offer"; site: string; username: string; update: boolean; what?: SaveWhat; changes?: string; change?: string; saveNew?: boolean }
 
-/** The answer to "Unlock Deadbolt": `app` when Deadbolt's window came forward for the passphrase, rather than Touch ID. */
+/** The answer to "Unlock Shuvbolt": `app` when Shuvbolt's window came forward for the passphrase, rather than Touch ID. */
 export type UnlockReply = { ok: true; app: boolean } | { ok: false; message: string }
 
 /** `submitted`: the pick signed in (see Autofill.startAutomatic) and its form went on, beyond a fill. */
 /** Progress of a multi-step automatic sign-in reported to the corner pill. */
 export type FlowState = "step" | "done" | "stop" | "failed"
 
-export type PickReply = { ok: true; submitted?: boolean; continues?: true } | { ok: false; message: string }
+export type PickReply = { ok: true; submitted?: boolean; continues?: true; warning?: string } | { ok: false; message: string }
 
 /** The answer to a "Sign in with …" pick: whether the site's button was found and is being pointed at. */
 export type SignInReply = { ok: true; found: boolean; provider: string } | { ok: false; message: string }
@@ -640,7 +669,7 @@ export interface MenuPasskey {
 export type HookReply = { credential: Record<string, string> } | { fallback: true; later?: true } | { error: { name: string; message: string } }
 
 /**
- * What the popup asks about a page's passkey call. `verify`: Deadbolt asks
+ * What the popup asks about a page's passkey call. `verify`: Shuvbolt asks
  * for Touch ID before it signs. `passphrase`: this Mac has no Touch ID to
  * offer, so the popup asks for the vault's passphrase and, on a wrong one,
  * keeps asking in place: the page's own call never fails for a typo.
@@ -652,7 +681,7 @@ export type PasskeyPrompt = {
   passphrase?: boolean
 } & (
   | { kind: "get"; passkeys: Array<{ ref: string; vault: string; username?: string; created?: string; verified?: boolean }> }
-  /** `registered`: the site already has one of its excluded passkeys in Deadbolt. */
+  /** `registered`: the site already has one of its excluded passkeys in Shuvbolt. */
   | { kind: "create"; username: string; registered: boolean }
 )
 

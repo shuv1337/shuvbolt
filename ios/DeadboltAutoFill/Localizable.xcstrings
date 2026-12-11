@@ -1,0 +1,141 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "All" : {
+
+    },
+    "App" : {
+
+    },
+    "AutoFill unavailable" : {
+
+    },
+    "AutoFill's keys don't match. Open Shuvbolt to refresh them." : {
+
+    },
+    "AutoFill's keys expired. Open Shuvbolt once to renew them." : {
+
+    },
+    "Cancel" : {
+
+    },
+    "Couldn't save password" : {
+
+    },
+    "Shuvbolt updated this vault. Open Shuvbolt once to refresh AutoFill." : {
+
+    },
+    "Fill from Shuvbolt" : {
+
+    },
+    "Insert from Shuvbolt" : {
+
+    },
+    "Insert text" : {
+
+    },
+    "Login" : {
+
+    },
+    "No codes" : {
+
+    },
+    "No passwords" : {
+
+    },
+    "No vault available to save this password." : {
+
+    },
+    "No vaults yet. Open Shuvbolt to add one." : {
+
+    },
+    "One-time code" : {
+
+    },
+    "One-time codes" : {
+
+    },
+    "Open Shuvbolt afterwards to sync it to your other devices." : {
+
+    },
+    "Passkey" : {
+
+    },
+    "Password" : {
+
+    },
+    "Passwords" : {
+
+    },
+    "Results" : {
+
+    },
+    "Save a passkey for %@" : {
+
+    },
+    "Save passkey" : {
+
+    },
+    "Save password" : {
+
+    },
+    "Save password for %@" : {
+
+    },
+    "Save to" : {
+
+    },
+    "Saving…" : {
+
+    },
+    "Sign in to %@" : {
+
+    },
+    "Suggested" : {
+
+    },
+    "That item is gone." : {
+
+    },
+    "This item has no one-time code." : {
+
+    },
+    "This item has no password." : {
+
+    },
+    "Title" : {
+
+    },
+    "Unlock to fill" : {
+
+    },
+    "Unlock to insert" : {
+
+    },
+    "Unlock to save" : {
+
+    },
+    "Update password" : {
+
+    },
+    "Use %@" : {
+
+    },
+    "Username" : {
+
+    },
+    "Vault" : {
+
+    },
+    "Website" : {
+
+    },
+    "this account" : {
+
+    },
+    "••••••••••••" : {
+
+    }
+  },
+  "version" : "1.0"
+}

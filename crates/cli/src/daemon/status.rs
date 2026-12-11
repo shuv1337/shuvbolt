@@ -110,6 +110,10 @@ impl Daemon {
             .iter()
             .map(|net| *net.as_bytes())
             .collect();
+        self.introductions.store(
+            session.vaults.values().any(|v| v.is_member(&session.id)),
+            Ordering::SeqCst,
+        );
         let closed = session.node.enforce_membership();
         if closed > 0 {
             info!(closed, "closed sync connections to removed devices");
@@ -119,6 +123,8 @@ impl Daemon {
             && !session.vaults.values().any(|v| v.is_member(&session.id))
         {
             drop(session.store.clear_biometric());
+            #[cfg(windows)]
+            super::biometric::windows::delete_mode_b_volatile_secret(&self.paths.data);
             self.biometric_was_enrolled.store(false, Ordering::SeqCst);
             *lock(&self.biometric_slot) = None;
         }
@@ -149,7 +155,8 @@ impl Daemon {
         if let Some(status) = *lock(&self.biometric_status_override) {
             return status;
         }
-        tokio::task::spawn_blocking(biometric::refresh_status)
+        let data_dir = self.paths.data.clone();
+        tokio::task::spawn_blocking(move || biometric::refresh_status_for(&data_dir))
             .await
             .unwrap_or_default()
     }

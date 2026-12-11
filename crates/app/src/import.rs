@@ -120,7 +120,7 @@ impl App {
     }
 
     /// The import view takes the vault's pane, closing whichever had it
-    /// (Settings, Recently Deleted, Security or the install page).
+    /// (Settings, Recently Deleted or the install page).
     fn enter_import(&mut self) {
         self.edit.delete = None;
         self.set_pane(VaultPane::Import);
@@ -407,7 +407,9 @@ impl App {
 
 /// ⇧⌘I, Import Passwords…'s key.
 pub fn is_shortcut(ev: &KeyEvent) -> bool {
-    ev.is_command('i') && ev.mods.shift && !ev.mods.alt && !ev.mods.ctrl
+    crate::keys::primary(rune::ChordKey::Char('i'))
+        .with(rune::ChordMod::Shift)
+        .matches(ev)
 }
 
 /// Whether the window takes this file from a drag.

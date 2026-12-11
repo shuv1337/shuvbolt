@@ -74,9 +74,29 @@ fn cap(k: &Kit, key: &str) -> El {
         .a11y_hidden()
 }
 
+fn platform_face(key: &str) -> &str {
+    if cfg!(target_os = "macos") {
+        return key;
+    }
+    match key {
+        "⌘" | "⌃" => "Ctrl",
+        "⇧" => "Shift",
+        "⌥" => "Alt",
+        "⌫" => "Backspace",
+        "⇥" => "Tab",
+        "↵" | "⏎" => "Enter",
+        "esc" => "Esc",
+        _ => key,
+    }
+}
+
 /// A chord's caps, left to right (`["⌘", "K"]`), read out as one group.
 pub(crate) fn keys<S: AsRef<str>>(k: &Kit, keys: &[S]) -> El {
-    let label = keys.iter().map(AsRef::as_ref).collect::<Vec<_>>().join(" ");
+    let label = keys
+        .iter()
+        .map(|key| platform_face(key.as_ref()))
+        .collect::<Vec<_>>()
+        .join(" ");
     row()
         .role("group")
         .label(label)
@@ -86,7 +106,7 @@ pub(crate) fn keys<S: AsRef<str>>(k: &Kit, keys: &[S]) -> El {
         .children(
             keys.iter()
                 .enumerate()
-                .map(|(i, key)| cap(k, key.as_ref()).key(format!("key{i}"))),
+                .map(|(i, key)| cap(k, platform_face(key.as_ref())).key(format!("key{i}"))),
         )
 }
 

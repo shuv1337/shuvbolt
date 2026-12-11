@@ -95,9 +95,35 @@ export async function readyPlan(step: () => SubmitStep | null, waitMs = ENABLE_W
 }
 
 /** Whether the scope, or the page's title and headings, say it's for something other than signing in. */
-function notSignIn(scope: Element | null | undefined): boolean {
+export function notSignIn(scope: Element | null | undefined): boolean {
   const text = [document.title, ...Array.from(document.querySelectorAll<HTMLElement>("h1, h2, h3, [role=heading]"), (el) => el.innerText), (scope as HTMLElement | null)?.innerText ?? ""]
   return text.some((t) => t.length > 20_000 || NOT_SIGN_IN.test(t))
+}
+
+/**
+ * Form-scoped check for `agentFacts` and agent fills: inspects only the form
+ * container holding `fields` (plus `document.title` when the container has no
+ * heading of its own) so unrelated marketing/dashboard headings ("Payments")
+ * elsewhere on the page never misclassify a real login or signed-in app.
+ */
+export function formNotSignIn(fields: Field[]): boolean {
+  if (!fields.length) return false
+  const container =
+    fields[0].el.form ??
+    fields[0].el.closest<HTMLElement>("dialog, [role=dialog], [role=form]") ??
+    fields[0].el.parentElement
+  if (!container) return NOT_SIGN_IN.test(document.title)
+  const headings = Array.from(
+    container.querySelectorAll<HTMLElement>("h1, h2, h3, h4, legend, [role=heading]"),
+    (el) => el.innerText ?? el.textContent ?? "",
+  ).filter(Boolean)
+  const controls = Array.from(
+    container.querySelectorAll<HTMLElement>(BUTTONS),
+    (el) => visibleLabel(el),
+  ).filter(Boolean)
+  const own = (container.innerText ?? container.textContent ?? "").slice(0, 4_000)
+  const parts = [...(headings.length ? headings : [document.title]), ...controls, own]
+  return parts.some((t) => NOT_SIGN_IN.test(t))
 }
 
 /**
@@ -133,8 +159,25 @@ export interface SubmitPlan {
 }
 export type Refusal = "insecure" | "kind" | "button" | "scope" | "destination" | "captcha" | "values" | "first" | "purpose" | "error" | "delivered"
 
-/** An action that goes nowhere of its own: none, empty, "#", or React 19's javascript: placeholder. */
-const noAction = (action: string | null | undefined) => action == null || /^\s*#?\s*$/.test(action) || /^\s*javascript:/i.test(action)
+/** An action that goes nowhere of its own: none, empty, "#", or a javascript: placeholder (even wrapped in literal quotes). */
+export function noAction(action: string | null | undefined): boolean {
+  if (action == null) return true
+  const trimmed = action.trim()
+  if (!trimmed || trimmed === "#") return true
+  const unquoted =
+    trimmed.length >= 2 && ((trimmed.startsWith("'") && trimmed.endsWith("'")) || (trimmed.startsWith('"') && trimmed.endsWith('"')))
+      ? trimmed.slice(1, -1).trim()
+      : trimmed
+  return /^javascript:/i.test(unquoted)
+}
+
+/** Whether a browsing-context `target` stays in this frame (allowing `_top` and `_parent` only in the top-level window). */
+export function staysInFrame(target: string | null | undefined): boolean {
+  if (!target) return true
+  const lower = target.replace(/[A-Z]/g, (c) => c.toLowerCase())
+  if (lower === "_self") return true
+  return (lower === "_top" || lower === "_parent") && window === window.top
+}
 
 /**
  * Whether a form's submit is only its page script's: no method on the form
@@ -233,8 +276,9 @@ function formScope(form: HTMLFormElement, fields: Field[], button: HTMLElement):
   }
   const method = control?.hasAttribute("formmethod") ? control.formMethod : form.method
   // The browsing context it goes to: the submitter's, the form's, else the document's <base target>.
-  const target = button.getAttribute("formtarget") ?? form.getAttribute("target") ?? document.querySelector("base[target]")?.getAttribute("target") ?? ""
-  if (target && target !== "_self") return "destination"
+  const submits = !!control && (control.type === "submit" || control.type === "image")
+  const target = (submits ? control.getAttribute("formtarget") : null) ?? form.getAttribute("target") ?? document.querySelector("base[target]")?.getAttribute("target") ?? ""
+  if (!staysInFrame(target)) return "destination"
   // A sign-in posts; a GET or dialog form is allowed only when its page's script handles submit.
   if (method !== "post") return (method === "get" || method === "dialog") && scriptHandled(form, control) && !searchLike(form) ? scope : "destination"
   const destination = button.getAttribute("formaction") ?? form.getAttribute("action") ?? location.href

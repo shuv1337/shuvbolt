@@ -85,6 +85,7 @@ impl AskState {
     }
 
     #[cfg(test)]
+    #[cfg(unix)]
     pub(super) fn was_seen(&self, hash: &[u8; 32]) -> bool {
         let now = super::super::session::now();
         self.seen_remote.get(hash).is_some_and(|exp| *exp > now)
@@ -297,6 +298,10 @@ impl AskHub {
         self.unlocked.send_modify(|n| *n = n.wrapping_add(1));
     }
 
+    pub(in crate::daemon) fn subscribe_unlocked(&self) -> watch::Receiver<u64> {
+        self.unlocked.subscribe()
+    }
+
     pub(super) fn ensure_not_cooling(&self, scope: &str) -> Result<()> {
         let now = Instant::now();
         let mut state = lock(&self.state);
@@ -468,10 +473,17 @@ pub(super) fn scrub_pre_approval_error(error: anyhow::Error) -> anyhow::Error {
             ErrorCode::NotFound,
             "requested credential or field was not found",
         ),
-        Some(ErrorCode::Forbidden) => fail(
-            ErrorCode::Forbidden,
-            "requested credential is not permitted",
-        ),
+        Some(ErrorCode::Forbidden) => {
+            let text = error.to_string();
+            let msg = if text.contains("SSH private") {
+                "SSH private material cannot be brokered over HTTP"
+            } else if text.contains("one-time password") {
+                "one-time password codes cannot be brokered over HTTP"
+            } else {
+                "requested credential is not permitted"
+            };
+            fail(ErrorCode::Forbidden, msg)
+        }
         _ => fail(
             ErrorCode::Failed,
             "requested credential cannot be brokered; specify an exact non-file credential field",
@@ -495,13 +507,11 @@ impl Daemon {
         let mut titles = Vec::new();
         let mut rows: Vec<(ResolvedTarget, String, String)> = Vec::new();
         for r in parsed {
-            let found = find(s, r, now).map_err(scrub_pre_approval_error)?;
-            if found.file {
-                return Err(fail(
-                    ErrorCode::Failed,
-                    "requested credential cannot be brokered; file fields are not supported",
-                ));
-            }
+            let resolved = lookup(s, r, now).map_err(scrub_pre_approval_error)?;
+            resolved
+                .ensure_brokerable()
+                .map_err(scrub_pre_approval_error)?;
+            let found = resolved.secret;
             let vid = s
                 .resolve(Some(&found.vault))
                 .map_err(scrub_pre_approval_error)?;
@@ -551,7 +561,9 @@ impl Daemon {
             self.watchers.clear_ask(id.to_owned());
             if let Some(meta) = meta {
                 let reason = match outcome {
-                    Outcome::Cancelled => WithdrawReason::Cancelled,
+                    Outcome::Cancelled | Outcome::Decided(AskDecision::Cancel) => {
+                        WithdrawReason::Cancelled
+                    }
                     _ => WithdrawReason::Settled,
                 };
                 self.retire_flight(meta, reason);

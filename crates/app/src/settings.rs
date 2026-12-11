@@ -66,6 +66,11 @@ pub fn available_methods(s: &App) -> Vec<UnlockMethod> {
 /// them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Row {
+    Appearance,
+    /// The current vault's name, typed over to rename it.
+    VaultName,
+    /// Leave vault…, or Delete vault… when this device alone is in it.
+    Leave,
     QuickUnlock,
     AppleWatch,
     PassphraseAfter,
@@ -74,16 +79,16 @@ pub enum Row {
     LockOnScreenLock,
     PasskeyGrace,
     Clear,
-    Breaches,
     Shortcut,
     Command,
-    PairIphone,
-    Activity,
 }
 
 impl Row {
-    pub(crate) fn key(self) -> &'static str {
+    pub fn key(self) -> &'static str {
         match self {
+            Row::Appearance => "appearance",
+            Row::VaultName => "vault-name",
+            Row::Leave => "leave",
             Row::QuickUnlock => "quick-unlock",
             Row::AppleWatch => "apple-watch",
             Row::PassphraseAfter => "passphrase-after",
@@ -92,11 +97,8 @@ impl Row {
             Row::LockOnScreenLock => "lock-on-screen-lock",
             Row::PasskeyGrace => "passkey-grace",
             Row::Clear => "clear",
-            Row::Breaches => "breaches",
             Row::Shortcut => "shortcut",
             Row::Command => "command",
-            Row::PairIphone => "pair-iphone",
-            Row::Activity => "activity-row",
         }
     }
 
@@ -104,7 +106,8 @@ impl Row {
     pub(crate) fn is_choice(self) -> bool {
         matches!(
             self,
-            Row::QuickUnlock
+            Row::Appearance
+                | Row::QuickUnlock
                 | Row::PassphraseAfter
                 | Row::AutoLock
                 | Row::PasskeyGrace
@@ -116,6 +119,10 @@ impl Row {
 /// The rows the page shows, in order.
 pub fn rows(s: &App) -> Vec<Row> {
     let mut rows = Vec::new();
+    if s.current_vault().is_some() {
+        rows.push(Row::VaultName);
+        rows.push(Row::Leave);
+    }
     if available_methods(s).len() > 1 {
         rows.push(Row::QuickUnlock);
         if s.show_watch_toggle() {
@@ -130,21 +137,18 @@ pub fn rows(s: &App) -> Vec<Row> {
     rows.push(Row::LockOnScreenLock);
     rows.push(Row::PasskeyGrace);
     rows.push(Row::Clear);
-    rows.push(Row::Breaches);
+    rows.push(Row::Appearance);
     rows.push(Row::Shortcut);
     if s.installer.is_some() {
         rows.push(Row::Command);
     }
-    if s.can_pair_iphone() {
-        rows.push(Row::PairIphone);
-    }
-    rows.push(Row::Activity);
     rows
 }
 
 /// One value a choice row's menu offers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Pick {
+    Appearance(crate::appearance::Theme),
     Method(UnlockMethod),
     Cadence(Option<u64>),
     Timeout(Option<u64>),
@@ -156,6 +160,7 @@ impl Pick {
     /// The value as the menu and the row's control say it.
     pub(crate) fn words(self, s: &App) -> String {
         match self {
+            Pick::Appearance(theme) => theme.name().to_owned(),
             Pick::Method(m) => method_words(s, m).to_owned(),
             Pick::Cadence(secs) => cadence_words(s.unlock_method(), secs),
             Pick::Timeout(secs) => timeout_words(secs),
@@ -169,6 +174,10 @@ impl Pick {
 /// What a choice row's menu offers, in order; empty for any other row.
 pub(crate) fn picks(s: &App, row: Row) -> Vec<Pick> {
     match row {
+        Row::Appearance => crate::appearance::Theme::ALL
+            .into_iter()
+            .map(Pick::Appearance)
+            .collect(),
         Row::QuickUnlock => available_methods(s).into_iter().map(Pick::Method).collect(),
         Row::PassphraseAfter => cadence_steps(s.unlock_method())
             .iter()
@@ -186,6 +195,7 @@ pub(crate) fn picks(s: &App, row: Row) -> Vec<Pick> {
 /// its menu doesn't offer; the row still says it.
 pub(crate) fn picked(s: &App, row: Row) -> Option<Pick> {
     match row {
+        Row::Appearance => Some(Pick::Appearance(s.theme)),
         Row::QuickUnlock => Some(Pick::Method(s.unlock_method())),
         Row::PassphraseAfter => Some(Pick::Cadence(s.passphrase_after_secs())),
         Row::AutoLock => Some(Pick::Timeout(s.unlock_timeout_secs())),
@@ -217,6 +227,10 @@ impl App {
         // closes it on Esc.
         if self.open_menu().is_some() {
             return false;
+        }
+        // The vault's name field takes typing; ↵ and Esc are its own.
+        if self.switcher.name.focused {
+            return self.vault_name_key(ev, tx);
         }
         if tx.focused() == Some("recorder") {
             self.focus_row(Row::Shortcut);
@@ -331,6 +345,7 @@ impl App {
     /// ← and → on a row that steps through values.
     fn adjust(&mut self, row: Option<Row>, by: isize) {
         match row {
+            Some(Row::Appearance) => self.step_theme(by as i32),
             Some(Row::QuickUnlock) => self.step_unlock_method(by),
             Some(Row::PassphraseAfter) => self.step_passphrase_after(by),
             Some(Row::AutoLock) => self.step_unlock_timeout(by),
@@ -351,9 +366,15 @@ impl App {
                 self.nav.menu = Some(row);
             }
             Some(Row::AppleWatch) => self.toggle_apple_watch(),
+            Some(Row::VaultName) => {
+                tx.instant();
+                self.switcher.name.focused = true;
+                self.switcher.name.set_caret(self.switcher.name.text.len());
+                tx.focus("vault-rename", false);
+            }
+            Some(Row::Leave) => self.ask_leave(tx),
             Some(Row::LockOnSleep) => self.toggle_lock_on_sleep(),
             Some(Row::LockOnScreenLock) => self.toggle_lock_on_screen_lock(),
-            Some(Row::Breaches) => self.toggle_breach_checks(),
             // The recorder takes the keys' focus, as a press on it does, so
             // the chord comes from the physical keyboard either way.
             Some(Row::Shortcut) => {
@@ -366,8 +387,6 @@ impl App {
                 self.close_settings();
                 self.show_installer();
             }
-            Some(Row::PairIphone) => self.open_pair_iphone(tx),
-            Some(Row::Activity) => self.toggle_activity(tx),
             Some(_) | None => {}
         }
     }
@@ -400,6 +419,7 @@ impl App {
             return;
         };
         match pick {
+            Pick::Appearance(theme) => self.set_theme(theme),
             Pick::Method(next) => self.set_unlock_method(next),
             Pick::Cadence(next) => self.set_passphrase_after(next),
             Pick::Timeout(next) => self.set_unlock_timeout(next),
@@ -676,13 +696,6 @@ impl App {
             .map_or(DEFAULT_CLIPBOARD_CLEAR_SECS, |s| s.clipboard_clear_secs)
     }
 
-    /// Whether opt-in breach checks are on, from the daemon's status.
-    pub fn breach_checks_enabled(&self) -> bool {
-        self.status
-            .as_ref()
-            .is_some_and(|s| s.breach_checks_enabled)
-    }
-
     /// A settings change landed: its status is the truth now, so the row's
     /// optimistic value is replaced by what the daemon saved. A failure keeps
     /// the row's message and asks for the status that undoes the guess.
@@ -764,8 +777,20 @@ fn timeout_words(secs: Option<u64>) -> String {
 fn method_words(s: &App, method: UnlockMethod) -> &'static str {
     match method {
         UnlockMethod::Passphrase => "Off",
-        UnlockMethod::TouchId => approval(s).name(),
-        UnlockMethod::DeviceSession => "With this Mac",
+        UnlockMethod::TouchId => {
+            if cfg!(windows) {
+                "Windows Hello"
+            } else {
+                approval(s).name()
+            }
+        }
+        UnlockMethod::DeviceSession => {
+            if cfg!(target_os = "macos") {
+                "With this Mac"
+            } else {
+                "With this PC"
+            }
+        }
     }
 }
 
