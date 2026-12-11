@@ -23,11 +23,17 @@ fn match_only_same_account_under_the_rp_in_one_vault() {
         ("github.io", "alice.github.io", false),
         ("alice.github.io", "bob.github.io", false),
         ("alice.github.io", "sub.alice.github.io", true),
+        // The host is under the RP, but s3.amazonaws.com is a private suffix.
+        ("amazonaws.com", "bucket.s3.amazonaws.com", false),
         ("co.uk", "shop.co.uk", false),
         ("127.0.0.1", "127.0.0.1", false),
         ("localhost", "localhost:3000", true),
         ("xn--bcher-kva.de", "bücher.de", true),
     ] {
+        if rp == "amazonaws.com" {
+            assert!(crate::site::valid_rp_id(rp).is_ok());
+            assert!(crate::site::valid_domain(url));
+        }
         item.fields
             .insert("url".into(), Field::new(FieldType::Url, url));
         let found = match_login(std::slice::from_ref(&item), rp, " sAM");
