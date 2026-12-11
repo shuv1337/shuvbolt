@@ -157,9 +157,9 @@ describe("auto-lock", () => {
       alarms: { create: async () => {}, onAlarm: { addListener: () => {} } },
       idle: { onStateChanged: { addListener: (listener: typeof idleChanged) => { idleChanged = listener } } },
     })
-    let fail = false
+    let error: "locked" | "not-initialized" | null | undefined
     const { off, locks, asked } = offscreen(() => hello("ready"), () =>
-      fail ? { error: { code: null, message: "unreachable" } } : { ok: null },
+      error === undefined ? { ok: null } : { error: { code: error, message: "couldn't clear the window" } },
     )
     const vault = new LocalVault(off)
     const locker = new AutoLocker(() => vault.lock(), () => vault.clearPasskeyGrace())
@@ -172,7 +172,14 @@ describe("auto-lock", () => {
     expect(asked.map(({ json }) => JSON.parse(json))).toEqual([{ type: "clear-passkey-grace" }])
     expect(locks()).toBe(0)
     expect(fake.session).toEqual({})
-    fail = true
+    for (const code of ["locked", "not-initialized"] as const) {
+      error = code
+      idleChanged("locked")
+      await settle(2)
+      expect(locks()).toBe(0)
+      expect(fake.session).toEqual({})
+    }
+    error = null
     idleChanged("locked")
     await settle(2)
     expect(locks()).toBe(1)
@@ -180,7 +187,7 @@ describe("auto-lock", () => {
     idleChanged("locked")
     await settle(2)
     expect(locks()).toBe(2)
-    expect(asked).toHaveLength(2)
+    expect(asked).toHaveLength(4)
   })
 
   test("locks once the chosen minutes have gone unused, never with none chosen", () => {

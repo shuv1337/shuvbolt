@@ -66,7 +66,9 @@ impl Session {
                 }
                 for id in all_accepted_credential_ids {
                     at_most("credentialId", id, MAX_CREDENTIAL_ID)?;
-                    webauthn::unb64(id).map_err(|_| Refusal::bad("invalid credentialId"))?;
+                    if webauthn::unb64(id).map_or(true, |bytes| bytes.is_empty()) {
+                        return Err(Refusal::bad("invalid credentialId"));
+                    }
                 }
                 rp_id
             }

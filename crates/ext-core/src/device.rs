@@ -38,8 +38,10 @@ pub const FIRST_VAULT: &str = "personal";
 enum Phase {
     /// Nothing stored, nothing joined.
     Empty,
-    /// Set up and locked.
-    Locked,
+    /// Set up and locked, possibly while an unlock waits on IndexedDB.
+    Locked {
+        clear_grace_on_unlock: bool,
+    },
     /// Joined: the vault waits in memory for this device's passphrase.
     Joined(Box<Fresh>),
     Unlocked(Arc<Session>),
@@ -206,7 +208,9 @@ impl Device {
         version: impl Into<String>,
     ) -> Self {
         let phase = if is_initialized(&files) {
-            Phase::Locked
+            Phase::Locked {
+                clear_grace_on_unlock: false,
+            }
         } else {
             Phase::Empty
         };
@@ -241,10 +245,15 @@ impl Device {
         }
     }
 
-    fn unlocked(&self) -> Result<Arc<Session>> {
-        match &*lock(&self.phase) {
+    fn unlocked(&self, clear_grace_if_locked: bool) -> Result<Arc<Session>> {
+        match &mut *lock(&self.phase) {
             Phase::Unlocked(session) => Ok(session.clone()),
-            Phase::Locked => Err(closed()),
+            Phase::Locked {
+                clear_grace_on_unlock,
+            } => {
+                *clear_grace_on_unlock |= clear_grace_if_locked;
+                Err(closed())
+            }
             _ => Err(fail(ErrorCode::NotInitialized, "Shuvbolt isn't set up yet")),
         }
     }
@@ -252,13 +261,24 @@ impl Device {
     pub fn status(&self) -> HostStatus {
         match &*lock(&self.phase) {
             Phase::Unlocked(_) => HostStatus::Ready,
-            Phase::Locked => HostStatus::Locked,
+            Phase::Locked { .. } => HostStatus::Locked,
             Phase::Empty | Phase::Joined(_) => HostStatus::NotSetUp,
         }
     }
 
     fn open(&self, session: Arc<Session>) {
-        *lock(&self.phase) = Phase::Unlocked(session.clone());
+        {
+            let mut phase = lock(&self.phase);
+            if matches!(
+                *phase,
+                Phase::Locked {
+                    clear_grace_on_unlock: true
+                }
+            ) {
+                lock(&session.passkey_grace).clear();
+            }
+            *phase = Phase::Unlocked(session.clone());
+        }
         (self.events)(Event::Unlocked);
         // The network starts in the background: the vault is usable now.
         n0_future::task::spawn(async move {
@@ -273,7 +293,9 @@ impl Device {
         let mut phase = lock(&self.phase);
         if let Phase::Unlocked(session) = &*phase {
             session.close();
-            *phase = Phase::Locked;
+            *phase = Phase::Locked {
+                clear_grace_on_unlock: false,
+            };
             drop(phase);
             (self.events)(Event::Locked);
         }
@@ -284,7 +306,7 @@ impl Device {
         match request {
             Request::Hello { .. } => crate::browser::hello(self.status(), &self.version),
             request => {
-                let session = match self.unlocked() {
+                let session = match self.unlocked(false) {
                     Ok(session) => session,
                     Err(error) => return Refusal::from(error).body(),
                 };
@@ -327,7 +349,7 @@ impl Device {
             }
             Page::Forget { passphrase } => self.forget(passphrase).await,
             request => {
-                let session = self.unlocked()?;
+                let session = self.unlocked(matches!(request, Page::ClearPasskeyGrace))?;
                 let value = self.unlocked_page(&session, request).await?;
                 session.durable().await;
                 Ok(value)
@@ -353,7 +375,7 @@ impl Device {
                 device: None,
                 vault: None,
             },
-            Phase::Locked => Status {
+            Phase::Locked { .. } => Status {
                 state: HostStatus::Locked,
                 joined: None,
                 device: None,
@@ -400,9 +422,11 @@ impl Device {
 
     async fn unlock(&self, passphrase: Secret) -> Result<Value> {
         let _setup = self.setup.lock().await;
-        match &*lock(&self.phase) {
+        match &mut *lock(&self.phase) {
             Phase::Unlocked(_) => return Ok(Value::Null),
-            Phase::Locked => {}
+            Phase::Locked {
+                clear_grace_on_unlock,
+            } => *clear_grace_on_unlock = false,
             _ => return Err(fail(ErrorCode::NotInitialized, "Shuvbolt isn't set up yet")),
         }
         let store = Arc::new(ExtStore::unlock(

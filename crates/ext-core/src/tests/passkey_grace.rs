@@ -379,6 +379,47 @@ async fn pending(mut future: std::pin::Pin<&mut impl Future>) {
 }
 
 #[tokio::test]
+async fn screen_lock_clears_grace_before_an_in_flight_unlock_publishes() {
+    let journal = Files::load([]);
+    let fixture = device(journal.clone());
+    let d = &fixture.device;
+    let mut stored = files::Stored::new();
+    let mut setup = std::pin::pin!(create(d));
+    pending(setup.as_mut()).await;
+    files::flush(&journal, &mut stored);
+    setup.await;
+
+    let mut registration = std::pin::pin!(call(d, registration("preferred", None)));
+    pending(registration.as_mut()).await;
+    files::flush(&journal, &mut stored);
+    let (key, _) = auth_data(registration.await, false);
+
+    // Leave the setting written in memory but not yet acknowledged by IndexedDB.
+    let mut setting = std::pin::pin!(set_seconds(d, 60));
+    pending(setting.as_mut()).await;
+    d.lock();
+    let mut unlock = std::pin::pin!(ok(d, json!({"type": "unlock", "passphrase": PASSPHRASE})));
+    pending(unlock.as_mut()).await;
+    assert_eq!(d.status(), HostStatus::Locked);
+    let error = page(d, json!({"type": "clear-passkey-grace"}))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        deadbolt_engine::code(&error),
+        Some(deadbolt_proto::daemon::ErrorCode::Locked)
+    );
+
+    files::flush(&journal, &mut stored);
+    setting.await;
+    unlock.await;
+    assert!(!listed(d).await.verified);
+    assert_error(
+        call(d, assertion(&key, "required", None, false)).await,
+        ErrorCode::Forbidden,
+    );
+}
+
+#[tokio::test]
 async fn indexeddb_ack_and_reload_preserve_setting_and_imported_counter() {
     let journal = Files::load([]);
     let fixture = device(journal.clone());
@@ -464,7 +505,7 @@ async fn challenge_signal_and_counter_bounds() {
             assert_eq!(count(d, &parsed), Some(u32::MAX));
         }
     }
-    for id in ["!".to_string(), "A".repeat(1365)] {
+    for id in ["!".to_string(), "A".repeat(1365), "=".to_string()] {
         assert_error(call(d, json!({
             "type": "passkey-signal",
             "signal": {"kind": "accepted", "rpId": "example.com", "userId": "dXNlcg", "allAcceptedCredentialIds": [id]}
