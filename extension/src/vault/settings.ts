@@ -70,7 +70,7 @@ export class Settings {
       ...(this.said ? [note(this.said.text, this.said.danger)] : []),
       heading("Lock", "This browser’s vault locks by itself, and always when the browser quits."),
       field("Lock", idle),
-      h("label", { class: "toolbar" }, withSystem, h("span", {}, "Also when the computer locks or sleeps")),
+      h("label", { class: "toolbar" }, withSystem, h("span", {}, "Also when the computer locks")),
       h("div", { class: "row-actions" }, lock, sync),
       field("Passkey verification grace", grace),
       h("p", { id: "passkey-grace-help", class: "muted" }, "Off by default. When enabled, unlocking Shuvbolt or verifying a passkey starts a timer in this browser only. Each passkey still needs a click, which doesn’t extend the timer. Locking Shuvbolt or your screen, or changing this setting or your passphrase, resets it."),

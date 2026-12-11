@@ -105,6 +105,10 @@ async fn lock_and_unlock_with_the_passphrase() {
         deadbolt_engine::code(&wrong),
         Some(deadbolt_proto::daemon::ErrorCode::WrongPassphrase)
     );
+    assert_eq!(
+        crate::device::page_error(&wrong)["code"],
+        "wrong_passphrase"
+    );
     ok(
         &f.device,
         json!({"type": "unlock", "passphrase": "correct horse battery"}),
