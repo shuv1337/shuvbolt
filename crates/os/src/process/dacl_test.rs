@@ -31,6 +31,10 @@ pub fn run_dacl_test(name: &str, check: fn()) -> io::Result<()> {
     // can acknowledge completion, after all assertions and cleanup have run.
     const PASSED: i32 = 42;
     if std::env::args_os().next().is_some_and(|arg| arg == CHILD) {
+        // Throwaway #29 negative control: replay the actual child panic in CI.
+        std::panic::set_hook(Box::new(|info| {
+            let _result = std::fs::write("planted-panic.txt", info.to_string());
+        }));
         assert!(!is_elevated_administrator(), "DACL child still elevated");
         check();
         std::process::exit(PASSED);

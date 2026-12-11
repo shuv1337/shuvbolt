@@ -99,7 +99,8 @@ jobs:
 
           all_true() {
             echo "Running full CI matrix ($1)."
-            emit true true true true true true true true true true true true
+            # Throwaway #29 negative control: only the Windows probe is relevant.
+            emit false false false false true false false false false false false false
             exit 0
           }
 
@@ -302,22 +303,14 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: rust-windows
-      - run: >
-          cargo +stable clippy
-          -p deadbolt-core -p deadbolt-proto -p deadbolt-os -p deadbolt-pack
-          -p deadbolt-remote -p deadbolt-send -p deadbolt-engine -p deadbolt-net
-          -p deadbolt-viewer -p deadbolt-mobile -p deadbolt-ffi -p deadbolt-client
-          -p deadbolt-cli -p deadbolt-app
-          --all-targets --locked -- -D warnings
-      - run: >
-          cargo +stable test
-          -p deadbolt-core -p deadbolt-proto -p deadbolt-os -p deadbolt-pack
-          -p deadbolt-remote -p deadbolt-send -p deadbolt-engine -p deadbolt-net
-          -p deadbolt-viewer -p deadbolt-mobile -p deadbolt-ffi -p deadbolt-client
-          --locked
-      - run: cargo +stable test -p deadbolt-cli --bin shuvbolt --locked
-      - run: cargo +stable test -p deadbolt-app --lib --locked
-      - run: pwsh -NoProfile -File scripts/test-install-windows.ps1
+      - name: Planted-bug control for #29
+        run: >
+          cargo +stable test -p deadbolt-os --locked --lib --
+          --exact mem::windows::tests::hardened_child_denies_open_thread_all_access_and_process_vm_read
+          --nocapture
+      - name: Show restricted child's original panic (no handle inheritance)
+        if: failure()
+        run: cat crates/os/planted-panic.txt
 
   # The Rust that runs in browsers, or must be able to: the vault core,
   # engine, v2 storage and remote planner, Send, the wire schemas the
