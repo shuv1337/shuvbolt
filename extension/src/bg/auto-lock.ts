@@ -11,7 +11,7 @@ const ALARM = "deadbolt-idle"
 export interface AutoLock {
   /** Minutes unused before it locks; 0 only when the browser quits. */
   idleMinutes: number
-  /** Lock when the computer locks or sleeps. */
+  /** Also when the computer locks. */
   withSystem: boolean
 }
 
