@@ -2,6 +2,7 @@
 
 import re
 import sys
+from pathlib import Path
 
 allowed = {
     "MAX_REQUEST", "MAX_PASSKEY_VERIFY_GRACE_SECS", "DAEMON_PROTOCOL_VERSION",
@@ -36,7 +37,12 @@ accounts = {
 }
 
 
-def drift(diff):
+def drift(diff, command):
+    # Zero-context hunks don't name the enclosing variant. Check the postimage.
+    source = re.sub(r"//.*", "", command)
+    field = r"\bdelete_linked_passkeys\s*:"
+    if len(re.findall(field, source)) != 1 or not re.search(r"\bItemRemove\s*\{[^{}]*" + field, source):
+        yield "expected exactly one delete_linked_passkeys declaration, inside ItemRemove"
     path = ""
     removed, added = [], []
     for raw in diff:
@@ -69,4 +75,5 @@ def unexpected(path, removed, added):
 
 
 if __name__ == "__main__":
-    print("\n".join(drift(sys.stdin)))
+    command = Path("crates/proto/src/daemon/command.rs").read_text()
+    print("\n".join(drift(sys.stdin, command)))

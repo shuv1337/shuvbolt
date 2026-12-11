@@ -51,6 +51,7 @@ if [[ $mode == check ]]; then
   # crates/proto may only diverge from upstream for the kept fork deltas
   # (#11 touch_id_watch, #12 passkey_verify_grace/verified/fresh_verification,
   # #9/#14/#16/#17 MAX_REQUEST, #15 accounts, and the protocol version bumps).
+  python3 scripts/test-proto-drift.py && ok "protocol drift fixtures" || bad "protocol drift fixtures"
   proto_drift=$(git diff -U0 "$up" -- crates/proto/src ':!*tests.rs' | python3 scripts/proto-drift.py)
   [[ -z $proto_drift ]] && ok "crates/proto only carries allowed fork deltas" || bad "unexpected crates/proto diff: $proto_drift"
   grep -q 'fn should_retry' crates/net/src/node.rs && grep -q 'if should_retry(' crates/net/src/node.rs &&
