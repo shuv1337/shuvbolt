@@ -216,7 +216,7 @@ jobs:
             # Any cross-platform crate diff or file touching OS-specific cfg
             # gates triggers macOS and Windows too (covers deleted files,
             # removed guards, and not(target_os = "linux") branches).
-            if ([ "$rmc" != "true" ] || [ "$rwin" != "true" ]) && [[ "$f" == crates/* ]]; then
+            if { [ "$rmc" != "true" ] || [ "$rwin" != "true" ]; } && [[ "$f" == crates/* ]]; then
               diff_out=$(git -c core.quotePath=false diff --no-renames -U0 "$diff_range" -- "$f" 2>/dev/null || true)
               if grep -E "$cfg_re" <<< "$diff_out" >/dev/null || ([ -f "$f" ] && grep -E "$cfg_re" "$f" >/dev/null); then
                 rmc=true; rma=true; rwin=true

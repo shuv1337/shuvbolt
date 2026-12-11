@@ -428,6 +428,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_runtime_dir_is_ours_and_private() {
         let root = tempfile::tempdir().unwrap();
