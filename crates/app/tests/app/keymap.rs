@@ -915,9 +915,7 @@ fn enter_on_the_shortcut_row_focuses_the_recorder_until_it_ends() {
     assert_eq!(rt.state.nav.row, shortcut);
 }
 
-/// Settings' update row reads its command as code: the words show without
-/// their backticks.
-/// An update shows as its version alone: no command to type.
+/// An offline fixture shows the version and a source-build hint.
 #[test]
 fn an_update_names_its_version_and_no_command() {
     let mut rt = scene("settings");
@@ -931,13 +929,11 @@ fn an_update_names_its_version_and_no_command() {
     settle(&mut rt, 0.2);
     let texts: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
     assert!(
-        texts.iter().any(|t| t == "Shuvbolt 9.9.9 is available"),
+        texts.iter().any(|t| t == "Shuvbolt 9.9.9 is out"),
         "{texts:?}"
     );
     assert!(
-        !texts
-            .iter()
-            .any(|t| t.contains("shuvbolt update") || t.contains("Terminal")),
+        !texts.iter().any(|t| t.contains("shuvbolt update")),
         "{texts:?}"
     );
 }

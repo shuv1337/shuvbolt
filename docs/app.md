@@ -68,7 +68,8 @@ Shuvbolt's desktop UI (`crates/app`, binary `shuvbolt-ui`), built in
   an explicit `⌘L` or frontmost idle lock. Explains expired or reset slots in
   place.
 - **Rail:** A fixed column of sections (`model/pane.rs` `Section`): Items,
-  Devices, Activity and Settings; `⌃1–⌃4` go to them. Items shows its list
+  Devices, Activity and Settings; Control+1–4 on macOS or Alt+1–4 elsewhere
+  opens them. Items shows its list
   beside the item's page (or Recently Deleted in its place); the others fill
   the card, titled in its toolbar.
 - **List & search:** Search-first, the search in Items' toolbar. With nothing
@@ -107,10 +108,11 @@ Shuvbolt's desktop UI (`crates/app`, binary `shuvbolt-ui`), built in
   settings via `Command::SettingsSet`, in titled cards (`settings/view.rs`):
   the switcher's vault first (Name; Leave vault…, or Delete vault… with its
   name typed when this device alone is in it, both `Command::VaultLeave`
-  from `leave.rs`), then Locking (Quick unlock: Off / Touch ID / With this Mac, Ask for passphrase,
-  Auto-lock, Lock on sleep), Privacy (Clear copied secrets, HIBP breach
-  checks), Quick access (the quick panel's shortcut recorder,
-  `shortcut/recorder.rs`, and the `deadbolt` command) and Updates. A choice is a field with a menu
+  from `leave.rs`), then Locking (Quick unlock, Apple Watch where available,
+  passphrase cadence, auto-lock, sleep and screen lock, and passkey grace),
+  Privacy (Clear copied secrets), Appearance (S2Code Dark or OpenCode), and
+  Quick access (the quick panel's shortcut recorder and `shuvbolt` command).
+  A choice is a field with a menu
   (`↵` opens it, `←→` step it closed); only the keys draw the row they're on.
 - **Devices (`crates/app/src/devices.rs`):** The default vault's devices
   (`Command::Devices`: this one, online, or when last seen), **Add device**
@@ -133,7 +135,7 @@ Shuvbolt's desktop UI (`crates/app`, binary `shuvbolt-ui`), built in
 - **Activity (`crates/app/src/activity.rs`):** What callers asked the vaults
   for and what the app showed or copied, newest first. Never values.
 
-Under **Settings → Security**, **Passkey verification grace** controls how
+Under **Settings → Locking**, **Passkey verification grace** controls how
 long browser passkeys can reuse a recent passphrase or Touch ID check. It
 starts **Off**. Scripted CLI passphrase unlocks (`--passphrase-stdin`) also
 start the window when grace is enabled. See [Passkeys](autofill.md#passkeys)
@@ -141,8 +143,8 @@ for `passkey_verify_grace` and what counts as verification.
 
 ## Keyboard
 
-`crates/app/src/keys/bind.rs` defines the app's shortcuts. Use Command on macOS
-and Ctrl for the same primary bindings on Linux, including Ctrl+W to close:
+`crates/app/src/keys.rs` defines the app's shortcuts. Use Command on macOS
+and Ctrl for the same primary bindings on Linux and Windows:
 
 | Key | Action |
 | --- | --- |
@@ -156,7 +158,8 @@ and Ctrl for the same primary bindings on Linux, including Ctrl+W to close:
 | `⌘D` | Toggle favorite on selected item or open form |
 | `⌘K` / `?` | Open Actions palette (including `Filter by tag…`) / shortcut sheet |
 | `⇧⌘H` / `⌘,` / `⇧⌘⌫` | Security / Settings / Recently Deleted |
-| `⌃1–4` | Items / Devices / Activity / Settings |
+| `⌃1–4` (macOS) / `Alt+1–4` | Items / Devices / Activity / Settings |
+| `⌃0` (macOS) / `Alt+0` | Vault switcher |
 | `⇧⌘B`, `⌃⌘S` | Toggle the rail |
 | `⇧⌘I` | Import Passwords… |
 | `⌘N` / `⌘E` / `⌘⌫` | New item (`⌃⇥`/`⌘T` switch type) / Edit item / Delete item |

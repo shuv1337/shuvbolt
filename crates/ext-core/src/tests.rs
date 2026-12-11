@@ -358,6 +358,44 @@ async fn passkeys_register_and_sign_with_the_passphrase_as_verification() {
     };
     assert_eq!(signed.credential_id, made.credential_id);
     assert!(!signed.verified, "no passphrase: not verified");
+
+    // A synced imported counter must advance even when the browser is its
+    // own device. Also exercise the fork's maximum challenge through this host.
+    let passkey: deadbolt_proto::daemon::LoginRef = made.passkey.parse().unwrap();
+    f.device
+        .session()
+        .unwrap()
+        .with(|s| {
+            deadbolt_engine::items::set(
+                s,
+                Some(&passkey.vault),
+                std::slice::from_ref(&passkey.item),
+                vec![deadbolt_proto::daemon::FieldInput {
+                    name: "sign-count".into(),
+                    kind: Some("secret".into()),
+                    value: "41".into(),
+                }],
+                None,
+                &[],
+            )
+            .map(drop)
+        })
+        .unwrap();
+    let large = deadbolt_core::webauthn::b64(&vec![7; deadbolt_core::webauthn::MAX_CHALLENGE]);
+    for expected in [42u32, 43] {
+        let Body::PasskeyAssertion(assertion) = f
+            .device
+            .browser(request(json!({
+                "type": "passkey-get", "origin": origin, "ref": made.passkey,
+                "challenge": large, "userVerification": "preferred",
+            })))
+            .await
+        else {
+            panic!("signed with the imported counter and a 64 KiB challenge");
+        };
+        let data = deadbolt_core::webauthn::unb64(&assertion.authenticator_data).unwrap();
+        assert_eq!(&data[33..37], &expected.to_be_bytes());
+    }
     let Body::Error { code, .. } = f
         .device
         .browser(request(json!({
