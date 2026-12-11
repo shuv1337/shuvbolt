@@ -136,10 +136,10 @@ pub struct ExtStore {
     inner: Mutex<Option<Inner>>,
 }
 
-fn closed() -> anyhow::Error {
+pub(crate) fn closed() -> anyhow::Error {
     deadbolt_engine::fail(
         deadbolt_proto::daemon::ErrorCode::Locked,
-        "Deadbolt is locked",
+        "Shuvbolt is locked",
     )
 }
 

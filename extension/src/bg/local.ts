@@ -11,7 +11,7 @@
 // outside the daemon.
 
 import type { Status } from "../messages"
-import { parseHostMessage, PROTOCOL, REPLY_TYPE, type Capability, type Change, type ErrorCode, type ReplyFor, type RequestBody, type UnlockPromptReply } from "../protocol"
+import { parseHostMessage, PROTOCOL, REPLY_TYPE, type Capability, type Change, type ErrorCode, type Reply, type ReplyFor, type RequestBody, type UnlockPromptReply } from "../protocol"
 import { cancelled, HostError, type Listener, type SendOptions, type VaultBackend } from "./backend"
 import { appendLearnLine, deleteLearnLog, learnLog, learnSession } from "./learn-log"
 import { VAULT_EVENT, VAULT_LOCK, VAULT_REQUEST, type VaultEventMessage, type VaultRequest, type VaultResponse } from "./vault-messages"
@@ -34,7 +34,7 @@ const SLOW_MS: Partial<Record<string, number>> = {
 const CEREMONY_MS = 120_000
 
 /** What the vault answers a page: its value, or why not. */
-export type PageReply<T = unknown> = { ok: T } | { error: { code: ErrorCode | null; message: string } }
+export type PageReply<T = unknown> = { ok: T } | { error: { code: ErrorCode | "not-initialized" | null; message: string } }
 
 /**
  * Wrong passphrases in a row, and until when another try is refused: after
@@ -45,6 +45,14 @@ const TRIES_KEY = "deadbolt.passphraseTries"
 const FREE_TRIES = 3
 const MAX_WAIT_MS = 60_000
 export const backoff = (fails: number) => (fails < FREE_TRIES ? 0 : Math.min(MAX_WAIT_MS, 1000 * 2 ** (fails - FREE_TRIES)))
+
+/** Only a checked passphrase settles a guess. Unlock returns false if already open. */
+function guessResult(reply: Reply | PageReply) {
+  if ("ok" in reply) return reply.ok === true ? "right" : undefined
+  if ("type" in reply && (reply.type === "passkey-created" || reply.type === "passkey-assertion")) return reply.verified ? "right" : undefined
+  const error = "error" in reply ? reply.error : reply.type === "error" ? reply : undefined
+  return error?.code === "wrong_passphrase" ? "wrong" : undefined
+}
 
 /** The offscreen document's side, as the service worker reaches it (a fake in tests). */
 export interface Offscreen {
@@ -92,6 +100,7 @@ export class LocalVault implements VaultBackend {
   private listeners = new Set<Listener>()
   private ready: Promise<void> | null = null
   private nextId = 1
+  private checking = false
   /** Hears each use, for the idle lock. */
   used: () => void = () => {}
 
@@ -166,31 +175,33 @@ export class LocalVault implements VaultBackend {
     }
   }
 
-  private async ask(kind: "browser" | "page", body: Record<string, unknown>, timeout: number, signal?: AbortSignal): Promise<string> {
+  private async ask<T extends Reply | PageReply>(
+    kind: "browser" | "page", body: Record<string, unknown>, timeout: number,
+    decode: (json: string) => T, checks: boolean, signal?: AbortSignal,
+  ): Promise<T> {
     if (signal?.aborted) throw cancelled()
     let timer: ReturnType<typeof setTimeout> | undefined
-    const answer = this.offscreen.request({ type: VAULT_REQUEST, kind, json: JSON.stringify(body) })
+    const request = async () => {
+      if (signal?.aborted) throw cancelled()
+      const response = await this.offscreen.request({ type: VAULT_REQUEST, kind, json: JSON.stringify(body) })
+      if (!response) throw new HostError("failed", "Shuvbolt's vault isn't running.")
+      if ("error" in response) throw new HostError("failed", response.error)
+      return decode(response.json)
+    }
+    // Cancelling the prompt stops waiting, not the worker's KDF or its accounting.
+    const answer = checks ? this.guess(request) : request()
     const waited = new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new HostError("timeout", "Shuvbolt didn't answer in time.")), timeout)
       signal?.addEventListener("abort", () => reject(cancelled()), { once: true })
     })
     try {
-      const response = await Promise.race([answer, waited])
-      if (!response) throw new HostError("failed", "Shuvbolt's vault isn't running.")
-      if ("error" in response) throw new HostError("failed", response.error)
-      return response.json
+      return await Promise.race([answer, waited])
     } finally {
       clearTimeout(timer)
     }
   }
 
-  async send<T extends keyof ReplyFor>(body: Extract<RequestBody, { type: T }>, { timeout, onId, signal }: SendOptions = {}): Promise<ReplyFor[T]> {
-    const id = this.nextId++
-    onId?.(id)
-    const request = body as RequestBody
-    if (request.type === "learn" || request.type === "learn-read" || request.type === "learn-delete") return (await this.learn(request)) as ReplyFor[T]
-    const ceremony = body.type === "passkey-create" || body.type === "passkey-get"
-    const json = await this.ask("browser", body, timeout ?? (ceremony ? CEREMONY_MS : TIMEOUT_MS), signal)
+  private decode(json: string, id: number, expected: Reply["type"]): Reply {
     let raw: unknown
     try {
       raw = JSON.parse(json)
@@ -200,13 +211,24 @@ export class LocalVault implements VaultBackend {
     const message = parseHostMessage({ ...(raw as object), id })
     if (!message || message.kind !== "reply") throw new HostError("failed", "Shuvbolt's vault gave an answer it couldn't read.")
     const reply = message.reply
+    if (reply.type !== "error" && reply.type !== expected) throw new HostError("failed", `Expected a ${expected} reply, got ${reply.type}.`)
+    return reply
+  }
+
+  async send<T extends keyof ReplyFor>(body: Extract<RequestBody, { type: T }>, { timeout, onId, signal }: SendOptions = {}): Promise<ReplyFor[T]> {
+    const id = this.nextId++
+    onId?.(id)
+    const request = body as RequestBody
+    if (request.type === "learn" || request.type === "learn-read" || request.type === "learn-delete") return (await this.learn(request)) as ReplyFor[T]
+    const ceremony = request.type === "passkey-create" || request.type === "passkey-get"
+    const checks = ceremony && request.passphrase !== undefined && request.userVerification !== "discouraged"
+    const expected = REPLY_TYPE[body.type as T]
+    const reply = await this.ask("browser", body, timeout ?? (ceremony ? CEREMONY_MS : TIMEOUT_MS), (json) => this.decode(json, id, expected), checks, signal)
     if (reply.type === "error") {
       // The vault locked under us: follow it.
       if (reply.code === "locked" && this.status.state === "ready") void this.hello()
       throw new HostError(reply.code, reply.message)
     }
-    const expected = REPLY_TYPE[body.type as T]
-    if (reply.type !== expected) throw new HostError("failed", `Expected a ${expected} reply, got ${reply.type}.`)
     if (USES.has(body.type)) this.used()
     return reply as ReplyFor[T]
   }
@@ -240,21 +262,23 @@ export class LocalVault implements VaultBackend {
 
   /** One of the extension's own pages' requests (crates/ext-core's `Page`). */
   async page<T = unknown>(body: { type: string; [key: string]: unknown }): Promise<PageReply<T>> {
-    const checks = body.type === "unlock"
-    if (checks) {
-      const wait = await this.waitBeforeTry()
-      if (wait > 0) return { error: { code: "rate_limited", message: `Too many wrong passphrases. Try again in ${Math.ceil(wait / 1000)} s.` } }
-    }
     let reply: PageReply<T>
     try {
-      reply = JSON.parse(await this.ask("page", body, SLOW_MS[body.type] ?? TIMEOUT_MS)) as PageReply<T>
+      reply = await this.ask("page", body, SLOW_MS[body.type] ?? TIMEOUT_MS, (json) => JSON.parse(json) as PageReply<T>, body.type === "unlock")
     } catch (err) {
+      if (err instanceof HostError && err.code === "rate_limited") return { error: { code: err.code, message: err.message } }
       return { error: { code: null, message: (err as Error).message } }
     }
-    if (checks) await this.counted("error" in reply && reply.error.code === "wrong_passphrase")
-    if (!("error" in reply)) this.used()
+    if (!("error" in reply) && body.type !== "clear-passkey-grace") this.used()
     if (["create", "unlock", "join-finish", "lock", "forget"].includes(body.type)) await this.hello()
     return reply
+  }
+
+  async clearPasskeyGrace(): Promise<void> {
+    const reply = await this.page({ type: "clear-passkey-grace" })
+    if ("error" in reply && reply.error.code !== "locked" && reply.error.code !== "not-initialized") {
+      throw new HostError(reply.error.code ?? "failed", reply.error.message)
+    }
   }
 
   /** Locks now: the vault's worker ends, and its keys with it. */
@@ -263,14 +287,22 @@ export class LocalVault implements VaultBackend {
     if (this.status.state === "ready") this.setStatus({ state: "locked", detail: "Unlock Shuvbolt to fill passwords", device: true }, "locked")
   }
 
-  private async waitBeforeTry(): Promise<number> {
-    const tries = ((await chrome.storage.session.get(TRIES_KEY))[TRIES_KEY] as { fails: number; at: number } | undefined) ?? { fails: 0, at: 0 }
-    return Math.max(0, tries.at + backoff(tries.fails) - Date.now())
-  }
-
-  private async counted(wrong: boolean) {
-    const tries = ((await chrome.storage.session.get(TRIES_KEY))[TRIES_KEY] as { fails: number; at: number } | undefined) ?? { fails: 0, at: 0 }
-    await chrome.storage.session.set({ [TRIES_KEY]: wrong ? { fails: tries.fails + 1, at: Date.now() } : { fails: 0, at: 0 } })
+  /** One turn across unlock and passkey verification, including the session storage update. */
+  private async guess<T extends Reply | PageReply>(request: () => Promise<T>): Promise<T> {
+    if (this.checking) throw new HostError("rate_limited", "Another passphrase is being checked. Try again in a moment.")
+    this.checking = true
+    try {
+      const tries = ((await chrome.storage.session.get(TRIES_KEY))[TRIES_KEY] as { fails: number; at: number } | undefined) ?? { fails: 0, at: 0 }
+      const wait = tries.at + backoff(tries.fails) - Date.now()
+      if (wait > 0) throw new HostError("rate_limited", `Too many wrong passphrases. Try again in ${Math.ceil(wait / 1000)} s.`)
+      const reply = await request()
+      const result = guessResult(reply)
+      if (result === "wrong") await chrome.storage.session.set({ [TRIES_KEY]: { fails: tries.fails + 1, at: Date.now() } })
+      else if (result === "right") await chrome.storage.session.set({ [TRIES_KEY]: { fails: 0, at: 0 } })
+      return reply
+    } finally {
+      this.checking = false
+    }
   }
 }
 

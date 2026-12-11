@@ -3,10 +3,11 @@
 
 import { cleanAutoLock, IDLE_CHOICES } from "../bg/auto-lock"
 import { h } from "../ui/dom"
-import { ask, autoLock } from "./request"
+import { ask, autoLock, passkeyGrace } from "./request"
 import { button, field, heading, note, passphrasePair, secretInput } from "./ui"
 
 const idleWords = (minutes: number) => (minutes === 0 ? "Only when the browser quits" : minutes < 60 ? `After ${minutes} min unused` : `After ${minutes / 60} h unused`)
+const graceChoices = [[0, "Off"], [60, "1 min"], [300, "5 min"], [900, "15 min"], [3600, "1 h"]] as const
 
 export class Settings {
   private said: { text: string; danger: boolean } | null = null
@@ -20,6 +21,39 @@ export class Settings {
     const save = () => void autoLock({ idleMinutes: Number(idle.value), withSystem: withSystem.checked })
     idle.addEventListener("change", save)
     withSystem.addEventListener("change", save)
+
+    const grace = h("select", { class: "choose", disabled: "", "aria-describedby": "passkey-grace-help" },
+      h("option", { value: "", disabled: "" }, "Loading…"),
+      ...graceChoices.map(([seconds, label]) => h("option", { value: String(seconds) }, label)),
+    )
+    const graceError = note("", true)
+    graceError.hidden = true
+    const showGraceError = (text: string) => {
+      graceError.hidden = false
+      graceError.textContent = text
+    }
+    const readGrace = async () => {
+      try {
+        grace.value = String(await passkeyGrace())
+        grace.disabled = false
+      } catch {
+        grace.options[0]!.text = "Unavailable"
+        grace.value = ""
+        showGraceError("Couldn’t read passkey verification grace. Reopen Settings to try again.")
+      }
+    }
+    grace.value = ""
+    grace.addEventListener("change", async () => {
+      grace.disabled = true
+      graceError.hidden = true
+      try {
+        grace.value = String(await passkeyGrace(Number(grace.value)))
+        grace.disabled = false
+      } catch {
+        showGraceError("Couldn’t save passkey verification grace.")
+        await readGrace()
+      }
+    })
 
     const lock = button("Lock now")
     lock.addEventListener("click", () => void ask("lock"))
@@ -36,11 +70,15 @@ export class Settings {
       ...(this.said ? [note(this.said.text, this.said.danger)] : []),
       heading("Lock", "This browser’s vault locks by itself, and always when the browser quits."),
       field("Lock", idle),
-      h("label", { class: "toolbar" }, withSystem, h("span", {}, "Also when the computer locks or sleeps")),
+      h("label", { class: "toolbar" }, withSystem, h("span", {}, "Also when the computer locks")),
       h("div", { class: "row-actions" }, lock, sync),
+      field("Passkey verification grace", grace),
+      h("p", { id: "passkey-grace-help", class: "muted" }, "Off by default. When enabled, unlocking Shuvbolt or verifying a passkey starts a timer in this browser only. Each passkey still needs a click, which doesn’t extend the timer. Locking Shuvbolt or your screen, or changing this setting or your passphrase, resets it."),
+      graceError,
       this.changePassphrase(),
       this.erase(),
     )
+    await readGrace()
   }
 
   private say(text: string, danger = false) {

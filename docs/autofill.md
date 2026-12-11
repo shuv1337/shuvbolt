@@ -248,7 +248,7 @@ reconnects them.
   `"required"`) a rate-limited vault passphrase check. The opt-in passkey
   verification grace window lets an eligible browser ceremony reuse recent
   verification; the default is off.
-- **Verification grace:** Set **Settings → Security → Passkey verification
+- **Native-host verification grace:** Set **Settings → Locking → Passkey verification
   grace** or `passkey_verify_grace = "5m"` in `config.toml` (up to `1h`). A
   vault passphrase unlock counts, including scripted `--passphrase-stdin`
   unlocks, as does biometric or Watch approval. **With this Mac** unlock does
@@ -256,6 +256,9 @@ reconnects them.
   extend the window, and is cleared on lock, daemon restart, a setting change,
   sleep, screen lock, or loss of system events. On macOS only the recognized
   browser host can reuse it; on Linux this is advisory for local socket callers.
+- **Standalone Chromium:** Set [Passkey verification grace](extension-device.md#passkey-verification-grace)
+  in the extension's Settings. The extension checks its own passphrase and
+  never reuses verification from the daemon.
 - **WebAuthn client capabilities:** once the secure extension channel is up,
   the extension reports its platform authenticator and conditional mediation
   support, including on Linux. `credProps` reports a discoverable credential;

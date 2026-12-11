@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Result, anyhow, bail};
 use deadbolt_core::listing::{KINDS, primary_field};
 use deadbolt_core::{DeviceId, schema, site_password};
+use deadbolt_engine::store::set_json;
 use deadbolt_engine::{Engine, fail, items};
 use deadbolt_net::PairingOptions;
 use deadbolt_proto::browser::{Body, HostStatus, Request};
@@ -26,8 +27,9 @@ use crate::browser::Refusal;
 use crate::files::Files;
 use crate::kdf::KdfParams;
 use crate::pair::{Fresh, join_fresh};
+use crate::passkey_grace;
 use crate::session::{Session, Shared, WallClock, lock};
-use crate::store::{ExtStore, is_initialized};
+use crate::store::{ExtStore, closed, is_initialized};
 use crate::{Event, Events, NetConfig};
 
 /// The first vault a new device makes, as the desktop app names it.
@@ -36,8 +38,10 @@ pub const FIRST_VAULT: &str = "personal";
 enum Phase {
     /// Nothing stored, nothing joined.
     Empty,
-    /// Set up and locked.
-    Locked,
+    /// Set up and locked, possibly while an unlock waits on IndexedDB.
+    Locked {
+        clear_grace_on_unlock: bool,
+    },
     /// Joined: the vault waits in memory for this device's passphrase.
     Joined(Box<Fresh>),
     Unlocked(Arc<Session>),
@@ -128,6 +132,11 @@ pub enum Page {
         current: Secret,
         passphrase: Secret,
     },
+    PasskeyGrace,
+    SetPasskeyGrace {
+        seconds: u64,
+    },
+    ClearPasskeyGrace,
     SyncNow,
     /// Erases everything this device holds. Only when it isn't unlocked, or
     /// with its passphrase.
@@ -199,7 +208,9 @@ impl Device {
         version: impl Into<String>,
     ) -> Self {
         let phase = if is_initialized(&files) {
-            Phase::Locked
+            Phase::Locked {
+                clear_grace_on_unlock: false,
+            }
         } else {
             Phase::Empty
         };
@@ -234,24 +245,40 @@ impl Device {
         }
     }
 
-    fn unlocked(&self) -> Result<Arc<Session>> {
-        match &*lock(&self.phase) {
+    fn unlocked(&self, clear_grace_if_locked: bool) -> Result<Arc<Session>> {
+        match &mut *lock(&self.phase) {
             Phase::Unlocked(session) => Ok(session.clone()),
-            Phase::Locked => Err(fail(ErrorCode::Locked, "Deadbolt is locked")),
-            _ => Err(fail(ErrorCode::NotInitialized, "Deadbolt isn't set up yet")),
+            Phase::Locked {
+                clear_grace_on_unlock,
+            } => {
+                *clear_grace_on_unlock |= clear_grace_if_locked;
+                Err(closed())
+            }
+            _ => Err(fail(ErrorCode::NotInitialized, "Shuvbolt isn't set up yet")),
         }
     }
 
     pub fn status(&self) -> HostStatus {
         match &*lock(&self.phase) {
             Phase::Unlocked(_) => HostStatus::Ready,
-            Phase::Locked => HostStatus::Locked,
+            Phase::Locked { .. } => HostStatus::Locked,
             Phase::Empty | Phase::Joined(_) => HostStatus::NotSetUp,
         }
     }
 
     fn open(&self, session: Arc<Session>) {
-        *lock(&self.phase) = Phase::Unlocked(session.clone());
+        {
+            let mut phase = lock(&self.phase);
+            if matches!(
+                *phase,
+                Phase::Locked {
+                    clear_grace_on_unlock: true
+                }
+            ) {
+                lock(&session.passkey_grace).clear();
+            }
+            *phase = Phase::Unlocked(session.clone());
+        }
         (self.events)(Event::Unlocked);
         // The network starts in the background: the vault is usable now.
         n0_future::task::spawn(async move {
@@ -266,7 +293,9 @@ impl Device {
         let mut phase = lock(&self.phase);
         if let Phase::Unlocked(session) = &*phase {
             session.close();
-            *phase = Phase::Locked;
+            *phase = Phase::Locked {
+                clear_grace_on_unlock: false,
+            };
             drop(phase);
             (self.events)(Event::Locked);
         }
@@ -277,7 +306,7 @@ impl Device {
         match request {
             Request::Hello { .. } => crate::browser::hello(self.status(), &self.version),
             request => {
-                let session = match self.unlocked() {
+                let session = match self.unlocked(false) {
                     Ok(session) => session,
                     Err(error) => return Refusal::from(error).body(),
                 };
@@ -287,6 +316,9 @@ impl Device {
                     request => session.browser(request),
                 };
                 session.durable().await;
+                if session.is_closed() {
+                    return Refusal::from(closed()).body();
+                }
                 answer.unwrap_or_else(Refusal::body)
             }
         }
@@ -317,7 +349,7 @@ impl Device {
             }
             Page::Forget { passphrase } => self.forget(passphrase).await,
             request => {
-                let session = self.unlocked()?;
+                let session = self.unlocked(matches!(request, Page::ClearPasskeyGrace))?;
                 let value = self.unlocked_page(&session, request).await?;
                 session.durable().await;
                 Ok(value)
@@ -343,7 +375,7 @@ impl Device {
                 device: None,
                 vault: None,
             },
-            Phase::Locked => Status {
+            Phase::Locked { .. } => Status {
                 state: HostStatus::Locked,
                 joined: None,
                 device: None,
@@ -388,12 +420,16 @@ impl Device {
         Ok(json!({ "vault": vault_name, "kit": kit.as_str() }))
     }
 
+    /// Tell the background whether a passphrase was actually checked: an
+    /// already-open vault must not reset the shared guess counter.
     async fn unlock(&self, passphrase: Secret) -> Result<Value> {
         let _setup = self.setup.lock().await;
-        match &*lock(&self.phase) {
-            Phase::Unlocked(_) => return Ok(Value::Null),
-            Phase::Locked => {}
-            _ => return Err(fail(ErrorCode::NotInitialized, "Deadbolt isn't set up yet")),
+        match &mut *lock(&self.phase) {
+            Phase::Unlocked(_) => return Ok(Value::Bool(false)),
+            Phase::Locked {
+                clear_grace_on_unlock,
+            } => *clear_grace_on_unlock = false,
+            _ => return Err(fail(ErrorCode::NotInitialized, "Shuvbolt isn't set up yet")),
         }
         let store = Arc::new(ExtStore::unlock(
             &self.files,
@@ -401,9 +437,16 @@ impl Device {
         )?);
         let engine = Engine::open(Box::new(Shared(store.clone())), Box::new(WallClock))?;
         let session = Session::new(store, engine, self.events.clone(), self.net_config.clone());
+        session.read(|engine| {
+            lock(&session.passkey_grace).record(
+                engine.vaults.keys().copied(),
+                session.passkey_grace_seconds(),
+                WallClock.sample(),
+            );
+        });
         session.durable().await;
         self.open(session);
-        Ok(Value::Null)
+        Ok(Value::Bool(true))
     }
 
     async fn join_start(&self, code: &str, name: &str) -> Result<Value> {
@@ -541,8 +584,9 @@ impl Device {
             Page::ChangePassphrase {
                 current,
                 passphrase,
-            } => {
+            } => session.with(|_| {
                 check_new(&passphrase)?;
+                session.check_open()?;
                 if !session
                     .store
                     .verify_passphrase(current.expose().as_bytes())?
@@ -552,8 +596,30 @@ impl Device {
                 session
                     .store
                     .change_passphrase(passphrase.expose().as_bytes(), self.params)?;
+                lock(&session.passkey_grace).clear();
                 Ok(Value::Null)
-            }
+            }),
+            Page::PasskeyGrace => session.read(|_| {
+                session.check_open()?;
+                Ok(json!({ "seconds": session.passkey_grace_seconds() }))
+            }),
+            Page::SetPasskeyGrace { seconds } => session.with(|_| {
+                session.check_open()?;
+                if !passkey_grace::valid_seconds(seconds) {
+                    bail!("Choose Off, 1 min, 5 min, 15 min, or 1 h.");
+                }
+                let changed = seconds != session.passkey_grace_seconds();
+                set_json(session.store.as_ref(), passkey_grace::SETTING, &seconds)?;
+                if changed {
+                    lock(&session.passkey_grace).clear();
+                }
+                Ok(json!({ "seconds": seconds }))
+            }),
+            Page::ClearPasskeyGrace => session.with(|_| {
+                session.check_open()?;
+                lock(&session.passkey_grace).clear();
+                Ok(Value::Null)
+            }),
             Page::SyncNow => {
                 session.ensure_network().await?;
                 session.sync_now();
@@ -622,6 +688,12 @@ fn schemas() -> Value {
 
 /// A page's error as it goes back: its code (`wrong_passphrase`, ...) and words.
 pub fn page_error(error: &anyhow::Error) -> Value {
-    let code = deadbolt_engine::code(error).map_or(Value::Null, |c| json!(c));
+    let code = match deadbolt_engine::code(error) {
+        // Unlock shares the browser ceremonies' wrong-passphrase counter.
+        Some(ErrorCode::WrongPassphrase) => {
+            json!(deadbolt_proto::browser::ErrorCode::WrongPassphrase)
+        }
+        other => json!(other),
+    };
     json!({ "code": code, "message": format!("{error:#}") })
 }

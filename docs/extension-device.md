@@ -77,12 +77,17 @@ The device names itself after the browser and system ("Chrome on macOS").
 
 The passphrase is typed only in the extension's own pages: the popup, or the
 vault page. A page's menu offers **Unlock Deadbolt**, which opens the popup
-(`unlock-prompt`), never a field beside the page's own. After three wrong
-passphrases in a row each try waits 1 s, then 2, 4, … up to a minute.
+(`unlock-prompt`), never a field beside the page's own. Unlock and explicit
+passphrase checks for passkey registration and sign-in share one retry counter
+in `chrome.storage.session`. It survives service-worker restarts until the
+browser session ends. Only one check runs at a time. After three wrong
+passphrases in a row each try waits 1 s, then 2, 4, … up to a minute. A
+successful check resets the counter. Reusing grace and other passphrase-free
+ceremonies neither wait for nor reset it.
 
 The keys live only in the vault worker's memory: locking ends the worker. It
 locks when the browser quits, after the chosen minutes unused (15 by default;
-Settings), and when the computer locks or sleeps (`chrome.idle`, on by
+Settings), and when Chromium reports a screen lock (`chrome.idle`, on by
 default).
 
 ## The vault page
@@ -90,7 +95,26 @@ default).
 `vault.html`: **Items** (search, an item's fields with secrets masked until
 shown, Copy, add, edit, delete, generated passwords), **Devices** (the vault's
 devices, **Add device**, Remove) and **Settings** (auto-lock, Lock now, Sync
-now, the passphrase, erasing this device).
+now, passkey verification grace, the passphrase, erasing this device).
+
+### Passkey verification grace
+
+In **Settings → Passkey verification grace**, choose **Off** (the default),
+**1 min**, **5 min**, **15 min**, or **1 h**. This setting stays in this browser;
+it doesn't sync or share verification with the desktop. A passphrase unlock
+starts a fixed window for each open vault. Typing the correct passphrase for a
+passkey starts a new window for that passkey's vault. Each manual passkey use
+still needs a click, and reuse never extends the window.
+
+Locking the vault, changing the passphrase or grace duration, or ending the
+vault worker clears the windows. Chromium's screen-lock notification clears
+them even when system auto-lock is off. Chromium doesn't report every sleep.
+At each grace check, the vault compares wall and monotonic time elapsed since
+each verification. A difference of at least two seconds in either direction
+clears all windows. This catches unreported sleep when `performance.now()`
+pauses, and clock adjustments can also clear grace. Where both clocks keep
+running through sleep, or for a shorter pause, sleep alone may go undetected.
+Both elapsed times must still be strictly inside the original window.
 
 ## Not yet
 

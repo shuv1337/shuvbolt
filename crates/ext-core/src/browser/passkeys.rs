@@ -3,8 +3,8 @@
 //! device verifies the user.
 
 use anyhow::Result;
-use deadbolt_core::passkeys::user_text;
-use deadbolt_engine::{items, passkeys};
+use deadbolt_core::{VaultId, passkeys::user_text};
+use deadbolt_engine::{fail, items, passkeys};
 use deadbolt_proto::browser::{
     Body, CredentialSignal, Passkey, PasskeyAssertion, PasskeyCreate, PasskeyCreated, PasskeyGet,
     PasskeyList, Passkeys,
@@ -21,16 +21,26 @@ impl Session {
     pub(super) fn passkey_list(&self, list: PasskeyList) -> Answer {
         check_page(&list.origin, list.rp_id.as_deref())?;
         take(&mut lock(&self.limits).passkeys)?;
-        let (rp_id, found) =
-            self.read(|s| passkeys::list(s, &list.origin, list.rp_id.as_deref()))?;
-        Ok(Body::Passkeys(Passkeys {
-            rp_id,
-            can_verify: false,
-            verified: false,
-            // The passphrase is how this device verifies the user.
-            can_verify_passphrase: true,
-            passkeys: found.into_iter().map(Passkey::from).collect(),
-        }))
+        self.read(|s| {
+            self.check_open()?;
+            let (rp_id, found) = passkeys::list(s, &list.origin, list.rp_id.as_deref())?;
+            let mut grace = lock(&self.passkey_grace);
+            grace.expire(self.passkey_grace_seconds(), WallClock.sample());
+            Ok(Body::Passkeys(Passkeys {
+                rp_id,
+                can_verify: false,
+                verified: s.resolve(None).is_ok_and(|id| grace.contains(&id)),
+                can_verify_passphrase: true,
+                passkeys: found
+                    .into_iter()
+                    .map(|mut key| {
+                        key.verified = VaultId::from_hex(&key.passkey.vault)
+                            .is_some_and(|id| grace.contains(&id));
+                        Passkey::from(key)
+                    })
+                    .collect(),
+            }))
+        })
     }
 
     /// Advisory WebAuthn signals: never a delete, only marks for inspection.
@@ -53,6 +63,12 @@ impl Session {
                 webauthn::user_handle(user_id).map_err(|_| Refusal::bad("invalid userId"))?;
                 if all_accepted_credential_ids.len() > MAX_EXCLUDE {
                     return Err(Refusal::bad("too many accepted credentials"));
+                }
+                for id in all_accepted_credential_ids {
+                    at_most("credentialId", id, MAX_CREDENTIAL_ID)?;
+                    if webauthn::unb64(id).map_or(true, |bytes| bytes.is_empty()) {
+                        return Err(Refusal::bad("invalid credentialId"));
+                    }
                 }
                 rp_id
             }
@@ -109,32 +125,43 @@ impl Session {
         Ok(Body::PasskeySignal)
     }
 
-    /// Verifies the user for a ceremony: the passphrase when given (and
-    /// right), else unverified unless the site requires it.
-    fn verify(&self, verify: Verify, passphrase: Option<&Secret>) -> Result<bool> {
+    /// Fresh verification or an explicit passphrase bypasses cached verification.
+    fn verify(
+        &self,
+        vault: VaultId,
+        verify: Verify,
+        passphrase: Option<&Secret>,
+        fresh: bool,
+    ) -> Result<bool> {
+        self.check_open()?;
         if verify == Verify::Discouraged {
             return Ok(false);
         }
-        match passphrase {
-            Some(passphrase) => {
-                if self
-                    .store
-                    .verify_passphrase(passphrase.expose().as_bytes())?
-                {
-                    Ok(true)
-                } else {
-                    Err(deadbolt_engine::fail(
-                        ErrorCode::WrongPassphrase,
-                        "wrong passphrase",
-                    ))
-                }
+        let seconds = self.passkey_grace_seconds();
+        if let Some(passphrase) = passphrase {
+            if !self
+                .store
+                .verify_passphrase(passphrase.expose().as_bytes())?
+            {
+                return Err(fail(ErrorCode::WrongPassphrase, "wrong passphrase"));
             }
-            None if verify == Verify::Required => Err(deadbolt_engine::fail(
+            lock(&self.passkey_grace).record([vault], seconds, WallClock.sample());
+            return Ok(true);
+        }
+        if !fresh {
+            let mut grace = lock(&self.passkey_grace);
+            grace.expire(seconds, WallClock.sample());
+            if grace.contains(&vault) {
+                return Ok(true);
+            }
+        }
+        if fresh || verify == Verify::Required {
+            return Err(fail(
                 ErrorCode::Forbidden,
                 "this site requires user verification: enter your passphrase",
-            )),
-            None => Ok(false),
+            ));
         }
+        Ok(false)
     }
 
     /// A passkey registration (`passkey-create`).
@@ -156,8 +183,8 @@ impl Session {
             at_most("a credential id", id, MAX_CREDENTIAL_ID)?;
         }
         check_passphrase(&create.passphrase)?;
-        let mut new = self.read(|s| {
-            passkeys::check_create(
+        let (made, verified) = self.with(|s| {
+            let mut new = passkeys::check_create(
                 s,
                 &create.origin,
                 create.rp_id.as_deref(),
@@ -165,12 +192,20 @@ impl Session {
                 &create.user.id,
                 &create.user.name,
                 &create.exclude,
-            )
+            )?;
+            new.display_name = user_text(&create.user.display_name);
+            let vault = s.resolve(None)?;
+            let verified = self.verify(
+                vault,
+                create.user_verification,
+                create.passphrase.as_ref(),
+                false,
+            )?;
+            self.check_open()?;
+            let now = i64::try_from(WallClock.now_secs()).unwrap_or(i64::MAX);
+            let made = passkeys::create_passkey(s, &new, verified, now)?;
+            Ok((made, verified))
         })?;
-        new.display_name = user_text(&create.user.display_name);
-        let verified = self.verify(create.user_verification, create.passphrase.as_ref())?;
-        let now = i64::try_from(WallClock.now_secs()).unwrap_or(i64::MAX);
-        let made = self.with(|s| passkeys::create_passkey(s, &new, verified, now))?;
         Ok(Body::PasskeyCreated(PasskeyCreated {
             passkey: made.passkey.to_string(),
             credential_id: made.credential_id,
@@ -191,17 +226,21 @@ impl Session {
         let rp = passkeys::rp_id(&get.origin, get.rp_id.as_deref())?;
         deadbolt_core::webauthn::challenge(&get.challenge)
             .map_err(|e| Refusal::bad(e.to_string()))?;
-        self.read(|s| passkeys::find(s, &passkey, &rp).map(drop))?;
-        let verify = if get.fresh_verification {
-            Verify::Required
-        } else {
-            get.user_verification
-        };
-        let verified = self.verify(verify, get.passphrase.as_ref())?;
-        let signed = self.with(|s| {
+        if get.fresh_verification && get.user_verification == Verify::Discouraged {
+            return Err(Refusal::bad("fresh verification cannot be discouraged"));
+        }
+        let (signed, verified) = self.with(|s| {
+            let (vault, _) = passkeys::find(s, &passkey, &rp)?;
+            let verified = self.verify(
+                vault,
+                get.user_verification,
+                get.passphrase.as_ref(),
+                get.fresh_verification,
+            )?;
             let signed = passkeys::sign(s, &get.origin, &rp, &passkey, &get.challenge, verified)?;
+            self.check_open()?;
             passkeys::confirm(s, &passkey, &rp, signed.next_sign_count)?;
-            Ok(signed)
+            Ok((signed, verified))
         })?;
         Ok(Body::PasskeyAssertion(PasskeyAssertion {
             credential_id: signed.credential_id,

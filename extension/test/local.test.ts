@@ -1,14 +1,15 @@
 // The extension's own vault, as the background sees it (bg/local.ts), over a
 // fake offscreen document; and the auto-lock rules (bg/auto-lock.ts).
 
-import { beforeEach, describe, expect, test } from "bun:test"
-import { cleanAutoLock, DEFAULT_AUTO_LOCK, idleOver } from "../src/bg/auto-lock"
+import { beforeEach, describe, expect, spyOn, test } from "bun:test"
+import { AutoLocker, cleanAutoLock, DEFAULT_AUTO_LOCK, idleOver, LOCK_KEY } from "../src/bg/auto-lock"
 import { HostError } from "../src/bg/backend"
 import { backoff, LocalVault, type Offscreen } from "../src/bg/local"
 import type { VaultRequest, VaultResponse } from "../src/bg/vault-messages"
 import type { Status } from "../src/messages"
 import { PROTOCOL } from "../src/protocol"
-import { installChrome, type FakeChrome } from "./chrome"
+import { Settings } from "../src/vault/settings"
+import { installChrome, settle, type FakeChrome } from "./chrome"
 
 let fake: FakeChrome
 
@@ -139,6 +140,82 @@ describe("LocalVault", () => {
     expect(backoff(20)).toBe(60_000)
   })
 
+  const ceremony = { origin: "https://example.com", challenge: "AAECAwQFBgcICQoLDA0ODw", userVerification: "required" } as const
+  const create = { ...ceremony, type: "passkey-create" as const, user: { id: "YQ", name: "Ada" }, exclude: [] }
+  const get = { ...ceremony, type: "passkey-get" as const, ref: "a".repeat(64) + ":" + "b".repeat(32) }
+  const wrong = { code: "wrong_passphrase", message: "wrong passphrase" } as const
+
+  test("unlock and passkey guesses share delays across worker restarts; only a successful check resets them", async () => {
+    const { off, asked } = offscreen(
+      (body) => {
+        if (body.type === "hello") return hello("ready")
+        if (body.userVerification !== "discouraged" && body.passphrase === "bad") return { type: "error", ...wrong }
+        if (body.passphrase === "invalid request") return { type: "error", code: "bad_request", message: "invalid" }
+        const data = { credentialId: "YQ", clientDataJSON: "YQ", authenticatorData: "YQ", verified: body.userVerification !== "discouraged" }
+        return body.type === "passkey-create"
+          ? { ...data, type: "passkey-created", ref: get.ref, attestationObject: "YQ", publicKey: "YQ" }
+          : { ...data, type: "passkey-assertion", signature: "YQ", userHandle: "YQ" }
+      },
+      (body) => body.passphrase === "bad"
+        ? { error: { code: "wrong_passphrase", message: "wrong passphrase" } }
+        : { ok: body.passphrase === "right" },
+    )
+    const clock = spyOn(Date, "now").mockReturnValue(10_000)
+    try {
+      const vault = new LocalVault(off)
+      const unlock = { type: "unlock", passphrase: "right" }
+      expect(await vault.page({ ...unlock, passphrase: "bad" })).toEqual({ error: wrong })
+      expect(fake.session["deadbolt.passphraseTries"]).toEqual({ fails: 1, at: 10_000 })
+      await expect(vault.send({ ...create, passphrase: "bad" })).rejects.toMatchObject(wrong)
+      expect(fake.session["deadbolt.passphraseTries"]).toEqual({ fails: 2, at: 10_000 })
+      await vault.page({ ...unlock, passphrase: "already open" })
+      await expect(vault.send({ ...get, passphrase: "invalid request" })).rejects.toMatchObject({ code: "bad_request" })
+      await expect(vault.send({ ...get, passphrase: "bad", freshVerification: true })).rejects.toMatchObject(wrong)
+
+      const restarted = new LocalVault(off)
+      expect(await restarted.send(get)).toMatchObject({ verified: true }) // grace
+      expect(await restarted.send({ ...create, userVerification: "discouraged", passphrase: "bad" })).toMatchObject({ verified: false })
+      clock.mockReturnValue(10_999)
+      const count = asked.length
+      const limited = { code: "rate_limited" }
+      expect(await restarted.page(unlock)).toMatchObject({ error: limited })
+      await expect(restarted.send({ ...create, passphrase: "right" })).rejects.toMatchObject(limited)
+      await expect(restarted.send({ ...get, passphrase: "right" })).rejects.toMatchObject(limited)
+      expect(asked).toHaveLength(count)
+
+      clock.mockReturnValue(11_000)
+      await expect(restarted.send({ ...get, passphrase: "bad" })).rejects.toMatchObject(wrong)
+      clock.mockReturnValue(12_999)
+      expect(await restarted.page(unlock)).toMatchObject({ error: limited })
+      clock.mockReturnValue(13_000)
+      await restarted.send({ ...create, passphrase: "right" })
+      for (const request of [get, unlock]) {
+        await expect(restarted.send({ ...create, passphrase: "bad" })).rejects.toMatchObject(wrong)
+        expect(fake.session["deadbolt.passphraseTries"]).toMatchObject({ fails: 1 })
+        if (request.type === "unlock") await restarted.page(request)
+        else await restarted.send({ ...get, passphrase: "right" })
+        expect(fake.session["deadbolt.passphraseTries"]).toMatchObject({ fails: 0 })
+      }
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  test("an in-flight check keeps its turn and counts the answer even if the prompt closes", async () => {
+    const pending = Promise.withResolvers<VaultResponse>()
+    const sent = Promise.withResolvers<void>()
+    const vault = new LocalVault({ request: () => { sent.resolve(); return pending.promise }, lock: async () => {} })
+    const stop = new AbortController()
+    const attempt = vault.send({ ...get, passphrase: "bad" }, { signal: stop.signal })
+    await sent.promise
+    stop.abort()
+    await expect(attempt).rejects.toMatchObject({ code: "cancelled" })
+    expect(await vault.page({ type: "unlock", passphrase: "right" })).toMatchObject({ error: { code: "rate_limited" } })
+    pending.resolve({ json: JSON.stringify({ type: "error", ...wrong }) })
+    await settle(1)
+    expect(fake.session["deadbolt.passphraseTries"]).toMatchObject({ fails: 1 })
+  })
+
   test("Lock ends the vault's worker", async () => {
     const { off, locks } = offscreen(() => hello("ready"))
     const vault = new LocalVault(off, async () => {})
@@ -150,6 +227,45 @@ describe("LocalVault", () => {
 })
 
 describe("auto-lock", () => {
+  test("screen lock clears grace without counting use, or locks if opted in or clear fails", async () => {
+    let idleChanged!: (state: "idle" | "locked") => void
+    Object.assign(chrome, {
+      alarms: { create: async () => {}, onAlarm: { addListener: () => {} } },
+      idle: { onStateChanged: { addListener: (listener: typeof idleChanged) => { idleChanged = listener } } },
+    })
+    let error: "locked" | "not-initialized" | null | undefined
+    const { off, locks, asked } = offscreen(() => hello("ready"), () =>
+      error === undefined ? { ok: null } : { error: { code: error, message: "couldn't clear the window" } },
+    )
+    const vault = new LocalVault(off)
+    const locker = new AutoLocker(() => vault.lock(), () => vault.clearPasskeyGrace())
+    vault.used = () => locker.used()
+    locker.listen()
+    fake.local[LOCK_KEY] = { idleMinutes: 15, withSystem: false }
+    idleChanged("idle")
+    idleChanged("locked")
+    await settle(2)
+    expect(asked.map(({ json }) => JSON.parse(json))).toEqual([{ type: "clear-passkey-grace" }])
+    expect(locks()).toBe(0)
+    expect(fake.session).toEqual({})
+    for (const code of ["locked", "not-initialized"] as const) {
+      error = code
+      idleChanged("locked")
+      await settle(2)
+      expect(locks()).toBe(0)
+      expect(fake.session).toEqual({})
+    }
+    error = null
+    idleChanged("locked")
+    await settle(2)
+    expect(locks()).toBe(1)
+    fake.local[LOCK_KEY] = { idleMinutes: 15, withSystem: true }
+    idleChanged("locked")
+    await settle(2)
+    expect(locks()).toBe(2)
+    expect(asked).toHaveLength(4)
+  })
+
   test("locks once the chosen minutes have gone unused, never with none chosen", () => {
     const now = 10 * 60 * 60_000
     expect(idleOver({ idleMinutes: 15, withSystem: true }, now - 14 * 60_000, now)).toBe(false)
@@ -164,4 +280,37 @@ describe("auto-lock", () => {
     expect(cleanAutoLock(null)).toEqual(DEFAULT_AUTO_LOCK)
     void fake
   })
+})
+
+test("Settings loads grace, disables it while saving, and restores the stored choice after an error", async () => {
+  let seconds = 60
+  let reads = 0
+  fake.runtimeAnswer = (message) => {
+    const { type, request } = message as { type: string; request: { type: string; seconds: number } }
+    if (type === "db:auto-lock") return DEFAULT_AUTO_LOCK
+    if (request.type === "passkey-grace") {
+      reads++
+      return { ok: { seconds } }
+    }
+    if (request.seconds === 900) return { error: { code: null, message: "couldn't save" } }
+    seconds = request.seconds
+    return { ok: { seconds } }
+  }
+  const pane = document.createElement("div")
+  await new Settings(pane).render()
+  const select = pane.querySelector<HTMLSelectElement>("#passkey-grace-help")?.previousElementSibling?.querySelector("select")
+  expect(select?.labels?.[0]?.querySelector(".name")?.textContent).toBe("Passkey verification grace")
+  expect([...select!.options].filter((o) => !o.disabled).map((o) => o.text)).toEqual(["Off", "1 min", "5 min", "15 min", "1 h"])
+  expect(select!.value).toBe("60")
+  for (const value of ["300", "900"]) {
+    select!.value = value
+    select!.dispatchEvent(new Event("change"))
+    expect(select!.disabled).toBe(true)
+    await settle(2)
+    expect(select!.disabled).toBe(false)
+    expect(select!.value).toBe("300")
+  }
+  expect(seconds).toBe(300)
+  expect(reads).toBe(2)
+  expect(pane.querySelector(".note.danger:not([hidden])")?.textContent).toContain("Couldn’t save")
 })

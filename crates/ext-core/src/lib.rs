@@ -25,6 +25,7 @@ pub mod files;
 mod kdf;
 pub mod net;
 pub mod pair;
+mod passkey_grace;
 pub mod session;
 pub mod store;
 

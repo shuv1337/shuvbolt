@@ -134,10 +134,11 @@ Shuvbolt's desktop UI (`crates/app`, binary `shuvbolt-ui`), built in
   for and what the app showed or copied, newest first. Never values.
 
 Under **Settings → Locking**, **Passkey verification grace** controls how
-long browser passkeys can reuse a recent passphrase or Touch ID check. It
-starts **Off**. Scripted CLI passphrase unlocks (`--passphrase-stdin`) also
-start the window when grace is enabled. See [Passkeys](autofill.md#passkeys)
-for `passkey_verify_grace` and what counts as verification.
+long the native browser host can reuse recent daemon verification. It starts
+**Off**. CLI passphrase unlocks (including `--passphrase-stdin`) and eligible
+AutoFill verification can start the window. The standalone Chromium extension
+has its own [Settings](extension-device.md#passkey-verification-grace).
+See [Passkeys](autofill.md#passkeys) for the daemon's `passkey_verify_grace`.
 
 ## Keyboard
 
