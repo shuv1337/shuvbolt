@@ -7,6 +7,12 @@ use crate::{FieldType, Item, ItemId, autofill, site, unhex};
 
 pub const LINK: &str = "linked-login";
 
+/// Keep references out of free-text editors, including a legacy extra
+/// field whose stored type may be secret rather than the schema's text.
+pub fn is_link(kind: &str, field: &str) -> bool {
+    kind == "passkey" && field == LINK
+}
+
 pub fn text<'a>(item: &'a Item, name: &str) -> Option<&'a str> {
     item.fields
         .get(name)
