@@ -433,15 +433,16 @@ try {
         Assert-True (-not [System.IO.Directory]::Exists($badDir)) 'failed install should not create install dir'
     }
 
-    Invoke-TestCase -Name 'Reject non-HTTPS release URL' -Body {
+    Invoke-TestCase -Name 'install.ps1 refuses a release URL install' -Body {
         $badDir = [System.IO.Path]::Combine($TestRoot, 'bad-url')
         $threw = $false
         try {
             & $InstallerScript -ReleaseUrl 'http://anoma.ly/release' -InstallDir $badDir -NoPathUpdate -NoShortcut | Out-Null
         } catch {
-            $threw = ($_.Exception.Message -match 'non-HTTPS')
+            $threw = ($_.Exception.Message -match 'no Windows installer release channel')
         }
-        Assert-True $threw 'expected non-HTTPS rejection error'
+        Assert-True $threw 'expected the installer to refuse a release URL install'
+        Assert-True (-not [System.IO.Directory]::Exists($badDir)) 'failed install should not create install dir'
     }
 
     Invoke-TestCase -Name 'Reject zip-slip traversal entry (../escape.exe)' -Body {
