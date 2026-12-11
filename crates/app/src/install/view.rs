@@ -112,7 +112,7 @@ pub fn page(s: &App, k: &Kit) -> Paged {
                         .w_full(),
                 )
                 .child(
-                    text("deadbolt is linked and ready in your terminal and coding agents.")
+                    text("shuvbolt is linked and ready in your terminal and coding agents.")
                         .key("about")
                         .font(k.ty.text_small)
                         .color(k.c.text_muted)
