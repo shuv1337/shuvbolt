@@ -474,7 +474,7 @@ mod tests {
     #[test]
     fn windows_path_normalization_handles_separators_prefixes_trailing_and_case() {
         assert!(same_path(
-            Path::new(r"C:\Users\Alice\Shuvbolt\"),
+            Path::new(r"C:\Users\Alice\Deadbolt\"),
             Path::new(r"\\?\c:/users/alice/deadbolt///")
         ));
         assert!(same_path(Path::new(r"C:\"), Path::new(r"\\?\c:/")));

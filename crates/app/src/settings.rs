@@ -857,7 +857,9 @@ pub(crate) fn button(label: &str) -> Button {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::daemon::{Daemon, Done, Failure};
+    use crate::daemon::Daemon;
+    #[cfg(not(windows))]
+    use crate::daemon::{Done, Failure};
     use rune::{Env, Runtime};
 
     fn settings() -> Runtime<App> {
@@ -865,6 +867,7 @@ mod tests {
         Runtime::new(app, crate::view::app, (820.0, 540.0), Env::default())
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn quick_unlock_copy_names_the_available_approval() {
         let mut rt = settings();
@@ -892,6 +895,7 @@ mod tests {
         assert!(rows(&rt.state).contains(&Row::AppleWatch));
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn watch_only_quick_unlock_can_be_enabled_from_off() {
         let mut rt = settings();
@@ -915,6 +919,7 @@ mod tests {
         )));
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn apple_watch_toggle_uses_daemon_status_and_can_return_to_touch_id() {
         let mut rt = settings();

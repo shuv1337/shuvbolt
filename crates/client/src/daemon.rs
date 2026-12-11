@@ -1555,7 +1555,7 @@ mod tests {
         fn serves_matches_normalized_windows_store_paths() {
             let dir = tempfile::tempdir().unwrap();
             let paths = Paths {
-                data: PathBuf::from(r"C:\Users\Alice\Shuvbolt\data"),
+                data: PathBuf::from(r"C:\Users\Alice\Deadbolt\data"),
                 ..win_paths(dir.path())
             };
             let mut st = status_of(
@@ -1573,7 +1573,7 @@ mod tests {
             let paths = win_paths(dir.path());
             let log_file = fs::File::create(&paths.log).unwrap();
             let launch = Launch {
-                program: dir.path().join("deadbolt.exe"),
+                program: dir.path().join("shuvbolt.exe"),
             };
             let cmd = daemon_command(&paths, &launch, log_file).unwrap();
             assert!(

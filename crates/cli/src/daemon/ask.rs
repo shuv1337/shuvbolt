@@ -767,14 +767,14 @@ mod windows_policy_tests {
     fn sibling_ui_exe_matches_platform_binary_name() {
         let dir = tempfile::tempdir().unwrap();
         let cli_name = if cfg!(windows) {
-            "deadbolt.exe"
+            "shuvbolt.exe"
         } else {
-            "deadbolt"
+            "shuvbolt"
         };
         let ui_name = if cfg!(windows) {
-            "deadbolt-ui.exe"
+            "shuvbolt-ui.exe"
         } else {
-            "deadbolt-ui"
+            "shuvbolt-ui"
         };
         let cli = dir.path().join(cli_name);
         let ui = dir.path().join(ui_name);

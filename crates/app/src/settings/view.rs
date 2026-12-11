@@ -66,6 +66,7 @@ pub fn page(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     if shown.contains(&Row::QuickUnlock) {
         let about = match method {
             UnlockMethod::Passphrase => "Always asks for your passphrase.",
+            UnlockMethod::TouchId if cfg!(windows) => "Unlock the vaults with Windows Hello.",
             UnlockMethod::TouchId => super::approval(s).description(),
             // The one line here that earns a second: what it gives away.
             UnlockMethod::DeviceSession => {
