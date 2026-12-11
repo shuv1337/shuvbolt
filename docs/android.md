@@ -1,7 +1,7 @@
 # Android app
 
 Deadbolt for Android (`android/`): a Kotlin and Jetpack Compose app,
-`com.anomaly.deadbolt`. Android 8.0 or later (minSdk 26, targetSdk 35),
+`dev.shuv.shuvbolt.android`. Android 8.0 or later (minSdk 26, targetSdk 35),
 `arm64-v8a` only, shipped as a single signed APK. It follows the iOS app
 (docs/ios.md): the same tabs, item rules, approvals sheet and zero-KDF
 AutoFill, in Material 3 on Deadbolt's obsidian palette.

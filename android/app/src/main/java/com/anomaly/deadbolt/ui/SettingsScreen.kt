@@ -266,7 +266,7 @@ private fun AutofillRow(state: VaultUiState, activity: FragmentActivity) {
     // Android answers at once, with no screen, once Deadbolt is the AutoFill service.
     if (selected) return
     Spacer(Modifier.height(8.dp))
-    SecondaryButton(text = "Use Deadbolt for AutoFill", modifier = Modifier.fillMaxWidth(), onClick = {
+    SecondaryButton(text = "Use Shuvbolt for AutoFill", modifier = Modifier.fillMaxWidth(), onClick = {
         val uri = Uri.parse("package:" + activity.packageName)
         runCatching { activity.startActivity(Intent(Settings.ACTION_REQUEST_SET_AUTOFILL_SERVICE, uri)) }
     })

@@ -148,7 +148,7 @@ class VaultController(internal val app: Application) {
             ?: throw BiometricKeyStore.Unavailable("Biometric unlock is not set up. Use your passphrase.")
         val cipher = withContext(Dispatchers.IO) { biometrics.newDecryptCipher(wrapped.iv) }
         val authed = withContext(Dispatchers.Main) {
-            biometrics.authenticateCrypto(activity, cipher, "Unlock Deadbolt", "Use biometrics to open your vault")
+            biometrics.authenticateCrypto(activity, cipher, "Unlock Shuvbolt", "Use biometrics to open your vault")
         }
         val key = try {
             authed.doFinal(wrapped.ciphertext)

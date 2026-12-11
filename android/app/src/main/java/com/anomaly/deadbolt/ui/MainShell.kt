@@ -203,7 +203,7 @@ private fun VaultSwitcher(state: VaultUiState, controller: VaultController, onSh
         TextButton(onClick = { open = true }) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    state.selectedVault?.name ?: "Deadbolt",
+                    state.selectedVault?.name ?: "Shuvbolt",
                     color = TextPrimary,
                     fontSize = 18.sp,
                     fontWeight = FontWeight.SemiBold,

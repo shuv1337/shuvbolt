@@ -14,7 +14,7 @@ import android.service.autofill.SaveRequest
 import android.widget.RemoteViews
 
 /**
- * Offers "Unlock Deadbolt" on login forms and never fills a secret itself.
+ * Offers "Unlock Shuvbolt" on login forms and never fills a secret itself.
  * Choosing the presentation opens the app's auth activity with the field ids;
  * only that activity, after biometric authentication, may fill.
  *
@@ -54,7 +54,7 @@ class DeadboltAutofillService : AutofillService() {
             PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val target = parsed.webDomain ?: parsed.packageName
-        val label = target?.let { "Unlock Deadbolt for $it" } ?: "Unlock Deadbolt"
+        val label = target?.let { "Unlock Shuvbolt for $it" } ?: "Unlock Shuvbolt"
         val presentation = RemoteViews(packageName, android.R.layout.simple_list_item_1)
             .apply { setTextViewText(android.R.id.text1, label) }
 

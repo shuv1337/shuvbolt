@@ -17,7 +17,7 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.anomaly.deadbolt"
+        applicationId = "dev.shuv.shuvbolt.android"
         minSdk = 26
         targetSdk = 35
         versionCode = 1

@@ -185,6 +185,8 @@ def canonical(c):
     )
     c.tokens("ios/Shared/KeychainStore.swift", f"{APP_ID}.ios", forbidden=("anomaly.deadbolt.ios",))
     c.tokens("ios/Shared/AppGroup.swift", f"group.{APP_ID}.ios", forbidden=("anomaly.deadbolt.ios",))
+    c.tokens("android/app/build.gradle.kts", f'applicationId = "{APP_ID}.android"')
+    c.tokens("android/app/src/main/res/values/strings.xml", '<string name="app_name">Shuvbolt</string>')
     for page in ("popup", "menu"):
         c.tokens(f"extension/static/{page}.html", "<title>Shuvbolt</title>")
         # Markup the extension shows: no Deadbolt text outside comments.

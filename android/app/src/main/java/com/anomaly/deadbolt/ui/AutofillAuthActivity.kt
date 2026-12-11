@@ -114,7 +114,7 @@ class AutofillAuthActivity : FragmentActivity() {
             if (cipher == null) return@launch fail(NOT_SET_UP)
             val authed = try {
                 BiometricKeyStore(this@AutofillAuthActivity)
-                    .authenticateCrypto(this@AutofillAuthActivity, cipher, "Unlock Deadbolt", "AutoFill")
+                    .authenticateCrypto(this@AutofillAuthActivity, cipher, "Unlock Shuvbolt", "AutoFill")
             } catch (cancelled: BiometricKeyStore.Cancelled) {
                 finish()
                 return@launch
@@ -231,7 +231,7 @@ class AutofillAuthActivity : FragmentActivity() {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 DeadboltMark(size = 36.dp)
                 Column {
-                    Text("Deadbolt", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                    Text("Shuvbolt", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
                     target?.let { Text(it, color = TextMuted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 }
             }
@@ -302,6 +302,6 @@ class AutofillAuthActivity : FragmentActivity() {
         }
 
     private companion object {
-        const val NOT_SET_UP = "AutoFill isn't set up. Open Deadbolt and unlock it once."
+        const val NOT_SET_UP = "AutoFill isn't set up. Open Shuvbolt and unlock it once."
     }
 }

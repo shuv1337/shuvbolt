@@ -119,7 +119,7 @@ internal class VaultPairingOps(private val c: VaultController) {
 
     internal suspend fun joinWithCode(raw: String) {
         val s = c.session ?: return
-        val code = JoinCode.parse(raw) ?: throw MobileException.InvalidInput("That isn't a Deadbolt code.")
+        val code = JoinCode.parse(raw) ?: throw MobileException.InvalidInput("That isn't a Shuvbolt code.")
         val joined = withContext(Dispatchers.IO) {
             when (code) {
                 is JoinCode.Words -> listOf(s.joinIroh(code.code))

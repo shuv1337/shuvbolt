@@ -238,7 +238,7 @@ fun OnboardingScreen(
 private fun Welcome(onCreate: () -> Unit, onJoin: () -> Unit) {
     DeadboltMark(size = 62.dp)
     Spacer(Modifier.height(16.dp))
-    Text("Deadbolt", color = TextPrimary, fontSize = 30.sp, fontWeight = FontWeight.Bold)
+    Text("Shuvbolt", color = TextPrimary, fontSize = 30.sp, fontWeight = FontWeight.Bold)
     Spacer(Modifier.height(28.dp))
     Choice(icon = Icons.Rounded.Add, label = "Create a vault", onClick = onCreate)
     Spacer(Modifier.height(8.dp))
@@ -338,7 +338,7 @@ private fun PassphrasePane(
             confirm == passphrase
         )
 
-    Heading("Create a passphrase", "It unlocks Deadbolt on this device. There’s no reset.")
+    Heading("Create a passphrase", "It unlocks Shuvbolt on this device. There’s no reset.")
     Panel {
         DeadboltTextField(
             value = passphrase,
@@ -411,7 +411,7 @@ private fun JoinCodePane(
                 onClick = {
                     scanJoinCode(activity, onScan = { scanned ->
                         val parsed = JoinCode.parse(scanned)
-                        scanProblem = if (parsed == null) "That isn't a Deadbolt code." else null
+                        scanProblem = if (parsed == null) "That isn't a Shuvbolt code." else null
                         when (parsed) {
                             is JoinCode.Words -> onScanned(JoinCode.spaced(parsed.code))
                             is JoinCode.Invite -> onScanned(parsed.payload)
@@ -458,11 +458,11 @@ private fun Sources() {
         ) {
             when (source) {
                 Source.App -> {
-                    SourceStep(1) { Say("Open Deadbolt on a device with your vault") }
+                    SourceStep(1) { Say("Open Shuvbolt on a device with your vault") }
                     SourceStep(2) { Say("Devices › Add device", strong = true) }
                 }
                 Source.Mobile -> {
-                    SourceStep(1) { Say("Open Deadbolt on your phone") }
+                    SourceStep(1) { Say("Open Shuvbolt on your phone") }
                     SourceStep(2) { Say("Devices › Add device", strong = true) }
                 }
                 Source.Cli -> {
@@ -471,7 +471,7 @@ private fun Sources() {
                         Say("Run")
                         Spacer(Modifier.size(8.dp))
                         Text(
-                            "deadbolt devices add",
+                            "shuvbolt devices add",
                             color = TextPrimary,
                             fontSize = 12.sp,
                             fontFamily = MonoFamily,

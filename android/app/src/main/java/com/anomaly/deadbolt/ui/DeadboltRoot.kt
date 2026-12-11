@@ -91,7 +91,7 @@ private fun Splash() {
     ) {
         DeadboltMark(size = 64.dp)
         Spacer(Modifier.height(18.dp))
-        Text("Deadbolt", color = TextPrimary, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
+        Text("Shuvbolt", color = TextPrimary, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(18.dp))
         CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp, color = TextMuted)
     }

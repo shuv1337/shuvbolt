@@ -28,7 +28,7 @@ object SecureClipboard {
 
     fun copy(context: Context, text: String, scope: CoroutineScope, clearAfterMs: Long = CLEAR_AFTER_MS) {
         val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        val clip = ClipData.newPlainText("Deadbolt", text)
+        val clip = ClipData.newPlainText("Shuvbolt", text)
         if (Build.VERSION.SDK_INT >= 33) {
             val extras = PersistableBundle()
             extras.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
