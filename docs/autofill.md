@@ -214,6 +214,25 @@ Passkeys sync as `passkey` items (`rp-id`, `credential-id`, `user-handle`,
 `private-key`, `username`, `display-name`, `created`). Private P-256 keys never
 cross into browser JavaScript or Swift (`crates/core/src/webauthn.rs`, `crates/engine/src/passkeys.rs`).
 
+Shuvbolt groups passkeys under their login in `ls` and lists them in `show`.
+`ls --type passkey` and direct item lookups still address individual keys.
+`shuvbolt link <passkey> <login>` sets the passkey's optional `linked-login`
+text field to the login's full lowercase hex ID in the same vault. Use
+`shuvbolt unlink <passkey>` before changing the target.
+
+Registration links only one unambiguous match: the same nonblank username
+(trimmed, case-insensitive) and a saved URL at or below the relying party
+on the same registrable domain, including private suffix rules. Preview
+backfill with `shuvbolt link --auto --dry-run`; `shuvbolt link --auto` only
+sets absent links. Neither operation changes which credentials can sign in.
+
+Links merge independently like other fields. Missing, deleted, malformed
+or wrong-kind targets leave standalone keys; sync never repairs them. A
+delayed or restored login can therefore reconnect. `rm` normally unlinks
+the live keys and deletes the login together. Confirming deletion of the
+listed keys instead keeps their references in trash; restoring both sides
+reconnects them.
+
 - **Ceremony rules:** ES256 (COSE `-7`), `none` attestation, fixed AAGUID, sign
   counter `0` with `BE` and `BS` set, and daemon-built `clientDataJSON` from
   `sender.origin`. Requires every ancestor frame to share the frame's exact

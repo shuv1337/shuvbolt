@@ -6,6 +6,7 @@ use crate::v2::{Frame, LogKind, RecoverySecret};
 use crate::vault::testing::{NOW_MS, author, recovery, vault};
 use crate::{Author, DataOp, Error, Field, FieldType, Heads, ItemId, Vault};
 
+mod accounts;
 mod admission;
 mod audit;
 mod files;
