@@ -1256,7 +1256,21 @@ mod tests {
         // Status is a valid Windows PKEY_Volume_BitLockerProtection enum value (0..=8).
         assert!(bl <= 8, "unexpected BitLocker status {bl}");
 
-        let tpm = probe_tpm2_hardware().unwrap();
+        let tpm = match probe_tpm2_hardware() {
+            Ok(status) => status,
+            Err(err) => {
+                // The platform provider reports DEVICE_NOT_READY on hosted
+                // runners without an initialized TPM. The BitLocker query
+                // above still runs; exercise seals only on a ready device.
+                let unavailable = hr_err(
+                    "NCryptOpenStorageProvider",
+                    windows_sys::Win32::Foundation::NTE_DEVICE_NOT_READY,
+                );
+                assert_eq!(err.to_string(), unavailable.to_string());
+                eprintln!("skipping TPM roundtrip: {err}");
+                return;
+            }
+        };
         if tpm.is_hardware_tpm2() {
             let TpmSealResult {
                 opaque_blob: opaque,

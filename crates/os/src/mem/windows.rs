@@ -582,6 +582,7 @@ mod tests {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThreadId, OpenProcess, OpenThread, PROCESS_VM_READ, THREAD_ALL_ACCESS,
     };
+    use windows_sys::Win32::UI::Shell::IsUserAnAdmin;
 
     use super::*;
 
@@ -623,6 +624,13 @@ mod tests {
 
     #[test]
     fn hardened_child_denies_open_thread_all_access_and_process_vm_read() {
+        // An elevated administrator can bypass a kernel object's DACL with
+        // SeDebugPrivilege. This test exercises the ordinary same-user case.
+        // SAFETY: `IsUserAnAdmin` takes no arguments and queries the caller.
+        if unsafe { IsUserAnAdmin() } != 0 {
+            eprintln!("skipping same-user DACL checks under an elevated administrator");
+            return;
+        }
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
