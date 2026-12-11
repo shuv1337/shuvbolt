@@ -373,7 +373,7 @@ fn pair(inviter: &Device, new: &Device, device_name: &str, vault: Option<&str>) 
     assert!(out.starts_with("✓ joined \""), "{out}");
     let (status, err) = finish_add(child);
     assert!(status.success(), "devices add failed");
-    assert!(err.contains(&format!("run: deadbolt join {code}")), "{err}");
+    assert!(err.contains(&format!("run: shuvbolt join {code}")), "{err}");
     let joined = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(
         joined.starts_with(&format!("✓ {device_name} joined ")),
@@ -1383,8 +1383,8 @@ fn leaves_a_daemon_of_a_newer_protocol_running() {
         "a newer Shuvbolt daemon is running",
         BIN,
         &format!("pid {pid}"),
-        "Update this copy of Deadbolt",
-        "reopen Deadbolt.app",
+        "Update this copy of Shuvbolt",
+        "reopen Shuvbolt.app",
     ] {
         assert!(error.contains(part), "{error}");
     }
