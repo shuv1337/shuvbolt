@@ -10,7 +10,7 @@ const origin = "https://idmsa.apple.test"
 const frame = () => pageSender({ frameId: 2, documentId: "login-doc", url: `${origin}/signin`, origin })
 const boxes = [{ left: 10, top: 10, right: 210, bottom: 60 }]
 const noForm = { ok: false, message: "No login form to fill on this page." }
-const reload = { ok: false, message: "Reload this page to fill with Deadbolt." }
+const reload = { ok: false, message: "Reload this page to fill with Shuvbolt." }
 const notShown = { ok: false, message: "That login form isn't fully visible. Nothing was filled." }
 
 beforeEach(() => {
