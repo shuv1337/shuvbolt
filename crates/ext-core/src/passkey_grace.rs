@@ -6,6 +6,7 @@ use deadbolt_proto::daemon::MAX_PASSKEY_VERIFY_GRACE_SECS;
 use n0_future::time::Instant;
 
 pub(crate) const SETTING: &str = "ext/passkey-verify-grace-secs";
+const CLOCK_DIVERGENCE: Duration = Duration::from_secs(2);
 
 pub(crate) fn valid_seconds(seconds: u64) -> bool {
     matches!(seconds, 0 | 60 | 300 | 900 | MAX_PASSKEY_VERIFY_GRACE_SECS)
@@ -37,8 +38,8 @@ impl PasskeyGrace {
         }
     }
 
-    /// Wall time can shorten a window if the monotonic clock paused in sleep.
-    /// Discard observed expiry or regression so a clock correction can't revive it.
+    /// Compare elapsed times from each proof, not the previous check. Sleep
+    /// that paused the monotonic clock or a wall-clock adjustment affects all vaults.
     pub(crate) fn expire(&mut self, seconds: u64, now: Sample) -> bool {
         if now.1.is_zero()
             || self
@@ -50,13 +51,20 @@ impl PasskeyGrace {
         }
         self.last = Some(now);
         let current = Duration::from_secs(seconds);
+        let mut diverged = false;
         self.proofs.retain(|_, &mut (at, stored)| {
+            let (Some(mono), Some(wall)) =
+                (now.0.checked_duration_since(at.0), now.1.checked_sub(at.1))
+            else {
+                return false;
+            };
+            diverged |= mono.abs_diff(wall) >= CLOCK_DIVERGENCE;
             let window = stored.min(current);
-            now.0
-                .checked_duration_since(at.0)
-                .is_some_and(|age| age < window)
-                && now.1.checked_sub(at.1).is_some_and(|age| age < window)
+            mono < window && wall < window
         });
+        if diverged {
+            self.proofs.clear();
+        }
         true
     }
 

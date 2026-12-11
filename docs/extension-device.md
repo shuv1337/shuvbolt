@@ -87,7 +87,7 @@ ceremonies neither wait for nor reset it.
 
 The keys live only in the vault worker's memory: locking ends the worker. It
 locks when the browser quits, after the chosen minutes unused (15 by default;
-Settings), and when the computer locks or sleeps (`chrome.idle`, on by
+Settings), and when Chromium reports a screen lock (`chrome.idle`, on by
 default).
 
 ## The vault page
@@ -108,8 +108,13 @@ still needs a click, and reuse never extends the window.
 
 Locking the vault, changing the passphrase or grace duration, or ending the
 vault worker clears the windows. Chromium's screen-lock notification clears
-them even when system auto-lock is off. Chromium may miss a short sleep;
-elapsed wall time still counts toward expiry.
+them even when system auto-lock is off. Chromium doesn't report every sleep.
+At each grace check, the vault compares wall and monotonic time elapsed since
+each verification. A difference of at least two seconds in either direction
+clears all windows. This catches unreported sleep when `performance.now()`
+pauses, and clock adjustments can also clear grace. Where both clocks keep
+running through sleep, or for a shorter pause, sleep alone may go undetected.
+Both elapsed times must still be strictly inside the original window.
 
 ## Not yet
 

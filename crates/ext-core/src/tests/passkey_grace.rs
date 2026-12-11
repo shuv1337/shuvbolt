@@ -64,6 +64,39 @@ fn proof_windows_are_fixed_bounded_by_both_clocks_and_per_vault() {
     );
 }
 
+#[test]
+fn two_seconds_of_clock_divergence_since_any_proof_clears_every_vault() {
+    let a = VaultId::from_bytes([1; 32]);
+    let b = VaultId::from_bytes([2; 32]);
+    let start = Instant::now();
+    for wall_ahead in [true, false] {
+        let time = |slow, fast| {
+            let (mono, wall) = if wall_ahead {
+                (slow, fast)
+            } else {
+                (fast, slow)
+            };
+            (
+                start + Duration::from_millis(mono),
+                Duration::from_millis(100_000 + wall),
+            )
+        };
+        let mut grace = PasskeyGrace::default();
+        grace.record([a], 60, time(0, 0));
+        grace.record([b], 60, time(1100, 2100));
+        grace.expire(60, time(2200, 4199));
+        assert!(grace.contains(&a) && grace.contains(&b));
+
+        // Both clocks advanced. Only a's proof has accumulated the full 2 s.
+        grace.expire(60, time(3200, 5200));
+        assert!(!grace.contains(&a) && !grace.contains(&b));
+        grace.expire(60, time(6000, 6000));
+        assert!(!grace.contains(&a) && !grace.contains(&b));
+        grace.record([b], 60, time(7000, 7000));
+        assert!(grace.contains(&b));
+    }
+}
+
 pub(super) async fn set_seconds(d: &Device, seconds: u64) {
     assert_eq!(
         ok(d, json!({"type": "set-passkey-grace", "seconds": seconds})).await,
