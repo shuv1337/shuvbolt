@@ -983,10 +983,10 @@ impl App {
             (Key::Tab, _) if kind_chord(ev) => {
                 self.step_kind(if ev.mods.shift { -1 } else { 1 }, tx)
             }
-            // A secret's text area submits ⌘⏎ itself (its `on_submit` saves);
-            // other ⌘ and ⌃ chords would submit too, so they do nothing.
+            // A secret's text area submits Primary+Enter itself. Only
+            // plain, Shift, and Alt Enter should reach its line-break path.
             (Key::Enter, Field::SecretLines) if cmd_enter => return false,
-            (Key::Enter, Field::SecretLines) if ev.mods.cmd || ev.mods.ctrl => {}
+            (Key::Enter, Field::SecretLines) if ev.mods.cmd || ev.mods.ctrl || ev.mods.logo => {}
             (Key::Enter, Field::SecretLines) => return false,
             (Key::Enter, _) if cmd_enter => self.save(),
             (Key::Enter, Field::Line | Field::Wrapped) if ev.mods != rune::Mods::default() => {}
