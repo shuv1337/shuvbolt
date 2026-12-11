@@ -241,13 +241,13 @@ async fn grace_lifecycle_and_local_setting() {
             .await
             .is_err()
     );
-    ok(d, unlock.clone()).await;
+    assert_eq!(ok(d, unlock.clone()).await, json!(true));
     assert!(
         !listed(d).await.verified,
         "off means even an unlock doesn't seed grace"
     );
     set_seconds(d, 60).await;
-    ok(d, unlock.clone()).await;
+    assert_eq!(ok(d, unlock.clone()).await, json!(false));
     assert!(!listed(d).await.verified, "already unlocked");
     d.lock();
     ok(d, unlock).await;

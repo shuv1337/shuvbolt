@@ -77,8 +77,13 @@ The device names itself after the browser and system ("Chrome on macOS").
 
 The passphrase is typed only in the extension's own pages: the popup, or the
 vault page. A page's menu offers **Unlock Deadbolt**, which opens the popup
-(`unlock-prompt`), never a field beside the page's own. After three wrong
-passphrases in a row each try waits 1 s, then 2, 4, … up to a minute.
+(`unlock-prompt`), never a field beside the page's own. Unlock and explicit
+passphrase checks for passkey registration and sign-in share one retry counter
+in `chrome.storage.session`. It survives service-worker restarts until the
+browser session ends. Only one check runs at a time. After three wrong
+passphrases in a row each try waits 1 s, then 2, 4, … up to a minute. A
+successful check resets the counter. Reusing grace and other passphrase-free
+ceremonies neither wait for nor reset it.
 
 The keys live only in the vault worker's memory: locking ends the worker. It
 locks when the browser quits, after the chosen minutes unused (15 by default;

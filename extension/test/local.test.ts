@@ -1,7 +1,7 @@
 // The extension's own vault, as the background sees it (bg/local.ts), over a
 // fake offscreen document; and the auto-lock rules (bg/auto-lock.ts).
 
-import { beforeEach, describe, expect, test } from "bun:test"
+import { beforeEach, describe, expect, spyOn, test } from "bun:test"
 import { AutoLocker, cleanAutoLock, DEFAULT_AUTO_LOCK, idleOver, LOCK_KEY } from "../src/bg/auto-lock"
 import { HostError } from "../src/bg/backend"
 import { backoff, LocalVault, type Offscreen } from "../src/bg/local"
@@ -138,6 +138,79 @@ describe("LocalVault", () => {
     expect(backoff(2)).toBe(0)
     expect(backoff(3)).toBe(1000)
     expect(backoff(20)).toBe(60_000)
+  })
+
+  const ceremony = { origin: "https://example.com", challenge: "AAECAwQFBgcICQoLDA0ODw", userVerification: "required" } as const
+  const create = { ...ceremony, type: "passkey-create" as const, user: { id: "YQ", name: "Ada" }, exclude: [] }
+  const get = { ...ceremony, type: "passkey-get" as const, ref: "a".repeat(64) + ":" + "b".repeat(32) }
+  const wrong = { code: "wrong_passphrase", message: "wrong passphrase" }
+
+  test("unlock and passkey guesses share delays across worker restarts; only a successful check resets them", async () => {
+    const { off, asked } = offscreen(
+      (body) => {
+        if (body.type === "hello") return hello("ready")
+        if (body.userVerification !== "discouraged" && body.passphrase === "bad") return { type: "error", ...wrong }
+        if (body.passphrase === "invalid request") return { type: "error", code: "bad_request", message: "invalid" }
+        const data = { credentialId: "YQ", clientDataJSON: "YQ", authenticatorData: "YQ", verified: body.userVerification !== "discouraged" }
+        return body.type === "passkey-create"
+          ? { ...data, type: "passkey-created", ref: get.ref, attestationObject: "YQ", publicKey: "YQ" }
+          : { ...data, type: "passkey-assertion", signature: "YQ", userHandle: "YQ" }
+      },
+      (body) => body.passphrase === "bad" ? { error: wrong } : { ok: body.passphrase === "right" },
+    )
+    const clock = spyOn(Date, "now").mockReturnValue(10_000)
+    try {
+      const vault = new LocalVault(off)
+      const unlock = { type: "unlock", passphrase: "right" }
+      await vault.page({ ...unlock, passphrase: "bad" })
+      await expect(vault.send({ ...create, passphrase: "bad" })).rejects.toMatchObject(wrong)
+      expect(fake.session["deadbolt.passphraseTries"]).toEqual({ fails: 2, at: 10_000 })
+      await vault.page({ ...unlock, passphrase: "already open" })
+      await expect(vault.send({ ...get, passphrase: "invalid request" })).rejects.toMatchObject({ code: "bad_request" })
+      await expect(vault.send({ ...get, passphrase: "bad", freshVerification: true })).rejects.toMatchObject(wrong)
+
+      const restarted = new LocalVault(off)
+      expect(await restarted.send(get)).toMatchObject({ verified: true }) // grace
+      expect(await restarted.send({ ...create, userVerification: "discouraged", passphrase: "bad" })).toMatchObject({ verified: false })
+      clock.mockReturnValue(10_999)
+      const count = asked.length
+      const limited = { code: "rate_limited" }
+      expect(await restarted.page(unlock)).toMatchObject({ error: limited })
+      await expect(restarted.send({ ...create, passphrase: "right" })).rejects.toMatchObject(limited)
+      await expect(restarted.send({ ...get, passphrase: "right" })).rejects.toMatchObject(limited)
+      expect(asked).toHaveLength(count)
+
+      clock.mockReturnValue(11_000)
+      await expect(restarted.send({ ...get, passphrase: "bad" })).rejects.toMatchObject(wrong)
+      clock.mockReturnValue(12_999)
+      expect(await restarted.page(unlock)).toMatchObject({ error: limited })
+      clock.mockReturnValue(13_000)
+      await restarted.send({ ...create, passphrase: "right" })
+      for (const request of [get, unlock]) {
+        await expect(restarted.send({ ...create, passphrase: "bad" })).rejects.toMatchObject(wrong)
+        expect(fake.session["deadbolt.passphraseTries"]).toMatchObject({ fails: 1 })
+        if (request.type === "unlock") await restarted.page(request)
+        else await restarted.send({ ...get, passphrase: "right" })
+        expect(fake.session["deadbolt.passphraseTries"]).toMatchObject({ fails: 0 })
+      }
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
+  test("an in-flight check keeps its turn and counts the answer even if the prompt closes", async () => {
+    const pending = Promise.withResolvers<VaultResponse>()
+    const sent = Promise.withResolvers<void>()
+    const vault = new LocalVault({ request: () => { sent.resolve(); return pending.promise }, lock: async () => {} })
+    const stop = new AbortController()
+    const attempt = vault.send({ ...get, passphrase: "bad" }, { signal: stop.signal })
+    await sent.promise
+    stop.abort()
+    await expect(attempt).rejects.toMatchObject({ code: "cancelled" })
+    expect(await vault.page({ type: "unlock", passphrase: "right" })).toMatchObject({ error: { code: "rate_limited" } })
+    pending.resolve({ json: JSON.stringify({ type: "error", ...wrong }) })
+    await settle(1)
+    expect(fake.session["deadbolt.passphraseTries"]).toMatchObject({ fails: 1 })
   })
 
   test("Lock ends the vault's worker", async () => {

@@ -420,10 +420,12 @@ impl Device {
         Ok(json!({ "vault": vault_name, "kit": kit.as_str() }))
     }
 
+    /// Tell the background whether a passphrase was actually checked: an
+    /// already-open vault must not reset the shared guess counter.
     async fn unlock(&self, passphrase: Secret) -> Result<Value> {
         let _setup = self.setup.lock().await;
         match &mut *lock(&self.phase) {
-            Phase::Unlocked(_) => return Ok(Value::Null),
+            Phase::Unlocked(_) => return Ok(Value::Bool(false)),
             Phase::Locked {
                 clear_grace_on_unlock,
             } => *clear_grace_on_unlock = false,
@@ -444,7 +446,7 @@ impl Device {
         });
         session.durable().await;
         self.open(session);
-        Ok(Value::Null)
+        Ok(Value::Bool(true))
     }
 
     async fn join_start(&self, code: &str, name: &str) -> Result<Value> {
