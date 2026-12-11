@@ -430,7 +430,7 @@ pub(super) fn verify_cli_signatures(
 
 /// Replaces the standalone `exe` (and the `deadbolt-enclave` and
 /// `deadbolt-ui` beside it) with the release's tarball.
-/// Unpacks `deadbolt.exe` and optional `deadbolt-ui.exe` from a Windows release
+/// Unpacks `shuvbolt.exe` and optional `shuvbolt-ui.exe` from a Windows fixture
 /// `.zip` archive into `out`, rejecting symlinks, path traversal, duplicates,
 /// and oversized entries.
 #[cfg_attr(
@@ -439,7 +439,7 @@ pub(super) fn verify_cli_signatures(
 )]
 pub(super) fn unpack_cli_zip(archive: &Path, out: &Path) -> Result<Vec<PathBuf>> {
     use std::io::Read;
-    const NAMES: [&str; 3] = ["deadbolt.exe", "deadbolt-hello.exe", "deadbolt-ui.exe"];
+    const NAMES: [&str; 3] = ["shuvbolt.exe", "deadbolt-hello.exe", "shuvbolt-ui.exe"];
     let mut zip = zip::ZipArchive::new(std::fs::File::open(archive)?)?;
     let mut written = Vec::new();
     for i in 0..zip.len() {
@@ -566,14 +566,14 @@ pub(super) async fn update_cli(
     {
         let _ = (built, macos);
         let stage = stage_beside(exe)?;
-        let archive = stage.path().join("deadbolt.zip");
+        let archive = stage.path().join("shuvbolt.zip");
         service.download(manifest, target, &archive).await?;
         let unpacked = stage.path().join("unpacked");
         std::fs::create_dir(&unpacked)?;
         unpack_cli_zip(&archive, &unpacked)?;
-        let new = unpacked.join("deadbolt.exe");
+        let new = unpacked.join("shuvbolt.exe");
         if !new.is_file() {
-            bail!("the release has no deadbolt.exe");
+            bail!("the release has no shuvbolt.exe");
         }
         let hello = unpacked.join("deadbolt-hello.exe");
         let hello = hello.is_file().then_some(hello);
@@ -585,12 +585,12 @@ pub(super) async fn update_cli(
                 installed_hello.display()
             );
         }
-        let ui = unpacked.join("deadbolt-ui.exe");
+        let ui = unpacked.join("shuvbolt-ui.exe");
         let ui = ui.is_file().then_some(ui);
         let pins = deadbolt_client::peer::win_signer_pins();
         if !pins.is_empty() {
             deadbolt_os::code::verify_authenticode_pinned(&new, &pins).context(
-                "the new deadbolt.exe failed Authenticode verification; nothing was changed",
+                "the new shuvbolt.exe failed Authenticode verification; nothing was changed",
             )?;
             if let Some(hello) = &hello {
                 deadbolt_os::code::verify_authenticode_pinned(hello, &pins).context(
@@ -599,7 +599,7 @@ pub(super) async fn update_cli(
             }
             if let Some(ui) = &ui {
                 deadbolt_os::code::verify_authenticode_pinned(ui, &pins).context(
-                    "the new deadbolt-ui.exe failed Authenticode verification; nothing was changed",
+                    "the new shuvbolt-ui.exe failed Authenticode verification; nothing was changed",
                 )?;
             }
         }
@@ -617,7 +617,7 @@ pub(super) async fn update_cli(
             files.push((hello.clone(), installed_hello));
         }
         if let Some(ui) = &ui {
-            files.push((ui.clone(), dir.join("deadbolt-ui.exe")));
+            files.push((ui.clone(), dir.join("shuvbolt-ui.exe")));
         }
         files.push((new, exe.to_path_buf()));
         if let Err(error) = swap_windows_binaries(&files) {
@@ -638,14 +638,14 @@ pub(super) async fn update_cli(
     #[cfg(not(windows))]
     {
         let stage = stage_beside(exe)?;
-        let archive = stage.path().join("deadbolt.tar.gz");
+        let archive = stage.path().join("shuvbolt.tar.gz");
         service.download(manifest, target, &archive).await?;
         let unpacked = stage.path().join("unpacked");
         std::fs::create_dir(&unpacked)?;
         unpack_cli(&archive, &unpacked)?;
-        let new = unpacked.join("deadbolt");
+        let new = unpacked.join("shuvbolt");
         if !new.is_file() {
-            bail!("the release has no deadbolt");
+            bail!("the release has no shuvbolt");
         }
         let enclave = unpacked.join("deadbolt-enclave");
         let enclave = enclave.is_file().then_some(enclave);
@@ -658,7 +658,7 @@ pub(super) async fn update_cli(
             );
         }
         // The app beside it, when the release has one (glibc Linux).
-        let ui = unpacked.join("deadbolt-ui");
+        let ui = unpacked.join("shuvbolt-ui");
         let ui = ui.is_file().then_some(ui);
         if signature_required(macos, built) {
             verify_cli_signatures(CODESIGN, &new, enclave.as_deref(), ui.as_deref())?;
@@ -675,7 +675,7 @@ pub(super) async fn update_cli(
             files.push((enclave.clone(), installed_enclave));
         }
         if let Some(ui) = &ui {
-            files.push((ui.clone(), dir.join("deadbolt-ui")));
+            files.push((ui.clone(), dir.join("shuvbolt-ui")));
         }
         files.push((new, exe.to_path_buf()));
         if let Err(error) = swap(&files, &stage.path().join("old")) {
@@ -1135,11 +1135,11 @@ mod zip_tests {
             let file = std::fs::File::create(&archive).unwrap();
             let mut zip = zip::ZipWriter::new(file);
             let opts = zip::write::SimpleFileOptions::default();
-            zip.start_file("deadbolt.exe", opts).unwrap();
+            zip.start_file("shuvbolt.exe", opts).unwrap();
             zip.write_all(b"MZ-cli").unwrap();
             zip.start_file("deadbolt-hello.exe", opts).unwrap();
             zip.write_all(b"MZ-hello").unwrap();
-            zip.start_file("deadbolt-ui.exe", opts).unwrap();
+            zip.start_file("shuvbolt-ui.exe", opts).unwrap();
             zip.write_all(b"MZ-ui").unwrap();
             zip.start_file("README.txt", opts).unwrap();
             zip.write_all(b"ignore").unwrap();
@@ -1149,13 +1149,13 @@ mod zip_tests {
         std::fs::create_dir(&out).unwrap();
         let written = unpack_cli_zip(&archive, &out).unwrap();
         assert_eq!(written.len(), 3);
-        assert_eq!(std::fs::read(out.join("deadbolt.exe")).unwrap(), b"MZ-cli");
+        assert_eq!(std::fs::read(out.join("shuvbolt.exe")).unwrap(), b"MZ-cli");
         assert_eq!(
             std::fs::read(out.join("deadbolt-hello.exe")).unwrap(),
             b"MZ-hello"
         );
         assert_eq!(
-            std::fs::read(out.join("deadbolt-ui.exe")).unwrap(),
+            std::fs::read(out.join("shuvbolt-ui.exe")).unwrap(),
             b"MZ-ui"
         );
         assert!(!out.join("README.txt").exists());
