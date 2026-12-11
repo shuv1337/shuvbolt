@@ -189,7 +189,7 @@ pub fn page(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
     locking.push(p.row(
         Row::PasskeyGrace,
         "Passkey verification grace",
-        "Reuse recent verification or a vault passphrase unlock for browser passkeys. Scripted CLI unlocks also start the window.",
+        "The native browser host can reuse verification from vault unlocks (including scripted CLI), passkeys or AutoFill. The standalone browser extension has its own setting.",
         Vec::new(),
         control,
     ));

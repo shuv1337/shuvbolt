@@ -2,13 +2,14 @@
 // fake offscreen document; and the auto-lock rules (bg/auto-lock.ts).
 
 import { beforeEach, describe, expect, test } from "bun:test"
-import { cleanAutoLock, DEFAULT_AUTO_LOCK, idleOver } from "../src/bg/auto-lock"
+import { AutoLocker, cleanAutoLock, DEFAULT_AUTO_LOCK, idleOver, LOCK_KEY } from "../src/bg/auto-lock"
 import { HostError } from "../src/bg/backend"
 import { backoff, LocalVault, type Offscreen } from "../src/bg/local"
 import type { VaultRequest, VaultResponse } from "../src/bg/vault-messages"
 import type { Status } from "../src/messages"
 import { PROTOCOL } from "../src/protocol"
-import { installChrome, type FakeChrome } from "./chrome"
+import { Settings } from "../src/vault/settings"
+import { installChrome, settle, type FakeChrome } from "./chrome"
 
 let fake: FakeChrome
 
@@ -150,6 +151,45 @@ describe("LocalVault", () => {
 })
 
 describe("auto-lock", () => {
+  test("screen lock clears grace without counting use, or locks if opted in or clear fails", async () => {
+    let idleChanged!: (state: "idle" | "locked") => void
+    Object.assign(chrome, {
+      alarms: { create: async () => {}, onAlarm: { addListener: () => {} } },
+      idle: { onStateChanged: { addListener: (listener: typeof idleChanged) => { idleChanged = listener } } },
+    })
+    let error: "locked" | "not-initialized" | null | undefined
+    const { off, locks, asked } = offscreen(() => hello("ready"), () =>
+      error === undefined ? { ok: null } : { error: { code: error, message: "couldn't clear the window" } },
+    )
+    const vault = new LocalVault(off)
+    const locker = new AutoLocker(() => vault.lock(), () => vault.clearPasskeyGrace())
+    vault.used = () => locker.used()
+    locker.listen()
+    fake.local[LOCK_KEY] = { idleMinutes: 15, withSystem: false }
+    idleChanged("idle")
+    idleChanged("locked")
+    await settle(2)
+    expect(asked.map(({ json }) => JSON.parse(json))).toEqual([{ type: "clear-passkey-grace" }])
+    expect(locks()).toBe(0)
+    expect(fake.session).toEqual({})
+    for (const code of ["locked", "not-initialized"] as const) {
+      error = code
+      idleChanged("locked")
+      await settle(2)
+      expect(locks()).toBe(0)
+      expect(fake.session).toEqual({})
+    }
+    error = null
+    idleChanged("locked")
+    await settle(2)
+    expect(locks()).toBe(1)
+    fake.local[LOCK_KEY] = { idleMinutes: 15, withSystem: true }
+    idleChanged("locked")
+    await settle(2)
+    expect(locks()).toBe(2)
+    expect(asked).toHaveLength(4)
+  })
+
   test("locks once the chosen minutes have gone unused, never with none chosen", () => {
     const now = 10 * 60 * 60_000
     expect(idleOver({ idleMinutes: 15, withSystem: true }, now - 14 * 60_000, now)).toBe(false)
@@ -164,4 +204,37 @@ describe("auto-lock", () => {
     expect(cleanAutoLock(null)).toEqual(DEFAULT_AUTO_LOCK)
     void fake
   })
+})
+
+test("Settings loads grace, disables it while saving, and restores the stored choice after an error", async () => {
+  let seconds = 60
+  let reads = 0
+  fake.runtimeAnswer = (message) => {
+    const { type, request } = message as { type: string; request: { type: string; seconds: number } }
+    if (type === "db:auto-lock") return DEFAULT_AUTO_LOCK
+    if (request.type === "passkey-grace") {
+      reads++
+      return { ok: { seconds } }
+    }
+    if (request.seconds === 900) return { error: { code: null, message: "couldn't save" } }
+    seconds = request.seconds
+    return { ok: { seconds } }
+  }
+  const pane = document.createElement("div")
+  await new Settings(pane).render()
+  const select = pane.querySelector<HTMLSelectElement>("#passkey-grace-help")?.previousElementSibling?.querySelector("select")
+  expect(select?.labels?.[0]?.querySelector(".name")?.textContent).toBe("Passkey verification grace")
+  expect([...select!.options].filter((o) => !o.disabled).map((o) => o.text)).toEqual(["Off", "1 min", "5 min", "15 min", "1 h"])
+  expect(select!.value).toBe("60")
+  for (const value of ["300", "900"]) {
+    select!.value = value
+    select!.dispatchEvent(new Event("change"))
+    expect(select!.disabled).toBe(true)
+    await settle(2)
+    expect(select!.disabled).toBe(false)
+    expect(select!.value).toBe("300")
+  }
+  expect(seconds).toBe(300)
+  expect(reads).toBe(2)
+  expect(pane.querySelector(".note.danger:not([hidden])")?.textContent).toContain("Couldn’t save")
 })

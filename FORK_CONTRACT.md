@@ -41,7 +41,9 @@ Run `deadbolt debug daemon stop` **with the upstream binary** before starting
 daemons on one vault. For native-host test builds, the shared
 `anomaly.deadbolt.browser` manifest contains an absolute executable path and
 must point to the fork. The regular Chromium extension joins as a separate
-device and needs no native-host setup. On Linux also update launcher entries.
+device and needs no native-host setup. Its off-by-default passkey verification
+grace is set in the extension, stays on that browser device and never shares
+verification with the native host. On Linux also update launcher entries.
 
 On macOS upstream and fork code-signing identities differ: use a consistently
 signed fork app, CLI and AutoFill build. App Group/Touch ID enrollment is

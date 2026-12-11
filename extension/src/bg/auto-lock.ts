@@ -43,7 +43,10 @@ export function idleOver(setting: AutoLock, lastUse: number | undefined, now: nu
 
 /** Locks the vault by the setting's rules. `lock` is the vault's. */
 export class AutoLocker {
-  constructor(private lock: () => Promise<void>) {}
+  constructor(
+    private lock: () => Promise<void>,
+    private clearPasskeyGrace: () => Promise<void>,
+  ) {}
 
   listen() {
     void chrome.alarms.create(ALARM, { periodInMinutes: 1 })
@@ -51,8 +54,20 @@ export class AutoLocker {
       if (alarm.name === ALARM) void this.check()
     })
     chrome.idle.onStateChanged.addListener((state) => {
-      if (state === "locked") void readAutoLock().then((s) => (s.withSystem ? this.lock() : undefined))
+      if (state === "locked") void this.screenLocked()
     })
+  }
+
+  private async screenLocked() {
+    try {
+      if (!(await readAutoLock()).withSystem) {
+        await this.clearPasskeyGrace()
+        return
+      }
+    } catch {
+      // If the preference or the clear couldn't be confirmed, lock instead.
+    }
+    await this.lock()
   }
 
   /** Something used the vault now. */

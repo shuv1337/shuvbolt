@@ -90,7 +90,21 @@ default).
 `vault.html`: **Items** (search, an item's fields with secrets masked until
 shown, Copy, add, edit, delete, generated passwords), **Devices** (the vault's
 devices, **Add device**, Remove) and **Settings** (auto-lock, Lock now, Sync
-now, the passphrase, erasing this device).
+now, passkey verification grace, the passphrase, erasing this device).
+
+### Passkey verification grace
+
+In **Settings → Passkey verification grace**, choose **Off** (the default),
+**1 min**, **5 min**, **15 min**, or **1 h**. This setting stays in this browser;
+it doesn't sync or share verification with the desktop. A passphrase unlock
+starts a fixed window for each open vault. Typing the correct passphrase for a
+passkey starts a new window for that passkey's vault. Each manual passkey use
+still needs a click, and reuse never extends the window.
+
+Locking the vault, changing the passphrase or grace duration, or ending the
+vault worker clears the windows. Chromium's screen-lock notification clears
+them even when system auto-lock is off. Chromium may miss a short sleep;
+elapsed wall time still counts toward expiry.
 
 ## Not yet
 

@@ -73,6 +73,13 @@ export async function autoLock(set?: AutoLock): Promise<AutoLock | null> {
   return send<AutoLock>({ type: "db:auto-lock", ...(set ? { set } : {}) })
 }
 
+export async function passkeyGrace(seconds?: number): Promise<number> {
+  const reply = seconds === undefined
+    ? await ask<{ seconds: number }>("passkey-grace")
+    : await ask<{ seconds: number }>("set-passkey-grace", { seconds })
+  return reply.seconds
+}
+
 /** What this browser calls itself to the vault's other devices: "Chrome on macOS". */
 export function deviceName(): string {
   const data = (navigator as Navigator & { userAgentData?: { brands?: Array<{ brand: string }>; platform?: string } }).userAgentData

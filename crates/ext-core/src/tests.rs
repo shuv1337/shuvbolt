@@ -2,6 +2,7 @@
 //! run, Add device and Join, sync, and the store surviving a reload.
 
 mod files;
+mod passkey_grace;
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -186,13 +187,7 @@ async fn the_store_survives_a_reload_from_indexeddb() {
         .browser(save("https://example.com", "ada", "hunter22!x"))
         .await;
     ok(&f.device, json!({"type": "lock"})).await;
-    let chunks: Vec<_> = persist
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|((path, at), bytes): (&(String, u64), &Vec<u8>)| (path.clone(), *at, bytes.clone()))
-        .collect();
-    let reloaded = device(Files::load(chunks));
+    let reloaded = device(files::reload(&persist.lock().unwrap()));
     assert_eq!(reloaded.device.status(), HostStatus::Locked);
     ok(
         &reloaded.device,
@@ -217,6 +212,7 @@ async fn eventually<T>(mut probe: impl AsyncFnMut() -> Option<T>) -> T {
 async fn a_new_device_joins_with_the_code_another_shows_and_items_replicate() {
     let a = device(Files::memory());
     create(&a.device).await;
+    passkey_grace::set_seconds(&a.device, 300).await;
     let shown = ok(&a.device, json!({"type": "device-add"})).await;
     let code = shown["code"].as_str().unwrap().to_owned();
     assert_eq!(code.split('-').count(), 4, "{code}");
@@ -268,6 +264,7 @@ async fn a_new_device_joins_with_the_code_another_shows_and_items_replicate() {
     .await;
     let devices = ok(&a.device, json!({"type": "devices"})).await;
     assert_eq!(devices["devices"].as_array().unwrap().len(), 2);
+    passkey_grace::paired_passkeys(&a.device, &b.device).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -34,7 +34,7 @@ const SLOW_MS: Partial<Record<string, number>> = {
 const CEREMONY_MS = 120_000
 
 /** What the vault answers a page: its value, or why not. */
-export type PageReply<T = unknown> = { ok: T } | { error: { code: ErrorCode | null; message: string } }
+export type PageReply<T = unknown> = { ok: T } | { error: { code: ErrorCode | "not-initialized" | null; message: string } }
 
 /**
  * Wrong passphrases in a row, and until when another try is refused: after
@@ -252,9 +252,16 @@ export class LocalVault implements VaultBackend {
       return { error: { code: null, message: (err as Error).message } }
     }
     if (checks) await this.counted("error" in reply && reply.error.code === "wrong_passphrase")
-    if (!("error" in reply)) this.used()
+    if (!("error" in reply) && body.type !== "clear-passkey-grace") this.used()
     if (["create", "unlock", "join-finish", "lock", "forget"].includes(body.type)) await this.hello()
     return reply
+  }
+
+  async clearPasskeyGrace(): Promise<void> {
+    const reply = await this.page({ type: "clear-passkey-grace" })
+    if ("error" in reply && reply.error.code !== "locked" && reply.error.code !== "not-initialized") {
+      throw new HostError(reply.error.code ?? "failed", reply.error.message)
+    }
   }
 
   /** Locks now: the vault's worker ends, and its keys with it. */
