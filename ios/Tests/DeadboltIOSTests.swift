@@ -448,12 +448,30 @@ final class DeadboltIOSTests: XCTestCase {
         let bwPlan = try FileImport.plan(ImportSamples.bitwardenJSON()).get()
         XCTAssertGreaterThanOrEqual(bwPlan.items.count, 6)
         XCTAssertTrue(bwPlan.items.contains { $0.kind == "passkey" }, "valid P-256 passkey imports")
+        XCTAssertNil(bwPlan.items.compactMap(\.passkey).first?.signCount)
         XCTAssertGreaterThanOrEqual(bwPlan.skipped.count, 2, "unsupported Ed25519 passkey and deleted item are skipped")
 
         let encrypted = Data(#"{"encrypted": true, "items": []}"#.utf8)
         XCTAssertEqual(FileImport.plan(encrypted).failureOnly, .encrypted)
         XCTAssertEqual(FileImport.plan(Data("   ".utf8)).failureOnly, .empty)
         XCTAssertEqual(FileImport.plan(Data(#"{"hello":"world"}"#.utf8)).failureOnly, .unknownJSON)
+    }
+
+    func testBitwardenImportValidatesPasskeyCounters() throws {
+        let source = String(decoding: ImportSamples.bitwardenJSON(), as: UTF8.self)
+        let examples: [(String, UInt32?)] = [(#"" 42 ""#, 42), ("42", 42), ("0", nil), ("null", nil)]
+        for (counter, expected) in examples {
+            let json = source.replacingOccurrences(of: #""creationDate":"#, with: #""counter": "# + counter + #", "creationDate":"#)
+            let plan = try FileImport.plan(Data(json.utf8)).get()
+            let passkey = try XCTUnwrap(plan.items.compactMap(\.passkey).first)
+            XCTAssertEqual(passkey.signCount, expected)
+        }
+        for counter in ["true", "42.0", "-1", "4294967296"] {
+            let json = source.replacingOccurrences(of: #""creationDate":"#, with: #""counter": "# + counter + #", "creationDate":"#)
+            let plan = try FileImport.plan(Data(json.utf8)).get()
+            XCTAssertTrue(plan.items.compactMap(\.passkey).isEmpty, counter)
+            XCTAssertEqual(plan.skipped[.passkeyInvalid], 1)
+        }
     }
 
     // MARK: Helpers

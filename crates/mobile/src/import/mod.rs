@@ -50,6 +50,7 @@ pub struct MobileImportPasskey {
     pub private_key_pkcs8: Vec<u8>,
     pub display_name: Option<String>,
     pub title: Option<String>,
+    pub sign_count: Option<u32>,
 }
 
 impl fmt::Debug for MobileImportPasskey {
@@ -120,6 +121,30 @@ pub fn mobile_parse_import(data: Vec<u8>) -> Result<MobileImportPlan, MobileErro
     } else {
         csv::plan(text.strip_prefix('\u{feff}').unwrap_or(&text))
     }
+}
+
+/// Counters by item and credential index for the iOS Bitwarden importer.
+/// None rejects a credential; zero represents missing, null, or zero.
+#[cfg_attr(feature = "ffi", uniffi::export)]
+pub fn mobile_bitwarden_sign_counts(data: Vec<u8>) -> Result<Vec<Vec<Option<u32>>>, MobileError> {
+    if data.len() > MAX_BYTES {
+        return Err(invalid(TOO_BIG));
+    }
+    let root: Value =
+        serde_json::from_str(&decode_text(&data)?).map_err(|_| invalid(UNKNOWN_JSON))?;
+    Ok(array(&root, "items")
+        .iter()
+        .map(|item| {
+            array(&item["login"], "fido2Credentials")
+                .iter()
+                .map(|key| {
+                    deadbolt_core::passkeys::bitwarden_sign_count(key)
+                        .ok()
+                        .map(|n| n.unwrap_or(0))
+                })
+                .collect()
+        })
+        .collect())
 }
 
 fn parse_json(text: &str) -> Result<MobileImportPlan, MobileError> {
@@ -868,6 +893,7 @@ mod tests {
             private_key_pkcs8: vec![9, 8, 7, 6],
             display_name: Some("Alex".into()),
             title: Some("Example".into()),
+            sign_count: Some(42),
         };
         let debug = format!("{passkey:?}");
         assert!(debug.contains("<redacted>"), "{debug}");

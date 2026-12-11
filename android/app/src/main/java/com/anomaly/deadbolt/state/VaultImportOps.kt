@@ -170,7 +170,8 @@ internal class VaultImportOps(private val c: VaultController) {
         if (passkey != null) {
             s.importPasskey(
                 vaultId, passkey.rpId, passkey.userName, passkey.userHandle,
-                passkey.credentialId, passkey.privateKeyPkcs8, passkey.displayName, passkey.title,
+                passkey.credentialId, passkey.privateKeyPkcs8, passkey.displayName,
+                passkey.title, passkey.signCount,
             )
         } else {
             val fields = if (relax) relaxImportFields(item.fields) else item.fields

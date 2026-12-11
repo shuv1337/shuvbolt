@@ -9,6 +9,7 @@ struct ImportPasskey: Sendable {
     var credentialId: Data
     var privateKeyPkcs8: Data
     var displayName: String?
+    var signCount: UInt32?
 }
 
 /// One item an import would create, as `createItem` (or `importPasskey`)
@@ -33,7 +34,7 @@ struct ImportItem: Identifiable, Sendable {
     static func passkey(
         name: String?, rpId: String, userName: String?, userHandle: Data,
         credentialId: Data, privateKeyPkcs8: Data, displayName: String?,
-        favorite: Bool = false, tags: [String] = []
+        favorite: Bool = false, tags: [String] = [], signCount: UInt32? = nil
     ) -> ImportItem {
         var item = ImportItem(kind: "passkey", name: name, favorite: favorite, tags: tags)
         item.passkey = ImportPasskey(
@@ -42,7 +43,8 @@ struct ImportItem: Identifiable, Sendable {
             userHandle: userHandle,
             credentialId: credentialId,
             privateKeyPkcs8: privateKeyPkcs8,
-            displayName: displayName
+            displayName: displayName,
+            signCount: signCount
         )
         return item
     }
@@ -342,7 +344,8 @@ enum ImportRunner {
                 credentialId: passkey.credentialId,
                 privateKeyPkcs8: passkey.privateKeyPkcs8,
                 displayName: passkey.displayName,
-                title: item.name
+                title: item.name,
+                signCount: passkey.signCount
             )
             return
         }

@@ -240,12 +240,15 @@ enum BitwardenImport {
             return .failure(.encrypted)
         }
         guard let items = root["items"] as? [[String: Any]] else { return .failure(.unknownJSON) }
+        guard let counters = try? mobileBitwardenSignCounts(data: data), counters.count == items.count else {
+            return .failure(.unknownJSON)
+        }
         var folders: [String: String] = [:]
         for folder in root["folders"] as? [[String: Any]] ?? [] {
             if let id = folder["id"] as? String, let name = folder["name"] as? String { folders[id] = name }
         }
         var plan = ImportPlan(source: "Bitwarden JSON")
-        for raw in items {
+        for (itemIndex, raw) in items.enumerated() {
             if let deleted = raw["deletedDate"], !(deleted is NSNull) {
                 plan.skip(.trashed)
                 continue
@@ -268,8 +271,8 @@ enum BitwardenImport {
                 item.set("notes", text(raw, "notes"))
                 fields(raw, into: &item, plan: &plan)
                 let passkeys = login["fido2Credentials"] as? [[String: Any]] ?? []
-                for key in passkeys {
-                    switch passkey(key, name: name, favorite: favorite, tags: tags) {
+                for (key, count) in zip(passkeys, counters[itemIndex]) {
+                    switch passkey(key, name: name, favorite: favorite, tags: tags, signCount: count) {
                     case let .success(passkey): made.append(passkey)
                     case let .failure(reason): plan.skip(reason)
                     }
@@ -353,18 +356,18 @@ enum BitwardenImport {
         }
     }
 
-    private static func passkey(_ key: [String: Any], name: String?, favorite: Bool, tags: [String]) -> Result<ImportItem, ImportReason> {
+    private static func passkey(_ key: [String: Any], name: String?, favorite: Bool, tags: [String], signCount: UInt32?) -> Result<ImportItem, ImportReason> {
         guard text(key, "keyType") == "public-key", text(key, "keyAlgorithm") == "ECDSA", text(key, "keyCurve") == "P-256" else {
             return .failure(.passkeyAlgorithm)
         }
-        guard let rp = text(key, "rpId"), let credential = text(key, "credentialId").flatMap(credentialId),
+        guard let signCount, let rp = text(key, "rpId"), let credential = text(key, "credentialId").flatMap(credentialId),
               let handle = text(key, "userHandle").flatMap(ImportText.data(base64:)),
               let der = text(key, "keyValue").flatMap(ImportText.data(base64:))
         else { return .failure(.passkeyInvalid) }
         return .success(ImportItem.passkey(
             name: name, rpId: rp, userName: text(key, "userName"), userHandle: handle,
             credentialId: credential, privateKeyPkcs8: der, displayName: text(key, "userDisplayName"),
-            favorite: favorite, tags: tags
+            favorite: favorite, tags: tags, signCount: signCount == 0 ? nil : signCount
         ))
     }
 

@@ -44,6 +44,22 @@ pub fn private(item: &Item, name: &str) -> bool {
     item.kind == "passkey" && name == "private-key"
 }
 
+/// Imports a Bitwarden counter only when it is a nonzero 32-bit integer.
+/// A missing, null, or zero counter leaves the credential counterless.
+pub fn bitwarden_sign_count(key: &serde_json::Value) -> Result<Option<u32>> {
+    use serde_json::Value;
+
+    let raw = match key.get("counter") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Number(n)) => n.as_u64(),
+        Some(Value::String(s)) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+    .ok_or(Error::Incomplete)?;
+    let count = u32::try_from(raw).map_err(|_| Error::Incomplete)?;
+    Ok((count != 0).then_some(count))
+}
+
 pub struct NewPasskey {
     pub origin: String,
     pub rp_id: String,

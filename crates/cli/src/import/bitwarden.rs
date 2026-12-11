@@ -151,7 +151,7 @@ fn passkey(item: &Value, key: &Value, summary: &mut Summary) -> Option<Imported>
                 .and_then(|s| s.get(..10).map(str::to_owned))
                 .filter(|s| deadbolt_core::item::valid_date(s)),
         );
-        if let Some(count) = bitwarden_counter(key).ok()? {
+        if let Some(count) = deadbolt_core::passkeys::bitwarden_sign_count(key).ok()? {
             b.extra("sign-count", FieldType::Text, count.to_string());
         }
         Some(b)
@@ -162,22 +162,6 @@ fn passkey(item: &Value, key: &Value, summary: &mut Summary) -> Option<Imported>
     };
     b.finish("passkey", item_name(text(item, "name")), summary)
 }
-fn bitwarden_counter(key: &Value) -> std::result::Result<Option<u32>, ()> {
-    let Some(value) = key.get("counter") else {
-        return Ok(None);
-    };
-    let raw = match value {
-        Value::Null => return Ok(None),
-        Value::Number(n) => n.as_u64().ok_or(())?,
-        Value::String(s) => s.trim().parse::<u64>().map_err(|_| ())?,
-        _ => return Err(()),
-    };
-    if raw == 0 {
-        return Ok(None);
-    }
-    u32::try_from(raw).map(Some).map_err(|_| ())
-}
-
 fn card(item: &Value, summary: &mut Summary) -> Option<Imported> {
     let card = item.get("card").unwrap_or(&Value::Null);
     let mut b = Builder::new("card");

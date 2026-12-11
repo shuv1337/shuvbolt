@@ -404,6 +404,7 @@ fn apply_validated_mutation(
                 credential_id,
                 private_key_pkcs8,
                 title,
+                sign_count: None,
             }
             .save(s, vault, target_id, today)
         }
@@ -482,6 +483,7 @@ struct PasskeySave {
     credential_id: Vec<u8>,
     private_key_pkcs8: Zeroizing<Vec<u8>>,
     title: Option<String>,
+    sign_count: Option<u32>,
 }
 
 impl PasskeySave {
@@ -558,6 +560,12 @@ impl PasskeySave {
             ),
             ("unconfirmed".into(), Field::new(FieldType::Text, "1")),
         ];
+        if let Some(count) = self.sign_count.filter(|count| *count != 0) {
+            fields.push((
+                "sign-count".into(),
+                Field::new(FieldType::Text, count.to_string()),
+            ));
+        }
         let clean_user = passkeys::user_text(&self.user_name);
         if !clean_user.is_empty() {
             fields.push(("username".into(), Field::new(FieldType::Text, clean_user)));
@@ -595,6 +603,7 @@ impl MobileSession {
         private_key_pkcs8: Vec<u8>,
         display_name: Option<String>,
         title: Option<String>,
+        sign_count: Option<u32>,
     ) -> Result<String> {
         let private_key_pkcs8 = Zeroizing::new(private_key_pkcs8);
         let mut s = self.lock_inner()?;
@@ -612,6 +621,7 @@ impl MobileSession {
             credential_id,
             private_key_pkcs8,
             title,
+            sign_count,
         };
         match passkey.save(&mut s, vid, target_id, &today)? {
             ApplyOutcome::Applied => Ok(target_id.to_string()),

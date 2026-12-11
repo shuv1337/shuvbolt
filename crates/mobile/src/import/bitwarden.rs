@@ -243,6 +243,8 @@ fn passkey(key: &Value, name: Option<String>) -> Result<MobileImportItem, super:
     let private_key_pkcs8 = base64_decode(&encoded)
         .filter(|der| !der.is_empty())
         .ok_or(PASSKEY_INVALID)?;
+    let sign_count =
+        deadbolt_core::passkeys::bitwarden_sign_count(key).map_err(|_| PASSKEY_INVALID)?;
     let name = item_name(name);
     Ok(MobileImportItem {
         kind: "passkey".to_string(),
@@ -258,6 +260,7 @@ fn passkey(key: &Value, name: Option<String>) -> Result<MobileImportItem, super:
             private_key_pkcs8,
             display_name: text(key, "userDisplayName"),
             title: name,
+            sign_count,
         }),
     })
 }

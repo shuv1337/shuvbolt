@@ -299,6 +299,7 @@ class ImportModelsTest {
             privateKeyPkcs8 = byteArrayOf(7),
             displayName = null,
             title = null,
+            signCount = null,
         ),
     )
 

@@ -36,6 +36,7 @@ fn imported_passkeys_validate_before_writing_and_sign_from_the_viewer() {
             der.to_vec(),
             Some(" Alice ".into()),
             Some(" Account ".into()),
+            None,
         )
     };
     let handle = b"user-handle";
@@ -89,6 +90,7 @@ fn imported_passkeys_validate_before_writing_and_sign_from_the_viewer() {
         .unwrap();
     assert_eq!(signed.credential_id, credential);
     assert_eq!(signed.user_handle, handle);
+    assert_eq!(&signed.authenticator_data[33..37], &0u32.to_be_bytes());
     verifying_key_from_pkcs8(der)
         .verify(
             &[signed.authenticator_data.as_slice(), &challenge].concat(),
@@ -101,6 +103,99 @@ fn imported_passkeys_validate_before_writing_and_sign_from_the_viewer() {
         import("example.com", handle, credential, der),
         Err(MobileError::InvalidInput { .. })
     ));
+}
+
+#[test]
+fn bitwarden_passkey_counters_survive_import_and_advance_on_a_writer() {
+    use deadbolt_core::{ItemId, webauthn};
+    use deadbolt_engine::passkeys;
+    use serde_json::json;
+
+    let dir = tempfile::tempdir().unwrap();
+    let session = test_session(dir.path(), "iPhone");
+    session.create_vault("personal".into()).unwrap();
+    for (counter, expected) in [(json!(" 42 "), Some(42)), (json!(0), None)] {
+        let key = webauthn::generate().unwrap();
+        let plan = crate::mobile_parse_import(
+            serde_json::to_vec(&json!({"items": [{"type": 1, "login": {"fido2Credentials": [{
+                "keyType": "public-key", "keyAlgorithm": "ECDSA", "keyCurve": "P-256",
+                "rpId": "example.com", "credentialId": webauthn::b64(&key.credential_id),
+                "userHandle": webauthn::b64(b"alex"), "keyValue": webauthn::b64(&key.private_key),
+                "counter": counter,
+            }]}}]}))
+            .unwrap(),
+        )
+        .unwrap();
+        let imported = plan.items.into_iter().next().unwrap().passkey.unwrap();
+        assert_eq!(imported.sign_count, expected);
+        let id = session
+            .import_passkey(
+                None,
+                imported.rp_id,
+                imported.user_name,
+                imported.user_handle,
+                imported.credential_id,
+                imported.private_key_pkcs8,
+                imported.display_name,
+                imported.title,
+                imported.sign_count,
+            )
+            .unwrap();
+        let pack = session.repack_for_autofill(None, NOW).unwrap();
+        let bundle = ViewerKeyBundle::decode(&pack.bundle).unwrap();
+        let viewer = PackViewer::open_dir(Path::new(&pack.vault_dir), &bundle, NOW).unwrap();
+        let hash = [0x42; 32];
+        let signed = viewer.sign_passkey(&id, "example.com", &hash, true);
+        if expected.is_none() {
+            assert_eq!(
+                &signed.unwrap().authenticator_data[33..37],
+                &0u32.to_be_bytes()
+            );
+            continue;
+        }
+        assert!(
+            signed
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("writable sign counter")
+        );
+        {
+            let mut inner = session.lock_inner().unwrap();
+            let vault = inner.engine.resolve(None).unwrap();
+            let reference =
+                deadbolt_engine::autofill::login_ref(&vault, &ItemId::from_hex(&id).unwrap());
+            let assertion = passkeys::sign(
+                &inner.engine,
+                "https://example.com",
+                "example.com",
+                &reference,
+                &webauthn::b64(&hash),
+                true,
+            )
+            .unwrap();
+            assert_eq!(assertion.next_sign_count, Some(43));
+            assert_eq!(
+                &webauthn::unb64(&assertion.authenticator_data).unwrap()[33..37],
+                &43u32.to_be_bytes()
+            );
+            assert!(
+                passkeys::confirm(
+                    &mut inner.engine,
+                    &reference,
+                    "example.com",
+                    assertion.next_sign_count
+                )
+                .unwrap()
+            );
+        }
+        let item = session.get_item(None, id, false).unwrap();
+        assert!(
+            item.fields
+                .iter()
+                .any(|f| f.name == "sign-count" && f.value == "43")
+        );
+    }
 }
 
 #[test]
