@@ -332,3 +332,54 @@ fn rejected_optional_input_preserves_bitwarden_duplicate_and_ambiguity_detection
         }
     }
 }
+
+#[test]
+fn rejected_otps_keep_passwordless_bitwarden_logins_and_their_passkeys_separate() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = test_session(dir.path(), "iPhone");
+    let vault = session.create_vault("personal".into()).unwrap().vault.id;
+    let record = |id| {
+        json!({"type": 1, "name": "Work", "login": {
+            "username": "sam", "fido2Credentials": [key(id)]
+        }})
+    };
+    let export = json!({"items": [record("YQ"), record("Yg")]});
+    let mut items = mobile_parse_import(serde_json::to_vec(&export).unwrap())
+        .unwrap()
+        .items;
+
+    // Swift accepts these as OTP fields. Rust rejects five-digit codes.
+    let otps = [
+        "otpauth://totp/Work:sam?secret=JBSWY3DPEHPK3PXP&digits=5",
+        "otpauth://totp/Work:sam?secret=JBSWY3DPEHPK3PXQ&digits=5",
+    ];
+    for (pair, otp) in items.chunks_exact_mut(2).zip(otps) {
+        pair[0].fields.push(field("otp", otp));
+    }
+    let plan = session.prepare_bitwarden(vault, items.clone()).unwrap();
+    assert!(plan.duplicates().is_empty());
+    for (ordinal, mut item) in (0..).zip(items) {
+        if item.kind == "login" {
+            assert!(matches!(
+                session.import_bitwarden_item(plan.clone(), ordinal, item.clone()),
+                Err(MobileError::InvalidInput { .. })
+            ));
+            // Mirror ImportItem.relaxed() preserving the URI as a secret extra.
+            let otp = item.fields.iter_mut().find(|f| f.name == "otp").unwrap();
+            otp.name = "otp-2".into();
+            otp.kind = Some("secret".into());
+        }
+        assert_eq!(
+            session
+                .import_bitwarden_item(plan.clone(), ordinal, item)
+                .unwrap(),
+            MobileImportChange::Created
+        );
+    }
+    for (id, otp) in ["YQ", "Yg"].into_iter().zip(otps) {
+        let parent = find(&session, "login", "otp-2", otp);
+        let child = find(&session, "passkey", "credential-id", id);
+        assert_eq!(linked_login(&child), Some(parent.id));
+    }
+    assert_eq!(plan.warning(), None);
+}
