@@ -45,6 +45,7 @@ fn child_only_search_and_opening_the_exact_key_keep_one_login_row() {
     assert_eq!(r.rt.state.visible()[0].id, login);
     assert!(r.shows("2 passkeys") && r.shows("Passkeys"));
     r.click_at(&format!("passkey-{key}"));
+    r.rt.frame(FRAME);
     r.take_get(Some(&key));
     assert_eq!(r.rt.state.selected_item().unwrap().id, key);
     r.rt.state.ask_delete();
@@ -74,6 +75,7 @@ fn delete_login_defaults_to_keep_and_invalidates_consent_when_keys_change() {
         r.settle(0.4);
         if both {
             r.click_at("delete-both");
+            r.rt.frame(FRAME);
         } else {
             r.tap(Key::Enter);
         }
