@@ -2,11 +2,21 @@
 // copyable), and adding, editing and deleting one. A password made here is
 // the vault's generator's.
 
-import { h } from "../ui/dom"
-import { ask, type Field, type Item, type KindSchema } from "./request"
-import { announce, button, field, heading, note, secretInput, textInput } from "./ui"
+import { h, svg } from "../ui/dom"
+import { ask, type AccountList, type Field, type Item, type ItemPage, type KindSchema } from "./request"
+import { announce, button, field, GLYPHS, heading, note, secretInput, textInput } from "./ui"
 
-type View = { kind: "list" } | { kind: "item"; id: string } | { kind: "edit"; schema: KindSchema; item?: Item }
+type ItemView = { kind: "item"; id: string; vault?: string; parent?: string }
+type View = { kind: "list" } | ItemView | { kind: "edit"; schema: KindSchema; item?: Item }
+
+const countLabel = (n: number) => `${n} ${n === 1 ? "passkey" : "passkeys"}`
+
+function itemRow(title: string, detail: string, open: () => void) {
+  const row = h("button", { class: "item", type: "button" },
+    h("span", { class: "text" }, h("span", { class: "title" }, title), h("span", { class: "detail" }, detail)))
+  row.addEventListener("click", open)
+  return row
+}
 
 /** Field kinds whose values are masked until shown. */
 const SECRET = new Set(["password", "concealed", "otp", "pin", "secret"])
@@ -31,7 +41,8 @@ export class Items {
   async render() {
     // An open editor isn't redrawn under the person typing in it.
     if (this.view.kind === "edit" && this.pane.querySelector(".editor")) return
-    if (this.view.kind === "item") return this.item(this.view.id)
+    if (this.pane.querySelector("dialog[open]")) return
+    if (this.view.kind === "item") return this.item(this.view)
     if (this.view.kind === "edit") return this.editor(this.view.schema, this.view.item)
     return this.list()
   }
@@ -49,23 +60,25 @@ export class Items {
       const login = (await kinds()).find((k) => k.kind === "login")
       if (login) this.go({ kind: "edit", schema: login })
     })
-    const list = h("div", { class: "list", role: "list" })
+    const list = h("div", { class: "list" })
     const fill = async () => {
-      let items: Item[] = []
+      let groups: AccountList
       try {
-        items = (await ask<{ items: Item[] }>("items", { query: this.query })).items
+        groups = await ask<AccountList>("items", { query: this.query })
       } catch (err) {
         list.replaceChildren(h("p", { class: "empty" }, (err as Error).message))
         return
       }
+      const { items, vault, counts } = groups
       if (!items.length) {
         list.replaceChildren(h("p", { class: "empty" }, this.query ? "Nothing matches." : "Nothing here yet. Logins you save in the browser land here, and so does everything your other devices hold."))
         return
       }
       list.replaceChildren(
         ...items.map((item) => {
-          const row = h("button", { class: "item", type: "button", role: "listitem" }, h("span", { class: "text" }, h("span", { class: "title" }, item.label), h("span", { class: "detail" }, item.detail ?? item.kind)))
-          row.addEventListener("click", () => this.go({ kind: "item", id: item.id }))
+          const row = itemRow(item.label, item.detail ?? item.kind, () => this.go({ kind: "item", vault, id: item.id }))
+          const count = counts[item.id]
+          if (count) row.append(h("span", { class: "passkey-count" }, countLabel(count)))
           return row
         }),
       )
@@ -80,32 +93,74 @@ export class Items {
     await fill()
   }
 
-  private async item(id: string) {
-    let item: Item
+  private async item(view: ItemView) {
+    let page: ItemPage
     try {
-      item = (await ask<{ item: Item }>("item", { id })).item
+      page = await ask<ItemPage>("item", { id: view.id, vault: view.vault })
     } catch {
       return this.go({ kind: "list" })
     }
-    const back = button("All items")
-    back.addEventListener("click", () => this.go({ kind: "list" }))
+    const { item, passkeys, vault } = page
+    const back = button(view.parent ? "Back to login" : "All items")
+    back.addEventListener("click", () => this.go(view.parent ? { kind: "item", vault, id: view.parent } : { kind: "list" }))
     const edit = button("Edit")
     edit.addEventListener("click", async () => {
       const schema = (await kinds()).find((k) => k.kind === item.kind)
       if (schema) this.go({ kind: "edit", schema, item })
     })
     const remove = h("button", { class: "btn danger", type: "button" }, "Delete")
-    remove.addEventListener("click", async () => {
-      if (!confirm(`Delete ${item.label}? It moves to Recently Deleted on every device.`)) return
-      await ask("item-remove", { id: item.id }).catch(() => null)
-      this.go({ kind: "list" })
-    })
+    remove.addEventListener("click", () => this.askDelete(page))
     const fields = item.fields.filter((f) => f.value !== "").map((f) => fieldRow(f))
+    const links = passkeys.map((key) => {
+      const row = itemRow(key.rp_id || key.item.label,
+        `Created ${key.created ?? "—"} · Credential ${key.credential_short || key.item.short}`,
+        () => this.go({ kind: "item", vault, id: key.item.id, parent: item.id }))
+      row.append(svg(GLYPHS.chevron))
+      return row
+    })
     this.pane.replaceChildren(
       h("div", { class: "toolbar" }, back, h("span", { class: "spacer" }), edit, remove),
       heading(item.label, item.kind),
+      ...(links.length ? [h("h2", {}, "Passkeys"), h("div", { class: "list passkeys" }, ...links)] : []),
       h("div", { class: "detail-fields" }, ...(fields.length ? fields : [h("p", { class: "muted" }, "No fields.")])),
     )
+  }
+
+  private askDelete({ item, vault, passkeys }: ItemPage) {
+    const ids = passkeys.map((key) => key.item.id)
+    const remove = async (delete_linked_passkeys: string[]) => {
+      try {
+        await ask("item-remove", { vault, id: item.id, delete_linked_passkeys })
+        this.go({ kind: "list" })
+      } catch (err) {
+        await this.render()
+        this.pane.prepend(note((err as Error).message, true))
+      }
+    }
+    if (!ids.length) {
+      if (confirm(`Delete ${item.label}? It moves to Recently Deleted on every device.`)) void remove([])
+      return
+    }
+    const keep = button("Delete login only", true)
+    const both = button(`Delete login and ${countLabel(ids.length)}`)
+    both.classList.add("danger")
+    const cancel = button("Cancel")
+    const dialog = h("dialog", { class: "delete-login", "aria-labelledby": "delete-title" },
+      h("h2", { id: "delete-title" }, `Delete ${item.label}?`),
+      h("p", {}, "Deleted items move to Recently Deleted on every device. Passkeys you keep will appear as separate items."),
+      h("div", { class: "row-actions" }, cancel, keep, both))
+    cancel.onclick = () => dialog.close()
+    keep.onclick = () => dialog.close("keep")
+    both.onclick = () => dialog.close("both")
+    dialog.addEventListener("close", () => {
+      dialog.remove()
+      if (dialog.returnValue === "both") void remove(ids)
+      else if (dialog.returnValue === "keep") void remove([])
+      else void this.render()
+    })
+    this.pane.append(dialog)
+    dialog.showModal()
+    keep.focus()
   }
 
   private async editor(schema: KindSchema, item?: Item) {
