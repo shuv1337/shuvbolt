@@ -78,7 +78,7 @@ fn changed_passkeys_explain_why_the_last_search_match_disappeared() {
     let mut r = rig("vault");
     grouped(&mut r, &[&"a".repeat(32)]);
     r.type_text("login.example.org");
-    r.rt.state.ask_delete();
+    r.click_at("delete");
     r.settle(0.4);
     assert!(r.shows("Delete login only"));
     grouped(&mut r, &[]);
