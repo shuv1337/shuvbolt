@@ -448,13 +448,57 @@ final class DeadboltIOSTests: XCTestCase {
         let bwPlan = try FileImport.plan(ImportSamples.bitwardenJSON()).get()
         XCTAssertGreaterThanOrEqual(bwPlan.items.count, 6)
         XCTAssertTrue(bwPlan.items.contains { $0.kind == "passkey" }, "valid P-256 passkey imports")
-        XCTAssertNil(bwPlan.items.compactMap(\.passkey).first?.signCount)
+        let login = try XCTUnwrap(bwPlan.items.first { $0.kind == "login" && $0.name == "Stripe" })
+        let parent = try XCTUnwrap(login.bitwardenOrdinal)
+        let key = try XCTUnwrap(bwPlan.items.compactMap(\.passkey).first)
+        XCTAssertNil(key.signCount)
+        XCTAssertEqual(key.parent, parent)
         XCTAssertGreaterThanOrEqual(bwPlan.skipped.count, 2, "unsupported Ed25519 passkey and deleted item are skipped")
 
         let encrypted = Data(#"{"encrypted": true, "items": []}"#.utf8)
         XCTAssertEqual(FileImport.plan(encrypted).failureOnly, .encrypted)
         XCTAssertEqual(FileImport.plan(Data("   ".utf8)).failureOnly, .empty)
         XCTAssertEqual(FileImport.plan(Data(#"{"hello":"world"}"#.utf8)).failureOnly, .unknownJSON)
+    }
+
+    func testBitwardenOrdinalsSurviveFilteringAndExcludePasskeyOnlyRecords() throws {
+        let json = """
+        {"items":[
+          {"type":1,"name":"First","login":{"username":"alex","password":"pw","uris":[{"uri":"https://example.com"}]}},
+          {"type":1,"name":"Standalone","login":{"fido2Credentials":[{
+            "credentialId":"b64.YQ","keyType":"public-key","keyAlgorithm":"ECDSA","keyCurve":"P-256",
+            "keyValue":"AQID","rpId":"example.com","userHandle":"YWxleA","userName":"alex"
+          }]}}
+        ]}
+        """
+        let standalone = try FileImport.plan(Data(json.utf8)).get()
+        XCTAssertEqual(standalone.items.map(\.kind), ["login", "passkey"])
+        let key = try XCTUnwrap(standalone.items.last?.passkey)
+        XCTAssertNil(key.parent)
+
+        let items = try FileImport.plan(ImportSamples.bitwardenJSON()).get().items
+        let login = try XCTUnwrap(items.first { $0.kind == "login" && $0.name == "Stripe" })
+        let parent = try XCTUnwrap(login.bitwardenOrdinal)
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let session = try MobileSession.setup(dataDir: dir.path(percentEncoded: false),
+                                              passphrase: "correct horse battery staple import", deviceName: "Test iPhone")
+        defer { session.lock() }
+        let vault = try session.createVault(name: "personal").vault.id
+        _ = try session.createItem(vault: vault, kind: login.kind, name: login.name, fields: login.fields,
+                                   favorite: login.favorite, tags: login.tags)
+        var preview = items.map(\.mobile)
+        for i in preview.indices { preview[i].passkey?.privateKeyPkcs8 = Data() }
+        let plan = try session.prepareBitwarden(vault: vault, items: preview)
+        let skipped = Set(plan.duplicates())
+        XCTAssertTrue(skipped.contains(parent))
+        let chosen = items.filter { !($0.bitwardenOrdinal.map(skipped.contains) ?? false) }
+        let child = try XCTUnwrap(chosen.first { $0.passkey != nil })
+        XCTAssertEqual(child.passkey?.parent, parent)
+        let ordinal = try XCTUnwrap(child.bitwardenOrdinal)
+        XCTAssertEqual(try session.importBitwardenItem(plan: plan, ordinal: ordinal, item: child.mobile), .created)
+        XCTAssertNil(plan.warning())
     }
 
     func testBitwardenImportValidatesPasskeyCounters() throws {
