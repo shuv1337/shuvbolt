@@ -1,7 +1,7 @@
 //! One import into one vault. Only IDs and plan ordinals survive preview.
 //! The UI can omit duplicates and split a family across progress batches.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -10,7 +10,7 @@ use deadbolt_core::{ItemId, Vault, VaultId, listing, passkeys, webauthn};
 
 use super::MobileSession;
 use crate::import::{MobileImportItem, invalid, reason_text};
-use crate::types::{MobileError, Result};
+use crate::types::{MobileError, MobileImportChange, Result};
 
 #[derive(Clone, Copy)]
 enum Target {
@@ -27,6 +27,7 @@ pub struct MobileBitwardenImport {
     logins: Mutex<BTreeMap<u32, Target>>,
     ambiguous: AtomicU32,
     missing: AtomicU32,
+    pub(super) counted: Mutex<BTreeSet<ItemId>>,
 }
 
 #[cfg_attr(feature = "ffi", uniffi::export)]
@@ -141,6 +142,7 @@ impl MobileSession {
             logins: Mutex::new(logins),
             ambiguous: AtomicU32::default(),
             missing: AtomicU32::default(),
+            counted: Mutex::default(),
         }))
     }
 
@@ -149,7 +151,7 @@ impl MobileSession {
         plan: Arc<MobileBitwardenImport>,
         ordinal: u32,
         item: MobileImportItem,
-    ) -> Result<()> {
+    ) -> Result<MobileImportChange> {
         let vault = Some(plan.vault.to_string());
         if let Some(pk) = item.passkey {
             return self.save_import(vault, ItemId::random(), pk, Some(&plan));
@@ -177,6 +179,6 @@ impl MobileSession {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(ordinal, Target::Here(id));
-        Ok(())
+        Ok(MobileImportChange::Created)
     }
 }

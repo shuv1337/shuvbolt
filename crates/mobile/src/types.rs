@@ -7,6 +7,15 @@ use serde::{Deserialize, Serialize};
 
 pub type Result<T, E = MobileError> = std::result::Result<T, E>;
 
+/// Contribution to the import summary. Count a credential only once across batches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Enum))]
+pub enum MobileImportChange {
+    Created,
+    Updated,
+    Duplicate,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[cfg_attr(feature = "ffi", derive(uniffi::Error))]
 pub enum MobileError {

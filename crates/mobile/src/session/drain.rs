@@ -17,7 +17,7 @@ use zeroize::Zeroizing;
 
 use super::{MobileBitwardenImport, MobileSession, SessionInner};
 use crate::MobileImportPasskey;
-use crate::types::{MobileError, Result};
+use crate::types::{MobileError, MobileImportChange, Result};
 
 pub(crate) const MAX_APPLIED_LEDGER: usize = 4096;
 pub(crate) const MAX_QUARANTINED_LEDGER: usize = 256;
@@ -54,6 +54,8 @@ const FUTURE_SKEW_SECS: u64 = 86_400;
 
 enum ApplyOutcome {
     Applied,
+    Updated(ItemId),
+    Duplicate,
     SemanticInvalid,
 }
 
@@ -263,7 +265,7 @@ pub(crate) fn drain_vault_outbox(
             }
             match apply_validated_mutation(s, vault, &vhex, &today, now_unix, &entry_id, mutation)?
             {
-                ApplyOutcome::Applied => {
+                ApplyOutcome::Applied | ApplyOutcome::Updated(_) => {
                     applied_ids.push(hex_id.to_owned());
                     if applied_ids.len() > MAX_APPLIED_LEDGER {
                         let excess = applied_ids.len() - MAX_APPLIED_LEDGER;
@@ -274,7 +276,7 @@ pub(crate) fn drain_vault_outbox(
                     delete_outbox_file(&blocks, name)?;
                     drained_count += 1;
                 }
-                ApplyOutcome::SemanticInvalid => {
+                ApplyOutcome::SemanticInvalid | ApplyOutcome::Duplicate => {
                     record_quarantined(
                         s.engine.store(),
                         &blocks,
@@ -540,17 +542,18 @@ impl PasskeySave {
         let v = s.engine.vault(&vault);
         let existing = v.iter_items_of_kind("passkey").find(matches_cred);
         if let Some(existing) = existing {
-            if bitwarden.is_some()
-                && let Some(count) = self.sign_count
-                && count > passkeys::stored_sign_count(&existing).unwrap_or(0)
-                && same_private_key(&existing.fields, &self.private_key_pkcs8)
-            {
+            if bitwarden.is_some() && same_private_key(&existing.fields, &self.private_key_pkcs8) {
+                let count = self.sign_count.unwrap_or(0);
+                if count <= passkeys::stored_sign_count(&existing).unwrap_or(0) {
+                    return Ok(ApplyOutcome::Duplicate);
+                }
                 let kind = counter_kind(&existing.fields);
                 let field = Field::new(kind, count.to_string());
                 let op = DataOp::set(existing.id, "sign-count", field);
-                return outbox_write_result(
-                    s.engine.update(vault, |v, a| Ok(v.write(a, vec![op])?)),
-                );
+                s.engine
+                    .update(vault, |v, a| Ok(v.write(a, vec![op])?))
+                    .map_err(MobileError::from_anyhow)?;
+                return Ok(ApplyOutcome::Updated(existing.id));
             }
             return Ok(ApplyOutcome::SemanticInvalid);
         }
@@ -665,7 +668,7 @@ impl MobileSession {
         target_id: ItemId,
         pk: MobileImportPasskey,
         plan: Option<&MobileBitwardenImport>,
-    ) -> Result<()> {
+    ) -> Result<MobileImportChange> {
         let private_key_pkcs8 = Zeroizing::new(pk.private_key_pkcs8);
         let mut s = self.lock_inner()?;
         let vid = s
@@ -683,15 +686,29 @@ impl MobileSession {
             title: pk.title,
             sign_count: pk.sign_count,
         };
-        match passkey.save(&mut s, vid, target_id, &today, plan.map(|p| (p, pk.parent)))? {
-            ApplyOutcome::Applied => {
-                self.state.push_changes();
-                Ok(())
-            }
-            ApplyOutcome::SemanticInvalid => Err(MobileError::InvalidInput {
-                message: "invalid or duplicate passkey".into(),
-            }),
+        let (id, change) =
+            match passkey.save(&mut s, vid, target_id, &today, plan.map(|p| (p, pk.parent)))? {
+                ApplyOutcome::Applied => (target_id, MobileImportChange::Created),
+                ApplyOutcome::Updated(id) => (id, MobileImportChange::Updated),
+                ApplyOutcome::Duplicate => return Ok(MobileImportChange::Duplicate),
+                ApplyOutcome::SemanticInvalid => {
+                    return Err(MobileError::InvalidInput {
+                        message: "invalid or duplicate passkey".into(),
+                    });
+                }
+            };
+        self.state.push_changes();
+        // A later copy can still raise the counter after the item was counted.
+        if let Some(plan) = plan
+            && !plan
+                .counted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id)
+        {
+            return Ok(MobileImportChange::Duplicate);
         }
+        Ok(change)
     }
 }
 

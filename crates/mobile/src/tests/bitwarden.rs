@@ -4,7 +4,7 @@ use deadbolt_core::{Item, webauthn};
 use serde_json::{Value, json};
 
 use super::{field, test_session};
-use crate::{MobileError, MobileSession, mobile_parse_import};
+use crate::{MobileError, MobileImportChange, MobileSession, mobile_parse_import};
 
 fn key(id: &str) -> Value {
     let generated = webauthn::generate().unwrap();
@@ -46,7 +46,7 @@ fn import(
             continue;
         }
         match session.import_bitwarden_item(plan.clone(), i as u32, item) {
-            Ok(()) => {}
+            Ok(_) => {}
             Err(MobileError::InvalidInput { message })
                 if message == "invalid or duplicate passkey" =>
             {
@@ -128,7 +128,7 @@ fn bitwarden_source_survives_batches_and_filtered_logins_without_guessing() {
     let again = json!([login("sam", json!(keys))]);
     assert_eq!(
         import(&session, &vault, again.clone()),
-        (vec![0, 5], 2, None)
+        (vec![0, 5], 1, None)
     );
     assert_eq!(saved("YQ").fields["sign-count"].value.as_str(), "20");
     assert!(!saved("YQ").fields.contains_key(LINK));
@@ -228,4 +228,44 @@ fn valid_key_survives_a_failed_or_deleted_bitwarden_parent() {
             )
         );
     }
+}
+
+#[test]
+fn bitwarden_counter_backfills_count_one_update_without_rejecting_lower_copies() {
+    use MobileImportChange::{Duplicate, Updated};
+    let dir = tempfile::tempdir().unwrap();
+    let session = test_session(dir.path(), "iPhone");
+    let vault = session.create_vault("personal".into()).unwrap().vault.id;
+    let mut credential = key("YQ");
+    let record = |keys: Value| json!({"type":1, "login":{"fido2Credentials":keys}});
+    import(&session, &vault, json!([record(json!([credential]))]));
+    let copies: Vec<_> = [12, 20, 15]
+        .into_iter()
+        .map(|count| {
+            credential["counter"] = json!(count);
+            credential.clone()
+        })
+        .collect();
+    let export = json!({"items":[record(json!(copies))]});
+    let items = mobile_parse_import(serde_json::to_vec(&export).unwrap())
+        .unwrap()
+        .items;
+    let plan = session.prepare_bitwarden(vault, items.clone()).unwrap();
+    assert!(plan.duplicates().is_empty());
+    let changes: Vec<_> = (0..)
+        .zip(items)
+        .map(|(i, item)| {
+            session
+                .import_bitwarden_item(plan.clone(), i, item)
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(changes, [Updated, Duplicate, Duplicate]);
+    assert_eq!(
+        find(&session, "passkey", "credential-id", "YQ").fields["sign-count"]
+            .value
+            .as_str(),
+        "20"
+    );
+    assert_eq!(plan.warning(), None);
 }

@@ -149,9 +149,10 @@ struct ImportReview: View {
             VStack(spacing: 6) {
                 if outcome.failed > 0 {
                     Text("\(outcome.failed) couldn't be imported: \(outcome.firstError ?? String(localized: "unknown error"))")
-                } else if outcome.imported > 0 {
+                } else if outcome.imported + outcome.updated > 0 {
                     Text("Into \(vaultName).")
                 }
+                if outcome.updated > 0 { Text("Passkey counters updated: \(outcome.updated)") }
                 if let warning = outcome.warning { Text(warning) }
                 if !outcome.skipped.isEmpty {
                     Text(Self.skippedNotice(outcome.skipped))
@@ -212,7 +213,7 @@ struct ImportReview: View {
                 withAnimation { stage = .importing(done: done, total: items.count) }
             }
             stage = .finished(outcome)
-            if outcome.imported > 0 { model.selectedVaultId = vault }
+            if outcome.imported + outcome.updated > 0 { model.selectedVaultId = vault }
         }
     }
 }
