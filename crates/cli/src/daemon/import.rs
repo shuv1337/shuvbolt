@@ -12,7 +12,8 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
+use deadbolt_core::accounts::LINK;
 use deadbolt_core::{Author, DataOp, Field, FieldType, Item, ItemId, Source, VaultId, VaultWrite};
 use zeroize::Zeroizing;
 
@@ -43,6 +44,11 @@ const UNLINKED: Reason = (
     "sign-in methods link to an account not in this export (kept without the link)",
 );
 
+const AMBIGUOUS_LOGIN: Reason = (
+    "passkey left unlinked because its Bitwarden login matches multiple saved logins",
+    "passkeys left unlinked because their Bitwarden logins match multiple saved logins",
+);
+
 /// Item ops written per entry.
 const BATCH: usize = 256;
 
@@ -67,6 +73,8 @@ struct Group {
     /// `creates`.
     links: Vec<(usize, OpKey)>,
     linked: Vec<(usize, Target)>,
+    /// New Bitwarden passkeys and their source logins in this same vault.
+    passkey_links: Vec<(usize, Target)>,
     dates: Vec<(usize, String)>,
     /// Items here to update, and the login each now signs in with if that
     /// changes.
@@ -256,10 +264,14 @@ impl Planner<'_> {
             .vault
             .map(|v| s.vault(&v).iter_items().map(|i| (i.id, i)).collect())
             .unwrap_or_default();
-        let mut seen: BTreeMap<Key, Target> = BTreeMap::new();
+        // Keep the first target for deduplication, but don't pick an arbitrary
+        // parent when multiple existing items share a login key.
+        let mut seen: BTreeMap<Key, (Target, bool)> = BTreeMap::new();
         for item in existing.values() {
             if let Some(key) = key(&item.kind, item.name.as_deref(), &item.fields) {
-                seen.entry(key).or_insert(Target::Here(item.id));
+                seen.entry(key)
+                    .and_modify(|(_, ambiguous)| *ambiguous = true)
+                    .or_insert((Target::Here(item.id), false));
             }
         }
         let mut group = Group {
@@ -268,12 +280,14 @@ impl Planner<'_> {
             creates: Vec::new(),
             links: Vec::new(),
             linked: Vec::new(),
+            passkey_links: Vec::new(),
             dates: Vec::new(),
             updates: Vec::new(),
             duplicates: 0,
         };
         let mut backfilled: BTreeMap<ItemId, (usize, u32)> = BTreeMap::new();
-        for item in dest.items {
+        let mut logins = BTreeMap::new();
+        for (ordinal, item) in dest.items.into_iter().enumerate() {
             let op = item
                 .source
                 .as_ref()
@@ -310,10 +324,13 @@ impl Planner<'_> {
                 group: self.group,
                 at: group.creates.len(),
             };
-            let target = match key(item.kind, item.name.as_deref(), &item.fields) {
-                Some(key) => *seen.entry(key).or_insert(at),
-                None => at,
+            let (target, ambiguous) = match key(item.kind, item.name.as_deref(), &item.fields) {
+                Some(key) => *seen.entry(key).or_insert((at, false)),
+                None => (at, false),
             };
+            if self.report.source == ImportSource::Bitwarden && kind == "login" && !ambiguous {
+                logins.insert(ordinal, target);
+            }
             if let Some(op) = op {
                 self.targets.entry(op).or_insert(target);
             }
@@ -395,6 +412,14 @@ impl Planner<'_> {
                 }
                 group.duplicates += 1;
                 continue;
+            }
+            // A duplicate key keeps its current link (including a deliberate
+            // unlink), even when it supplied a higher counter above.
+            if let Some(parent) = item.passkey_parent {
+                match logins.get(&parent) {
+                    Some(&to) => group.passkey_links.push((group.creates.len(), to)),
+                    None => *self.warnings.entry(AMBIGUOUS_LOGIN).or_default() += 1,
+                }
             }
             if let Some(provider) = item.fields.get("sign-in-with") {
                 *self
@@ -510,6 +535,10 @@ fn write(s: &mut Loaded, groups: Vec<Group>) -> Result<Vec<Created>> {
             let mut touched: Vec<(ItemId, Option<Source>)> = Vec::new();
             for (at, date) in group.dates {
                 ops.push(DataOp::password_changed(new[at], Some(date)));
+            }
+            for (at, to) in group.passkey_links {
+                let login = id_of(to).context("missing Bitwarden login in import group")?;
+                ops.push(DataOp::set(new[at], LINK, account_field(login)));
             }
             let mut link = |ops: &mut Vec<DataOp>, id: ItemId, to: Target| match id_of(to) {
                 Some(account) => ops.push(DataOp::set(id, SIGN_IN_ACCOUNT, account_field(account))),

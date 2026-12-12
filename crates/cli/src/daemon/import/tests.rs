@@ -630,6 +630,159 @@ fn vault_names_are_valid_here() {
     assert_eq!(vault_name(&"a".repeat(100)).len(), 64);
 }
 
+fn bitwarden_key(credential: &str) -> serde_json::Value {
+    use deadbolt_core::webauthn;
+    let generated = webauthn::generate().unwrap();
+    json!({
+        "keyType": "public-key", "keyAlgorithm": "ECDSA", "keyCurve": "P-256",
+        "credentialId": format!("b64.{credential}"), "rpId": "example.com",
+        "userHandle": webauthn::b64(b"alex"), "userName": "alex",
+        "keyValue": webauthn::b64(&generated.private_key), "counter": "0",
+        "creationDate": "2025-01-02T00:00:00.000Z"
+    })
+}
+
+fn bitwarden_login(keys: serde_json::Value) -> serde_json::Value {
+    json!({
+        "type": 1, "name": "Work", "login": {
+            "username": "sam", "password": "pw", "uris": [{"uri": "https://example.com/login"}],
+            "passwordRevisionDate": "2024-05-06T07:08:09.123Z", "fido2Credentials": keys
+        }
+    })
+}
+
+#[test]
+fn bitwarden_links_only_new_passkeys_to_their_source_login() {
+    use deadbolt_core::accounts::linked_login;
+    use deadbolt_engine::items;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = loaded(dir.path());
+    let vault = s.resolve(None).unwrap();
+    // Alex matches the credentials by RP and username, but isn't their source.
+    let mut export = json!({"encrypted": false, "items": [
+        {"type": 1, "name": "Other", "login": {
+            "username": "alex", "uris": [{"uri": "https://example.com"}]
+        }},
+        bitwarden_login(json!([bitwarden_key("YQ"), bitwarden_key("Yg")])),
+        {"type": 1, "name": "Key only", "login": {"fido2Credentials": [bitwarden_key("Yw")]}},
+        // Same login in this export: the parent is an earlier planned create.
+        bitwarden_login(json!([bitwarden_key("ZA")]))
+    ]});
+    let report = import(&mut s, &export.to_string(), true);
+    assert_eq!((report.total(), report.duplicates), (6, 1));
+    assert!(report.warnings.is_empty());
+    let accounts = items::accounts::list(&s, None, &[], &[], false).unwrap();
+    assert_eq!(accounts.heads.len(), 3);
+    let login = |user: &str| {
+        s.vault(&vault)
+            .iter_items_of_kind("login")
+            .find(|i| i.fields["username"].value.as_str() == user)
+            .unwrap()
+            .id
+    };
+    let work = login("sam");
+    let other = login("alex");
+    assert_eq!(accounts.children[&work.to_string()].len(), 3);
+    let key = |s: &Loaded, credential: &str| {
+        s.vault(&vault)
+            .iter_items_of_kind("passkey")
+            .find(|i| i.fields["credential-id"].value.as_str() == credential)
+            .unwrap()
+    };
+    for credential in ["YQ", "Yg", "ZA"] {
+        assert_eq!(linked_login(&key(&s, credential)), Some(work));
+    }
+    assert!(!key(&s, "Yw").fields.contains_key(LINK));
+
+    // Deliberately unlink one and move another. Reimport also adds a key
+    // to the existing login and supplies two higher counts for the first.
+    let first = key(&s, "YQ").id.to_string();
+    let second = key(&s, "Yg").id.to_string();
+    for id in [&first, &second] {
+        items::unset(&mut s, None, &words(id), LINK).unwrap();
+    }
+    let link = crate::protocol::FieldInput {
+        name: LINK.into(),
+        kind: None,
+        value: other.to_string(),
+    };
+    items::set(&mut s, None, &words(&second), vec![link], None, &[]).unwrap();
+    let keys = &mut export["items"][1]["login"]["fido2Credentials"];
+    let mut repeat = keys[0].clone();
+    keys[0]["counter"] = json!("12");
+    repeat["counter"] = json!("20");
+    keys.as_array_mut()
+        .unwrap()
+        .extend([repeat, bitwarden_key("ZQ")]);
+    let report = import(&mut s, &export.to_string(), true);
+    assert_eq!(
+        (report.total(), report.updated_total(), report.duplicates),
+        (1, 1, 7)
+    );
+    assert_eq!(linked_login(&key(&s, "ZQ")), Some(work));
+    assert_eq!(linked_login(&key(&s, "Yg")), Some(other));
+    assert!(!key(&s, "YQ").fields.contains_key(LINK));
+    assert_eq!(key(&s, "YQ").fields["sign-count"].value.as_str(), "20");
+    let again = import(&mut s, &export.to_string(), true);
+    assert_eq!(
+        (again.total(), again.updated_total(), again.duplicates),
+        (0, 0, 9)
+    );
+    assert!(!key(&s, "YQ").fields.contains_key(LINK));
+    assert_eq!(linked_login(&key(&s, "Yg")), Some(other));
+}
+
+#[test]
+fn bitwarden_warns_instead_of_choosing_between_duplicate_saved_logins() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = loaded(dir.path());
+    let vault = s.resolve(None).unwrap();
+    let login = |name: &str| {
+        DataOp::create(
+            "login",
+            Some(name.into()),
+            vec![
+                ("username".into(), Field::new(FieldType::Text, "sam")),
+                ("password".into(), Field::new(FieldType::Secret, "pw")),
+                (
+                    "url".into(),
+                    Field::new(FieldType::Url, "https://example.com"),
+                ),
+            ],
+        )
+    };
+    s.update(vault, |v, author| {
+        v.create_items(author, [login("First"), login("Second")])?;
+        Ok(())
+    })
+    .unwrap();
+    let export = json!({"encrypted": false, "items": [
+        bitwarden_login(json!([bitwarden_key("YQ")]))
+    ]})
+    .to_string();
+    let dry = import(&mut s, &export, false);
+    assert_eq!(count(&s), 2);
+    let report = import(&mut s, &export, true);
+    assert_eq!(dry.warnings, report.warnings);
+    assert_eq!((report.count("passkey"), report.duplicates), (1, 1));
+    assert!(
+        report
+            .lines(true)
+            .join("\n")
+            .contains("1 passkey left unlinked")
+    );
+    let key = s
+        .vault(&vault)
+        .iter_items_of_kind("passkey")
+        .next()
+        .unwrap();
+    assert!(!key.fields.contains_key(LINK));
+    let again = import(&mut s, &export, true);
+    assert_eq!(again.duplicates, 2);
+    assert!(again.warnings.is_empty());
+}
+
 #[test]
 fn reimporting_bitwarden_passkey_backfills_sign_count_without_lowering() {
     use deadbolt_core::webauthn;

@@ -325,6 +325,12 @@ passkey items, retaining the login. UUID and `b64.` credential IDs normalize to
 base64url; reimports deduplicate by RP ID and credential ID. Unsupported key
 types and malformed key material are counted in the import report.
 
+Desktop imports link each new passkey to the login from the same Bitwarden
+record, even if the usernames differ or the login was imported before.
+Passkey-only records stay standalone. If several saved logins match the
+source login, the import warns and leaves the new passkey unlinked.
+Reimporting an existing passkey preserves its link or deliberate unlink.
+
 ## Forms
 
 `extension/src/content/forms.ts` maps visible checkout and profile controls to
