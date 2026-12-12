@@ -53,6 +53,12 @@ describe("LocalVault", () => {
     expect(uses).toBe(0)
   })
 
+  test("a stalled menu link lookup returns no links within the short menu deadline", async () => {
+    const vault = new LocalVault({ request: () => new Promise(() => {}), lock: async () => {} })
+    const ref = `${"a".repeat(64)}:${"1".repeat(32)}`
+    expect(await vault.menuLinks("https://www.example.com", "example.com", [ref])).toEqual(new Map())
+  }, 2000)
+
   test("hello says where the device stands, as its own", async () => {
     for (const [said, state] of [
       ["ready", "ready"],

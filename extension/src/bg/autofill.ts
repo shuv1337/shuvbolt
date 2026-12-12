@@ -72,6 +72,7 @@ interface PageReport extends FrameTarget {
 
 /** Passkeys a waiting autofill sign-in offers in the inline menu (see bg/passkeys.ts). */
 export interface MenuPasskeys {
+  menuChanged?: (target: FrameTarget) => void
   menuPasskeys(target: FrameTarget, focused: FieldRole): MenuPasskey[]
   /** Null when `ref` isn't one of them. */
   menuPick(target: FrameTarget, ref: string): Promise<PickReply | null>
@@ -135,11 +136,22 @@ export class Autofill {
       void this.flows.endAll()
       this.closeMenus(was)
     })
+    if (passkeys) passkeys.menuChanged = (target) => this.refreshPasskeys(target)
     // After the listener above, so a menu that unlocked lists afresh. A menu
     // kept to be read goes once read, unless it's a locked menu again.
     this.unlocker = new Unlocker(host, (p) => this.resumeUnlock(p), () => {
       if (this.host.status.state !== "locked") this.closeMenus()
     })
+  }
+
+  /** Only the still-open login menus of the requesting document. */
+  private refreshPasskeys(target: FrameTarget) {
+    this.sweep()
+    for (const [token, t] of this.tokens) {
+      if (!t.menuDocumentId || t.picked || t.notice || t.generate || t.focused === "otp") continue
+      if (t.documentId !== target.documentId || t.tabId !== target.tabId || t.frameId !== target.frameId || t.origin !== target.origin) continue
+      void chrome.runtime.sendMessage({ type: "db:menu-refresh", token } satisfies MenuRefresh).catch(() => {})
+    }
   }
 
   /**
@@ -458,7 +470,6 @@ export class Autofill {
     if (t.generate) return { kind: "generate", site: new URL(t.origin).hostname }
     try {
       const reply = await this.list(t.origin)
-      const passkeys = this.passkeys?.menuPasskeys(t, t.focused)
       const accounts = menuAccounts(IDENTIFIER_ROLES.includes(t.focused) ? oneRowEach(reply.accounts, t.origin) : reply.accounts, t.focused, t.roles).filter((a) => !t.only || t.only.includes(a.ref))
       if (await this.promoteFallback(t, reply)) return { kind: "generate", site: new URL(t.origin).hostname }
       // One login on a site that asks for the username first: "Continue as …".
@@ -468,6 +479,7 @@ export class Autofill {
       // The picks that sign in, so their pill says "Signing in…" (the pick itself decides again).
       const signing = (await this.signsInHere(t)) ? await Promise.all(accounts.map((a) => (!a.signIn || a.hasPassword) && this.signInAllowed(t, a))) : []
       const signsInRefs = accounts.filter((_, i) => signing[i]).map((a) => a.ref)
+      const passkeys = this.passkeys?.menuPasskeys(t, t.focused)
       return { kind: "accounts", site: reply.site, accounts, focused: t.focused, ...(passkeys?.length ? { passkeys } : {}), ...(flow?.identifierFirst ? { continueAs: true } : {}), ...(signsInRefs.length ? { signsIn: signsInRefs } : {}), ...(icons ? { icons, reveal } : {}), ...(t.teach && this.host.capabilities.includes("site-recipe") ? { teach: true } : {}) }
     } catch {
       return { kind: "status", status: this.host.status }

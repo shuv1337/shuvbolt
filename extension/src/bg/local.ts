@@ -19,8 +19,9 @@ import { VAULT_EVENT, VAULT_LOCK, VAULT_REQUEST, type VaultEventMessage, type Va
 export const OFFSCREEN_PAGE = "offscreen.html"
 export const VAULT_PAGE = "vault.html"
 const TIMEOUT_MS = 30_000
-/** Page requests that run the passphrase KDF, or wait on another device. */
-const SLOW_MS: Partial<Record<string, number>> = {
+/** Optional grouping gets a short deadline; KDF and pairing need longer. */
+const PAGE_TIMEOUT_MS: Partial<Record<string, number>> = {
+  "menu-links": 500,
   create: 120_000,
   unlock: 120_000,
   "join-start": 120_000,
@@ -264,7 +265,7 @@ export class LocalVault implements VaultBackend {
   async page<T = unknown>(body: { type: string; [key: string]: unknown }): Promise<PageReply<T>> {
     let reply: PageReply<T>
     try {
-      reply = await this.ask("page", body, SLOW_MS[body.type] ?? TIMEOUT_MS, (json) => JSON.parse(json) as PageReply<T>, body.type === "unlock")
+      reply = await this.ask("page", body, PAGE_TIMEOUT_MS[body.type] ?? TIMEOUT_MS, (json) => JSON.parse(json) as PageReply<T>, body.type === "unlock")
     } catch (err) {
       if (err instanceof HostError && err.code === "rate_limited") return { error: { code: err.code, message: err.message } }
       return { error: { code: null, message: (err as Error).message } }

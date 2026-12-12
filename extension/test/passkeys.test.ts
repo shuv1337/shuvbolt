@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test"
+import { Autofill } from "../src/bg/autofill"
 import { HostError } from "../src/bg/backend"
 import { Host } from "../src/bg/host"
 import { parseOptions, Passkeys, rpIdFor } from "../src/bg/passkeys"
@@ -8,7 +9,7 @@ import { clientExtensions, serializeCreate, serializeGet } from "../src/passkey-
 import type { HookReply, PasskeyChoice, PasskeyPrompt, ToBackground } from "../src/messages"
 import { parseHostMessage, PROTOCOL, type RequestBody as Request } from "../src/protocol"
 import { passkeyCard, passkeyFocus } from "../src/ui/passkey"
-import { ID, installChrome, menuSender, pageSender, POPUP_URL, settle, type FakeChrome } from "./chrome"
+import { ACCOUNTS, fakeHost, ID, installChrome, menuSender, pageSender, POPUP_URL, settle, type FakeChrome } from "./chrome"
 
 const REF = `${"a".repeat(64)}:${"7".repeat(32)}`
 const OTHER = `${"a".repeat(64)}:${"8".repeat(32)}`
@@ -688,6 +689,48 @@ describe("autofill sign-in (conditional mediation)", () => {
     expect(kinds()).not.toContain("passkey-get")
     expect(await passkeys.menuPick(frame, REF)).toEqual({ ok: true })
     expect(await pending).toMatchObject({ credential: { credentialId: "Y3JlZA" } })
+  })
+
+  test.each(["listing", "links"])("a newer challenge owns the menu even when the older %s finishes last, without an abort", async (stage) => {
+    const held = gate()
+    if (stage === "listing") h.gates.list = held.wait
+    else Object.assign(h.host, { menuLinks: async () => { await held.wait; return new Map([[REF, OTHER]]) } })
+    const first = call("get", pageSender(), 1, { ...conditional, rpId: "example.com", challenge: b64("the older challenge") })
+    await settle()
+    expect(passkeys.menuPasskeys(target, "username")).toEqual(stage === "listing" ? [] : [{ ref: REF, username: "alex", vault: "Personal" }])
+    h.gates.list = undefined
+    Object.assign(h.host, { menuLinks: undefined })
+    const second = call("get", pageSender(), 2, conditional)
+    await settle()
+    held.open()
+    await settle()
+    expect(await first).toMatchObject({ error: { name: "NotAllowedError" } })
+    expect(passkeys.menuPasskeys(target, "username")[0].parent).toBeUndefined()
+    expect(await passkeys.menuPick(target, REF)).toEqual({ ok: true })
+    expect(h.requests.at(-1)).toMatchObject({ type: "passkey-get", challenge: CHALLENGE })
+    expect(await second).toMatchObject({ credential: { credentialId: "Y3JlZA" } })
+  })
+
+  test("an open login menu gets standalone keys immediately and refreshes again when links arrive", async () => {
+    const held = gate()
+    Object.assign(h.host, { menuLinks: async () => { await held.wait; return new Map([[REF, ACCOUNTS[0].ref]]) } })
+    const autofill = new Autofill(fakeHost().host, passkeys)
+    const { token } = await autofill.query(pageSender(), ["email", "password"], "email", 1, true)
+    const load = () => autofill.menuLoad(token!, menuSender(), target.origin)
+    expect(await load()).toMatchObject({ kind: "accounts" })
+    const refresh = { type: "db:menu-refresh", token }
+    const pending = call("get", pageSender(), 1, conditional)
+    await settle()
+    expect(fake.sent).toContainEqual(refresh)
+    expect(await load()).toMatchObject({ passkeys: [{ ref: REF, vault: "Personal", username: "alex" }] })
+    expect(passkeys.menuPasskeys(target, "email")[0].parent).toBeUndefined()
+    fake.sent.length = 0
+    held.open()
+    await settle()
+    expect(fake.sent).toContainEqual(refresh)
+    expect(await load()).toMatchObject({ passkeys: [{ ref: REF, parent: ACCOUNTS[0].ref }] })
+    passkeys.cancelFrom(pageSender(), 1)
+    expect(await pending).toMatchObject({ error: { name: "AbortError" } })
   })
 
   test("cancelling during the worker lookup cannot replace a later conditional request", async () => {
