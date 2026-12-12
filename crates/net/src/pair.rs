@@ -1288,10 +1288,15 @@ mod tests {
             .unwrap();
             if hang_up {
                 conn.close(close::ABORTED, b"bye");
-            } else {
-                frame::write(&mut send, tag::CONFIRM, &[0; 65])
-                    .await
-                    .unwrap();
+            } else if let Err(err) = frame::write(&mut send, tag::CONFIRM, &[0; 65]).await {
+                // `frame::read` rejects on the 4-byte length prefix without reading
+                // the tag or body, so the listener can close the connection with
+                // `frame too large` before the rest of the frame is written.
+                let err = crate::error::settle(&conn, err).await;
+                assert!(
+                    matches!(&err, Error::Protocol(reason) if reason == "peer: frame too large"),
+                    "unexpected write error: {err:?}"
+                );
             }
 
             let joined = within(waiting).await.unwrap();
@@ -1305,6 +1310,148 @@ mod tests {
                 "hang up {hang_up}: {late:?}"
             );
         }
+    }
+
+    /// `AsyncWrite` wrapper that yields after the 4-byte frame length prefix until
+    /// `conn` closes, deterministically forcing the interleaving where `frame::read`
+    /// rejects an oversized length before the writer sends the tag and body.
+    struct PauseAfterLength<'a> {
+        send: &'a mut SendStream,
+        conn: Connection,
+        written: usize,
+        closing: Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>>,
+        closed: bool,
+    }
+
+    impl<'a> PauseAfterLength<'a> {
+        fn new(send: &'a mut SendStream, conn: Connection) -> Self {
+            Self {
+                send,
+                conn,
+                written: 0,
+                closing: None,
+                closed: false,
+            }
+        }
+    }
+
+    impl AsyncWrite for PauseAfterLength<'_> {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.written < 4 {
+                let take = buf.len().min(4 - self.written);
+                let poll =
+                    AsyncWrite::poll_write(std::pin::Pin::new(&mut *self.send), cx, &buf[..take]);
+                if let std::task::Poll::Ready(Ok(n)) = poll {
+                    self.written += n;
+                }
+                return poll;
+            }
+            if !self.closed {
+                if self.closing.is_none() {
+                    let conn = self.conn.clone();
+                    self.closing = Some(Box::pin(async move {
+                        drop(conn.closed().await);
+                    }));
+                }
+                if let Some(fut) = self.closing.as_mut()
+                    && fut.as_mut().poll(cx).is_pending()
+                {
+                    return std::task::Poll::Pending;
+                }
+                self.closing = None;
+                self.closed = true;
+            }
+            AsyncWrite::poll_write(std::pin::Pin::new(&mut *self.send), cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            AsyncWrite::poll_flush(std::pin::Pin::new(&mut *self.send), cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            AsyncWrite::poll_shutdown(std::pin::Pin::new(&mut *self.send), cx)
+        }
+    }
+
+    /// Deterministically forces the listener to reject an oversized CONFIRM on its
+    /// 4-byte length prefix before the writer finishes sending the tag and body:
+    /// the write fails with the peer's `frame too large` close, and the code is
+    /// still burned.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn oversized_confirm_rejected_before_write_completes_burns_the_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let new = spawn(dir.path()).await;
+        let attacker = spawn(dir.path()).await;
+        let existing = spawn(dir.path()).await;
+        let code = PairingCode::generate().unwrap();
+        let lookup = Lookup::derive(&code, current_bucket()).unwrap().public;
+        let listener = new
+            .start_pairing(&code, PairingOptions::default())
+            .await
+            .unwrap();
+        let waiting = tokio::spawn(async move { listener.complete(&Invites).await });
+
+        let (conn, mut send, mut recv) = dial(&attacker, &new).await;
+        let pake = PairingStream {
+            local: attacker.id(),
+            remote: new.id(),
+            listener: false,
+            password: PairingCode::generate().unwrap().text(),
+            lookup,
+            transcript: transcript(&conn, &new.id(), &attacker.id()).unwrap(),
+            seed: random_seed().unwrap(),
+        };
+        let mut first = lookup.to_vec();
+        first.extend_from_slice(&pake.start().1);
+        frame::write(&mut send, tag::PAKE, &first).await.unwrap();
+        within(frame::expect_or_refuse(
+            &mut recv,
+            tag::PAKE,
+            MAX_PAKE_FRAME,
+        ))
+        .await
+        .unwrap();
+
+        // Relies on `frame::read` rejecting on the length prefix before reading the tag;
+        // reordering that check would fail this test by timeout rather than a clear assertion.
+        let mut paused = PauseAfterLength::new(&mut send, conn.clone());
+        let write_err = within(frame::write(&mut paused, tag::CONFIRM, &[0; 65]))
+            .await
+            .expect_err("listener must close on the oversized length prefix mid-write");
+        assert!(matches!(&write_err, Error::Io(_)), "{write_err:?}");
+        assert!(
+            matches!(
+                conn.close_reason(),
+                Some(iroh::endpoint::ConnectionError::ApplicationClosed(ref ac))
+                    if ac.error_code == close::PROTOCOL
+                        && ac.reason.as_ref() == b"frame too large"
+            ),
+            "expected PROTOCOL/frame-too-large close, got {:?}",
+            conn.close_reason()
+        );
+        let settled = crate::error::settle(&conn, write_err).await;
+        assert!(
+            matches!(&settled, Error::Protocol(reason) if reason == "peer: frame too large"),
+            "expected peer frame-too-large refusal, got {settled:?}"
+        );
+
+        let joined = within(waiting).await.unwrap();
+        assert!(
+            matches!(joined, Err(Error::PairingCodeMismatch)),
+            "{joined:?}"
+        );
+        let late = within(existing.pair(&code, PairingOptions::default(), &Joins)).await;
+        assert!(matches!(late, Err(Error::PairingCodeUsed)), "{late:?}");
     }
 
     /// Junk before the PAKE, or a dialer that connects and hangs up, spends nothing:
