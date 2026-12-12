@@ -69,6 +69,13 @@ fn in_the_corner(card: [f32; 4], (w, h): (f32, f32)) -> bool {
 fn linked_login_delete_choices_fit_the_smallest_window() {
     for size in SIZES {
         let rt = runtime("account-delete", size);
+        if size == SIZES[0] {
+            assert!(
+                !rt.elements()
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some("search"))
+            );
+        }
         for key in ["delete-both", "delete-now", "cancel"] {
             let button = rect(&rt, key);
             assert!(inside(button, size), "{key} in {size:?}: {button:?}");

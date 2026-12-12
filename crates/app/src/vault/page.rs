@@ -578,12 +578,8 @@ fn notice(s: &App, k: &Kit) -> Option<El> {
 }
 
 fn daemon_notice(s: &App, k: &Kit) -> Option<El> {
-    // With no list (it failed to load) there's nothing else on the page to
-    // say why, so the notice shows then too.
-    let n = s
-        .notice
-        .as_ref()
-        .filter(|_| s.selected_item().is_some() || !s.loaded)?;
+    // A change to the linked keys may have removed the last search match.
+    let n = s.notice.as_ref()?;
     Some(
         text(n.clone())
             .key("daemon-notice")

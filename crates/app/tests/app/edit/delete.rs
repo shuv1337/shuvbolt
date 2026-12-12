@@ -54,6 +54,50 @@ fn child_only_search_and_opening_the_exact_key_keep_one_login_row() {
 }
 
 #[test]
+fn changed_passkeys_explain_why_the_last_search_match_disappeared() {
+    let mut r = rig("vault");
+    grouped(&mut r, &[&"a".repeat(32)]);
+    r.type_text("login.example.org");
+    r.rt.state.ask_delete();
+    r.settle(0.4);
+    assert!(r.shows("Delete login only"));
+    grouped(&mut r, &[]);
+    assert!(r.rt.state.visible().is_empty());
+    assert!(r.rt.state.edit.delete.is_none());
+    assert!(r.shows("Linked passkeys changed. Review them and try again."));
+}
+
+#[test]
+fn linked_delete_tabs_between_cancel_login_only_and_both() {
+    let mut r = rig("vault");
+    let key = "b".repeat(32);
+    grouped(&mut r, &[&key]);
+    r.press(Key::Backspace, cmd());
+    r.press(
+        Key::Tab,
+        rune::Mods {
+            shift: true,
+            ..Default::default()
+        },
+    );
+    r.tap(Key::Enter);
+    assert!(r.rt.state.edit.delete.is_none());
+    assert!(r.sent().is_empty());
+    r.press(Key::Backspace, cmd());
+    r.tap(Key::Tab);
+    r.tap(Key::Escape);
+    assert!(r.sent().is_empty());
+    r.press(Key::Backspace, cmd());
+    r.tap(Key::Tab);
+    r.tap(Key::Up);
+    r.tap(Key::Down);
+    r.tap(Key::Enter);
+    assert!(
+        matches!(r.sent().as_slice(), [Job::Remove { delete_linked_passkeys, .. }] if delete_linked_passkeys == &[key])
+    );
+}
+
+#[test]
 fn delete_login_defaults_to_keep_and_invalidates_consent_when_keys_change() {
     let a = "a".repeat(32);
     let b = "b".repeat(32);

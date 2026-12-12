@@ -95,11 +95,19 @@ impl Default for Edit {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Choice {
+    Cancel,
+    LoginOnly,
+    Both,
+}
+
 pub struct Delete {
     pub id: String,
     pub label: String,
     vault: Option<String>,
     passkeys: Vec<String>,
+    choice: Choice,
     /// The confirm's button, naming what goes: "Delete login", "Delete SSH key".
     pub button: String,
     /// The request is on its way.
@@ -690,6 +698,7 @@ impl App {
             self.edit.delete = Some(Delete {
                 vault: self.list_vault.clone(),
                 passkeys: keys.iter().map(|k| k.item.id.clone()).collect(),
+                choice: Choice::LoginOnly,
                 id: item.id.clone(),
                 label: item.label.clone(),
                 button: if keys.is_empty() {
@@ -857,7 +866,7 @@ impl App {
 
     /// A new list landed: an item open in the form, or asked to be deleted,
     /// may have gone.
-    pub(crate) fn edit_items_landed(&mut self) {
+    pub(crate) fn edit_items_landed(&mut self) -> Option<String> {
         if let Some(form) = &mut self.edit.form
             && !form.saving
             && form
@@ -881,8 +890,9 @@ impl App {
                 .ne(self.linked(&d.id).iter().map(|key| &key.item.id))
         {
             self.edit.delete = None;
-            self.notice = Some("Linked passkeys changed. Review them and try again.".into());
+            return Some("Linked passkeys changed. Review them and try again.".into());
         }
+        None
     }
 
     /// Wipes the form and drops replies still on their way.
@@ -965,9 +975,25 @@ impl App {
             self.ask_delete();
             return Some(true);
         }
-        let delete = self.edit.delete.as_ref()?;
+        let delete = self.edit.delete.as_mut()?;
         match ev.key {
-            Key::Enter if ev.mods == rune::Mods::default() => self.delete_now(),
+            Key::Tab | Key::Left | Key::Right | Key::Up | Key::Down
+                if !delete.passkeys.is_empty() && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt =>
+            {
+                use Choice::*;
+                let back = ev.mods.shift || matches!(ev.key, Key::Left | Key::Up);
+                delete.choice = match (delete.choice, back) {
+                    (Cancel, false) | (Both, true) => LoginOnly,
+                    (LoginOnly, false) | (Cancel, true) => Both,
+                    (Both, false) | (LoginOnly, true) => Cancel,
+                };
+                tx.scroll_into_view("delete-confirm");
+            }
+            Key::Enter if ev.mods == rune::Mods::default() => match delete.choice {
+                Choice::Cancel => self.cancel_delete(),
+                Choice::LoginOnly => self.delete_now(),
+                Choice::Both => self.submit_delete(true),
+            },
             Key::Escape if !delete.busy => self.cancel_delete(),
             Key::Escape | Key::Enter => {}
             // Moving on cancels it.

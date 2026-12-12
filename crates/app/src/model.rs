@@ -464,8 +464,11 @@ impl App {
         self.passkeys = accounts.children;
         self.list_vault = Some(accounts.vault);
         self.loaded = true;
-        self.edit_items_landed();
+        let notice = self.edit_items_landed();
         self.keep_selection_visible();
+        if notice.is_some() {
+            self.notice = notice;
+        }
         if before.is_some() && self.selected != before {
             tx.instant();
         }

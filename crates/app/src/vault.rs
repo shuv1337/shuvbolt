@@ -74,7 +74,7 @@ pub fn view(
     // into its band, the rail saying where they are.
     let toolbar = if section == Section::Items {
         let toolbar = Toolbar::new();
-        let toolbar = if lists(s) {
+        let toolbar = if lists(s, width) {
             toolbar.leading(search(s, k))
         } else {
             toolbar
@@ -130,8 +130,14 @@ pub fn view(
 
 /// Whether Items shows its list: not in an empty vault, whose page is the
 /// way to add the first item.
-fn lists(s: &App) -> bool {
-    !s.loaded || !s.items.is_empty()
+fn lists(s: &App, width: f32) -> bool {
+    // Leave enough space for both delete choices even at the minimum width.
+    let narrow_confirm = width < RAIL_W + LIST_W + 360.0
+        && s.edit
+            .delete
+            .as_ref()
+            .is_some_and(|d| !s.linked(&d.id).is_empty());
+    !narrow_confirm && (!s.loaded || !s.items.is_empty())
 }
 
 /// Items: the list, and the item's page beside it, or Recently Deleted in
@@ -142,13 +148,7 @@ fn items(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
     } else {
         page::pane(s, k, layer)
     };
-    // Leave enough space for both delete choices even at the minimum width.
-    let narrow_confirm = width < RAIL_W + LIST_W + 360.0
-        && s.edit
-            .delete
-            .as_ref()
-            .is_some_and(|d| !s.linked(&d.id).is_empty());
-    if !lists(s) || narrow_confirm {
+    if !lists(s, width) {
         return page;
     }
     let visible = s.visible_at();
@@ -530,7 +530,8 @@ fn list_row(k: &Kit, item: &ItemInfo, on: bool, url: Option<&str>, count: usize)
             .px(6.0)
             .center_y()
             .radius(5.0)
-            .fill(k.c.layer_02)
+            .continuous_corners()
+            .fill(if on { k.c.layer_03 } else { k.c.layer_02 })
             .child(text(label).font(k.ty.small).color(k.c.text_muted))
     });
     row()
