@@ -287,11 +287,14 @@ pub fn export(export: &Value) -> Result<(Vec<Imported>, Summary)> {
         };
         let mut mapped_items: Vec<_> = mapped.into_iter().collect();
         if number(item, "type") == Some(1) {
+            // Only this record's login, if it survived mapping, can own these keys.
+            let parent = (!mapped_items.is_empty()).then_some(out.len());
             for key in array(
                 item.get("login").unwrap_or(&Value::Null),
                 "fido2Credentials",
             ) {
-                if let Some(key) = passkey(item, key, &mut summary) {
+                if let Some(mut key) = passkey(item, key, &mut summary) {
+                    key.passkey_parent = parent;
                     mapped_items.push(key);
                 }
             }
