@@ -241,6 +241,11 @@ pub(crate) const SCENES: &[Scene] = &[
     ("locked-touch-id", locked_touch_id),
     ("locked-touch-id-reset", locked_touch_id_reset),
     ("vault", vault),
+    ("account", fixtures::account),
+    ("account-delete", |s| {
+        fixtures::account(s);
+        s.ask_delete();
+    }),
     ("note", |s| kind_scene(s, "note")),
     ("note-revealed", |s| {
         kind_scene(s, "note");
@@ -804,6 +809,7 @@ pub(crate) const PANEL_SCENES: &[Scene] = &[
     ("connecting", |_| {}),
     // Just opened: empty search, every item, the first selected.
     ("empty", panel_vault),
+    ("account", fixtures::account),
     ("filtering", |s| {
         panel_vault(s);
         s.search = rune::TextEdit::new("git");

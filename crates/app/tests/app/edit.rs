@@ -243,7 +243,12 @@ impl Rig {
 
     pub(super) fn take_remove(&self) -> (u64, String) {
         match self.sent().pop() {
-            Some(Job::Remove { id, seq }) => (seq, id),
+            Some(Job::Remove {
+                id,
+                seq,
+                delete_linked_passkeys,
+                ..
+            }) if delete_linked_passkeys.is_empty() => (seq, id),
             _ => panic!("expected a remove"),
         }
     }
@@ -263,7 +268,7 @@ impl Rig {
         let generation = self.rt.state.generation();
         self.reply(Done::Items {
             generation,
-            result: Ok(items),
+            result: Ok(crate::accounts(items)),
         });
         if let Some(item) = item {
             let seq = self.take_get(None);

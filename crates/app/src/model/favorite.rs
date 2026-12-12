@@ -23,6 +23,13 @@ pub fn tag_token(tag: &str) -> String {
 }
 
 impl App {
+    fn listed_mut(&mut self, id: &str) -> Option<&mut ItemInfo> {
+        self.items
+            .iter_mut()
+            .chain(self.passkeys.values_mut().flatten().map(|k| &mut k.item))
+            .find(|i| i.id == id)
+    }
+
     /// `⌘D` or the star button: in an open form, flips `form.favorite`; in the
     /// vault, optimistically stars or unstars the selected item, re-sorts the
     /// list keeping it selected, and sends `Job::Favorite`.
@@ -37,12 +44,12 @@ impl App {
         let Some(id) = self.selected.clone() else {
             return;
         };
-        let Some(at) = self.items.iter().position(|i| i.id == id) else {
+        let Some(item) = self.listed_mut(&id) else {
             return;
         };
-        let favorite = !self.items[at].favorite;
+        let favorite = !item.favorite;
         tx.instant();
-        self.items[at].favorite = favorite;
+        item.favorite = favorite;
         if let Some(detail) = self.detail.as_mut().filter(|d| d.id == id) {
             detail.favorite = favorite;
         }
@@ -71,7 +78,7 @@ impl App {
         match result {
             Ok(item) => {
                 if seq == self.fav_seq {
-                    if let Some(listed) = self.items.iter_mut().find(|i| i.id == item.id) {
+                    if let Some(listed) = self.listed_mut(&item.id) {
                         listed.favorite = item.favorite;
                         listed.tags.clone_from(&item.tags);
                     }

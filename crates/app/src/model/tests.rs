@@ -70,7 +70,11 @@ fn panel(scene: &str) -> Runtime<App> {
 }
 
 fn forgotten(app: &App) -> bool {
-    app.items.is_empty() && app.detail.is_none() && app.selected.is_none() && !app.loaded
+    app.items.is_empty()
+        && app.passkeys.is_empty()
+        && app.detail.is_none()
+        && app.selected.is_none()
+        && !app.loaded
 }
 
 /// A list or an item fetched before a lock, a stop or a lost watch can land
@@ -84,7 +88,7 @@ fn replies_from_before_a_lock_are_dropped() {
         || Done::WatchLost,
     ];
     for end in ends {
-        let mut rt = vault();
+        let mut rt = main("account");
         let unlocked = rt.state.status.clone();
         let (generation, seq) = (rt.state.generation, rt.state.seq);
         let item = rt.state.detail.clone().expect("the scene shows an item");
@@ -102,7 +106,11 @@ fn replies_from_before_a_lock_are_dropped() {
                 s.apply(
                     Done::Items {
                         generation,
-                        result: Ok(items),
+                        result: Ok(super::Accounts {
+                            heads: items,
+                            vault: "v1".into(),
+                            children: Default::default(),
+                        }),
                     },
                     tx,
                 );
@@ -181,7 +189,11 @@ fn a_hidden_panel_keeps_nothing() {
         s.apply(
             Done::Items {
                 generation,
-                result: Ok(items),
+                result: Ok(super::Accounts {
+                    heads: items,
+                    vault: "v1".into(),
+                    children: Default::default(),
+                }),
             },
             tx,
         );

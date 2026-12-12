@@ -66,6 +66,17 @@ fn in_the_corner(card: [f32; 4], (w, h): (f32, f32)) -> bool {
 }
 
 #[test]
+fn linked_login_delete_choices_fit_the_smallest_window() {
+    for size in SIZES {
+        let rt = runtime("account-delete", size);
+        for key in ["delete-both", "delete-now", "cancel"] {
+            let button = rect(&rt, key);
+            assert!(inside(button, size), "{key} in {size:?}: {button:?}");
+        }
+    }
+}
+
+#[test]
 fn nudges_float_in_the_corner_without_taking_the_pages_height() {
     for size in SIZES {
         let plain = runtime("vault", size);

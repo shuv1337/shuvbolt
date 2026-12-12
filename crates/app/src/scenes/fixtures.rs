@@ -326,6 +326,28 @@ pub(super) fn vault(s: &mut App) {
     detail_for_selection(s);
 }
 
+pub(super) fn account(s: &mut App) {
+    vault(s);
+    let Some(login) = s.selected.clone() else {
+        return;
+    };
+    let keys = [
+        ("9c4f7a", "2026-10-27", "q5Zt0bJ8"),
+        ("a8e6f1", "2026-11-03", "pF8sM3xt"),
+    ]
+    .into_iter()
+    .map(
+        |(id, created, short)| deadbolt_proto::daemon::accounts::LinkedPasskey {
+            item: fixture_item(id, "passkey", "github.com", Some("samr")),
+            rp_id: "github.com".into(),
+            created: Some(created.into()),
+            credential_short: short.into(),
+        },
+    )
+    .collect();
+    s.passkeys.insert(login, keys);
+}
+
 /// A vault of `MANY` logins with a daemon that answers on the app's clock
 /// (`Daemon::loopback`), for holding an arrow down the list: every one of
 /// them listed, as a search for their kind lists them.

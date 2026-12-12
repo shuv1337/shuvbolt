@@ -8,6 +8,97 @@ use rune::{Key, KeyEvent};
 
 use super::{FRAME, Rig, cmd, failure, info, rig};
 
+fn grouped(r: &mut Rig, ids: &[&str]) -> String {
+    let mut groups = crate::accounts(r.rt.state.items.clone());
+    let login = r.rt.state.selected.clone().unwrap();
+    let keys = ids
+        .iter()
+        .map(|id| {
+            let mut item = info(id, "passkey", "Personal key");
+            item.favorite = true;
+            item.tags = vec!["Travel/Work".into()];
+            deadbolt_proto::daemon::accounts::LinkedPasskey {
+                item,
+                rp_id: "login.example.org".into(),
+                created: None,
+                credential_short: id[..8].into(),
+            }
+        })
+        .collect();
+    groups.children.insert(login.clone(), keys);
+    r.reply(Done::Items {
+        generation: r.rt.state.generation(),
+        result: Ok(groups),
+    });
+    r.sent();
+    login
+}
+
+#[test]
+fn child_only_search_and_opening_the_exact_key_keep_one_login_row() {
+    let mut r = rig("vault");
+    let key = "a".repeat(32);
+    let login = grouped(&mut r, &[&"b".repeat(32), &key]);
+    r.type_text("LOGIN.EXAMPLE.ORG is:favorite #travel");
+    r.settle(0.4);
+    assert_eq!(r.rt.state.visible().len(), 1);
+    assert_eq!(r.rt.state.visible()[0].id, login);
+    assert!(r.shows("2 passkeys") && r.shows("Passkeys"));
+    r.click_at(&format!("passkey-{key}"));
+    r.take_get(Some(&key));
+    assert_eq!(r.rt.state.selected_item().unwrap().id, key);
+    r.rt.state.ask_delete();
+    r.tap(Key::Enter);
+    assert_eq!(r.take_remove().1, key);
+}
+
+#[test]
+fn delete_login_defaults_to_keep_and_invalidates_consent_when_keys_change() {
+    let a = "a".repeat(32);
+    let b = "b".repeat(32);
+    for both in [false, true] {
+        let mut r = rig("vault");
+        let login = grouped(&mut r, &[&a]);
+        r.press(Key::Backspace, cmd());
+        r.settle(0.4);
+        assert!(r.shows("Delete login and 1 passkey"));
+        grouped(&mut r, &[&a, &b]);
+        assert!(r.rt.state.edit.delete.is_none());
+        r.press(Key::Backspace, cmd());
+        r.settle(0.4);
+        assert!(r.shows("Delete login only"));
+        assert!(r.shows("Delete login and 2 passkeys"));
+        r.tap(Key::Escape);
+        assert!(r.sent().is_empty());
+        r.press(Key::Backspace, cmd());
+        r.settle(0.4);
+        if both {
+            r.click_at("delete-both");
+        } else {
+            r.tap(Key::Enter);
+        }
+        let Some(Job::Remove {
+            vault,
+            id,
+            delete_linked_passkeys,
+            ..
+        }) = r.sent().pop()
+        else {
+            panic!("expected one delete")
+        };
+        assert_eq!(vault.as_deref(), Some("v1"));
+        assert_eq!(id, login);
+        assert_eq!(
+            delete_linked_passkeys,
+            if both {
+                vec![a.clone(), b.clone()]
+            } else {
+                vec![]
+            }
+        );
+    }
+}
+
 /// A 1×1 grey PNG: the backdrop of a `--desktop` run.
 const BACKDROP: [u8; 69] = [
     137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0,

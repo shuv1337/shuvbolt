@@ -93,7 +93,7 @@ fn answer_list(rt: &mut Runtime<App>, items: &[ItemInfo]) {
         s.apply(
             Done::Items {
                 generation,
-                result: Ok(items),
+                result: Ok(crate::accounts(items)),
             },
             tx,
         );
@@ -775,7 +775,7 @@ fn the_list_holds_still_during_the_confirmation() {
         Done::Changed(Change::Resync),
         Done::Items {
             generation: rt.state.generation(),
-            result: Ok(moved),
+            result: Ok(crate::accounts(moved)),
         },
     ] {
         replies.send(done).unwrap();
@@ -1218,7 +1218,7 @@ fn a_hidden_panel_fetches_and_holds_nothing() {
         Done::Status(Some(status.clone())),
         Done::Items {
             generation,
-            result: Ok(items),
+            result: Ok(crate::accounts(items)),
         },
         Done::Item {
             seq,

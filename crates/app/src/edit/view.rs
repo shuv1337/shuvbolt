@@ -665,6 +665,7 @@ pub fn item_actions(s: &App, k: &Kit) -> El {
 /// "Delete “GitHub”?" in place, on a dim red surface, grown from the delete button.
 pub fn confirm(k: &Kit, d: &Delete) -> El {
     let red = k.c.danger.fg;
+    let count = d.passkeys.len();
     let body = col()
         .key("words")
         .w_full()
@@ -677,12 +678,16 @@ pub fn confirm(k: &Kit, d: &Delete) -> El {
                 .truncate_fade(),
         )
         .child(
-            text("It’s deleted on all your devices.")
-                .key("body")
-                .font(k.ty.text_small)
-                .color(k.c.text_muted)
-                .wrap()
-                .w_full(),
+            text(if count == 0 {
+                "It’s deleted on all your devices."
+            } else {
+                "This applies to all your devices. Passkeys you keep appear as separate items."
+            })
+            .key("body")
+            .font(k.ty.text_small)
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full(),
         )
         .children(d.error.as_deref().map(|e| problem(k, "problem", e)));
     col()
@@ -703,6 +708,17 @@ pub fn confirm(k: &Kit, d: &Delete) -> El {
             ..Shadow::default()
         })
         .child(body)
+        .children((count > 0).then(|| {
+            let noun = deadbolt_proto::daemon::noun("passkey", count);
+            row().w_full().child(spacer()).child(
+                Button::new(format!("Delete login and {count} {noun}"))
+                    .variant(ButtonVariant::GhostMuted)
+                    .disabled(d.busy)
+                    .on_press(|s: &mut App| s.submit_delete(true))
+                    .build(k)
+                    .key("delete-both"),
+            )
+        }))
         .child(
             row()
                 .key("buttons")

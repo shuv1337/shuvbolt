@@ -18,6 +18,7 @@ pub use otp::{CODE_BAR, CODE_SLACK, Otp, group_code, has_code};
 pub use pane::{Section, VaultPane};
 pub use selection::HOLD;
 
+use deadbolt_proto::daemon::accounts::{Accounts, LinkedPasskey};
 use deadbolt_proto::daemon::{AppAction, Change, FieldInfo, ItemInfo, Status, code_field};
 use rune::{TextEdit, Tx};
 use zeroize::{Zeroize, Zeroizing};
@@ -83,6 +84,8 @@ pub struct App {
     /// Filter inside `⌘K`'s tag picker (`palette::tags`).
     pub tag_filter: TextEdit,
     pub items: Vec<ItemInfo>,
+    pub(crate) passkeys: std::collections::BTreeMap<String, Vec<LinkedPasskey>>,
+    pub(crate) list_vault: Option<String>,
     pub loaded: bool,
     pub selected: Option<String>,
     /// The selected item with its values.
@@ -166,6 +169,8 @@ impl App {
             palette_query: TextEdit::new(""),
             tag_filter: TextEdit::new(""),
             items: Vec::new(),
+            passkeys: Default::default(),
+            list_vault: None,
             loaded: false,
             selected: None,
             detail: None,
@@ -452,10 +457,12 @@ impl App {
     /// again in place. If it's gone (deleted, or no longer matching), the
     /// next one replaces it at once, so its fields never fade under the new
     /// title.
-    fn on_items(&mut self, items: Vec<ItemInfo>, tx: &mut Tx) {
+    fn on_items(&mut self, accounts: Accounts, tx: &mut Tx) {
         let refresh = self.loaded;
         let before = self.selected.clone();
-        self.items = items;
+        self.items = accounts.heads;
+        self.passkeys = accounts.children;
+        self.list_vault = Some(accounts.vault);
         self.loaded = true;
         self.edit_items_landed();
         self.keep_selection_visible();
@@ -467,7 +474,7 @@ impl App {
         if refresh
             && self.selected == before
             && let Some(id) = self.selected.clone()
-            && self.items.iter().any(|i| i.id == id)
+            && self.selected_item().is_some()
         {
             self.seq += 1;
             if let Some((pending, _)) = &mut self.pending_copy {
@@ -692,6 +699,11 @@ impl App {
             forget(item);
         }
         self.items.clear();
+        for key in self.passkeys.values_mut().flatten() {
+            forget(&mut key.item);
+        }
+        self.passkeys.clear();
+        self.list_vault = None;
         self.loaded = false;
         self.selected = None;
         self.search = TextEdit::new("");

@@ -35,9 +35,10 @@ app --scene locked --theme light --snap "$out/locked-light.png" "$@"
 # a passkey (delete only), then its delete confirm, a card, an API
 # credential, a database, a Wi-Fi network, a document and a passport.
 for theme in dark light; do
-  for scene in vault note note-revealed ssh ssh-revealed identity passkey passkey-delete card api database wifi document passport; do
+  for scene in vault account account-delete note note-revealed ssh ssh-revealed identity passkey passkey-delete card api database wifi document passport; do
     app --scene "$scene" --theme "$theme" --snap "$out/$scene-$theme.png" "$@"
   done
+  app --scene account-delete --size 640x420 --theme "$theme" --snap "$out/account-delete-compact-$theme.png" "$@"
 done
 # The keys, dark and light: ⇥ into a login's fields, the ⌘K palette (open,
 # filtered, matching nothing, and its tag picker), the ? shortcut sheet, and the ⌘, Settings page on its second row.
@@ -105,7 +106,7 @@ done
 # (a browser sign-in, a brokered API key, and one waiting on an unlock), and
 # 0.6 s after a copy (the footer shows the countdown).
 for theme in dark light; do
-  for scene in empty filtering actions no-match empty-vault locked locked-error locked-touch-id locked-touch-id-reset not-set-up failed ask-browser-fill ask-browser-fill-brand ask-browser-fill-subdomain ask-browser-fill-picker ask-browser-enroll ask-broker ask-remote-exact ask-remote-fuzzy ask-locked; do
+  for scene in empty account filtering actions no-match empty-vault locked locked-error locked-touch-id locked-touch-id-reset not-set-up failed ask-browser-fill ask-browser-fill-brand ask-browser-fill-subdomain ask-browser-fill-picker ask-browser-enroll ask-broker ask-remote-exact ask-remote-fuzzy ask-locked; do
     app --window panel --scene "$scene" --theme "$theme" --snap "$out/panel-$scene-$theme.png" "$@"
   done
   app --window panel --scene copied --at 0.6 --theme "$theme" --snap "$out/panel-copied-$theme.png" "$@"

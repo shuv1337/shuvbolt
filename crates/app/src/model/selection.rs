@@ -136,7 +136,7 @@ impl App {
         use deadbolt_core::tag::{Query, fold_tag, item_has_tag};
 
         let q = Query::parse(&self.search.text);
-        let any_tagged = self.items.iter().any(|i| !i.tags.is_empty());
+        let any_tagged = self.all_items().any(|i| !i.tags.is_empty());
         let trailing_tag = !self.search.text.ends_with(char::is_whitespace)
             && self
                 .search
@@ -151,45 +151,70 @@ impl App {
             .filter(|_| trailing_tag)
             .map(String::as_str)
             .map(fold_tag);
+        let matches = |item: &ItemInfo, rp: Option<&str>| {
+            if q.favorite && !item.favorite {
+                return false;
+            }
+            if q.any_tag && any_tagged && item.tags.is_empty() {
+                return false;
+            }
+            for (ti, tag_filter) in q.tags.iter().enumerate() {
+                let is_typing = trailing_tag && ti + 1 == q.tags.len();
+                let matched = item_has_tag(item.tags.iter().map(String::as_str), tag_filter)
+                    || typing.as_deref().is_some_and(|prefix| {
+                        is_typing && item.tags.iter().any(|t| fold_tag(t).starts_with(prefix))
+                    });
+                if !matched {
+                    return false;
+                }
+            }
+            let hay = [
+                Some(item.label.as_str()),
+                item.detail.as_deref(),
+                Some(item.kind.as_str()),
+                Some(noun(&item.kind, 1)),
+                Some(item.short.as_str()),
+                rp,
+            ];
+            q.words.iter().all(|w| {
+                hay.iter().flatten().any(|h| contains_folded(h, w))
+                    || item.tags.iter().any(|t| contains_folded(t, w))
+            })
+        };
         self.items
             .iter()
             .enumerate()
             .filter(|(_, item)| {
-                if q.favorite && !item.favorite {
-                    return false;
-                }
-                if q.any_tag && any_tagged && item.tags.is_empty() {
-                    return false;
-                }
-                for (ti, tag_filter) in q.tags.iter().enumerate() {
-                    let is_typing = trailing_tag && ti + 1 == q.tags.len();
-                    let matched = item_has_tag(item.tags.iter().map(String::as_str), tag_filter)
-                        || typing.as_deref().is_some_and(|prefix| {
-                            is_typing && item.tags.iter().any(|t| fold_tag(t).starts_with(prefix))
-                        });
-                    if !matched {
-                        return false;
-                    }
-                }
-                let hay = [
-                    Some(item.label.as_str()),
-                    item.detail.as_deref(),
-                    Some(item.kind.as_str()),
-                    Some(noun(&item.kind, 1)),
-                    Some(item.short.as_str()),
-                ];
-                q.words.iter().all(|w| {
-                    hay.iter().flatten().any(|h| contains_folded(h, w))
-                        || item.tags.iter().any(|t| contains_folded(t, w))
-                })
+                matches(item, None)
+                    || self
+                        .linked(&item.id)
+                        .iter()
+                        .any(|key| matches(&key.item, Some(&key.rp_id)))
             })
             .map(|(at, _)| at)
             .collect()
     }
 
+    pub(crate) fn linked(&self, id: &str) -> &[super::LinkedPasskey] {
+        self.passkeys.get(id).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn all_items(&self) -> impl Iterator<Item = &ItemInfo> {
+        self.items
+            .iter()
+            .chain(self.passkeys.values().flatten().map(|k| &k.item))
+    }
+
+    /// Opening an individual credential keeps its account's row selected.
+    pub(crate) fn row_selected(&self, head: &str) -> bool {
+        self.selected
+            .as_deref()
+            .is_some_and(|id| head == id || self.linked(head).iter().any(|key| key.item.id == id))
+    }
+
     pub fn selected_item(&self) -> Option<&ItemInfo> {
         let id = self.selected.as_deref()?;
-        self.items.iter().find(|i| i.id == id)
+        self.all_items().find(|i| i.id == id)
     }
 
     /// After the list or the search changed: keep the selection if it still
@@ -200,10 +225,7 @@ impl App {
             return;
         }
         let visible = self.visible();
-        let keep = self
-            .selected
-            .as_deref()
-            .is_some_and(|id| visible.iter().any(|i| i.id == id));
+        let keep = visible.iter().any(|i| self.row_selected(&i.id));
         if !keep {
             let first = visible.first().map(|i| i.id.clone());
             self.select(first);
@@ -327,7 +349,7 @@ impl App {
     }
 
     fn cache_page(&mut self, item: &ItemInfo, code: Option<&Result<Code, Failure>>) {
-        if self.items.iter().any(|i| i.id == item.id) {
+        if self.all_items().any(|i| i.id == item.id) {
             let landed = code.and_then(|c| c.as_ref().ok());
             self.cache.insert(item, landed, self.clock);
         }
@@ -401,10 +423,7 @@ impl App {
         if visible.is_empty() {
             return;
         }
-        let at = self
-            .selected
-            .as_deref()
-            .and_then(|id| visible.iter().position(|i| i.id == id));
+        let at = visible.iter().position(|i| self.row_selected(&i.id));
         let next = match at {
             Some(i) => (i as isize + by).clamp(0, visible.len() as isize - 1) as usize,
             None => 0,

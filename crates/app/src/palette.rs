@@ -165,7 +165,7 @@ pub fn actions(s: &App) -> Vec<Action> {
     if item.is_some() && on_item {
         list.push(Action::Delete);
     }
-    if s.items.iter().any(|i| !i.tags.is_empty()) {
+    if s.all_items().any(|i| !i.tags.is_empty()) {
         list.push(Action::FilterTag);
     }
     list.extend([

@@ -86,7 +86,7 @@ fn an_item_synced_in_fades_into_the_list_and_the_selection_stays() {
     items.sort_by_key(|i| i.label.to_lowercase());
     let generation = rt.state.generation();
     rt.update(|s, tx| {
-        let result = Ok(items);
+        let result = Ok(crate::accounts(items));
         s.apply(Done::Items { generation, result }, tx)
     });
     rt.frame(FRAME);

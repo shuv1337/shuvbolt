@@ -43,9 +43,15 @@ pub fn app(s: &App, cx: &mut Cx<App>) -> El {
         .then(|| cx.window_size().1);
     let mut layer = Vec::new();
     let screen = match &s.screen {
-        Screen::Vault if !s.installing() => {
-            crate::vault::view(s, k, inset, reduced, palette, &mut layer)
-        }
+        Screen::Vault if !s.installing() => crate::vault::view(
+            s,
+            k,
+            inset,
+            reduced,
+            palette,
+            cx.window_size().0,
+            &mut layer,
+        ),
         Screen::Vault => page(k, inset, crate::install::page(s, k)),
         Screen::Connecting => page(k, inset, connecting(k).into()),
         Screen::Onboarding => page(

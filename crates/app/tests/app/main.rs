@@ -13,6 +13,16 @@ mod support;
 
 mod deadbolt;
 
+fn accounts(
+    heads: Vec<deadbolt_proto::daemon::ItemInfo>,
+) -> deadbolt_proto::daemon::accounts::Accounts {
+    deadbolt_proto::daemon::accounts::Accounts {
+        heads,
+        vault: "v1".into(),
+        children: Default::default(),
+    }
+}
+
 #[cfg(all(debug_assertions, target_os = "macos"))]
 mod autofill;
 mod budget;

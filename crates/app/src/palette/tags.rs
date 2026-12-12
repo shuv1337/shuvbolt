@@ -21,7 +21,7 @@ pub fn matching_tags(s: &App) -> Vec<(String, usize)> {
     let needle = fold_tag(s.tag_filter.text.trim().trim_start_matches('#'));
     ranked(
         &needle,
-        tag_counts(s.items.iter().map(|i| i.tags.iter().map(String::as_str))),
+        tag_counts(s.all_items().map(|i| i.tags.iter().map(String::as_str))),
     )
 }
 

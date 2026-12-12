@@ -203,6 +203,9 @@ fn page(s: &App, k: &Kit, item: &ItemInfo, full: Option<&ItemInfo>) -> Vec<El> {
     if let Some(delete) = s.edit.delete.as_ref().filter(|d| d.id == item.id) {
         out.push(crate::edit::view::confirm(k, delete).mb(20.0));
     }
+    if let Some(keys) = passkeys(s, k, item) {
+        out.push(keys.mb(16.0));
+    }
     let mut fields = col().key("fields").w_full().gap(2.0);
     if let Some(full) = full {
         for (at, (field, is_code)) in item_fields(full).enumerate() {
@@ -222,6 +225,75 @@ fn page(s: &App, k: &Kit, item: &ItemInfo, full: Option<&ItemInfo>) -> Vec<El> {
     }
     out.push(fields);
     out
+}
+
+/// Shared with the quick panel. A link only selects an item; it never copies.
+pub(crate) fn passkeys(s: &App, k: &Kit, item: &ItemInfo) -> Option<El> {
+    let keys = s.linked(&item.id);
+    if keys.is_empty() {
+        return None;
+    }
+    let mut section = col().key("passkeys").w_full().gap(4.0).child(
+        text("Passkeys")
+            .font(k.ty.small_medium)
+            .color(k.c.text_muted),
+    );
+    for key in keys {
+        let parent = item.id.clone();
+        let id = key.item.id.clone();
+        let rp = if key.rp_id.is_empty() {
+            &key.item.label
+        } else {
+            &key.rp_id
+        };
+        let created = key.created.as_deref().unwrap_or("—");
+        let detail = format!("Created {created} · {}", key.credential_short);
+        let lines = col()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .gap(2.0)
+            .child(
+                text(rp.clone())
+                    .font(k.ty.ui)
+                    .color(k.c.text_strong)
+                    .truncate(),
+            )
+            .child(
+                text(detail.clone())
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .w_full()
+                    .wrap(),
+            );
+        section = section.child(
+            row()
+                .key(format!("passkey-{id}"))
+                .role("button")
+                .label(format!("Open passkey for {rp}, {detail}"))
+                .w_full()
+                .min_h(46.0)
+                .py(6.0)
+                .px(10.0)
+                .gap(8.0)
+                .center_y()
+                .radius(8.0)
+                .fill(k.c.layer_02)
+                .hover(k.c.hover)
+                .press(k.c.pressed)
+                .preserve_focus_on_press(true)
+                .child(lines)
+                .child(
+                    rune::icon(&crate::onboarding::view::CHEVRON_RIGHT, 14.0).color(k.c.icon_muted),
+                )
+                .on_press_tx(move |s: &mut App, tx| {
+                    if s.selected.as_ref() == Some(&parent) {
+                        s.press_row(&id, tx);
+                    }
+                }),
+        );
+    }
+    Some(section)
 }
 
 /// Whether this field of this item is on the clipboard, counting down.
