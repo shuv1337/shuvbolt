@@ -1,17 +1,5 @@
 import Foundation
 
-/// Raw WebAuthn fields for `MobileSession.importPasskey`: Rust validates
-/// the relying party, identifier lengths, PKCS#8 P-256 key and duplicates.
-struct ImportPasskey: Sendable {
-    var rpId: String
-    var userName: String
-    var userHandle: Data
-    var credentialId: Data
-    var privateKeyPkcs8: Data
-    var displayName: String?
-    var signCount: UInt32?
-}
-
 /// One item an import would create, as `createItem` (or `importPasskey`)
 /// takes it. Built by the file and Credential Exchange importers; never
 /// written anywhere but the vault, and dropped once imported.
@@ -20,7 +8,11 @@ struct ImportItem: Identifiable, Sendable {
     var kind: String
     var name: String?
     var fields: [MobileFieldInput] = []
-    var passkey: ImportPasskey?
+    var passkey: MobileImportPasskey?
+    var bitwardenOrdinal: UInt32?
+    var mobile: MobileImportItem {
+        MobileImportItem(kind: kind, name: name, fields: fields, favorite: favorite, tags: tags, passkey: passkey)
+    }
     var favorite = false
     var tags: [String] = []
 
@@ -37,14 +29,14 @@ struct ImportItem: Identifiable, Sendable {
         favorite: Bool = false, tags: [String] = [], signCount: UInt32? = nil
     ) -> ImportItem {
         var item = ImportItem(kind: "passkey", name: name, favorite: favorite, tags: tags)
-        item.passkey = ImportPasskey(
+        item.passkey = MobileImportPasskey(
             rpId: rpId.trimmingCharacters(in: .whitespacesAndNewlines),
             userName: userName ?? "",
             userHandle: userHandle,
             credentialId: credentialId,
             privateKeyPkcs8: privateKeyPkcs8,
             displayName: displayName,
-            signCount: signCount
+            title: item.name, signCount: signCount, parent: nil
         )
         return item
     }
@@ -209,6 +201,7 @@ struct ImportPlan: Sendable {
 /// by site and username, passkeys by relying party and credential, other
 /// items by kind and title.
 struct ImportExisting: Sendable {
+    var bitwarden: MobileBitwardenImport?
     var logins: Set<String> = []
     var passkeys: Set<String> = []
     var titled: Set<String> = []
@@ -266,9 +259,11 @@ struct ImportExisting: Sendable {
 /// How an import went.
 struct ImportOutcome: Sendable, Equatable {
     var imported = 0
+    var updated = 0
     var skipped: [ImportReason: Int] = [:]
     var failed = 0
     var firstError: String?
+    var warning: String?
 
     mutating func skip(_ reason: ImportReason, _ count: Int = 1) {
         guard count > 0 else { return }
@@ -278,21 +273,22 @@ struct ImportOutcome: Sendable, Equatable {
 
 /// Creates the items, a few at a time so the screen can show progress, and
 /// gives an item Rust refuses one more try with its formatted values kept
-/// as plain fields. Deletes and changes nothing that's already there.
+/// as plain fields. Only a matching Bitwarden key can advance a saved counter.
 enum ImportRunner {
     static let batch = 20
 
     @MainActor
     static func run(
-        _ items: [ImportItem], vault: String, model: AppModel, progress: @MainActor (Int) -> Void
+        _ items: [ImportItem], vault: String, bitwarden: MobileBitwardenImport?, model: AppModel, progress: @MainActor (Int) -> Void
     ) async -> ImportOutcome {
         var outcome = ImportOutcome()
         var done = 0
         for start in stride(from: 0, to: items.count, by: batch) {
             let chunk = Array(items[start..<min(start + batch, items.count)])
             do {
-                let result = try await model.run { session in try create(chunk, vault: vault, session: session) }
+                let result = try await model.run { session in try create(chunk, vault: vault, session: session, bitwarden: bitwarden) }
                 outcome.imported += result.imported
+                outcome.updated += result.updated
                 for (reason, count) in result.skipped { outcome.skip(reason, count) }
                 outcome.failed += result.failed
                 outcome.firstError = outcome.firstError ?? result.firstError
@@ -305,25 +301,29 @@ enum ImportRunner {
             done += chunk.count
             progress(done)
         }
-        if outcome.imported > 0 {
+        outcome.warning = bitwarden?.warning()
+        if outcome.imported + outcome.updated > 0 {
             // Reload lists and republish AutoFill once, after the last item.
             _ = try? await model.mutate(vault: vault) { _ in () }
         }
         return outcome
     }
 
-    nonisolated private static func create(_ items: [ImportItem], vault: String, session: MobileSession) throws -> ImportOutcome {
+    nonisolated private static func create(_ items: [ImportItem], vault: String, session: MobileSession, bitwarden: MobileBitwardenImport?) throws -> ImportOutcome {
         var outcome = ImportOutcome()
         for item in items {
             do {
-                try create(item, vault: vault, session: session)
-                outcome.imported += 1
+                switch try create(item, vault: vault, session: session, bitwarden: bitwarden) {
+                case .created: outcome.imported += 1
+                case .updated: outcome.updated += 1
+                case .duplicate: break
+                }
             } catch MobileError.Locked {
                 throw MobileError.Locked
             } catch let MobileError.InvalidInput(message) where item.passkey != nil {
                 outcome.skip(passkeySkipReason(message))
             } catch {
-                if item.passkey == nil, let relaxed = item.relaxed(), (try? create(relaxed, vault: vault, session: session)) != nil {
+                if item.passkey == nil, let relaxed = item.relaxed(), (try? create(relaxed, vault: vault, session: session, bitwarden: bitwarden)) != nil {
                     outcome.imported += 1
                 } else {
                     outcome.failed += 1
@@ -334,7 +334,10 @@ enum ImportRunner {
         return outcome
     }
 
-    nonisolated private static func create(_ item: ImportItem, vault: String, session: MobileSession) throws {
+    nonisolated private static func create(_ item: ImportItem, vault: String, session: MobileSession, bitwarden: MobileBitwardenImport?) throws -> MobileImportChange {
+        if let ordinal = item.bitwardenOrdinal, let bitwarden {
+            return try session.importBitwardenItem(plan: bitwarden, ordinal: ordinal, item: item.mobile)
+        }
         if let passkey = item.passkey {
             _ = try session.importPasskey(
                 vault: vault,
@@ -347,11 +350,12 @@ enum ImportRunner {
                 title: item.name,
                 signCount: passkey.signCount
             )
-            return
+            return .created
         }
         _ = try session.createItem(
             vault: vault, kind: item.kind, name: item.name, fields: item.fields, favorite: item.favorite, tags: item.tags
         )
+        return .created
     }
 
     /// Maps Rust's `importPasskey` validation error onto an import skip reason.

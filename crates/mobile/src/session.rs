@@ -4,6 +4,8 @@
 //! and wipes all keys (`DeviceRoot`, `seed`, `Engine`, `EpochKeyring`, `CapTable`)
 //! immediately without waiting on network timeouts.
 
+mod bitwarden;
+pub use bitwarden::MobileBitwardenImport;
 pub(crate) mod drain;
 mod items;
 pub(crate) mod outbox;

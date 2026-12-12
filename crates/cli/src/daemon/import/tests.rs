@@ -662,10 +662,11 @@ fn bitwarden_links_only_new_passkeys_to_their_source_login() {
     // Alex matches the credentials by RP and username, but isn't their source.
     let mut export = json!({"encrypted": false, "items": [
         {"type": 1, "name": "Other", "login": {
-            "username": "alex", "uris": [{"uri": "https://example.com"}]
+            "username": "alex", "password": "other", "uris": [{"uri": "https://example.com"}]
         }},
-        bitwarden_login(json!([bitwarden_key("YQ"), bitwarden_key("Yg")])),
+        // Immediately after a matching login, but from a different record.
         {"type": 1, "name": "Key only", "login": {"fido2Credentials": [bitwarden_key("Yw")]}},
+        bitwarden_login(json!([bitwarden_key("YQ"), bitwarden_key("Yg")])),
         // Same login in this export: the parent is an earlier planned create.
         bitwarden_login(json!([bitwarden_key("ZA")]))
     ]});
@@ -696,7 +697,7 @@ fn bitwarden_links_only_new_passkeys_to_their_source_login() {
     assert!(!key(&s, "Yw").fields.contains_key(LINK));
 
     // Deliberately unlink one and move another. Reimport also adds a key
-    // to the existing login and supplies two higher counts for the first.
+    // to the existing login and supplies a peak followed by a lower count for the first.
     let first = key(&s, "YQ").id.to_string();
     let second = key(&s, "Yg").id.to_string();
     for id in [&first, &second] {
@@ -708,17 +709,19 @@ fn bitwarden_links_only_new_passkeys_to_their_source_login() {
         value: other.to_string(),
     };
     items::set(&mut s, None, &words(&second), vec![link], None, &[]).unwrap();
-    let keys = &mut export["items"][1]["login"]["fido2Credentials"];
+    let keys = &mut export["items"][2]["login"]["fido2Credentials"];
     let mut repeat = keys[0].clone();
     keys[0]["counter"] = json!("12");
     repeat["counter"] = json!("20");
+    let mut trailing = repeat.clone();
+    trailing["counter"] = json!("15");
     keys.as_array_mut()
         .unwrap()
-        .extend([repeat, bitwarden_key("ZQ")]);
+        .extend([repeat, trailing, bitwarden_key("ZQ")]);
     let report = import(&mut s, &export.to_string(), true);
     assert_eq!(
         (report.total(), report.updated_total(), report.duplicates),
-        (1, 1, 7)
+        (1, 1, 8)
     );
     assert_eq!(linked_login(&key(&s, "ZQ")), Some(work));
     assert_eq!(linked_login(&key(&s, "Yg")), Some(other));
@@ -727,7 +730,7 @@ fn bitwarden_links_only_new_passkeys_to_their_source_login() {
     let again = import(&mut s, &export.to_string(), true);
     assert_eq!(
         (again.total(), again.updated_total(), again.duplicates),
-        (0, 0, 9)
+        (0, 0, 10)
     );
     assert!(!key(&s, "YQ").fields.contains_key(LINK));
     assert_eq!(linked_login(&key(&s, "Yg")), Some(other));
@@ -766,11 +769,15 @@ fn bitwarden_warns_instead_of_choosing_between_duplicate_saved_logins() {
     let report = import(&mut s, &export, true);
     assert_eq!(dry.warnings, report.warnings);
     assert_eq!((report.count("passkey"), report.duplicates), (1, 1));
-    assert!(
+    assert_eq!(
         report
             .lines(true)
-            .join("\n")
-            .contains("1 passkey left unlinked")
+            .into_iter()
+            .filter(|line| line.starts_with("warning:"))
+            .collect::<Vec<_>>(),
+        [
+            "warning: 1 passkey left unlinked because its Bitwarden login matches multiple saved logins"
+        ]
     );
     let key = s
         .vault(&vault)

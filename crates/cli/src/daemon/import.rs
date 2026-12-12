@@ -4,7 +4,6 @@
 //! are brought up to date in place ([`update`]), and sign-in methods are
 //! linked to their accounts.
 
-mod key;
 mod update;
 
 #[cfg(test)]
@@ -21,7 +20,7 @@ use super::session::{Loaded, hex};
 use crate::import::Imported;
 use crate::import::onepassword::source_key;
 use crate::protocol::{ImportReport, ImportSource, ImportVaultReport, Tally};
-use key::{Key, key};
+use deadbolt_core::import::{AMBIGUOUS_LOGIN, Key, key};
 use update::{Pending, Plan, Reason, SIGN_IN_ACCOUNT};
 
 /// Where an item of an export is, or will be, here.
@@ -42,11 +41,6 @@ type OpKey = (String, String);
 const UNLINKED: Reason = (
     "sign-in method links to an account not in this export (kept without the link)",
     "sign-in methods link to an account not in this export (kept without the link)",
-);
-
-const AMBIGUOUS_LOGIN: Reason = (
-    "passkey left unlinked because its Bitwarden login matches multiple saved logins",
-    "passkeys left unlinked because their Bitwarden logins match multiple saved logins",
 );
 
 /// Item ops written per entry.
@@ -342,19 +336,10 @@ impl Planner<'_> {
                 {
                     match target {
                         Target::Here(id) => {
-                            let same_key = existing
-                                .get(&id)
-                                .is_some_and(|e| same_passkey_key(&e.fields, &item.fields));
-                            if same_key {
-                                let count_kind = if existing
-                                    .get(&id)
-                                    .and_then(|e| e.fields.get("sign-count"))
-                                    .is_some_and(|f| f.kind.is_secret())
-                                {
-                                    FieldType::Secret
-                                } else {
-                                    FieldType::Text
-                                };
+                            if let Some(saved) = existing.get(&id)
+                                && same_passkey_key(&saved.fields, &item.fields)
+                            {
+                                let count_kind = deadbolt_core::import::counter_kind(&saved.fields);
                                 if let Some(&(idx, max)) = backfilled.get(&id) {
                                     if incoming_count > max {
                                         group.updates[idx].0.edits[0] = DataOp::set(
@@ -367,10 +352,8 @@ impl Planner<'_> {
                                     group.duplicates += 1;
                                     continue;
                                 }
-                                let current = existing
-                                    .get(&id)
-                                    .and_then(deadbolt_core::passkeys::stored_sign_count)
-                                    .unwrap_or(0);
+                                let current =
+                                    deadbolt_core::passkeys::stored_sign_count(saved).unwrap_or(0);
                                 if incoming_count > current {
                                     let idx = group.updates.len();
                                     group.updates.push((
@@ -418,6 +401,7 @@ impl Planner<'_> {
             if let Some(parent) = item.passkey_parent {
                 match logins.get(&parent) {
                     Some(&to) => group.passkey_links.push((group.creates.len(), to)),
+                    // Only an ambiguous saved login omits a parent target today.
                     None => *self.warnings.entry(AMBIGUOUS_LOGIN).or_default() += 1,
                 }
             }
@@ -586,13 +570,9 @@ fn write(s: &mut Loaded, groups: Vec<Group>) -> Result<Vec<Created>> {
 
 /// Whether two passkey field maps carry the exact same private key bytes.
 fn same_passkey_key(a: &BTreeMap<String, Field>, b: &BTreeMap<String, Field>) -> bool {
-    let decode = |fields: &BTreeMap<String, Field>| {
-        fields
-            .get("private-key")
-            .and_then(|f| deadbolt_core::webauthn::unb64(&f.value).ok())
-            .map(Zeroizing::new)
-    };
-    matches!((decode(a), decode(b)), (Some(ka), Some(kb)) if *ka == *kb)
+    b.get("private-key")
+        .and_then(|f| deadbolt_core::webauthn::unb64(&f.value).ok())
+        .is_some_and(|key| deadbolt_core::import::same_private_key(a, &Zeroizing::new(key)))
 }
 
 /// A sign-in method's link to the login it signs in with.

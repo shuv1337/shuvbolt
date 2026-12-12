@@ -51,6 +51,9 @@ pub struct MobileImportPasskey {
     pub display_name: Option<String>,
     pub title: Option<String>,
     pub sign_count: Option<u32>,
+    /// Login ordinal in the unfiltered plan, only from this Bitwarden record.
+    #[cfg_attr(feature = "ffi", uniffi(default = None))]
+    pub parent: Option<u32>,
 }
 
 impl fmt::Debug for MobileImportPasskey {
@@ -339,7 +342,7 @@ impl Plan {
     }
 }
 
-fn reason_text(count: u32, one: &str, many: &str) -> String {
+pub(crate) fn reason_text(count: u32, one: &str, many: &str) -> String {
     if count == 1 {
         format!("{count} {one}")
     } else {
@@ -894,6 +897,7 @@ mod tests {
             display_name: Some("Alex".into()),
             title: Some("Example".into()),
             sign_count: Some(42),
+            parent: None,
         };
         let debug = format!("{passkey:?}");
         assert!(debug.contains("<redacted>"), "{debug}");
