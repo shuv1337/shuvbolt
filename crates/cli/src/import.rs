@@ -40,6 +40,9 @@ pub struct Imported {
     /// vaults (a 1Password `.1pux`).
     pub source_vault: Option<String>,
     pub sign_in_link: Option<(String, String)>,
+    /// For a Bitwarden passkey, the index of its login in the mapped export.
+    /// Import only: never store a source identifier in the vault.
+    pub passkey_parent: Option<usize>,
     /// UTC date (`YYYY-MM-DD`) the password was last changed in the export, if
     /// known.
     pub password_changed: Option<String>,
@@ -735,6 +738,7 @@ impl Builder {
             source: None,
             source_vault: None,
             sign_in_link: None,
+            passkey_parent: None,
             password_changed: None,
         })
     }
