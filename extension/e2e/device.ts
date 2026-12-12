@@ -123,25 +123,29 @@ async function approvePasskey(page: Page, action: "Save" | "Sign in", passphrase
   await prompt.getByRole("button", { name: action, exact: true }).click()
 }
 
-async function passkeyGrace(a: Page, b: Page, first: Page, second: Page) {
-  await grace(first, 300)
-  await a.goto(`${site}/passkey`)
+async function register(page: Page, userName: string, passphrase?: string) {
+  await page.goto(`${site}/passkey`)
   const registration = await generateRegistrationOptions({
-    rpID: "localhost", rpName: "Grace test", userName: "grace@example.com", supportedAlgorithmIDs: [-7],
-    authenticatorSelection: { residentKey: "required", userVerification: "required" },
+    rpID: "localhost", rpName: "Example", userName, supportedAlgorithmIDs: [-7],
+    authenticatorSelection: { residentKey: "required", userVerification: passphrase ? "required" : "preferred" },
   })
-  const created = a.evaluate(async (options) => {
+  const created = page.evaluate(async (options) => {
     const publicKey = PublicKeyCredential.parseCreationOptionsFromJSON({ ...options, extensions: undefined })
     return (await navigator.credentials.create({ publicKey }) as PublicKeyCredential).toJSON() as RegistrationResponseJSON
   }, registration)
   void created.catch(() => {})
-  await approvePasskey(a, "Save", "correct horse battery staple")
+  await approvePasskey(page, "Save", passphrase)
   const verified = await verifyRegistrationResponse({
     response: await created, expectedOrigin: site, expectedRPID: "localhost",
-    expectedChallenge: registration.challenge, requireUserVerification: true,
+    expectedChallenge: registration.challenge, requireUserVerification: !!passphrase,
   })
-  if (!verified.verified) throw new Error("required-UV registration failed")
-  const { credential } = verified.registrationInfo
+  if (!verified.verified) throw new Error("passkey registration failed")
+  return verified.registrationInfo.credential
+}
+
+async function passkeyGrace(a: Page, b: Page, first: Page, second: Page) {
+  await grace(first, 300)
+  const credential = await register(a, "grace@example.com", "correct horse battery staple")
 
   const sign = async (page: Page, passphrase?: string) => {
     await page.goto(`${site}/passkey`)
@@ -170,23 +174,7 @@ async function passkeyGrace(a: Page, b: Page, first: Page, second: Page) {
 /** A second credential for localhost links to the existing Example login.
  * The site's allow list excludes the grace test credential. */
 async function conditionalMenu(page: Page) {
-  await page.goto(`${site}/passkey`)
-  const registration = await generateRegistrationOptions({
-    rpID: "localhost", rpName: "Example", userName: "ada", supportedAlgorithmIDs: [-7],
-    authenticatorSelection: { residentKey: "required", userVerification: "preferred" },
-  })
-  const created = page.evaluate(async (options) => {
-    const publicKey = PublicKeyCredential.parseCreationOptionsFromJSON({ ...options, extensions: undefined })
-    return (await navigator.credentials.create({ publicKey }) as PublicKeyCredential).toJSON() as RegistrationResponseJSON
-  }, registration)
-  void created.catch(() => {})
-  await approvePasskey(page, "Save")
-  const verified = await verifyRegistrationResponse({
-    response: await created, expectedOrigin: site, expectedRPID: "localhost",
-    expectedChallenge: registration.challenge, requireUserVerification: false,
-  })
-  if (!verified.verified) throw new Error("linked registration failed")
-  const { credential } = verified.registrationInfo
+  const credential = await register(page, "ada")
   for (const keyboard of [false, true]) for (const key of [false, true]) {
     await page.goto(`${site}/login`)
     const options = await generateAuthenticationOptions({

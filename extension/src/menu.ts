@@ -27,7 +27,7 @@ import { ARROW, CORNER_ROW, CORNER_WIDTH, cornerWords, dismissButton, LISTED_HEI
 import { foldInto } from "./menu/fold-view"
 import { createFlowChannel, createPillController, type FlowChannel } from "./menu/pill"
 import { cardLine, matches, notice, pillName, providerMark, type Row } from "./menu/rows"
-import { loginRows, type Group } from "./menu/choices"
+import { loginRows } from "./menu/choices"
 
 // Set once the background accepts a token from the parent window.
 let token = ""
@@ -270,7 +270,12 @@ function rowWords(item: Row, i: number): [HTMLElement, string, string] {
       unlock.touchId ? "Then pick a login here" : unlock.device ? "Type your passphrase in Shuvbolt’s menu" : "Opens Shuvbolt to type your passphrase",
     ]
   }
-  if ("methods" in item && choosing) return [loginTile(item.account, i), "Back to logins", item.account.title]
+  if ("methods" in item) {
+    const { account } = item
+    if (choosing) return [loginTile(account, i), "Back to logins", account.title]
+    const name = account.username || account.signIn?.account || "No username"
+    return [loginTile(account, i), account.title, manyVaults ? `${account.vault} · ${name}` : name]
+  }
   if ("passkey" in item) {
     const { ref, vault, username, created } = item.passkey
     if (choosing) return [avatar("", icon("passkey")), `Passkey · ${ref.split(":")[1].slice(0, 8)}`, [created, username].filter(Boolean).join(" · ") || vault]
@@ -294,14 +299,19 @@ function rowWords(item: Row, i: number): [HTMLElement, string, string] {
     return [loginTile(item.account, i), `Continue as ${item.account.username}`, item.account.title]
   }
   const { account } = item
-  return [loginTile(account, i), account.title, focused === "otp" ? "Fill the current code" : account.username || account.signIn?.account || "No username"]
+  return [loginTile(account, i), account.title, focused === "otp" ? "Fill the current code" : account.username || "No username"]
 }
 
 function row(item: Row, i: number): HTMLElement {
   const [tile, title, sub] = rowWords(item, i)
   // Quiet facts at the row's end: a login with a 2FA code, and its vault when the list spans several (the corner offer's says it under its name).
-  const tags = "methods" in item ? (choosing ? [] : [item.count === 1 ? "1 passkey" : `${item.count} passkeys`])
-    : "account" in item ? [item.account.hasTotp ? "2FA" : "", manyVaults && !universal ? item.account.vault : ""].filter(Boolean) : []
+  const tags: string[] = []
+  if ("methods" in item) {
+    if (!choosing) tags.push(item.count === 1 ? "1 passkey" : `${item.count} passkeys`)
+  } else if ("account" in item) {
+    if (item.account.hasTotp) tags.push("2FA")
+    if (manyVaults && !universal) tags.push(item.account.vault)
+  }
   // The corner offer's rows end in where a click goes: an arrow, or the locked row's Unlock.
   const end = !universal ? null : "unlock" in item ? h("span", { class: "unlock-chip" }, "Unlock") : "account" in item || "provider" in item ? h("span", { class: "go", "aria-hidden": "true" }, svg(ARROW)) : null
   const r = h(
@@ -473,12 +483,14 @@ let query = ""
 const visible = () => accounts.flatMap((a, i) => (choosing || matches(a, query) ? [i] : []))
 
 /** The group becomes a way back. Only a fresh, guarded pick may use a method. */
-function toggleMethods(group: Group, index: number) {
+function toggleMethods(index = 0) {
   if (choosing) {
     accounts = choosing.rows
     active = choosing.index
     choosing = undefined
   } else {
+    const group = accounts[index]
+    if (!("methods" in group)) return
     choosing = { rows: accounts, index }
     accounts = [group, ...group.methods]
     active = 1
@@ -503,7 +515,7 @@ function toggleMethods(group: Group, index: number) {
  * many still match: none puts the menu away.
  */
 function narrow(text: string) {
-  if (choosing && mode === "accounts") toggleMethods(accounts[0] as Group, 0)
+  if (choosing && mode === "accounts") toggleMethods()
   query = text.trim().toLowerCase().slice(0, 200)
   if (mode !== "accounts" || !accounts.length) return
   const rows = Array.from(rowsEl.querySelectorAll<HTMLElement>("button.row"))
@@ -642,7 +654,7 @@ async function pick(i: number) {
   }
   if ("methods" in a) {
     relax()
-    toggleMethods(a, i)
+    toggleMethods(i)
     return idle()
   }
   // "Sign in with …" fills nothing: the page's own button for it gets a ring, and the user clicks it.
@@ -768,7 +780,7 @@ document.addEventListener("keydown", (e) => {
   if (mode === "passkey" && e.key !== "Escape") return
   if (e.key === "Escape") {
     e.preventDefault()
-    if (choosing && !busy && mode === "accounts") return toggleMethods(accounts[0] as Group, 0)
+    if (choosing && !busy && mode === "accounts") return toggleMethods()
     return void send({ type: "db:menu-dismiss", token })
   }
   if (mode === "save") return

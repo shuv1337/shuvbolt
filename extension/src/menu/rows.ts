@@ -1,14 +1,14 @@
 // Row formatting, provider marks, and text-matching helpers for the inline menu.
 
 import type { FormCard, FormIdentity } from "../protocol"
-import type { loginRows } from "./choices"
+import type { LoginRow } from "./choices"
 import { provider as providerOf } from "../signin"
 import { avatar, h } from "../ui/dom"
 import { brandBySlug } from "../ui/site-icon"
 
 /** A row: a login to fill, a passkey the page's sign-in is waiting for, a "Sign in with …" login, or a generated password. */
 export type Row =
-  | ReturnType<typeof loginRows>[number]
+  | LoginRow
   | { generate: true }
   | { identity: FormIdentity }
   | { card: FormCard }
