@@ -1294,7 +1294,7 @@ mod tests {
                 // `frame too large` before the rest of the frame is written.
                 let err = crate::error::settle(&conn, err).await;
                 assert!(
-                    matches!(&err, Error::Protocol(reason) if reason.contains("frame too large")),
+                    matches!(&err, Error::Protocol(reason) if reason == "peer: frame too large"),
                     "unexpected write error: {err:?}"
                 );
             }
@@ -1422,6 +1422,8 @@ mod tests {
         .await
         .unwrap();
 
+        // Relies on `frame::read` rejecting on the length prefix before reading the tag;
+        // reordering that check would fail this test by timeout rather than a clear assertion.
         let mut paused = PauseAfterLength::new(&mut send, conn.clone());
         let write_err = within(frame::write(&mut paused, tag::CONFIRM, &[0; 65]))
             .await
@@ -1430,16 +1432,16 @@ mod tests {
         assert!(
             matches!(
                 conn.close_reason(),
-                Some(iroh::endpoint::ConnectionError::ApplicationClosed(ref close))
-                    if close.error_code == close::PROTOCOL
-                        && close.reason.as_ref() == b"frame too large"
+                Some(iroh::endpoint::ConnectionError::ApplicationClosed(ref ac))
+                    if ac.error_code == close::PROTOCOL
+                        && ac.reason.as_ref() == b"frame too large"
             ),
             "expected PROTOCOL/frame-too-large close, got {:?}",
             conn.close_reason()
         );
         let settled = crate::error::settle(&conn, write_err).await;
         assert!(
-            matches!(&settled, Error::Protocol(reason) if reason.contains("frame too large")),
+            matches!(&settled, Error::Protocol(reason) if reason == "peer: frame too large"),
             "expected peer frame-too-large refusal, got {settled:?}"
         );
 
