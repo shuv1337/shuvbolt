@@ -31,9 +31,13 @@ fn import(
     let items = mobile_parse_import(serde_json::to_vec(&export).unwrap())
         .unwrap()
         .items;
-    let plan = session
-        .prepare_bitwarden(vault.into(), items.clone())
-        .unwrap();
+    let mut preview = items.clone();
+    for item in &mut preview {
+        if let Some(pk) = &mut item.passkey {
+            pk.private_key_pkcs8.clear();
+        }
+    }
+    let plan = session.prepare_bitwarden(vault.into(), preview).unwrap();
     let duplicates = plan.duplicates();
     let mut rejected = 0;
     // One item per batch forces every parent and child into separate calls.

@@ -89,15 +89,13 @@ impl MobileSession {
         }
         for item in v.iter_items_of_kind("passkey") {
             if let Some(k) = key("passkey", None, &item.fields) {
-                counts
-                    .entry(k)
-                    .or_insert_with(|| passkeys::stored_sign_count(&item).unwrap_or(0));
+                let current = passkeys::stored_sign_count(&item).unwrap_or(0);
+                counts.entry(k).or_insert(current);
             }
         }
         let mut duplicates = Vec::new();
         let mut logins = BTreeMap::new();
-        for (index, item) in items.iter().enumerate() {
-            let ordinal = index as u32;
+        for (ordinal, item) in (0u32..).zip(&items) {
             if item.kind == "login" {
                 let new = Target::New(ordinal);
                 let target = login_key(item).map_or(new, |k| *seen.entry(k).or_insert(new));
@@ -111,10 +109,8 @@ impl MobileSession {
                     credential_id: webauthn::b64(&pk.credential_id),
                 };
                 // A higher counter must reach the writer for the private-key check.
-                if counts
-                    .get(&k)
-                    .is_some_and(|&n| n >= pk.sign_count.unwrap_or(0))
-                {
+                let incoming = pk.sign_count.unwrap_or(0);
+                if counts.get(&k).is_some_and(|&n| n >= incoming) {
                     duplicates.push(ordinal);
                 }
             }

@@ -662,7 +662,7 @@ fn bitwarden_links_only_new_passkeys_to_their_source_login() {
     // Alex matches the credentials by RP and username, but isn't their source.
     let mut export = json!({"encrypted": false, "items": [
         {"type": 1, "name": "Other", "login": {
-            "username": "alex", "uris": [{"uri": "https://example.com"}]
+            "username": "alex", "password": "other", "uris": [{"uri": "https://example.com"}]
         }},
         // Immediately after a matching login, but from a different record.
         {"type": 1, "name": "Key only", "login": {"fido2Credentials": [bitwarden_key("Yw")]}},

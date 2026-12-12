@@ -180,7 +180,12 @@ struct ImportReview: View {
             let (found, dupes) = try await model.run { session in
                 var found = try ImportExisting.load(session: session, vault: vault)
                 if items.contains(where: { $0.bitwardenOrdinal != nil }) {
-                    found.bitwarden = try session.prepareBitwarden(vault: vault, items: items.map(\.mobile))
+                    var preview = items.map(\.mobile)
+                    for i in preview.indices where preview[i].kind != "login" {
+                        preview[i].fields = []
+                        preview[i].passkey?.privateKeyPkcs8 = Data()
+                    }
+                    found.bitwarden = try session.prepareBitwarden(vault: vault, items: preview)
                 }
                 let skipped = Set(found.bitwarden?.duplicates() ?? [])
                 return (found, Set(items.filter { item in
