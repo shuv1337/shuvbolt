@@ -98,6 +98,7 @@ interface Pending extends FrameTarget {
   /** An autofill sign-in: the passkeys the inline menu may offer. */
   conditional?: {
     passkeys: Passkey[]
+    links?: Map<string, string>
     challenge: string
     rpId?: string
     userVerification: UserVerification
@@ -511,9 +512,18 @@ export class Passkeys {
     const automatic = await this.automaticGet(p, passkeys, o, canVerify, true)
     if (automatic !== undefined) return automatic
     if (!passkeys.length && !(await this.hasLogins(p))) return FALLBACK
+    let links: Map<string, string> | undefined
+    if (passkeys.length && this.host.menuLinks) {
+      try {
+        links = await this.host.menuLinks(p.origin, p.rpId, passkeys.map((k) => k.ref))
+      } catch {
+        // Grouping is optional. Keep every allowed credential usable on its own.
+      }
+    }
+    this.live(p)
     // One autofill sign-in per document; a newer one replaces it.
     for (const other of this.pending.values()) if (other !== p && other.conditional && other.documentId === p.documentId) this.finish(other, fail("NotAllowedError"))
-    p.conditional = { passkeys, challenge: o.challenge, rpId: o.rpId, userVerification: o.userVerification, canVerify, passphrase, timeout: o.timeout }
+    p.conditional = { passkeys, links, challenge: o.challenge, rpId: o.rpId, userVerification: o.userVerification, canVerify, passphrase, timeout: o.timeout }
     // Answered by menuPick, or ended by a cancel or navigation.
     return new Promise<HookReply>(() => {})
   }
@@ -862,8 +872,11 @@ export class Passkeys {
   /** Passkeys the inline menu on `focused` in this document may offer, for its waiting autofill sign-in. */
   menuPasskeys(target: FrameTarget, focused: FieldRole): MenuPasskey[] {
     if (!(IDENTIFIER_ROLES.includes(focused) || focused === "password")) return []
-    const p = this.conditionalFor(target)
-    return p?.conditional?.passkeys.map(({ ref, vault, username }) => ({ ref, vault, username })) ?? []
+    const call = this.conditionalFor(target)?.conditional
+    return call?.passkeys.map(({ ref, vault, username, created }) => {
+      const parent = call.links?.get(ref)
+      return { ref, vault, username, ...(parent ? { parent, created } : {}) }
+    }) ?? []
   }
 
   private conditionalFor(target: FrameTarget): Pending | undefined {

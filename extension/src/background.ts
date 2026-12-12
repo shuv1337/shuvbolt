@@ -331,7 +331,7 @@ async function handle(message: ToBackground, sender: chrome.runtime.MessageSende
     case "db:vault":
       if (!(host instanceof LocalVault) || !(fromExtensionPage(sender, VAULT_PAGE) || fromExtensionPage(sender, "popup.html"))) return null
       if (typeof message.request?.type !== "string") return null
-      if (message.request.type === "clear-passkey-grace") return null
+      if (message.request.type === "clear-passkey-grace" || message.request.type === "menu-links") return null
       if (["passkey-grace", "set-passkey-grace"].includes(message.request.type) && !fromExtensionPage(sender, VAULT_PAGE)) return null
       if (message.request.type === "lock") return host.lock().then(() => ({ ok: null }))
       return host.page(message.request)

@@ -1366,6 +1366,30 @@ describe("a sign-in session across steps", () => {
     expect(fills()).toHaveLength(2)
   })
 
+  test("password step narrowing limits login picks but preserves the live conditional key", async () => {
+    const key = { ref: `${"a".repeat(64)}:${"f".repeat(32)}`, vault: "Work", parent: ACCOUNTS[1].ref }
+    const picked: string[] = []
+    let live = true
+    autofill = new Autofill(host.host, {
+      menuPasskeys: () => live ? [key] : [],
+      menuPick: async (_, ref) => { picked.push(ref); return { ok: true } },
+    })
+    const ask = (name: string) => autofill.query(pageSender(), ["email", "password"], "password", 1, true, name)
+    const grouped = await ask("admin")
+    expect(grouped.rows).toBe(1)
+    expect(await autofill.menuLoad(grouped.token!, menuSender(), SITE)).toMatchObject({ accounts: [ACCOUNTS[1]], passkeys: [key] })
+    expect(await autofill.menuPick(grouped.token!, ACCOUNTS[0].ref, menuSender())).toMatchObject({ ok: false })
+    expect(await autofill.menuPick(grouped.token!, key.ref, menuSender())).toEqual({ ok: true })
+    expect((await ask("alex@example.com")).rows).toBe(2)
+    const alone = await ask("missing")
+    expect(alone.rows).toBe(1)
+    expect(await autofill.menuLoad(alone.token!, menuSender(), SITE)).toMatchObject({ accounts: [], passkeys: [key] })
+    live = false
+    expect(await autofill.menuPick(alone.token!, key.ref, menuSender())).toMatchObject({ ok: false })
+    expect(picked).toEqual([key.ref])
+    expect(fills()).toEqual([])
+  })
+
   test("a password field's menu narrows to the login the form's username names, or stays away", async () => {
     const ask = (identifier?: string, again = false) => autofill.query(pageSender(), ["email", "password"], "password", 1, true, identifier, again)
     const named = await ask("Admin")

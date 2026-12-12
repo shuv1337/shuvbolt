@@ -664,6 +664,48 @@ describe("autofill sign-in (conditional mediation)", () => {
   })
 
   const conditional = get({ mediation: "conditional" })
+  test.each([false, true])("only allowed keys are looked up; a lookup failure leaves the original pick usable (failure: %s)", async (failure) => {
+    const lookups: unknown[] = []
+    Object.assign(h.host, {
+      async menuLinks(...args: unknown[]) {
+        lookups.push(args)
+        if (failure) throw new Error("worker unavailable")
+        return new Map([[REF, OTHER]])
+      },
+    })
+    expect(await call("get", pageSender(), 1, get({ mediation: "conditional", allow: ["bm8"] }))).toEqual({ fallback: true })
+    expect(await call("get", pageSender(), 2, get({ mediation: "conditional", userVerification: "required" }))).toEqual({ fallback: true })
+    expect(lookups).toEqual([])
+    // The two excluded calls consumed the document's four listing tokens.
+    const sender = pageSender({ frameId: 3, documentId: "frame-doc" })
+    const frame = { ...target, frameId: 3, documentId: "frame-doc" }
+    const pending = call("get", sender, 3, get({ mediation: "conditional", rpId: "example.com", allow: ["Y3JlZA"] }))
+    await settle()
+    expect(lookups).toEqual([[target.origin, "example.com", [REF]]])
+    const keys = passkeys.menuPasskeys(frame, "email")
+    expect(keys.map((k) => [k.ref, k.parent])).toEqual([[REF, failure ? undefined : OTHER]])
+    expect(await passkeys.menuPick(frame, OTHER)).toBeNull()
+    expect(kinds()).not.toContain("passkey-get")
+    expect(await passkeys.menuPick(frame, REF)).toEqual({ ok: true })
+    expect(await pending).toMatchObject({ credential: { credentialId: "Y3JlZA" } })
+  })
+
+  test("cancelling during the worker lookup cannot replace a later conditional request", async () => {
+    const held = gate()
+    Object.assign(h.host, { menuLinks: async () => { await held.wait; return new Map([[REF, OTHER]]) } })
+    const pending = call("get", pageSender(), 1, conditional)
+    await settle()
+    expect(passkeys.cancelFrom(pageSender(), 1)).toBe(true)
+    expect(await pending).toMatchObject({ error: { name: "AbortError" } })
+    Object.assign(h.host, { menuLinks: undefined })
+    const later = call("get", pageSender(), 2, conditional)
+    await settle()
+    held.open()
+    await settle()
+    expect(await passkeys.menuPick(target, REF)).toEqual({ ok: true })
+    expect(await later).toMatchObject({ credential: { credentialId: "Y3JlZA" } })
+  })
+
   /** Apple's sign-in frame in App Store Connect: another origin of the top page's site. */
   const LOGIN_FRAME = { frameId: 8, url: "https://idmsa.example.com/signin", origin: "https://idmsa.example.com", documentId: "idmsa-doc" }
   const loginFrame = { tabId: 1, frameId: 8, documentId: "idmsa-doc", origin: "https://idmsa.example.com" }

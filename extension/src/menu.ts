@@ -27,6 +27,7 @@ import { ARROW, CORNER_ROW, CORNER_WIDTH, cornerWords, dismissButton, LISTED_HEI
 import { foldInto } from "./menu/fold-view"
 import { createFlowChannel, createPillController, type FlowChannel } from "./menu/pill"
 import { cardLine, matches, notice, pillName, providerMark, type Row } from "./menu/rows"
+import { loginRows, type Group } from "./menu/choices"
 
 // Set once the background accepts a token from the parent window.
 let token = ""
@@ -51,6 +52,7 @@ const stage = document.getElementById("stage")!
  */
 const live = document.getElementById("live")!
 let accounts: Row[] = []
+let choosing: { rows: Row[]; index: number } | undefined
 /**
  * The logins' site icons, with "Site icons in the fill menu" on (see
  * MenuLoadReply); null with it off, and the logins' rows show only their
@@ -268,7 +270,12 @@ function rowWords(item: Row, i: number): [HTMLElement, string, string] {
       unlock.touchId ? "Then pick a login here" : unlock.device ? "Type your passphrase in Shuvbolt’s menu" : "Opens Shuvbolt to type your passphrase",
     ]
   }
-  if ("passkey" in item) return [avatar("", icon("passkey")), item.passkey.username || "Passkey", `Passkey · ${item.passkey.vault}`]
+  if ("methods" in item && choosing) return [loginTile(item.account, i), "Back to logins", item.account.title]
+  if ("passkey" in item) {
+    const { ref, vault, username, created } = item.passkey
+    if (choosing) return [avatar("", icon("passkey")), `Passkey · ${ref.split(":")[1].slice(0, 8)}`, [created, username].filter(Boolean).join(" · ") || vault]
+    return [avatar("", icon("passkey")), username || "Passkey", `Passkey · ${vault}`]
+  }
   if ("provider" in item) {
     // "Sign in with Google · alex@gmail.com": the provider's mark and name, then the account it uses.
     // The corner offer leads with the account, as its logins' rows do.
@@ -282,17 +289,19 @@ function rowWords(item: Row, i: number): [HTMLElement, string, string] {
     const [title, sub] = cornerWords(account, { fillsOnly: fillsOnly || (signsIn.size > 0 && !signsIn.has(account.ref)), vault: manyVaults })
     return [loginTile(account, i), title, sub]
   }
+  if (choosing) return [avatar("", icon("key")), item.account.hasPassword ? "Use password" : "Fill username", item.account.username || item.account.title]
   if (continueAs && item.account.username) {
     return [loginTile(item.account, i), `Continue as ${item.account.username}`, item.account.title]
   }
   const { account } = item
-  return [loginTile(account, i), account.title, focused === "otp" ? "Fill the current code" : account.username || "No username"]
+  return [loginTile(account, i), account.title, focused === "otp" ? "Fill the current code" : account.username || account.signIn?.account || "No username"]
 }
 
 function row(item: Row, i: number): HTMLElement {
   const [tile, title, sub] = rowWords(item, i)
   // Quiet facts at the row's end: a login with a 2FA code, and its vault when the list spans several (the corner offer's says it under its name).
-  const tags = "account" in item ? [item.account.hasTotp ? "2FA" : "", manyVaults && !universal ? item.account.vault : ""].filter(Boolean) : []
+  const tags = "methods" in item ? (choosing ? [] : [item.count === 1 ? "1 passkey" : `${item.count} passkeys`])
+    : "account" in item ? [item.account.hasTotp ? "2FA" : "", manyVaults && !universal ? item.account.vault : ""].filter(Boolean) : []
   // The corner offer's rows end in where a click goes: an arrow, or the locked row's Unlock.
   const end = !universal ? null : "unlock" in item ? h("span", { class: "unlock-chip" }, "Unlock") : "account" in item || "provider" in item ? h("span", { class: "go", "aria-hidden": "true" }, svg(ARROW)) : null
   const r = h(
@@ -461,7 +470,29 @@ addEventListener("pointercancel", () => !busy && relax(), true)
 let query = ""
 
 
-const visible = () => accounts.flatMap((a, i) => (matches(a, query) ? [i] : []))
+const visible = () => accounts.flatMap((a, i) => (choosing || matches(a, query) ? [i] : []))
+
+/** The group becomes a way back. Only a fresh, guarded pick may use a method. */
+function toggleMethods(group: Group, index: number) {
+  if (choosing) {
+    accounts = choosing.rows
+    active = choosing.index
+    choosing = undefined
+  } else {
+    choosing = { rows: accounts, index }
+    accounts = [group, ...group.methods]
+    active = 1
+  }
+  const label = choosing ? "Choose a sign-in method" : "Logins"
+  listbox(label)
+  rowsEl.replaceChildren(...accounts.map(row))
+  if (!choosing && query) accounts.forEach((a, i) => (rowsEl.children[i] as HTMLElement).hidden = !matches(a, query))
+  highlight()
+  say("")
+  announce(label)
+  dwell.moved(performance.now())
+  report()
+}
 
 /**
  * Narrows the list to the rows that match `text`, typed in the field below
@@ -472,6 +503,7 @@ const visible = () => accounts.flatMap((a, i) => (matches(a, query) ? [i] : []))
  * many still match: none puts the menu away.
  */
 function narrow(text: string) {
+  if (choosing && mode === "accounts") toggleMethods(accounts[0] as Group, 0)
   query = text.trim().toLowerCase().slice(0, 200)
   if (mode !== "accounts" || !accounts.length) return
   const rows = Array.from(rowsEl.querySelectorAll<HTMLElement>("button.row"))
@@ -589,7 +621,7 @@ function showStatus(status: Status, unlock = false, corner = false, site = "") {
  */
 async function pick(i: number) {
   const a = accounts[i]
-  if (!a || busy || mode !== "accounts" || !matches(a, query)) return
+  if (!a || busy || mode !== "accounts" || (!choosing && !matches(a, query))) return
   if (!pressedScale || !dwell.settled(pressedAt)) {
     relax()
     return say(pressedScale && dwell.visible ? "Pick again in a moment." : COVERED)
@@ -607,6 +639,11 @@ async function pick(i: number) {
     idle()
     relax()
     return say(COVERED)
+  }
+  if ("methods" in a) {
+    relax()
+    toggleMethods(a, i)
+    return idle()
   }
   // "Sign in with …" fills nothing: the page's own button for it gets a ring, and the user clicks it.
   if ("provider" in a) return signInWith(i, a.provider)
@@ -731,6 +768,7 @@ document.addEventListener("keydown", (e) => {
   if (mode === "passkey" && e.key !== "Escape") return
   if (e.key === "Escape") {
     e.preventDefault()
+    if (choosing && !busy && mode === "accounts") return toggleMethods(accounts[0] as Group, 0)
     return void send({ type: "db:menu-dismiss", token })
   }
   if (mode === "save") return
@@ -746,6 +784,7 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "ArrowDown") active = rows[Math.min(at + 1, rows.length - 1)]
   else if (e.key === "ArrowUp") active = rows[Math.max(at - 1, 0)]
   else if (e.key === "Enter") {
+    if (e.repeat) return
     if (!entry.entered) return say("Press ↓ in the field to choose.")
     const el = rowsEl.querySelectorAll<HTMLElement>("button.row")[active]
     if (el && !busy) press(el)
@@ -778,6 +817,10 @@ function show(reply: MenuLoadReply) {
   if (reply.kind === "offer") return showOffer(reply)
   if (reply.kind === "notice") return showNotice(reply)
   if (mode !== "accounts") return
+  if (choosing) {
+    choosing = undefined
+    dwell.moved(performance.now())
+  }
   dismiss?.el.remove()
   dismiss = null
   if (reply.kind === "status") return showStatus(reply.status, reply.unlock === true, reply.universal === true, reply.site)
@@ -787,17 +830,7 @@ function show(reply: MenuLoadReply) {
   fillsOnly = universal && reply.kind === "accounts" && reply.fillsOnly === true
   signsIn = new Set(reply.kind === "accounts" ? (reply.signsIn ?? []) : [])
   surface.classList.toggle("universal", universal)
-  // A new-password box offers one row, a generated password; otherwise the logins.
-  // A "Sign in with …" login shows as that; one with a password too gets its fill row first.
-  accounts =
-    reply.kind === "generate"
-      ? [{ generate: true }]
-      : [
-          ...(reply.passkeys ?? []).map((passkey) => ({ passkey })),
-          ...reply.accounts.flatMap((account): Row[] =>
-            account.signIn ? [...(account.hasPassword && reply.focused !== "otp" ? [{ account }] : []), { provider: account }] : [{ account }],
-          ),
-        ]
+  accounts = reply.kind === "generate" ? [{ generate: true }] : loginRows(reply.accounts, reply.focused, reply.passkeys)
   focused = reply.kind === "generate" ? "new-password" : reply.focused
   continueAs = reply.kind === "accounts" && reply.continueAs === true && !reply.passkeys?.length
   active = Math.min(active, Math.max(accounts.length - 1, 0))
