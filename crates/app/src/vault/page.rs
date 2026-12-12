@@ -229,6 +229,17 @@ fn page(s: &App, k: &Kit, item: &ItemInfo, full: Option<&ItemInfo>) -> Vec<El> {
 
 /// Shared with the quick panel. A link only selects an item; it never copies.
 pub(crate) fn passkeys(s: &App, k: &Kit, item: &ItemInfo) -> Option<El> {
+    if item.kind == "passkey"
+        && let Some(login) = s.parent_login()
+    {
+        return Some(
+            rune_kit::Button::new("Back to login")
+                .variant(rune_kit::ButtonVariant::GhostMuted)
+                .on_press_tx(move |s: &mut App, tx| s.press_row(&login, tx))
+                .build(k)
+                .key("back-login"),
+        );
+    }
     let keys = s.linked(&item.id);
     if keys.is_empty() {
         return None;
@@ -247,7 +258,13 @@ pub(crate) fn passkeys(s: &App, k: &Kit, item: &ItemInfo) -> Option<El> {
             &key.rp_id
         };
         let created = key.created.as_deref().unwrap_or("—");
-        let detail = format!("Created {created} · {}", key.credential_short);
+        let short = if key.credential_short.is_empty() {
+            &key.item.short
+        } else {
+            &key.credential_short
+        };
+        let detail = format!("Created {created} · {short}");
+        let on = s.nav.field.as_ref() == Some(&id);
         let lines = col()
             .grow(1.0)
             .shrink()
@@ -268,7 +285,9 @@ pub(crate) fn passkeys(s: &App, k: &Kit, item: &ItemInfo) -> Option<El> {
             );
         section = section.child(
             row()
-                .key(format!("passkey-{id}"))
+                .key(format!("field-{id}"))
+                .cursor(rune::Cursor::Pointer)
+                .focus_selected(on)
                 .role("button")
                 .label(format!("Open passkey for {rp}, {detail}"))
                 .w_full()
@@ -278,7 +297,8 @@ pub(crate) fn passkeys(s: &App, k: &Kit, item: &ItemInfo) -> Option<El> {
                 .gap(8.0)
                 .center_y()
                 .radius(8.0)
-                .fill(k.c.layer_02)
+                .continuous_corners()
+                .fill(if on { k.c.layer_03 } else { k.c.layer_02 })
                 .hover(k.c.hover)
                 .press(k.c.pressed)
                 .preserve_focus_on_press(true)

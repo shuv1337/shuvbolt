@@ -391,6 +391,8 @@ impl App {
         }
         if self.shown_ask().is_some() && !self.panel_inert() {
             self.decide_ask(deadbolt_proto::daemon::AskDecision::Deny, tx);
+        } else if let Some(login) = self.parent_login() {
+            self.press_row(&login, tx);
         } else {
             self.dismiss(tx);
         }
@@ -412,8 +414,7 @@ impl App {
             if let Some(handled) = self.nav_key(ev, tx) {
                 return handled;
             }
-            if ev.key == Key::Escape {
-                self.dismiss(tx);
+            if self.panel_escape(ev, tx) {
                 return true;
             }
             if crate::keys::chord(ev, 'l') {

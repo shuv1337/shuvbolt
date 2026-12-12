@@ -1450,6 +1450,21 @@ fn focused_row(rt: &Runtime<App>) -> Option<String> {
         .and_then(|e| e.key)
 }
 
+#[test]
+fn linked_panel_navigation_returns_to_the_login_before_dismissing() {
+    let mut rt = runtime("account", true);
+    let login = rt.state.selected.clone();
+    for k in [Key::Tab, Key::Down, Key::Enter] {
+        rt.key(key(k));
+        frames(&mut rt, 3);
+    }
+    assert_eq!(rt.state.selected_item().unwrap().kind, "passkey");
+    rt.key(key(Key::Escape));
+    frames(&mut rt, 3);
+    assert_eq!(rt.state.selected, login);
+    assert!(matches!(phase(&rt), Phase::Open));
+}
+
 /// Rows never take the search's focus: Tab passes them by, and after a
 /// press released off an unselected row, typing (Space too) still goes to
 /// the search and ↑↓ still move the selection.

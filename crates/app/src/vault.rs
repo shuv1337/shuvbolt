@@ -576,7 +576,7 @@ fn list_row(k: &Kit, item: &ItemInfo, on: bool, url: Option<&str>, count: usize)
 impl App {
     /// A row pressed: the item replaces at once, unless the import view
     /// swaps back to it or a form gives way with its exit.
-    fn press_row(&mut self, id: &str, tx: &mut rune::Tx) {
+    pub(crate) fn press_row(&mut self, id: &str, tx: &mut rune::Tx) {
         if self.panel_inert() {
             return;
         }

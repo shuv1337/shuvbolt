@@ -44,13 +44,33 @@ fn child_only_search_and_opening_the_exact_key_keep_one_login_row() {
     assert_eq!(r.rt.state.visible().len(), 1);
     assert_eq!(r.rt.state.visible()[0].id, login);
     assert!(r.shows("2 passkeys") && r.shows("Passkeys"));
-    r.click_at(&format!("passkey-{key}"));
+    r.click_at(&format!("field-{key}"));
     r.rt.frame(FRAME);
     r.take_get(Some(&key));
     assert_eq!(r.rt.state.selected_item().unwrap().id, key);
     r.rt.state.ask_delete();
     r.tap(Key::Enter);
     assert_eq!(r.take_remove().1, key);
+}
+
+#[test]
+fn tab_and_arrows_open_the_exact_link_and_escape_returns_without_clearing_search() {
+    let mut r = rig("vault");
+    let key = "b".repeat(32);
+    let login = grouped(&mut r, &[&"a".repeat(32), &key]);
+    r.type_text("login.example.org");
+    r.tap(Key::Tab);
+    r.tap(Key::Down);
+    r.tap(Key::Down);
+    assert!(r.rt.state.focused_field().is_some());
+    r.tap(Key::Up);
+    r.tap(Key::Enter);
+    r.take_get(Some(&key));
+    assert_eq!(r.rt.state.selected_item().unwrap().id, key);
+    r.tap(Key::Escape);
+    r.take_get(Some(&login));
+    assert_eq!(r.rt.state.selected_item().unwrap().id, login);
+    assert_eq!(r.rt.state.search.text, "login.example.org");
 }
 
 #[test]
