@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use deadbolt_core::accounts::LINK;
+use deadbolt_core::import::{counter_kind, same_private_key};
 use deadbolt_core::{
     DataOp, Error as CoreError, Field, FieldType, Item, ItemId, VaultId, autofill, item, passkeys,
     site, webauthn,
@@ -13,7 +15,8 @@ use deadbolt_proto::daemon::LoginRef;
 use deadbolt_viewer::{OutboxMutation, ViewerError, open_entry, read_entry};
 use zeroize::Zeroizing;
 
-use super::{MobileSession, SessionInner};
+use super::{MobileBitwardenImport, MobileSession, SessionInner};
+use crate::MobileImportPasskey;
 use crate::types::{MobileError, Result};
 
 pub(crate) const MAX_APPLIED_LEDGER: usize = 4096;
@@ -406,7 +409,7 @@ fn apply_validated_mutation(
                 title,
                 sign_count: None,
             }
-            .save(s, vault, target_id, today)
+            .save(s, vault, target_id, today, None)
         }
         OutboxMutation::TouchUsed { item_id, used_unix } => {
             let Some(parsed) = ItemId::from_hex(&item_id) else {
@@ -493,6 +496,7 @@ impl PasskeySave {
         vault: VaultId,
         target_id: ItemId,
         today: &str,
+        bitwarden: Option<(&MobileBitwardenImport, Option<u32>)>,
     ) -> Result<ApplyOutcome> {
         let Ok(canonical_rp_id) = site::valid_rp_id(&self.rp_id) else {
             return Ok(ApplyOutcome::SemanticInvalid);
@@ -513,8 +517,10 @@ impl PasskeySave {
         let credential_id = webauthn::b64(&self.credential_id);
         let matches_cred = |it: &Item| {
             it.kind == "passkey"
-                && it.fields.get("rp-id").map(|f| f.value.as_str())
-                    == Some(canonical_rp_id.as_str())
+                && it
+                    .fields
+                    .get("rp-id")
+                    .is_some_and(|f| f.value.eq_ignore_ascii_case(&canonical_rp_id))
                 && it.fields.get("credential-id").map(|f| f.value.as_str())
                     == Some(credential_id.as_str())
         };
@@ -532,11 +538,26 @@ impl PasskeySave {
         // live items AND deleted/tombstoned items so a second `.wrap` cannot
         // resurrect a deleted credential under a different item ID.
         let v = s.engine.vault(&vault);
-        let dup_cred = v.iter_items_without_files().any(|it| matches_cred(&it))
-            || v.deleted_without_files()
-                .into_iter()
-                .any(|d| matches_cred(&d.item));
-        if dup_cred {
+        let existing = v.iter_items_of_kind("passkey").find(matches_cred);
+        if let Some(existing) = existing {
+            if bitwarden.is_some()
+                && let Some(count) = self.sign_count
+                && count > passkeys::stored_sign_count(&existing).unwrap_or(0)
+                && same_private_key(&existing.fields, &self.private_key_pkcs8)
+            {
+                let kind = counter_kind(&existing.fields);
+                let field = Field::new(kind, count.to_string());
+                let op = DataOp::set(existing.id, "sign-count", field);
+                return outbox_write_result(
+                    s.engine.update(vault, |v, a| Ok(v.write(a, vec![op])?)),
+                );
+            }
+            return Ok(ApplyOutcome::SemanticInvalid);
+        }
+        if v.deleted_without_files()
+            .into_iter()
+            .any(|d| matches_cred(&d.item))
+        {
             return Ok(ApplyOutcome::SemanticInvalid);
         }
 
@@ -577,12 +598,31 @@ impl PasskeySave {
         {
             fields.push(("display-name".into(), Field::new(FieldType::Text, dn)));
         }
+        let mut ambiguous = None;
+        if let Some((plan, Some(ordinal))) = bitwarden {
+            if let Some(id) = plan.parent(ordinal)? {
+                if !v
+                    .item_without_files(&id)
+                    .is_some_and(|i| !i.deleted && i.kind == "login")
+                {
+                    return Ok(ApplyOutcome::SemanticInvalid);
+                }
+                fields.push((LINK.into(), Field::new(FieldType::Text, id.to_string())));
+            } else {
+                ambiguous = Some(plan);
+            }
+        }
         let clean_title = clean_outbox_title(self.title);
         if !valid_core_create("passkey", clean_title.as_deref(), &fields) {
             return Ok(ApplyOutcome::SemanticInvalid);
         }
         let op = DataOp::create("passkey", clean_title, fields);
-        commit_engine_op(&mut s.engine, vault, target_id, op)
+        let result = commit_engine_op(&mut s.engine, vault, target_id, op)?;
+        if let (ApplyOutcome::Applied, Some(plan)) = (&result, ambiguous) {
+            plan.ambiguous
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(result)
     }
 }
 
@@ -605,26 +645,57 @@ impl MobileSession {
         title: Option<String>,
         sign_count: Option<u32>,
     ) -> Result<String> {
-        let private_key_pkcs8 = Zeroizing::new(private_key_pkcs8);
+        let id = ItemId::random();
+        self.save_import(
+            vault,
+            id,
+            MobileImportPasskey {
+                rp_id,
+                user_name,
+                user_handle,
+                credential_id,
+                private_key_pkcs8,
+                display_name,
+                title,
+                sign_count,
+                parent: None,
+            },
+            None,
+        )?;
+        Ok(id.to_string())
+    }
+}
+
+impl MobileSession {
+    pub(super) fn save_import(
+        &self,
+        vault: Option<String>,
+        target_id: ItemId,
+        pk: MobileImportPasskey,
+        plan: Option<&MobileBitwardenImport>,
+    ) -> Result<()> {
+        let private_key_pkcs8 = Zeroizing::new(pk.private_key_pkcs8);
         let mut s = self.lock_inner()?;
         let vid = s
             .engine
             .resolve(vault.as_deref())
             .map_err(MobileError::from_anyhow)?;
-        let target_id = ItemId::random();
         let today = s.engine.today();
         let passkey = PasskeySave {
-            rp_id,
-            user_name,
-            display_name,
-            user_handle: webauthn::b64(&user_handle),
-            credential_id,
+            rp_id: pk.rp_id,
+            user_name: pk.user_name,
+            display_name: pk.display_name,
+            user_handle: webauthn::b64(&pk.user_handle),
+            credential_id: pk.credential_id,
             private_key_pkcs8,
-            title,
-            sign_count,
+            title: pk.title,
+            sign_count: pk.sign_count,
         };
-        match passkey.save(&mut s, vid, target_id, &today)? {
-            ApplyOutcome::Applied => Ok(target_id.to_string()),
+        match passkey.save(&mut s, vid, target_id, &today, plan.map(|p| (p, pk.parent)))? {
+            ApplyOutcome::Applied => {
+                self.state.push_changes();
+                Ok(())
+            }
             ApplyOutcome::SemanticInvalid => Err(MobileError::InvalidInput {
                 message: "invalid or duplicate passkey".into(),
             }),

@@ -2,8 +2,8 @@ import SwiftUI
 
 /// What an import would add, checked against the chosen vault, then the
 /// import itself with its progress and outcome. Shared by file imports and
-/// Credential Exchange. Duplicates are skipped by default; nothing already
-/// in the vault is changed or deleted.
+/// Credential Exchange. Skip duplicates by default, allowing higher counters
+/// on Bitwarden passkeys with identical key material.
 struct ImportReview: View {
     @Environment(AppModel.self) private var model
     let plan: ImportPlan
@@ -152,6 +152,7 @@ struct ImportReview: View {
                 } else if outcome.imported > 0 {
                     Text("Into \(vaultName).")
                 }
+                if let warning = outcome.warning { Text(warning) }
                 if !outcome.skipped.isEmpty {
                     Text(Self.skippedNotice(outcome.skipped))
                 }
@@ -177,16 +178,22 @@ struct ImportReview: View {
         let items = plan.items
         do {
             let (found, dupes) = try await model.run { session in
-                let found = try ImportExisting.load(session: session, vault: vault)
-                return (found, Set(items.filter(found.contains).map(\.id)))
+                var found = try ImportExisting.load(session: session, vault: vault)
+                if items.contains(where: { $0.bitwardenOrdinal != nil }) {
+                    found.bitwarden = try session.prepareBitwarden(vault: vault, items: items.map(\.mobile))
+                }
+                let skipped = Set(found.bitwarden?.duplicates() ?? [])
+                return (found, Set(items.filter { item in
+                    item.bitwardenOrdinal.map(skipped.contains) ?? found.contains(item)
+                }.map(\.id)))
             }
             guard !Task.isCancelled else { return }
             existing = found
             duplicates = dupes
         } catch {
             guard !Task.isCancelled else { return }
-            // Without the vault's contents, everything counts as new.
-            existing = ImportExisting()
+            // Bitwarden links require the chosen vault’s duplicate targets.
+            existing = items.contains { $0.bitwardenOrdinal != nil } ? nil : ImportExisting()
             loadError = ErrorText.describe(error)
         }
     }
@@ -196,7 +203,7 @@ struct ImportReview: View {
         let items = chosen
         stage = .importing(done: 0, total: items.count)
         Task {
-            let outcome = await ImportRunner.run(items, vault: vault, model: model) { done in
+            let outcome = await ImportRunner.run(items, vault: vault, bitwarden: existing?.bitwarden, model: model) { done in
                 withAnimation { stage = .importing(done: done, total: items.count) }
             }
             stage = .finished(outcome)

@@ -273,7 +273,9 @@ enum BitwardenImport {
                 let passkeys = login["fido2Credentials"] as? [[String: Any]] ?? []
                 for (key, count) in zip(passkeys, counters[itemIndex]) {
                     switch passkey(key, name: name, favorite: favorite, tags: tags, signCount: count) {
-                    case let .success(passkey): made.append(passkey)
+                    case .success(var passkey):
+                        if !item.isEmpty { passkey.passkey?.parent = UInt32(plan.items.count) }
+                        made.append(passkey)
                     case let .failure(reason): plan.skip(reason)
                     }
                 }
@@ -339,7 +341,10 @@ enum BitwardenImport {
             if (raw["attachments"] as? [Any])?.isEmpty == false { plan.skip(.attachment, (raw["attachments"] as? [Any])?.count ?? 0) }
             let kept = made.filter { !$0.isEmpty || $0.name != nil }
             plan.skip(.empty, made.count - kept.count)
-            plan.items += kept
+            for var item in kept {
+                if item.kind == "login" || item.passkey != nil { item.bitwardenOrdinal = UInt32(plan.items.count) }
+                plan.items.append(item)
+            }
         }
         return .success(plan)
     }

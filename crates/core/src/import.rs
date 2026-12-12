@@ -3,9 +3,30 @@
 
 use std::collections::BTreeMap;
 
-use deadbolt_core::{Field, FieldType};
-use deadbolt_engine::items::host;
-use zeroize::Zeroize;
+use crate::listing::host;
+use crate::{Field, FieldType};
+use zeroize::{Zeroize, Zeroizing};
+
+pub const AMBIGUOUS_LOGIN: (&str, &str) = (
+    "passkey left unlinked because its Bitwarden login matches multiple saved logins",
+    "passkeys left unlinked because their Bitwarden logins match multiple saved logins",
+);
+
+/// Preserve a saved counter's secret classification when raising it.
+pub fn counter_kind(fields: &BTreeMap<String, Field>) -> FieldType {
+    match fields.get("sign-count") {
+        Some(f) if f.kind.is_secret() => FieldType::Secret,
+        _ => FieldType::Text,
+    }
+}
+
+/// Counter backfill requires the same private key, even on a credential ID collision.
+pub fn same_private_key(fields: &BTreeMap<String, Field>, der: &[u8]) -> bool {
+    fields
+        .get("private-key")
+        .and_then(|f| crate::webauthn::unb64(&f.value).ok())
+        .is_some_and(|bytes| Zeroizing::new(bytes).as_slice() == der)
+}
 
 /// What makes two items the same to an import: a login's URL host,
 /// username and password, a card's number, an SSH key's private key. A
@@ -13,7 +34,7 @@ use zeroize::Zeroize;
 /// apart by its name. A secure note or an identity is the same only with
 /// the same name and every field the same. Wiped when dropped.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Key {
+pub enum Key {
     Passkey {
         rp_id: String,
         credential_id: String,
@@ -73,7 +94,7 @@ impl Drop for Key {
     }
 }
 
-pub(super) fn key(kind: &str, name: Option<&str>, fields: &BTreeMap<String, Field>) -> Option<Key> {
+pub fn key(kind: &str, name: Option<&str>, fields: &BTreeMap<String, Field>) -> Option<Key> {
     let value = |field| {
         fields
             .get(field)
@@ -155,7 +176,7 @@ pub(super) fn key(kind: &str, name: Option<&str>, fields: &BTreeMap<String, Fiel
 mod tests {
     use std::collections::BTreeMap;
 
-    use deadbolt_core::{Field, FieldType};
+    use crate::{Field, FieldType};
 
     use super::{Key, key};
 

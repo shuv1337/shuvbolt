@@ -91,9 +91,10 @@ fn login(item: &Value, plan: &mut Plan) -> Vec<MobileImportItem> {
     builder.set("notes", text(item, "notes"));
     custom_fields(item, &mut builder, plan);
     let keys = array(login, "fido2Credentials");
+    let parent = (!builder.is_empty()).then_some(plan.items.len() as u32);
     let mut passkeys = Vec::new();
     for key in keys {
-        match passkey(key, text(item, "name")) {
+        match passkey(key, text(item, "name"), parent) {
             Ok(item) => passkeys.push(item),
             Err(reason) => plan.skip(reason, 1),
         }
@@ -221,7 +222,11 @@ fn custom_fields(item: &Value, builder: &mut Builder, plan: &mut Plan) {
     }
 }
 
-fn passkey(key: &Value, name: Option<String>) -> Result<MobileImportItem, super::Reason> {
+fn passkey(
+    key: &Value,
+    name: Option<String>,
+    parent: Option<u32>,
+) -> Result<MobileImportItem, super::Reason> {
     if text(key, "keyType").as_deref() != Some("public-key")
         || text(key, "keyAlgorithm").as_deref() != Some("ECDSA")
         || text(key, "keyCurve").as_deref() != Some("P-256")
@@ -261,6 +266,7 @@ fn passkey(key: &Value, name: Option<String>) -> Result<MobileImportItem, super:
             display_name: text(key, "userDisplayName"),
             title: name,
             sign_count,
+            parent,
         }),
     })
 }

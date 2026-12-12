@@ -38,7 +38,7 @@ use deadbolt_engine::ssh_keys::{self, KeyKind};
 pub use import::*;
 pub use net::{MobilePairingHandle, MobilePendingJoin, MobileSyncSchedule};
 pub use otp::*;
-pub use session::MobileSession;
+pub use session::{MobileBitwardenImport, MobileSession};
 pub use store::KdfParams;
 pub use types::*;
 
