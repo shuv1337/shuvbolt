@@ -108,7 +108,7 @@ export class Items {
       const schema = (await kinds()).find((k) => k.kind === item.kind)
       if (schema) this.go({ kind: "edit", schema, item })
     })
-    const remove = h("button", { class: "btn danger", type: "button" }, "Delete")
+    const remove = h("button", { id: "delete-item", class: "btn danger", type: "button" }, "Delete")
     remove.addEventListener("click", () => this.askDelete(page))
     const fields = item.fields.filter((f) => f.value !== "").map((f) => fieldRow(f))
     const links = passkeys.map((key) => {
@@ -145,9 +145,9 @@ export class Items {
     const both = button(`Delete login and ${countLabel(ids.length)}`)
     both.classList.add("danger")
     const cancel = button("Cancel")
-    const dialog = h("dialog", { class: "delete-login", "aria-labelledby": "delete-title" },
+    const dialog = h("dialog", { class: "delete-login", "aria-labelledby": "delete-title", "aria-describedby": "delete-description" },
       h("h2", { id: "delete-title" }, `Delete ${item.label}?`),
-      h("p", {}, "Deleted items move to Recently Deleted on every device. Passkeys you keep will appear as separate items."),
+      h("p", { id: "delete-description" }, "Deleted items move to Recently Deleted on every device. Passkeys you keep appear as separate items."),
       h("div", { class: "row-actions" }, cancel, keep, both))
     cancel.onclick = () => dialog.close()
     keep.onclick = () => dialog.close("keep")
@@ -156,7 +156,7 @@ export class Items {
       dialog.remove()
       if (dialog.returnValue === "both") void remove(ids)
       else if (dialog.returnValue === "keep") void remove([])
-      else void this.render()
+      else void this.render().then(() => this.pane.querySelector<HTMLButtonElement>("#delete-item")?.focus())
     })
     this.pane.append(dialog)
     dialog.showModal()

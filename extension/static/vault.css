@@ -432,7 +432,7 @@ main {
   flex: none;
   color: var(--muted);
   font-size: 12px;
-  background: var(--hover);
+  background: var(--layer-02);
   padding: 3px 7px;
   border-radius: var(--radius-sm);
 }
@@ -452,6 +452,16 @@ main {
   padding: 24px;
   max-width: min(90vw, 540px);
   overflow-wrap: anywhere;
+}
+
+.delete-login h2 {
+  margin-bottom: 8px;
+}
+
+@media (prefers-color-scheme: dark) {
+  .delete-login::backdrop {
+    background: #0008;
+  }
 }
 
 .delete-login .row-actions {

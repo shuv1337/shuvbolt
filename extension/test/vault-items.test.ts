@@ -40,7 +40,17 @@ test("one login row opens each exact key; deletion uses only the displayed set",
   await click("Back to login")
   await click("Delete")
   expect(document.activeElement?.textContent).toBe("Delete login only")
+  const dialog = pane.querySelector("dialog")!
+  expect(dialog.getAttribute("aria-describedby")).toBe(dialog.querySelector("p")!.id)
+  expect(dialog.querySelector("p")!.textContent).toContain("Passkeys you keep appear as separate items.")
   await click("Cancel")
+  expect(document.activeElement).toBe(pane.querySelector("#delete-item"))
+  await click("Delete")
+  // happy-dom has no platform Escape handling. Simulate the native cancel and close.
+  const dismissed = pane.querySelector("dialog")!
+  if (dismissed.dispatchEvent(new Event("cancel", { cancelable: true }))) dismissed.close()
+  await settle()
+  expect(document.activeElement).toBe(pane.querySelector("#delete-item"))
   expect(deletes).toHaveLength(0)
   await click("Delete")
   await click("Delete login only")
