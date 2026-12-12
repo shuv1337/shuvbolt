@@ -269,3 +269,66 @@ fn bitwarden_counter_backfills_count_one_update_without_rejecting_lower_copies()
     );
     assert_eq!(plan.warning(), None);
 }
+
+#[test]
+fn rejected_optional_input_preserves_bitwarden_duplicate_and_ambiguity_detection() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = test_session(dir.path(), "iPhone");
+    let vault = session.create_vault("personal".into()).unwrap().vault.id;
+    let mut record = login("sam", json!([key("YQ")]));
+    record["login"]["uris"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"uri":"https://bad url"}));
+    let mut items = mobile_parse_import(serde_json::to_vec(&json!({"items":[record]})).unwrap())
+        .unwrap()
+        .items;
+    // Simulate an optional OTP accepted by the frontend but rejected by Rust.
+    items[0].fields.push(field("otp", "not-a-code!"));
+    for (index, name) in ["First", "Second"].into_iter().enumerate() {
+        let parent = session
+            .create_item(
+                None,
+                "login".into(),
+                Some(name.into()),
+                vec![
+                    field("username", "sam"),
+                    field("password", "pw"),
+                    field("url", "https://example.com"),
+                ],
+                false,
+                vec![],
+            )
+            .unwrap();
+        let mut child = items[1].clone();
+        child.passkey.as_mut().unwrap().credential_id = vec![index as u8];
+        let plan = session
+            .prepare_bitwarden(vault.clone(), items.clone())
+            .unwrap();
+        assert_eq!(plan.duplicates(), [0]);
+        assert_eq!(
+            session
+                .import_bitwarden_item(plan.clone(), 1, child)
+                .unwrap(),
+            MobileImportChange::Created
+        );
+        let saved = find(
+            &session,
+            "passkey",
+            "credential-id",
+            &webauthn::b64(&[index as u8]),
+        );
+        if index == 0 {
+            assert_eq!(linked_login(&saved).unwrap().to_string(), parent.id);
+            assert_eq!(plan.warning(), None);
+        } else {
+            assert!(!saved.fields.contains_key(LINK));
+            assert_eq!(
+                plan.warning().as_deref(),
+                Some(
+                    "1 passkey left unlinked because its Bitwarden login matches multiple saved logins"
+                )
+            );
+        }
+    }
+}

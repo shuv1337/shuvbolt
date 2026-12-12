@@ -78,10 +78,13 @@ impl MobileBitwardenImport {
 fn login_key(item: &MobileImportItem) -> Option<Key> {
     let mut fields = BTreeMap::new();
     for f in &item.fields {
-        let field =
+        // All login fields are optional. A rejected OTP must not hide an
+        // otherwise exact match on the site, username and password.
+        if let Ok(field) =
             listing::input_field("login", None, &f.name, f.kind.as_deref(), f.value.clone())
-                .ok()?;
-        fields.insert(f.name.clone(), field);
+        {
+            fields.insert(f.name.clone(), field);
+        }
     }
     key("login", item.name.as_deref(), &fields)
 }
