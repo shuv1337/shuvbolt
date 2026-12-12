@@ -598,18 +598,11 @@ impl PasskeySave {
         {
             fields.push(("display-name".into(), Field::new(FieldType::Text, dn)));
         }
-        let mut ambiguous = None;
+        let mut warning = None;
         if let Some((plan, Some(ordinal))) = bitwarden {
-            if let Some(id) = plan.parent(ordinal)? {
-                if !v
-                    .item_without_files(&id)
-                    .is_some_and(|i| !i.deleted && i.kind == "login")
-                {
-                    return Ok(ApplyOutcome::SemanticInvalid);
-                }
-                fields.push((LINK.into(), Field::new(FieldType::Text, id.to_string())));
-            } else {
-                ambiguous = Some(plan);
+            match plan.parent(ordinal, v) {
+                Ok(id) => fields.push((LINK.into(), Field::new(FieldType::Text, id.to_string()))),
+                Err(counter) => warning = Some(counter),
             }
         }
         let clean_title = clean_outbox_title(self.title);
@@ -618,9 +611,8 @@ impl PasskeySave {
         }
         let op = DataOp::create("passkey", clean_title, fields);
         let result = commit_engine_op(&mut s.engine, vault, target_id, op)?;
-        if let (ApplyOutcome::Applied, Some(plan)) = (&result, ambiguous) {
-            plan.ambiguous
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let (ApplyOutcome::Applied, Some(counter)) = (&result, warning) {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(result)
     }

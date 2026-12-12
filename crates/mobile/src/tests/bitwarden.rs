@@ -181,3 +181,51 @@ fn bitwarden_ambiguous_saved_login_warns_only_for_new_keys() {
     );
     assert_eq!(import(&session, &vault, records), (vec![0, 1], 0, None));
 }
+
+#[test]
+fn valid_key_survives_a_failed_or_deleted_bitwarden_parent() {
+    for deleted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let session = test_session(dir.path(), "iPhone");
+        let vault = session.create_vault("personal".into()).unwrap().vault.id;
+        let mut record = login("sam", json!([key("YQ")]));
+        if deleted {
+            import(&session, &vault, json!([login("sam", json!([]))]));
+        } else {
+            record["login"]["uris"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"uri": "https://bad url.example"}));
+        }
+        let items = mobile_parse_import(serde_json::to_vec(&json!({"items":[record]})).unwrap())
+            .unwrap()
+            .items;
+        let plan = session.prepare_bitwarden(vault, items.clone()).unwrap();
+        if deleted {
+            assert_eq!(plan.duplicates(), [0]);
+            let id = find(&session, "login", "username", "sam").id;
+            session.delete_item(None, id.to_string()).unwrap();
+        } else {
+            assert!(
+                session
+                    .import_bitwarden_item(plan.clone(), 0, items[0].clone())
+                    .is_err()
+            );
+        }
+        assert_eq!(plan.warning(), None);
+        session
+            .import_bitwarden_item(plan.clone(), 1, items[1].clone())
+            .unwrap();
+        assert!(
+            !find(&session, "passkey", "credential-id", "YQ")
+                .fields
+                .contains_key(LINK)
+        );
+        assert_eq!(
+            plan.warning().as_deref(),
+            Some(
+                "1 passkey left unlinked because its Bitwarden login could not be saved or is no longer available"
+            )
+        );
+    }
+}

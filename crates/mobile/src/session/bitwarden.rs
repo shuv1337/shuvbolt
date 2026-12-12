@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use deadbolt_core::import::{AMBIGUOUS_LOGIN, Key, key};
-use deadbolt_core::{ItemId, VaultId, listing, passkeys, webauthn};
+use deadbolt_core::{ItemId, Vault, VaultId, listing, passkeys, webauthn};
 
 use super::MobileSession;
 use crate::import::{MobileImportItem, invalid, reason_text};
@@ -17,6 +17,7 @@ enum Target {
     Here(ItemId),
     New(u32),
     Ambiguous,
+    Missing,
 }
 
 #[cfg_attr(feature = "ffi", derive(uniffi::Object))]
@@ -24,7 +25,8 @@ pub struct MobileBitwardenImport {
     vault: VaultId,
     duplicates: Vec<u32>,
     logins: Mutex<BTreeMap<u32, Target>>,
-    pub(super) ambiguous: AtomicU32,
+    ambiguous: AtomicU32,
+    missing: AtomicU32,
 }
 
 #[cfg_attr(feature = "ffi", uniffi::export)]
@@ -34,22 +36,40 @@ impl MobileBitwardenImport {
     }
 
     pub fn warning(&self) -> Option<String> {
-        let count = self.ambiguous.load(Ordering::Relaxed);
-        (count > 0).then(|| reason_text(count, AMBIGUOUS_LOGIN.0, AMBIGUOUS_LOGIN.1))
+        let missing = (
+            "passkey left unlinked because its Bitwarden login could not be saved or is no longer available",
+            "passkeys left unlinked because their Bitwarden logins could not be saved or are no longer available",
+        );
+        let mut warnings = Vec::new();
+        for (counter, (one, many)) in [(&self.ambiguous, AMBIGUOUS_LOGIN), (&self.missing, missing)]
+        {
+            let count = counter.load(Ordering::Relaxed);
+            if count > 0 {
+                warnings.push(reason_text(count, one, many));
+            }
+        }
+        (!warnings.is_empty()).then(|| warnings.join("\n"))
     }
 }
 
 impl MobileBitwardenImport {
-    pub(super) fn parent(&self, ordinal: u32) -> Result<Option<ItemId>> {
+    /// Defer counting any warning until the child has actually been written.
+    pub(super) fn parent(&self, ordinal: u32, vault: &Vault) -> Result<ItemId, &AtomicU32> {
         let logins = self.logins.lock().unwrap_or_else(PoisonError::into_inner);
         let target = match logins.get(&ordinal) {
             Some(Target::New(first)) => logins.get(first),
             other => other,
         };
         match target {
-            Some(Target::Here(id)) => Ok(Some(*id)),
-            Some(Target::Ambiguous) => Ok(None),
-            _ => Err(invalid("source login was not imported")),
+            Some(Target::Here(id))
+                if vault
+                    .item_without_files(id)
+                    .is_some_and(|i| !i.deleted && i.kind == "login") =>
+            {
+                Ok(*id)
+            }
+            Some(Target::Ambiguous) => Err(&self.ambiguous),
+            _ => Err(&self.missing),
         }
     }
 }
@@ -120,6 +140,7 @@ impl MobileSession {
             duplicates,
             logins: Mutex::new(logins),
             ambiguous: AtomicU32::default(),
+            missing: AtomicU32::default(),
         }))
     }
 
@@ -136,6 +157,12 @@ impl MobileSession {
         if item.kind != "login" {
             return Err(invalid("expected a Bitwarden login"));
         }
+        // A failed create (including Skip duplicates off) must not fall back
+        // to a preview match. A successful relaxed retry replaces Missing.
+        plan.logins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(ordinal, Target::Missing);
         let created = self.create_item(
             vault,
             item.kind,
