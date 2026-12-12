@@ -34,6 +34,8 @@ export interface VaultBackend {
   /** Asks again how Deadbolt stands, when what `status` says may be stale. */
   hello(): Promise<void>
   send<T extends keyof ReplyFor>(body: Extract<RequestBody, { type: T }>, options?: SendOptions): Promise<ReplyFor[T]>
+  /** Standalone device only: eligible conditional passkey ref → login ref. */
+  menuLinks?(origin: string, rpId: string, refs: string[]): Promise<Map<string, string>>
   /** Touch ID, or Deadbolt's window for the passphrase (`unlock-prompt`); hello follows when no `unlocked` push may. */
   unlockPrompt(): Promise<UnlockPromptReply>
 }

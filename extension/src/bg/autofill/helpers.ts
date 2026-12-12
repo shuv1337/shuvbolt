@@ -2,7 +2,8 @@
 // menu offers and what a pick asks the host for, the menu's site icons, and
 // how a host error reads. Nothing here holds state of its own.
 
-import { IDENTIFIER_ROLES, phoneLike, type FieldRole, type ToContent } from "../../messages"
+import { IDENTIFIER_ROLES, phoneLike, type FieldRole, type MenuPasskey, type ToContent } from "../../messages"
+import { loginRows } from "../../menu/choices"
 import type { Account, FieldRules, Want } from "../../protocol"
 import { exactSignInOrigin } from "../../auth-state"
 import { isProviderPage, provider as providerOf } from "../../signin"
@@ -59,9 +60,8 @@ export function oneRowEach(accounts: Account[], origin: string): Account[] {
   return accounts.filter((a) => a.signIn || !a.username || !via.has(a.username.trim().toLowerCase()))
 }
 
-/** How many rows the menu shows for these logins: a login with both a password and a sign-in-with has two. */
-export const menuRowCount = (accounts: Account[], focused: FieldRole) =>
-  accounts.reduce((n, a) => n + (a.signIn ? (a.hasPassword && focused !== "otp" ? 2 : 1) : 1), 0)
+export const menuRowCount = (accounts: Account[], focused: FieldRole, passkeys?: MenuPasskey[]) =>
+  loginRows(accounts, focused, passkeys).length
 
 /** Logins whose username is exactly `identifier`, ignoring case. */
 export function namedBy(accounts: Account[], identifier: string): Account[] {

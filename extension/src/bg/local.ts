@@ -11,7 +11,7 @@
 // outside the daemon.
 
 import type { Status } from "../messages"
-import { parseHostMessage, PROTOCOL, REPLY_TYPE, type Capability, type Change, type ErrorCode, type Reply, type ReplyFor, type RequestBody, type UnlockPromptReply } from "../protocol"
+import { isRef, parseHostMessage, PROTOCOL, REPLY_TYPE, type Capability, type Change, type ErrorCode, type Reply, type ReplyFor, type RequestBody, type UnlockPromptReply } from "../protocol"
 import { cancelled, HostError, type Listener, type SendOptions, type VaultBackend } from "./backend"
 import { appendLearnLine, deleteLearnLog, learnLog, learnSession } from "./learn-log"
 import { VAULT_EVENT, VAULT_LOCK, VAULT_REQUEST, type VaultEventMessage, type VaultRequest, type VaultResponse } from "./vault-messages"
@@ -19,8 +19,9 @@ import { VAULT_EVENT, VAULT_LOCK, VAULT_REQUEST, type VaultEventMessage, type Va
 export const OFFSCREEN_PAGE = "offscreen.html"
 export const VAULT_PAGE = "vault.html"
 const TIMEOUT_MS = 30_000
-/** Page requests that run the passphrase KDF, or wait on another device. */
-const SLOW_MS: Partial<Record<string, number>> = {
+/** Optional grouping gets a short deadline; KDF and pairing need longer. */
+const PAGE_TIMEOUT_MS: Partial<Record<string, number>> = {
+  "menu-links": 500,
   create: 120_000,
   unlock: 120_000,
   "join-start": 120_000,
@@ -264,14 +265,24 @@ export class LocalVault implements VaultBackend {
   async page<T = unknown>(body: { type: string; [key: string]: unknown }): Promise<PageReply<T>> {
     let reply: PageReply<T>
     try {
-      reply = await this.ask("page", body, SLOW_MS[body.type] ?? TIMEOUT_MS, (json) => JSON.parse(json) as PageReply<T>, body.type === "unlock")
+      reply = await this.ask("page", body, PAGE_TIMEOUT_MS[body.type] ?? TIMEOUT_MS, (json) => JSON.parse(json) as PageReply<T>, body.type === "unlock")
     } catch (err) {
       if (err instanceof HostError && err.code === "rate_limited") return { error: { code: err.code, message: err.message } }
       return { error: { code: null, message: (err as Error).message } }
     }
-    if (!("error" in reply) && body.type !== "clear-passkey-grace") this.used()
+    if (!("error" in reply) && body.type !== "clear-passkey-grace" && body.type !== "menu-links") this.used()
     if (["create", "unlock", "join-finish", "lock", "forget"].includes(body.type)) await this.hello()
     return reply
+  }
+
+  async menuLinks(origin: string, rpId: string, refs: string[]): Promise<Map<string, string>> {
+    const reply = await this.page<Record<string, unknown>>({ type: "menu-links", origin, rpId, refs })
+    const links = new Map<string, string>()
+    if ("ok" in reply) for (const ref of refs) {
+      const parent = reply.ok?.[ref]
+      if (isRef(parent) && parent !== ref && parent.split(":")[0] === ref.split(":")[0]) links.set(ref, parent)
+    }
+    return links
   }
 
   async clearPasskeyGrace(): Promise<void> {

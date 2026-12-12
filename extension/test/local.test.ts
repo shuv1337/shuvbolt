@@ -37,6 +37,28 @@ beforeEach(() => {
 })
 
 describe("LocalVault", () => {
+  test("menu links use the passive worker channel and accept only exact requested same-vault pairs", async () => {
+    const ref = (item: string, vault = "a") => `${vault.repeat(64)}:${item.repeat(32)}`
+    const refs = [ref("1"), ref("2"), ref("3"), ref("4")]
+    const { off, asked } = offscreen(() => null, () => ({
+      ok: { [ref("1")]: ref("5"), [ref("2")]: ref("5", "b"), [ref("3")]: "short", [ref("4")]: ref("4"), [ref("6")]: ref("5") },
+    }))
+    const vault = new LocalVault(off)
+    let uses = 0
+    vault.used = () => uses++
+    expect(await vault.menuLinks("https://www.example.com", "example.com", refs)).toEqual(new Map([[ref("1"), ref("5")]]))
+    expect(asked.map(({ kind, json }) => [kind, JSON.parse(json)])).toEqual([
+      ["page", { type: "menu-links", origin: "https://www.example.com", rpId: "example.com", refs }],
+    ])
+    expect(uses).toBe(0)
+  })
+
+  test("a stalled menu link lookup returns no links within the short menu deadline", async () => {
+    const vault = new LocalVault({ request: () => new Promise(() => {}), lock: async () => {} })
+    const ref = `${"a".repeat(64)}:${"1".repeat(32)}`
+    expect(await vault.menuLinks("https://www.example.com", "example.com", [ref])).toEqual(new Map())
+  }, 2000)
+
   test("hello says where the device stands, as its own", async () => {
     for (const [said, state] of [
       ["ready", "ready"],

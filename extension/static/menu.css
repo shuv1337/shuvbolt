@@ -38,7 +38,7 @@
 
 html,
 body {
-  overflow: hidden;
+  overflow: clip;
   background: transparent;
 }
 

@@ -72,6 +72,7 @@ interface PageReport extends FrameTarget {
 
 /** Passkeys a waiting autofill sign-in offers in the inline menu (see bg/passkeys.ts). */
 export interface MenuPasskeys {
+  menuChanged?: (target: FrameTarget) => void
   menuPasskeys(target: FrameTarget, focused: FieldRole): MenuPasskey[]
   /** Null when `ref` isn't one of them. */
   menuPick(target: FrameTarget, ref: string): Promise<PickReply | null>
@@ -135,11 +136,22 @@ export class Autofill {
       void this.flows.endAll()
       this.closeMenus(was)
     })
+    if (passkeys) passkeys.menuChanged = (target) => this.refreshPasskeys(target)
     // After the listener above, so a menu that unlocked lists afresh. A menu
     // kept to be read goes once read, unless it's a locked menu again.
     this.unlocker = new Unlocker(host, (p) => this.resumeUnlock(p), () => {
       if (this.host.status.state !== "locked") this.closeMenus()
     })
+  }
+
+  /** Only the still-open login menus of the requesting document. */
+  private refreshPasskeys(target: FrameTarget) {
+    this.sweep()
+    for (const [token, t] of this.tokens) {
+      if (!t.menuDocumentId || t.picked || t.notice || t.generate || t.focused === "otp") continue
+      if (t.documentId !== target.documentId || t.tabId !== target.tabId || t.frameId !== target.frameId || t.origin !== target.origin) continue
+      void chrome.runtime.sendMessage({ type: "db:menu-refresh", token } satisfies MenuRefresh).catch(() => {})
+    }
   }
 
   /**
@@ -222,11 +234,11 @@ export class Autofill {
 
   /** How many rows menu `t` lists from `reply`, as menuLoad shows them. */
   private menuRows(t: MenuToken, reply: ListReply | null): number {
-    const passkeys = this.passkeys?.menuPasskeys(t, t.focused).length ?? 0
-    if (!reply) return passkeys
+    const passkeys = this.passkeys?.menuPasskeys(t, t.focused)
+    if (!reply) return passkeys?.length ?? 0
     const each = IDENTIFIER_ROLES.includes(t.focused) ? oneRowEach(reply.accounts, t.origin) : reply.accounts
     const accounts = menuAccounts(each, t.focused, t.roles).filter((a) => !t.only || t.only.includes(a.ref))
-    return menuRowCount(accounts, t.focused) + passkeys
+    return menuRowCount(accounts, t.focused, passkeys)
   }
 
   /** Notified when an origin's cached list should be dropped (e.g. UniversalSignIn's cache). */
@@ -412,7 +424,10 @@ export class Autofill {
         if (matches.length) {
           shown = matches
           only = matches.map((a) => a.ref)
-        } else if (!again) shown = []
+        } else if (!again) {
+          shown = []
+          only = [] // A standalone passkey can still open this menu.
+        }
       } else if (later && isAccountPage(target.origin)) {
         const account = pageAccountOf(pageAccount)
         const matches = account ? namedBy(shown, account) : []
@@ -421,7 +436,7 @@ export class Autofill {
           only = matches.map((a) => a.ref)
         }
       }
-      rows = menuRowCount(shown, focused as FieldRole) + (this.passkeys?.menuPasskeys(target, focused as FieldRole).length ?? 0)
+      rows = menuRowCount(shown, focused as FieldRole, this.passkeys?.menuPasskeys(target, focused as FieldRole))
       // Explicitly opened on a top-frame password box with nothing saved for the site at all:
       // offer a generated password (minting a dedicated generator token) instead of a dead end.
       if (!rows && again && fallbackRules && reply && reply.accounts.length === 0) {
@@ -455,7 +470,6 @@ export class Autofill {
     if (t.generate) return { kind: "generate", site: new URL(t.origin).hostname }
     try {
       const reply = await this.list(t.origin)
-      const passkeys = this.passkeys?.menuPasskeys(t, t.focused)
       const accounts = menuAccounts(IDENTIFIER_ROLES.includes(t.focused) ? oneRowEach(reply.accounts, t.origin) : reply.accounts, t.focused, t.roles).filter((a) => !t.only || t.only.includes(a.ref))
       if (await this.promoteFallback(t, reply)) return { kind: "generate", site: new URL(t.origin).hostname }
       // One login on a site that asks for the username first: "Continue as …".
@@ -465,6 +479,7 @@ export class Autofill {
       // The picks that sign in, so their pill says "Signing in…" (the pick itself decides again).
       const signing = (await this.signsInHere(t)) ? await Promise.all(accounts.map((a) => (!a.signIn || a.hasPassword) && this.signInAllowed(t, a))) : []
       const signsInRefs = accounts.filter((_, i) => signing[i]).map((a) => a.ref)
+      const passkeys = this.passkeys?.menuPasskeys(t, t.focused)
       return { kind: "accounts", site: reply.site, accounts, focused: t.focused, ...(passkeys?.length ? { passkeys } : {}), ...(flow?.identifierFirst ? { continueAs: true } : {}), ...(signsInRefs.length ? { signsIn: signsInRefs } : {}), ...(icons ? { icons, reveal } : {}), ...(t.teach && this.host.capabilities.includes("site-recipe") ? { teach: true } : {}) }
     } catch {
       return { kind: "status", status: this.host.status }
@@ -478,9 +493,11 @@ export class Autofill {
   private async pickAccount(token: string, ref: string, sender: chrome.runtime.MessageSender): Promise<PickReply> {
     const t = await this.token(token, sender)
     // A generated-password menu or a notice pill lists no accounts to pick.
-    if (!t || t.generate || t.notice || (t.only && !t.only.includes(ref))) return { ok: false, message: "This menu has expired." }
-    const signedIn = await this.passkeys?.menuPick(t, ref)
-    if (signedIn) {
+    if (!t || t.generate || t.notice) return { ok: false, message: "This menu has expired." }
+    // `only` narrows logins. Passkeys have their own field and request eligibility.
+    if (this.passkeys?.menuPasskeys(t, t.focused).some((k) => k.ref === ref)) {
+      const signedIn = await this.passkeys.menuPick(t, ref)
+      if (!signedIn) return { ok: false, message: "This menu has expired." }
       if (signedIn.ok) {
         this.tokens.delete(token)
         await sendToFrame(t.owner ?? t, { type: "db:close-menu", token })
@@ -490,6 +507,7 @@ export class Autofill {
       else t.picked = true
       return signedIn
     }
+    if (t.only && !t.only.includes(ref)) return { ok: false, message: "This menu has expired." }
     const reply = await this.list(t.origin).catch(() => null)
     const account = reply?.accounts.find((a) => a.ref === ref)
     if (!account) return { ok: false, message: "That login isn't here anymore." }

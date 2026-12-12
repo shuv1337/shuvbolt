@@ -663,6 +663,8 @@ export interface MenuPasskey {
   ref: string
   vault: string
   username?: string
+  parent?: string
+  created?: string
 }
 
 /** The background's answer to the page's hook. `credential` holds base64url fields. */

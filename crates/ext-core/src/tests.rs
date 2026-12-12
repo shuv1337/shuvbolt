@@ -2,6 +2,7 @@
 //! run, Add device and Join, sync, and the store surviving a reload.
 
 mod files;
+mod menu_links;
 mod passkey_grace;
 
 use std::sync::{Arc, Mutex};
