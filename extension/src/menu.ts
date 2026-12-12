@@ -317,7 +317,7 @@ function row(item: Row, i: number): HTMLElement {
   const r = h(
     "button",
     // Rows aren't tab stops: the list is, and says which row is active (see listbox).
-    { class: `row${i === active ? " active" : ""}`, type: "button", role: "option", id: `row-${i}`, tabindex: "-1", "aria-selected": String(i === active) },
+    { class: `row${i === active ? " active" : ""}`, type: "button", role: "option", id: `${choosing ? "choice" : "row"}-${i}`, tabindex: "-1", "aria-selected": String(i === active) },
     tile,
     h("span", { class: "text" }, h("span", { class: "title" }, title), h("span", { class: "sub" }, sub)),
     tags.length ? h("span", { class: "tags" }, ...tags.map((t) => h("span", { class: "tag" }, t))) : null,
