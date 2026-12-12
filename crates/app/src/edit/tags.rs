@@ -30,7 +30,7 @@ pub fn suggestions(s: &App, f: &Form) -> Vec<String> {
         f.tags.iter().any(|t| fold_tag(t) == cf)
     };
     let mut ranked: Vec<(u8, String)> =
-        tag_counts(s.items.iter().map(|i| i.tags.iter().map(String::as_str)))
+        tag_counts(s.all_items().map(|i| i.tags.iter().map(String::as_str)))
             .into_iter()
             .filter_map(|(tag, _)| {
                 if held(&tag) {

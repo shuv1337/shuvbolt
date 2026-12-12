@@ -95,9 +95,19 @@ impl Default for Edit {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Choice {
+    Cancel,
+    LoginOnly,
+    Both,
+}
+
 pub struct Delete {
     pub id: String,
     pub label: String,
+    vault: Option<String>,
+    passkeys: Vec<String>,
+    choice: Choice,
     /// The confirm's button, naming what goes: "Delete login", "Delete SSH key".
     pub button: String,
     /// The request is on its way.
@@ -684,10 +694,18 @@ impl App {
             return;
         };
         if self.edit.delete.as_ref().is_none_or(|d| d.id != item.id) {
+            let keys = self.linked(&item.id);
             self.edit.delete = Some(Delete {
+                vault: self.list_vault.clone(),
+                passkeys: keys.iter().map(|k| k.item.id.clone()).collect(),
+                choice: Choice::LoginOnly,
                 id: item.id.clone(),
                 label: item.label.clone(),
-                button: format!("Delete {}", kind_noun(&item.kind)),
+                button: if keys.is_empty() {
+                    format!("Delete {}", kind_noun(&item.kind))
+                } else {
+                    "Delete login only".into()
+                },
                 busy: false,
                 error: None,
             });
@@ -696,6 +714,10 @@ impl App {
 
     /// The confirm's Delete (or ⏎).
     pub fn delete_now(&mut self) {
+        self.submit_delete(false);
+    }
+
+    fn submit_delete(&mut self, both: bool) {
         let Some(delete) = self.edit.delete.as_mut().filter(|d| !d.busy) else {
             return;
         };
@@ -703,7 +725,13 @@ impl App {
         delete.error = None;
         self.edit.seq += 1;
         self.daemon.send(Job::Remove {
+            vault: delete.vault.clone(),
             id: delete.id.clone(),
+            delete_linked_passkeys: if both {
+                delete.passkeys.clone()
+            } else {
+                vec![]
+            },
             seq: self.edit.seq,
         });
     }
@@ -735,7 +763,16 @@ impl App {
                             .get(at + 1)
                             .or_else(|| at.checked_sub(1).and_then(|p| visible.get(p)))
                     })
+                    .or_else(|| {
+                        visible
+                            .iter()
+                            .find(|i| i.id != item.id && self.row_selected(&i.id))
+                    })
                     .map(|i| i.id.clone());
+                self.passkeys.remove(&item.id);
+                for keys in self.passkeys.values_mut() {
+                    keys.retain(|k| k.item.id != item.id);
+                }
                 self.items.retain(|i| i.id != item.id);
                 self.select(next);
                 self.list();
@@ -744,6 +781,9 @@ impl App {
             Err(failure) => {
                 delete.busy = false;
                 delete.error = Some(sentence(&failure.message));
+                if !delete.passkeys.is_empty() {
+                    self.refresh();
+                }
             }
         }
     }
@@ -826,12 +866,13 @@ impl App {
 
     /// A new list landed: an item open in the form, or asked to be deleted,
     /// may have gone.
-    pub(crate) fn edit_items_landed(&mut self) {
-        let items = &self.items;
-        let gone = |id: &str| !items.iter().any(|i| i.id == id);
+    pub(crate) fn edit_items_landed(&mut self) -> Option<String> {
         if let Some(form) = &mut self.edit.form
             && !form.saving
-            && form.id.as_deref().is_some_and(gone)
+            && form
+                .id
+                .as_deref()
+                .is_some_and(|id| !self.items.iter().any(|i| i.id == id))
         {
             form.conflict = Some(Conflict::Deleted);
         }
@@ -839,10 +880,19 @@ impl App {
             .edit
             .delete
             .as_ref()
-            .is_some_and(|d| !d.busy && gone(&d.id))
+            .is_some_and(|d| !d.busy && !self.all_items().any(|i| i.id == d.id))
         {
             self.edit.delete = None;
+        } else if let Some(d) = &self.edit.delete
+            && !d.busy
+            && d.passkeys
+                .iter()
+                .ne(self.linked(&d.id).iter().map(|key| &key.item.id))
+        {
+            self.edit.delete = None;
+            return Some("Linked passkeys changed. Review them and try again.".into());
         }
+        None
     }
 
     /// Wipes the form and drops replies still on their way.
@@ -925,9 +975,25 @@ impl App {
             self.ask_delete();
             return Some(true);
         }
-        let delete = self.edit.delete.as_ref()?;
+        let delete = self.edit.delete.as_mut()?;
         match ev.key {
-            Key::Enter if ev.mods == rune::Mods::default() => self.delete_now(),
+            Key::Tab | Key::Left | Key::Right | Key::Up | Key::Down
+                if !delete.passkeys.is_empty() && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt =>
+            {
+                use Choice::*;
+                let back = ev.mods.shift || matches!(ev.key, Key::Left | Key::Up);
+                delete.choice = match (delete.choice, back) {
+                    (Cancel, false) | (Both, true) => LoginOnly,
+                    (LoginOnly, false) | (Cancel, true) => Both,
+                    (Both, false) | (LoginOnly, true) => Cancel,
+                };
+                tx.scroll_into_view("delete-confirm");
+            }
+            Key::Enter if ev.mods == rune::Mods::default() => match delete.choice {
+                Choice::Cancel => self.cancel_delete(),
+                Choice::LoginOnly => self.delete_now(),
+                Choice::Both => self.submit_delete(true),
+            },
             Key::Escape if !delete.busy => self.cancel_delete(),
             Key::Escape | Key::Enter => {}
             // Moving on cancels it.

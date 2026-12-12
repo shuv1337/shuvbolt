@@ -168,7 +168,8 @@ pub fn view(s: &App, k: &Kit) -> El {
         .pt(14.0)
         .pb(16.0)
         .gap(12.0)
-        .child(head);
+        .child(head)
+        .children(crate::vault::page::passkeys(s, k, item));
 
     if let Some(full) = full {
         let mut primary_specs = Vec::new();

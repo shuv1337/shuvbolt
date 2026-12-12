@@ -111,7 +111,9 @@ pub enum Job {
         seq: u64,
     },
     Remove {
+        vault: Option<String>,
         id: String,
+        delete_linked_passkeys: Vec<String>,
         seq: u64,
     },
     /// Writes an item's file field to `path`: the daemon sends its contents
@@ -225,7 +227,7 @@ pub enum Done {
     Locked(Result<(), Failure>),
     Items {
         generation: u64,
-        result: Result<Vec<ItemInfo>, Failure>,
+        result: Result<deadbolt_proto::daemon::accounts::Accounts, Failure>,
     },
     Item {
         seq: u64,

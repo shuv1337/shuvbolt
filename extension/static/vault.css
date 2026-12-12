@@ -423,8 +423,51 @@ main {
 }
 
 .list .item .title {
+  overflow-wrap: anywhere;
   color: var(--text-strong);
   font-weight: var(--weight-medium);
+}
+
+.passkey-count {
+  flex: none;
+  color: var(--muted);
+  font-size: 12px;
+  background: var(--layer-02);
+  padding: 3px 7px;
+  border-radius: var(--radius-sm);
+}
+
+.passkeys .item > svg {
+  width: 16px;
+  height: 16px;
+  color: var(--muted);
+}
+
+.delete-login {
+  background: var(--bg);
+  color: var(--text);
+  border: 0;
+  border-radius: var(--radius-lg);
+  box-shadow: var(--elevation-raised);
+  padding: 24px;
+  max-width: min(90vw, 540px);
+  overflow-wrap: anywhere;
+}
+
+.delete-login h2 {
+  margin-bottom: 8px;
+}
+
+@media (prefers-color-scheme: dark) {
+  .delete-login::backdrop {
+    background: #0008;
+  }
+}
+
+.delete-login .row-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  margin-top: 20px;
 }
 
 .list .item .detail {
@@ -433,6 +476,11 @@ main {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.list.passkeys .item .detail {
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .list .empty {

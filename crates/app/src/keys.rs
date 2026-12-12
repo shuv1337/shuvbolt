@@ -40,7 +40,7 @@ pub const SHORTCUTS: &[(&[&str], &str)] = &[
 /// Where the keys are, past the search.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Nav {
-    /// ⇥ moved into the item: the name of the shown field the keys act on.
+    /// ⇥ moved into the item: a field name or a linked passkey row key.
     /// A name, not an index: a sync or an edit that adds or removes a field
     /// can't make ⏎ copy whatever field took its place.
     pub field: Option<String>,
@@ -96,6 +96,26 @@ pub(crate) fn step(ev: &KeyEvent, letters: bool) -> Option<isize> {
 }
 
 impl App {
+    fn detail_rows(&self) -> Vec<String> {
+        let keys = self.selected_links();
+        let mut rows: Vec<_> = keys.iter().map(|k| k.item.id.clone()).collect();
+        if self.panel.is_none() {
+            rows.extend(self.shown_fields().iter().map(|f| f.name.clone()));
+        }
+        rows
+    }
+
+    pub(crate) fn parent_login(&self) -> Option<String> {
+        self.passkeys
+            .keys()
+            .find(|id| self.selected.as_ref() != Some(id) && self.row_selected(id))
+            .cloned()
+    }
+
+    fn selected_links(&self) -> &[deadbolt_proto::daemon::accounts::LinkedPasskey] {
+        self.linked(self.selected.as_deref().unwrap_or_default())
+    }
+
     /// The selected item's fields as its page shows them, in order.
     pub fn shown_fields(&self) -> Vec<&FieldInfo> {
         let Some(item) = self.selected_item() else {
@@ -133,6 +153,11 @@ impl App {
             return Some(self.palette_window_key(ev, tx));
         }
         if self.panel.is_some() {
+            if ev.key == Key::Tab && !self.selected_links().is_empty()
+                || self.nav.field.is_some() && !chord(ev, 'k')
+            {
+                return self.detail_key(ev, tx);
+            }
             return chord(ev, 'k').then(|| {
                 self.open_palette();
                 true
@@ -223,15 +248,26 @@ impl App {
             self.open_site(tx);
             return Some(true);
         }
+        if ev.key == Key::Escape
+            && let Some(login) = self.parent_login()
+        {
+            self.press_row(&login, tx);
+            return Some(true);
+        }
+        self.detail_key(ev, tx)
+    }
+
+    fn detail_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
         if self.nav.field.is_some() {
             return self.field_key(ev, tx);
         }
         if ev.key == Key::Tab && !ev.mods.cmd && !ev.mods.alt && !ev.mods.ctrl {
             if !ev.mods.shift
-                && let Some(first) = self.shown_fields().first()
+                && let Some(first) = self.detail_rows().into_iter().next()
             {
                 tx.instant();
-                self.nav.field = Some(first.name.clone());
+                tx.scroll_into_view(format!("field-{first}"));
+                self.nav.field = Some(first);
                 self.search.focused = false;
             }
             return Some(true);
@@ -249,11 +285,7 @@ impl App {
     /// shows or hides a secret, ↵ copies it, and ⇥ or Esc go back to the search.
     /// `None` for keys it leaves to the vault (⌘L, ⌘F, ⌘N, ⌘E, ⌘⌫, ⇧⌘I, ⇧⌘B, typing).
     fn field_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> Option<bool> {
-        let names: Vec<String> = self
-            .shown_fields()
-            .into_iter()
-            .map(|f| f.name.clone())
-            .collect();
+        let names = self.detail_rows();
         let Some(at) = self
             .nav
             .field
@@ -286,21 +318,25 @@ impl App {
             tx.scroll_into_view(format!("field-{}", names[next]));
             return Some(true);
         }
-        let field = self.shown_fields()[at].clone();
+        let name = &names[at];
         match &ev.key {
             Key::Tab | Key::Escape if !ev.mods.cmd && !ev.mods.alt && !ev.mods.ctrl => {
                 tx.instant();
                 self.leave_fields();
             }
             Key::Text(t) if t == " " && plain(ev) => {
-                if is_secret(&field.kind) && field.kind != "otp" {
-                    self.toggle_reveal(&field.name);
+                if self
+                    .focused_field()
+                    .is_some_and(|f| is_secret(&f.kind) && f.kind != "otp")
+                {
+                    self.toggle_reveal(name);
                 }
             }
             Key::Enter if !ev.mods.cmd && !ev.mods.ctrl && (ev.mods.shift || ev.mods.alt) => {
                 return Some(self.list_key(ev, tx));
             }
-            Key::Enter if plain(ev) => self.copy_field(&field.name, tx),
+            Key::Enter if plain(ev) && at < self.selected_links().len() => self.press_row(name, tx),
+            Key::Enter if plain(ev) => self.copy_field(name, tx),
             // Typing goes back to the search with what was typed (`vault_key` / `search`).
             Key::Text(t)
                 if !ev.mods.cmd && !ev.mods.alt && !ev.mods.ctrl && !t.trim().is_empty() =>

@@ -93,7 +93,7 @@ fn answer_list(rt: &mut Runtime<App>, items: &[ItemInfo]) {
         s.apply(
             Done::Items {
                 generation,
-                result: Ok(items),
+                result: Ok(crate::accounts(items)),
             },
             tx,
         );
@@ -775,7 +775,7 @@ fn the_list_holds_still_during_the_confirmation() {
         Done::Changed(Change::Resync),
         Done::Items {
             generation: rt.state.generation(),
-            result: Ok(moved),
+            result: Ok(crate::accounts(moved)),
         },
     ] {
         replies.send(done).unwrap();
@@ -1218,7 +1218,7 @@ fn a_hidden_panel_fetches_and_holds_nothing() {
         Done::Status(Some(status.clone())),
         Done::Items {
             generation,
-            result: Ok(items),
+            result: Ok(crate::accounts(items)),
         },
         Done::Item {
             seq,
@@ -1448,6 +1448,21 @@ fn focused_row(rt: &Runtime<App>) -> Option<String> {
         .into_iter()
         .find(|e| e.focused && e.key.as_deref().is_some_and(|k| k.starts_with("item-")))
         .and_then(|e| e.key)
+}
+
+#[test]
+fn linked_panel_navigation_returns_to_the_login_before_dismissing() {
+    let mut rt = runtime("account", true);
+    let login = rt.state.selected.clone();
+    for k in [Key::Tab, Key::Down, Key::Enter] {
+        rt.key(key(k));
+        frames(&mut rt, 3);
+    }
+    assert_eq!(rt.state.selected_item().unwrap().kind, "passkey");
+    rt.key(key(Key::Escape));
+    frames(&mut rt, 3);
+    assert_eq!(rt.state.selected, login);
+    assert!(matches!(phase(&rt), Phase::Open));
 }
 
 /// Rows never take the search's focus: Tab passes them by, and after a

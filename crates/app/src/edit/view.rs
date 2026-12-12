@@ -15,7 +15,7 @@ use rune_kit::{
 };
 
 use super::generator::{generator, rotate_actions};
-use super::{Conflict, Delete, Field, Form, Input, editable, type_matches};
+use super::{Choice, Conflict, Delete, Field, Form, Input, editable, type_matches};
 use crate::model::{App, title_case};
 use crate::view::theme::{PLUS, REGENERATE, STAR, STAR_FILL, TRASH, kind_icon, kind_name};
 use crate::view::{Notice, Severity};
@@ -665,6 +665,18 @@ pub fn item_actions(s: &App, k: &Kit) -> El {
 /// "Delete “GitHub”?" in place, on a dim red surface, grown from the delete button.
 pub fn confirm(k: &Kit, d: &Delete) -> El {
     let red = k.c.danger.fg;
+    let count = d.passkeys.len();
+    let focus = |choice, button: El| {
+        if count > 0 && !d.busy && d.choice == choice {
+            button.focus_selected(true).box_shadow(Shadow {
+                spread: 2.0,
+                color: k.c.text_accent,
+                ..Shadow::default()
+            })
+        } else {
+            button
+        }
+    };
     let body = col()
         .key("words")
         .w_full()
@@ -677,12 +689,16 @@ pub fn confirm(k: &Kit, d: &Delete) -> El {
                 .truncate_fade(),
         )
         .child(
-            text("It’s deleted on all your devices.")
-                .key("body")
-                .font(k.ty.text_small)
-                .color(k.c.text_muted)
-                .wrap()
-                .w_full(),
+            text(if count == 0 {
+                "It’s deleted on all your devices."
+            } else {
+                "This applies to all your devices. Passkeys you keep appear as separate items."
+            })
+            .key("body")
+            .font(k.ty.text_small)
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full(),
         )
         .children(d.error.as_deref().map(|e| problem(k, "problem", e)));
     col()
@@ -709,24 +725,42 @@ pub fn confirm(k: &Kit, d: &Delete) -> El {
                 .w_full()
                 .gap(8.0)
                 .child(spacer())
-                .child(
+                .child(focus(
+                    Choice::Cancel,
                     Button::new("Cancel")
                         .variant(ButtonVariant::GhostMuted)
                         .disabled(d.busy)
                         .on_press(|s: &mut App| s.cancel_delete())
                         .build(k)
                         .key("cancel"),
-                )
-                .child(
+                ))
+                .child(focus(
+                    Choice::LoginOnly,
                     Button::new(if d.busy { "Deleting…" } else { &d.button })
                         .rolling("delete-label")
-                        .variant(ButtonVariant::Danger)
+                        .variant(if count > 0 {
+                            ButtonVariant::Contrast
+                        } else {
+                            ButtonVariant::Danger
+                        })
                         .disabled(d.busy)
                         .on_press(|s: &mut App| s.delete_now())
                         .build(k)
                         .key("delete-now"),
-                ),
+                )),
         )
+        .children((count > 0).then(|| {
+            let noun = deadbolt_proto::daemon::noun("passkey", count);
+            row().w_full().child(spacer()).child(focus(
+                Choice::Both,
+                Button::new(format!("Delete login and {count} {noun}"))
+                    .variant(ButtonVariant::Danger)
+                    .disabled(d.busy)
+                    .on_press(|s: &mut App| s.submit_delete(true))
+                    .build(k)
+                    .key("delete-both"),
+            ))
+        }))
 }
 
 /// The toolbar's New button.

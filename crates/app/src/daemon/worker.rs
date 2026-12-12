@@ -224,16 +224,14 @@ async fn run(paths: &Paths, launch: &Launch, vault: Option<String>, job: Job) ->
                 .map_err(Failure::from),
         ),
         Job::List { generation } => {
-            let command = Command::ItemList {
+            let command = Command::AccountList {
                 vault: vault.clone(),
                 query: Vec::new(),
-                kind: None,
-                deleted: false,
                 tags: Vec::new(),
                 favorites: false,
             };
             let result = call(paths, command, |r| match r {
-                Reply::Items { items } => Some(items),
+                Reply::Accounts(accounts) => Some(accounts),
                 _ => None,
             })
             .await;
@@ -424,10 +422,15 @@ async fn run(paths: &Paths, launch: &Launch, vault: Option<String>, job: Job) ->
                 result,
             }
         }
-        Job::Remove { id, seq } => {
+        Job::Remove {
+            vault,
+            id,
+            delete_linked_passkeys,
+            seq,
+        } => {
             let command = Command::ItemRemove {
-                delete_linked_passkeys: vec![],
-                vault: vault.clone(),
+                delete_linked_passkeys,
+                vault,
                 query: vec![id],
             };
             Done::Removed {
@@ -552,6 +555,9 @@ async fn values(
         deleted: false,
     };
     let got = item(paths, command).await?;
+    if got.id != id {
+        return Err(Failure::new("This item is no longer available."));
+    }
     if code_field(&got.fields).is_some() {
         Ok(Values::with_code(got, code(paths, vault, id).await))
     } else {

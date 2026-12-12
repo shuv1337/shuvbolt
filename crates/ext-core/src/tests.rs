@@ -191,6 +191,7 @@ async fn the_store_survives_a_reload_from_indexeddb() {
     f.device
         .browser(save("https://example.com", "ada", "hunter22!x"))
         .await;
+    let key = register_key(&f.device).await;
     ok(&f.device, json!({"type": "lock"})).await;
     let reloaded = device(files::reload(&persist.lock().unwrap()));
     assert_eq!(reloaded.device.status(), HostStatus::Locked);
@@ -201,6 +202,9 @@ async fn the_store_survives_a_reload_from_indexeddb() {
     .await;
     let items = ok(&reloaded.device, json!({"type": "items"})).await;
     assert_eq!(items["items"].as_array().unwrap().len(), 1);
+    let login = &items["items"][0]["id"];
+    let page = ok(&reloaded.device, json!({"type": "item", "id": login})).await;
+    assert_eq!(page["passkeys"][0]["item"]["id"], key);
 }
 
 async fn eventually<T>(mut probe: impl AsyncFnMut() -> Option<T>) -> T {
@@ -270,6 +274,11 @@ async fn a_new_device_joins_with_the_code_another_shows_and_items_replicate() {
     let devices = ok(&a.device, json!({"type": "devices"})).await;
     assert_eq!(devices["devices"].as_array().unwrap().len(), 2);
     passkey_grace::paired_passkeys(&a.device, &b.device).await;
+    let synced = ok(&b.device, json!({"type": "items"})).await;
+    assert_eq!(synced["items"].as_array().unwrap().len(), 2);
+    let linked = synced["counts"].as_object().unwrap();
+    assert_eq!(linked.len(), 1);
+    assert_eq!(linked.values().next().unwrap(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -300,6 +309,61 @@ async fn cancelling_a_join_before_the_passphrase_saves_nothing() {
 
 fn request(value: Value) -> Request {
     serde_json::from_value(value).unwrap()
+}
+
+async fn register_key(d: &Device) -> String {
+    let Body::PasskeyCreated(made) = d.browser(request(json!({
+        "type": "passkey-create", "origin": "https://example.com", "challenge": "AAECAwQFBgcICQoLDA0ODw",
+        "user": {"id": "dXNlcg", "name": "ada"}, "userVerification": "required",
+        "passphrase": "correct horse battery"
+    }))).await else { panic!("registration failed") };
+    let key: deadbolt_proto::daemon::LoginRef = made.passkey.parse().unwrap();
+    key.item
+}
+
+#[tokio::test]
+async fn vault_page_groups_registered_keys_and_checks_delete_consent() {
+    for both in [false, true] {
+        let f = device(Files::memory());
+        let d = &f.device;
+        create(d).await;
+        let origin = "https://example.com";
+        d.browser(save(origin, "ada", "login-secret")).await;
+        let ids = [register_key(d).await, register_key(d).await];
+        let groups = ok(d, json!({"type":"items"})).await;
+        let items = groups["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["kind"], "login");
+        let login = items[0]["id"].as_str().unwrap();
+        assert_eq!(groups["counts"][login], 2);
+        assert!(!groups.to_string().contains("login-secret"));
+        let hit = ok(d, json!({"type":"items","query":ids[0]})).await;
+        assert_eq!(hit["items"], groups["items"]);
+        let vault = &groups["vault"];
+        let detail = ok(d, json!({"type":"item","id":login,"vault":vault})).await;
+        let keys = detail["passkeys"].as_array().unwrap();
+        assert_eq!(keys.len(), 2);
+        for key in keys {
+            assert_eq!(key["rp_id"], "example.com");
+            assert!(key["credential_short"].as_str().unwrap().len() >= 8);
+            assert_eq!(key["item"]["fields"], json!([]));
+            let id = &key["item"]["id"];
+            let child = ok(d, json!({"type":"item","id":id,"vault":vault})).await;
+            assert_eq!(child["item"]["id"], *id);
+            assert!(!child.to_string().contains("linked-login"));
+            assert!(!child.to_string().contains("private-key"));
+        }
+        let mut delete = json!({"type":"item-remove","id":login,"vault":vault,
+                                "delete_linked_passkeys":[ids[0]]});
+        assert!(page(d, delete.clone()).await.is_err());
+        assert_eq!(ok(d, json!({"type":"items"})).await, groups);
+        delete["delete_linked_passkeys"] = if both { json!(ids) } else { json!([]) };
+        ok(d, delete).await;
+        let left = ok(d, json!({"type":"items"})).await;
+        let left = left["items"].as_array().unwrap();
+        assert_eq!(left.len(), if both { 0 } else { 2 });
+        assert!(left.iter().all(|i| i["kind"] == "passkey"));
+    }
 }
 
 #[tokio::test]

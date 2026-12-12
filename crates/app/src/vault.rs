@@ -57,6 +57,7 @@ pub fn view(
     inset: f32,
     reduced_motion: bool,
     palette: Option<f32>,
+    width: f32,
     layer: &mut Vec<El>,
 ) -> El {
     let section = s.pane.section();
@@ -65,7 +66,7 @@ pub fn view(
         VaultPane::Devices => crate::devices::page(s, k),
         VaultPane::Activity => crate::activity::page(s, k),
         VaultPane::Item | VaultPane::Import | VaultPane::Install | VaultPane::Trash => {
-            items(s, k, layer)
+            items(s, k, width, layer)
         }
     }
     .transition(instant());
@@ -73,7 +74,7 @@ pub fn view(
     // into its band, the rail saying where they are.
     let toolbar = if section == Section::Items {
         let toolbar = Toolbar::new();
-        let toolbar = if lists(s) {
+        let toolbar = if lists(s, width) {
             toolbar.leading(search(s, k))
         } else {
             toolbar
@@ -129,19 +130,25 @@ pub fn view(
 
 /// Whether Items shows its list: not in an empty vault, whose page is the
 /// way to add the first item.
-fn lists(s: &App) -> bool {
-    !s.loaded || !s.items.is_empty()
+fn lists(s: &App, width: f32) -> bool {
+    // Leave enough space for both delete choices even at the minimum width.
+    let narrow_confirm = width < RAIL_W + LIST_W + 360.0
+        && s.edit
+            .delete
+            .as_ref()
+            .is_some_and(|d| !s.linked(&d.id).is_empty());
+    !narrow_confirm && (!s.loaded || !s.items.is_empty())
 }
 
 /// Items: the list, and the item's page beside it, or Recently Deleted in
 /// its place.
-fn items(s: &App, k: &Kit, layer: &mut Vec<El>) -> El {
+fn items(s: &App, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
     let page = if s.trash_open() {
         crate::trash::page(s, k)
     } else {
         page::pane(s, k, layer)
     };
-    if !lists(s) {
+    if !lists(s, width) {
         return page;
     }
     let visible = s.visible_at();
@@ -364,6 +371,7 @@ fn rows_of(s: &App, k: &Kit, visible: &[usize]) -> El {
             };
             let on = lit(s, item);
             let url = row_url(s, item);
+            let count = s.linked(&item.id).len();
             rune::memo(
                 format!("item-{}", item.id),
                 (
@@ -373,8 +381,9 @@ fn rows_of(s: &App, k: &Kit, visible: &[usize]) -> El {
                     item.favorite,
                     on,
                     url,
+                    count,
                 ),
-                || list_row(&k, item, on, url, true),
+                || list_row(&k, item, on, url, count),
             )
         },
     )
@@ -385,7 +394,7 @@ fn rows_of(s: &App, k: &Kit, visible: &[usize]) -> El {
 /// is open in its place (Cancel lights it again).
 fn lit(s: &App, item: &ItemInfo) -> bool {
     let creating = s.edit.form.as_ref().is_some_and(crate::edit::Form::is_new);
-    !s.pane.replaces_item() && !creating && s.selected.as_deref() == Some(item.id.as_str())
+    !s.pane.replaces_item() && !creating && s.row_selected(&item.id)
 }
 
 /// Recently Deleted, quietly under the list: filled while it shows in the
@@ -469,17 +478,17 @@ fn row_icon(k: &Kit, item: &ItemInfo, on: bool, url: Option<&str>) -> El {
 }
 
 /// A row: the kind's glyph (or its site's mark), and the label over the
-/// detail, with a favorite's star where no heading says so (`star`). Rows
+/// detail, with a favorite's star and a count for linked passkeys. Rows
 /// take no focus: the keys stay with the search, and a press selects while
 /// the search keeps focus.
-fn list_row(k: &Kit, item: &ItemInfo, on: bool, url: Option<&str>, star: bool) -> El {
+fn list_row(k: &Kit, item: &ItemInfo, on: bool, url: Option<&str>, count: usize) -> El {
     let id = item.id.clone();
     let label = text(item.label.clone())
         .key("label")
         .font(k.ty.ui)
         .color(if on { k.c.text_strong } else { k.c.text_base })
         .truncate();
-    let top = if star && item.favorite {
+    let top = if item.favorite {
         row()
             .key("title-row")
             .w_full()
@@ -508,12 +517,26 @@ fn list_row(k: &Kit, item: &ItemInfo, on: bool, url: Option<&str>, star: bool) -
                 .color(k.c.text_faint)
                 .truncate(),
         );
+    let mut description = match &item.detail {
+        Some(d) => format!("{}, {d} · {}", item.label, noun(&item.kind, 1)),
+        None => format!("{}, {}", item.label, noun(&item.kind, 1)),
+    };
+    let badge = (count > 0).then(|| {
+        let label = format!("{count} {}", noun("passkey", count));
+        description.push_str(&format!(", {label}"));
+        row()
+            .key("passkey-count")
+            .h(20.0)
+            .px(6.0)
+            .center_y()
+            .radius(5.0)
+            .continuous_corners()
+            .fill(if on { k.c.layer_03 } else { k.c.layer_02 })
+            .child(text(label).font(k.ty.small).color(k.c.text_muted))
+    });
     row()
         .key(format!("item-{}", item.id))
-        .label(match &item.detail {
-            Some(d) => format!("{}, {d} · {}", item.label, noun(&item.kind, 1)),
-            None => format!("{}, {}", item.label, noun(&item.kind, 1)),
-        })
+        .label(description)
         .w_full()
         .h(ROW_H)
         .px(10.0)
@@ -533,6 +556,7 @@ fn list_row(k: &Kit, item: &ItemInfo, on: bool, url: Option<&str>, star: bool) -
         }))
         .child(row_icon(k, item, on, url))
         .child(lines)
+        .children(badge)
         .on_press_tx(move |s: &mut App, tx| s.press_row(&id, tx))
         .role("option")
         // A search replaces the list at once (an edit is instant: no
@@ -552,7 +576,7 @@ fn list_row(k: &Kit, item: &ItemInfo, on: bool, url: Option<&str>, star: bool) -
 impl App {
     /// A row pressed: the item replaces at once, unless the import view
     /// swaps back to it or a form gives way with its exit.
-    fn press_row(&mut self, id: &str, tx: &mut rune::Tx) {
+    pub(crate) fn press_row(&mut self, id: &str, tx: &mut rune::Tx) {
         if self.panel_inert() {
             return;
         }

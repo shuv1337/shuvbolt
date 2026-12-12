@@ -50,6 +50,18 @@ export interface Item {
   tags: string[]
 }
 
+export interface AccountList {
+  vault: string
+  items: Item[]
+  counts: Record<string, number>
+}
+
+export interface ItemPage {
+  vault: string
+  item: Item
+  passkeys: { item: Item; rp_id: string; created: string | null; credential_short: string }[]
+}
+
 export interface Device {
   id: string
   name: string | null

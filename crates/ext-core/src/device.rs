@@ -122,6 +122,8 @@ pub enum Page {
         #[serde(default)]
         vault: Option<String>,
         id: String,
+        #[serde(default)]
+        delete_linked_passkeys: Vec<String>,
     },
     Schemas,
     Password {
@@ -552,16 +554,35 @@ impl Device {
             }
             Page::Items { query } => {
                 let words: Vec<String> = query.split_whitespace().map(str::to_owned).collect();
-                let items: Vec<ItemInfo> =
-                    session.read(|engine| items::list(engine, None, &words, None, false))?;
-                Ok(json!({ "items": items }))
+                let groups = session
+                    .read(|engine| items::accounts::list(engine, None, &words, &[], false))?;
+                let counts: std::collections::BTreeMap<_, _> = groups
+                    .children
+                    .iter()
+                    .map(|(id, keys)| (id, keys.len()))
+                    .collect();
+                Ok(json!({ "vault": groups.vault, "items": groups.heads, "counts": counts }))
             }
-            Page::Item { vault, id } => {
-                let item = session.read(|engine| {
-                    items::get(engine, vault.as_deref(), &[id], true, false, &[], false)
-                })?;
-                Ok(page_item(item))
-            }
+            Page::Item { vault, id } => session.read(|engine| {
+                let vault = vault.as_deref();
+                let query = std::slice::from_ref(&id);
+                let item = items::get(engine, vault, query, true, false, &[], false)?;
+                if item.id != id {
+                    bail!("no such item");
+                }
+                let keys = if item.kind == "login" {
+                    items::accounts::list(engine, vault, query, &[], false)?
+                        .children
+                        .remove(&id)
+                        .unwrap_or_default()
+                } else {
+                    vec![]
+                };
+                let mut reply = page_item(item);
+                reply["passkeys"] = json!(keys);
+                reply["vault"] = json!(engine.resolve(vault)?.to_string());
+                Ok(reply)
+            }),
             Page::ItemNew { kind, name, fields } => {
                 let item =
                     session.with(|engine| items::create(engine, None, &kind, name, fields))?;
@@ -579,8 +600,16 @@ impl Device {
                 })?;
                 Ok(json!({ "item": item }))
             }
-            Page::ItemRemove { vault, id } => {
-                session.with(|engine| items::remove(engine, vault.as_deref(), &[id]))?;
+            Page::ItemRemove {
+                vault,
+                id,
+                delete_linked_passkeys,
+            } => {
+                session.with(|engine| {
+                    let vault = engine.resolve(vault.as_deref())?;
+                    let id = deadbolt_core::ItemId::from_bytes(deadbolt_core::unhex(&id)?);
+                    items::remove_id(engine, vault, id, &delete_linked_passkeys)
+                })?;
                 Ok(Value::Null)
             }
             Page::Schemas => Ok(schemas()),
