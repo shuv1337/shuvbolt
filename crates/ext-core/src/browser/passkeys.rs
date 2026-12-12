@@ -2,9 +2,11 @@
 //! sign-in, and the advisory WebAuthn signals. The passphrase is how this
 //! device verifies the user.
 
+use std::collections::BTreeMap;
+
 use anyhow::Result;
-use deadbolt_core::{VaultId, passkeys::user_text};
-use deadbolt_engine::{fail, items, passkeys};
+use deadbolt_core::{VaultId, accounts::linked_login, passkeys::user_text};
+use deadbolt_engine::{autofill, fail, items, passkeys};
 use deadbolt_proto::browser::{
     Body, CredentialSignal, Passkey, PasskeyAssertion, PasskeyCreate, PasskeyCreated, PasskeyGet,
     PasskeyList, Passkeys,
@@ -18,6 +20,30 @@ use super::{
 use crate::session::{Session, WallClock, lock};
 
 impl Session {
+    /// Project only the two refs, from one live snapshot. A missing,
+    /// unlinked or no longer eligible item contributes no relationship.
+    pub(crate) fn menu_links(
+        &self,
+        origin: &str,
+        rp: &str,
+        refs: Vec<String>,
+    ) -> Result<BTreeMap<String, String>> {
+        let rp = passkeys::rp_id(origin, Some(rp))?;
+        let site = autofill::site(origin)?;
+        self.read(|s| {
+            self.check_open()?;
+            Ok(refs
+                .into_iter()
+                .filter_map(|key| {
+                    let (vault, item) = passkeys::find(s, &key.parse().ok()?, &rp).ok()?;
+                    let login = autofill::login_ref(&vault, &linked_login(&item)?);
+                    autofill::find(s, &login, &site).ok()?;
+                    Some((key, login.to_string()))
+                })
+                .collect())
+        })
+    }
+
     pub(super) fn passkey_list(&self, list: PasskeyList) -> Answer {
         check_page(&list.origin, list.rp_id.as_deref())?;
         take(&mut lock(&self.limits).passkeys)?;

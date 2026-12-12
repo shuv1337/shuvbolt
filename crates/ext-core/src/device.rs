@@ -132,6 +132,13 @@ pub enum Page {
         current: Secret,
         passphrase: Secret,
     },
+    /// Background only: the conditional request's already allowed passkeys.
+    MenuLinks {
+        origin: String,
+        #[serde(rename = "rpId")]
+        rp_id: String,
+        refs: Vec<String>,
+    },
     PasskeyGrace,
     SetPasskeyGrace {
         seconds: u64,
@@ -599,6 +606,13 @@ impl Device {
                 lock(&session.passkey_grace).clear();
                 Ok(Value::Null)
             }),
+            Page::MenuLinks {
+                origin,
+                rp_id,
+                refs,
+            } => Ok(serde_json::to_value(
+                session.menu_links(&origin, &rp_id, refs)?,
+            )?),
             Page::PasskeyGrace => session.read(|_| {
                 session.check_open()?;
                 Ok(json!({ "seconds": session.passkey_grace_seconds() }))
