@@ -4201,6 +4201,8 @@ fn ssh_key_items() {
     assert_eq!(a.run(&["get", "copy"]), public);
     assert_eq!(a.run(&["get", "copy", "-f", "fingerprint"]), fingerprint);
 }
+#[path = "cli/accounts.rs"]
+mod accounts;
 #[path = "cli/broker.rs"]
 mod broker;
 #[path = "cli/browser_fill.rs"]

@@ -426,6 +426,7 @@ async fn run(paths: &Paths, launch: &Launch, vault: Option<String>, job: Job) ->
         }
         Job::Remove { id, seq } => {
             let command = Command::ItemRemove {
+                delete_linked_passkeys: vec![],
                 vault: vault.clone(),
                 query: vec![id],
             };

@@ -4,6 +4,8 @@ use deadbolt_proto::daemon::Reference;
 
 use crate::testing::engine as loaded;
 
+mod accounts;
+
 fn count(s: &Engine) -> usize {
     let vault = s.resolve(None).unwrap();
     s.vault(&vault).items().len()

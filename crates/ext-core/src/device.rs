@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow, bail};
 use deadbolt_core::listing::{KINDS, primary_field};
-use deadbolt_core::{DeviceId, schema, site_password};
+use deadbolt_core::{DeviceId, accounts, schema, site_password};
 use deadbolt_engine::store::set_json;
 use deadbolt_engine::{Engine, fail, items};
 use deadbolt_net::PairingOptions;
@@ -553,7 +553,7 @@ impl Device {
                 let item = session.read(|engine| {
                     items::get(engine, vault.as_deref(), &[id], true, false, &[], false)
                 })?;
-                Ok(json!({ "item": item }))
+                Ok(page_item(item))
             }
             Page::ItemNew { kind, name, fields } => {
                 let item =
@@ -656,6 +656,12 @@ impl Session {
     }
 }
 
+fn page_item(mut item: ItemInfo) -> Value {
+    item.fields
+        .retain(|f| !accounts::is_link(&item.kind, &f.name));
+    json!({ "item": item })
+}
+
 /// Every item kind, its words and its fields, for the item editor.
 fn schemas() -> Value {
     let kinds: Vec<Value> = KINDS
@@ -665,6 +671,7 @@ fn schemas() -> Value {
             let fields: Vec<Value> = s
                 .fields
                 .iter()
+                .filter(|f| !accounts::is_link(kind, f.name))
                 .map(|f| {
                     json!({
                         "name": f.name,
@@ -684,6 +691,30 @@ fn schemas() -> Value {
         })
         .collect();
     json!({ "kinds": kinds })
+}
+
+#[test]
+fn legacy_secret_link_never_reaches_the_page_or_editor() {
+    let schema = schemas();
+    let passkey = schema["kinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["kind"] == "passkey")
+        .unwrap();
+    assert!(!passkey.to_string().contains("linked-login"));
+    let item = serde_json::from_value(json!({
+        "id": "a".repeat(32), "short": "aaaa", "kind": "passkey", "label": "example.org",
+        "fields": [
+            {"name": "rp-id", "kind": "text", "value": "example.org"},
+            {"name": "linked-login", "kind": "secret", "value": "legacy-secret"}
+        ]
+    }))
+    .unwrap();
+    let reply = page_item(item);
+    assert_eq!(reply["item"]["fields"].as_array().unwrap().len(), 1);
+    assert_eq!(reply["item"]["fields"][0]["name"], "rp-id");
+    assert!(!reply.to_string().contains("legacy-secret"));
 }
 
 /// A page's error as it goes back: its code (`wrong_passphrase`, ...) and words.

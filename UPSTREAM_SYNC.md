@@ -13,6 +13,9 @@ Shuvbolt's daemon and browser schemas reserve protocol versions starting at
 change. The first reserved versions are 1,000,047 and 1,000,007, based on
 upstream 46 and 6 plus the fork's schema changes. Use matching fork clients
 and daemon when switching, per the fork contract.
+Daemon 1,000,048 adds `AccountList`/`Accounts`, `AutoLinkPasskeys`/`PasskeyLinks`
+and the optional `ItemRemove.delete_linked_passkeys` list. Browser stays at
+1,000,007. Run `python3 scripts/test-proto-drift.py` when changing the allowlist.
 
 Start with the pre-flight, which fetches, checks the `dev` mirror can
 fast-forward (`--push-mirror` pushes it), forecasts conflicts with

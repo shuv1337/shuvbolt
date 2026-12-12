@@ -37,6 +37,7 @@
 //! exchanged between different builds, so `Request` and `Status` must stay
 //! readable by older and newer ones.
 
+pub mod accounts;
 mod ask;
 mod caller;
 mod command;

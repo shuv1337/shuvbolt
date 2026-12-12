@@ -447,6 +447,7 @@ fn detail_of(
         .fields
         .iter()
         .filter(|f| !(is_passkey && f.name == "private-key"))
+        .filter(|f| !deadbolt_core::accounts::is_link(&info.kind, &f.name))
         .map(|f| MobileField {
             name: f.name.clone(),
             kind: f.kind.clone(),

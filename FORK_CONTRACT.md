@@ -19,6 +19,10 @@ with numeric-max CRDT resolution across synced devices; unsynced concurrent
 devices are not coordinated, and the read-only iOS `PackViewer` fails closed
 for counter-bearing credentials).
 
+Passkeys may carry `linked-login`, an optional text field naming a login
+in the same vault. Older readers treat it as an extra field. This changes
+neither vault formats nor credential selection. See [Passkeys](docs/autofill.md#passkeys).
+
 | Class | Families and decisions |
 | --- | --- |
 | Canonical | Product/display name **Shuvbolt**, executable and command **`shuvbolt`**, UI executable **`shuvbolt-ui`**, **`Shuvbolt.app`**, Linux desktop ID and macOS app bundle/App Group **`dev.shuv.shuvbolt`** (with `.cli`, `.autofill`, and `.enclave` signing identifiers). Root Bun package `@shuvbolt/root`, tracing and telemetry names, native package/archive, browser display and first-run help, CLI/MCP display copy, and README installation instructions follow the fork name. |

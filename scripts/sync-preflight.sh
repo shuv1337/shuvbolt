@@ -50,38 +50,9 @@ if [[ $mode == check ]]; then
   git merge-base --is-ancestor "$up" HEAD && ok "upstream target merged" || bad "upstream target not merged"
   # crates/proto may only diverge from upstream for the kept fork deltas
   # (#11 touch_id_watch, #12 passkey_verify_grace/verified/fresh_verification,
-  # #9/#14/#16/#17 MAX_REQUEST, and the protocol version bumps).
-  proto_drift=$(git diff -U0 "$up" -- crates/proto/src ':!*tests.rs' | python3 -c '
-import re, sys
-allowed = {
-    "MAX_REQUEST", "MAX_PASSKEY_VERIFY_GRACE_SECS", "DAEMON_PROTOCOL_VERSION",
-    "BROWSER_PROTOCOL_VERSION", "TouchIdWatchEnable", "touch_id_biometrics_available",
-    "apple_watch_available", "touch_id_watch", "passkey_verify_grace_secs",
-    "fresh_verification", "verified",
-}
-hunk_del, hunk_add = [], []
-bad = []
-def flush():
-    del_words = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", "\n".join(hunk_del)))
-    for line in hunk_add:
-        code = re.sub(r"//.*", "", line).strip()
-        if not code or code.startswith("#["):
-            continue
-        words = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", code))
-        if (words & allowed) or (words and words <= del_words):
-            continue
-        bad.append(line)
-for raw in sys.stdin:
-    line = raw.rstrip("\n")
-    if line.startswith(("diff ", "--- ", "+++ ", "@@ ")):
-        flush(); hunk_del.clear(); hunk_add.clear()
-    elif line.startswith("-"):
-        hunk_del.append(line[1:])
-    elif line.startswith("+"):
-        hunk_add.append(line[1:])
-flush()
-print("\n".join(bad))
-')
+  # #9/#14/#16/#17 MAX_REQUEST, #15 accounts, and the protocol version bumps).
+  python3 scripts/test-proto-drift.py && ok "protocol drift fixtures" || bad "protocol drift fixtures"
+  proto_drift=$(git diff -U0 "$up" -- crates/proto/src ':!*tests.rs' | python3 scripts/proto-drift.py)
   [[ -z $proto_drift ]] && ok "crates/proto only carries allowed fork deltas" || bad "unexpected crates/proto diff: $proto_drift"
   grep -q 'fn should_retry' crates/net/src/node.rs && grep -q 'if should_retry(' crates/net/src/node.rs &&
     ok "node.rs keeps the Retry-under-pressure fix" || bad "node.rs lost the Retry fix"

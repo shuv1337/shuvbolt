@@ -17,6 +17,8 @@ use crate::prompt;
 use crate::protocol::{Code, Command, FieldInput, ItemInfo, Reply, code_field, sign_in_name};
 use crate::reply::ReplyExt;
 
+mod accounts;
+
 #[derive(Subcommand)]
 pub enum ItemCommand {
     /// Create an item and print its short id. A login without `password=`
@@ -137,7 +139,23 @@ pub enum ItemCommand {
         #[arg(short, long)]
         field: String,
     },
+    /// Link a passkey to a login, or match unlinked passkeys by site and username.
+    Link {
+        #[arg(required_unless_present = "auto", conflicts_with = "auto")]
+        passkey: Option<String>,
+        #[arg(required_unless_present = "auto", conflicts_with = "auto")]
+        login: Option<String>,
+        #[arg(long)]
+        auto: bool,
+        /// Show what --auto would link without saving.
+        // Clap waives `requires` when a manual operand conflicts with `auto`.
+        #[arg(long, requires = "auto", conflicts_with_all = ["passkey", "login"])]
+        dry_run: bool,
+    },
+    /// Detach a passkey without deleting it.
+    Unlink { passkey: String },
     /// Delete an item. It can be brought back with `restore`.
+    /// Linked passkeys are kept unless explicitly confirmed.
     Rm {
         #[arg(required = true, value_name = "QUERY")]
         query: Vec<String>,
@@ -601,11 +619,17 @@ pub async fn run(
             };
             let account = match item.fields.iter().find(|f| f.name == "sign-in-account") {
                 Some(id) if item.kind == "login" => {
-                    sign_in_account(paths, vault, id.value.clone(), from_stdin).await
+                    sign_in_account(paths, vault.clone(), id.value.clone(), from_stdin).await
                 }
                 _ => None,
             };
             show(&item, reveal, code, account);
+            if item.kind == "login" {
+                let (_, keys) = accounts::children(paths, vault, &item.id, from_stdin).await?;
+                for key in keys {
+                    println!("{}", accounts::summary(&key));
+                }
+            }
         }
         ItemCommand::Ls {
             query,
@@ -614,6 +638,13 @@ pub async fn run(
             tags,
             favorites,
         } => {
+            if !deleted
+                && kind.is_none()
+                && accounts::grouped(paths, vault.clone(), &query, &tags, favorites, from_stdin)
+                    .await?
+            {
+                return Ok(());
+            }
             let command = Command::ItemList {
                 vault,
                 query,
@@ -710,9 +741,27 @@ pub async fn run(
             };
             println!("{}", item(paths, command, from_stdin).await?.short);
         }
+        ItemCommand::Link {
+            auto: true,
+            dry_run,
+            ..
+        } => {
+            accounts::auto_link(paths, vault, dry_run, from_stdin).await?;
+        }
+        ItemCommand::Link {
+            passkey: Some(passkey),
+            login: Some(login),
+            dry_run: false,
+            ..
+        } => {
+            accounts::link(paths, vault, passkey, Some(login), from_stdin).await?;
+        }
+        ItemCommand::Link { .. } => bail!("link needs a passkey and login or --auto"),
+        ItemCommand::Unlink { passkey } => {
+            accounts::link(paths, vault, passkey, None, from_stdin).await?;
+        }
         ItemCommand::Rm { query } => {
-            let command = Command::ItemRemove { vault, query };
-            println!("{}", item(paths, command, from_stdin).await?.short);
+            accounts::remove(paths, vault, query, from_stdin).await?;
         }
         ItemCommand::Restore { query } => {
             let command = Command::ItemRestore { vault, query };

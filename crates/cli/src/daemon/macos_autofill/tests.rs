@@ -207,6 +207,7 @@ async fn autofill_extension_is_confined_to_its_narrow_command_set() {
         },
         Command::TagList { vault: None },
         Command::ItemRemove {
+            delete_linked_passkeys: vec![],
             vault: None,
             query: vec![gh.item.clone()],
         },
@@ -723,6 +724,17 @@ async fn password_and_otp_fills_check_domains_unlock_with_touch_id_and_gate_unas
 #[tokio::test]
 async fn passkey_hash_ceremonies_verify_signatures_coalesce_locked_touch_id_and_cancel() {
     let f = unlocked().await;
+    let account = f
+        .daemon
+        .with(|s| {
+            Ok(add_item(
+                s,
+                "login",
+                None,
+                &[("username", "Alex"), ("url", "https://auth.example.com")],
+            ))
+        })
+        .unwrap();
     let auto = Some((CallerClass::AutoFill, "macOS AutoFill"));
     let taps = Arc::new(AtomicUsize::new(0));
     let (key, seen) = (f.key, taps.clone());
@@ -764,6 +776,16 @@ async fn passkey_hash_ceremonies_verify_signatures_coalesce_locked_touch_id_and_
         panic!("unexpected registration: {created:?}");
     };
     assert_eq!(client_data_hash, reg_hash);
+    f.daemon
+        .with(|s| {
+            let (_, key) = passkeys::find(s, &passkey, "example.com")?;
+            assert_eq!(
+                deadbolt_core::accounts::linked_login(&key),
+                ItemId::from_hex(&account.item)
+            );
+            Ok(())
+        })
+        .unwrap();
     assert_eq!(webauthn::unb64(&authenticator_data).unwrap()[32], 0x5d);
     assert_eq!(taps.load(Ordering::SeqCst), 1);
 

@@ -138,6 +138,7 @@ pub(super) static SCHEMAS: [Schema; 18] = [
         kind: "passkey",
         fields: &[
             known("rp-id", FieldType::Text, true),
+            formatted(crate::accounts::LINK, Format::ItemRef),
             known("username", FieldType::Text, false),
             known("display-name", FieldType::Text, false),
             known("credential-id", FieldType::Text, true),

@@ -378,6 +378,10 @@ pub enum Reply {
     Items {
         items: Vec<ItemInfo>,
     },
+    Accounts(super::accounts::Accounts),
+    PasskeyLinks {
+        decisions: Vec<super::accounts::PasskeyDecision>,
+    },
     Tags {
         tags: Vec<TagCount>,
     },

@@ -162,6 +162,7 @@ pub fn mobile_item_schemas() -> Vec<MobileItemSchema> {
             let fields = s
                 .fields
                 .iter()
+                .filter(|f| !deadbolt_core::accounts::is_link(kind, f.name))
                 .map(|f| MobileFieldSchema {
                     name: f.name.to_owned(),
                     kind: f.kind.as_str().to_owned(),

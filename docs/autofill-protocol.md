@@ -11,7 +11,7 @@ threat model.
   `bun run gen:proto` generates `extension/src/gen/proto.ts`; CI fails on drift.
 - **Browser protocol version:** `BROWSER_PROTOCOL_VERSION = 1_000_007`
   (`crates/proto/src/lib.rs`), returned as `"protocol": 1000007` in `hello`.
-- **Daemon control protocol version:** `DAEMON_PROTOCOL_VERSION = 1_000_047`
+- **Daemon control protocol version:** `DAEMON_PROTOCOL_VERSION = 1_000_048`
   (`crates/proto/src/lib.rs`), spoken between `shuvbolt browser-host` and
   `shuvbolt daemon` over `daemon.sock` on Unix or a named pipe on Windows.
 

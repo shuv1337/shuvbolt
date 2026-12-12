@@ -74,6 +74,8 @@ pub fn tier(command: &Command) -> Tier {
         | C::VaultStatus { .. }
         | C::RemoteShow { .. }
         | C::ItemList { .. }
+        | C::AccountList { .. }
+        | C::AutoLinkPasskeys { apply: false, .. }
         | C::TagList { .. }
         | C::ActivityList { .. }
         | C::Health { .. }
@@ -82,6 +84,7 @@ pub fn tier(command: &Command) -> Tier {
         C::ItemGet { .. } | C::ItemCode { .. } => Tier::Read,
         // Adding a field or editing a plain one will be Add (build order 6).
         C::ItemSet { .. }
+        | C::AutoLinkPasskeys { apply: true, .. }
         | C::ItemUnset { .. }
         // A restored login fills on its sites again.
         | C::ItemRestore { .. }
@@ -262,8 +265,25 @@ pub fn draft(command: &Command, class: CallerClass) -> Option<Draft> {
         ),
         Command::ItemGet { vault, query, .. }
         | Command::ItemList { vault, query, .. }
-        | Command::ItemRemove { vault, query }
+        | Command::AccountList { vault, query, .. }
         | Command::ItemRestore { vault, query } => (named(vault, query), Vec::new()),
+        Command::ItemRemove {
+            vault,
+            query,
+            delete_linked_passkeys,
+        } => {
+            let mut items = named(vault, query);
+            for id in delete_linked_passkeys {
+                if let Some(key) = deadbolt_core::ItemId::from_hex(id) {
+                    items.push(ActivityItem {
+                        vault: vault.clone(),
+                        id: Some(id.clone()),
+                        title: format!("Passkey {key}"),
+                    });
+                }
+            }
+            (items, Vec::new())
+        }
         Command::ItemCode { vault, query } => (named(vault, query), vec!["otp".into()]),
         Command::ItemSet {
             vault,
@@ -510,11 +530,13 @@ impl Draft {
         let vault = self.items.first().and_then(|i| i.vault.clone());
         match reply {
             Reply::Item { item } => {
-                self.items = vec![ActivityItem {
+                // Resolve the primary item, preserving any children explicitly deleted with it.
+                let primary = ActivityItem {
                     vault,
                     id: Some(item.id.clone()),
                     title: item.label.clone(),
-                }];
+                };
+                self.items.splice(..self.items.len().min(1), [primary]);
                 if self.command == "item-get" {
                     self.fields = item
                         .fields

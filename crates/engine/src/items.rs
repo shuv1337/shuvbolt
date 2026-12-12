@@ -37,6 +37,8 @@ use crate::Engine;
 
 const MIN_SHORT: usize = 4;
 
+pub mod accounts;
+
 #[cfg(test)]
 mod tests;
 
@@ -481,27 +483,36 @@ pub fn list_filtered(
     favorites_only: bool,
 ) -> Result<Vec<ItemInfo>> {
     let listing = Listing::pick(s.vault(&s.resolve(vault)?), deleted);
-    // Parse the query once for every item it is tested against.
-    let parsed = Query::from_words(query);
-    let any_tagged = parsed.any_tag && listing.has_any_tagged();
-    let mut items: Vec<ItemInfo> = listing
-        .items
-        .iter()
-        .filter(|i| {
-            kind.is_none_or(|k| i.kind == k)
-                && (!favorites_only || i.favorite)
-                && filter_tags
-                    .iter()
-                    .all(|t| item_has_tag(i.tags.iter().map(String::as_str), t))
-                && matches_parsed(i, &parsed, any_tagged)
-        })
+    let mut items: Vec<_> = filtered(&listing, query, filter_tags, favorites_only)
+        .filter(|i| kind.is_none_or(|k| i.kind == k))
         .map(|i| listing.info(i, false, false))
         .collect();
     if !deleted {
-        // Cache each folded label once instead of allocating it per comparison.
-        items.sort_by_cached_key(|a| (!a.favorite, a.label.to_lowercase(), a.id.clone()));
+        sort_items(&mut items);
     }
     Ok(items)
+}
+
+fn sort_items(items: &mut [ItemInfo]) {
+    items.sort_by_cached_key(|a| (!a.favorite, a.label.to_lowercase(), a.id.clone()));
+}
+
+fn filtered<'a>(
+    listing: &'a Listing,
+    query: &[String],
+    filter_tags: &'a [String],
+    favorites_only: bool,
+) -> impl Iterator<Item = &'a Item> {
+    // Parse the query once for every item it is tested against.
+    let parsed = Query::from_words(query);
+    let any_tagged = parsed.any_tag && listing.has_any_tagged();
+    listing.items.iter().filter(move |i| {
+        (!favorites_only || i.favorite)
+            && filter_tags
+                .iter()
+                .all(|t| item_has_tag(i.tags.iter().map(String::as_str), t))
+            && matches_parsed(i, &parsed, any_tagged)
+    })
 }
 
 pub fn tags(s: &Engine, vault: Option<&str>) -> Result<Vec<TagCount>> {
@@ -536,6 +547,7 @@ pub fn create_with(
 ) -> Result<ItemInfo> {
     let vault = s.resolve(vault)?;
     let mut fields = fields(kind, None, inputs)?;
+    accounts::validate_link(s.vault(&vault), kind, None, &fields)?;
     if kind == "ssh" {
         derive_ssh_create(&mut fields);
     }
@@ -614,6 +626,7 @@ pub fn set_with(
     let vault = s.resolve(vault)?;
     let item = find_live(s.vault(&vault), query)?;
     let set = fields(&item.kind, Some(&item), inputs)?;
+    accounts::validate_link(s.vault(&vault), &item.kind, Some(&item), &set)?;
     let mut seen: BTreeSet<&str> = set.iter().map(|(name, _)| name.as_str()).collect();
     for field in unset {
         if !seen.insert(field) {
@@ -642,6 +655,10 @@ pub fn set_with(
     });
     let mut ops: Vec<DataOp> = set
         .iter()
+        .filter(|(name, field)| {
+            !deadbolt_core::accounts::is_link(&item.kind, name)
+                || item.fields.get(name) != Some(field)
+        })
         .cloned()
         .map(|(name, field)| DataOp::set(item.id, name, field))
         .collect();
@@ -720,6 +737,7 @@ pub fn set_with(
         }
     }
     let nothing_given = ops.is_empty()
+        && set.is_empty()
         && unset.is_empty()
         && favorite.is_none()
         && added.is_empty()
@@ -733,8 +751,8 @@ pub fn set_with(
     info(s, vault, &item.id)
 }
 
-/// Removes one field the item has; a field it doesn't have is an error
-/// here, where [`set`] skips it. The same edit as a `set` that unsets it, so
+/// Removes one field the item has; except for idempotent passkey unlinking,
+/// a missing field is an error here. The same edit as a `set` that unsets it, so
 /// an SSH key's `public-key` and `fingerprint` follow a removed `comment`
 /// or `passphrase`.
 pub fn unset(
@@ -746,6 +764,9 @@ pub fn unset(
     let id = s.resolve(vault)?;
     let item = find_live(s.vault(&id), query)?;
     if !item.fields.contains_key(field) {
+        if deadbolt_core::accounts::is_link(&item.kind, field) {
+            return Ok(live_summary(s.vault(&id), &item));
+        }
         bail!("{} has no field {field}", label(&item));
     }
     let unset = [field.to_string()];
@@ -754,26 +775,33 @@ pub fn unset(
 
 pub fn remove(s: &mut Engine, vault: Option<&str>, query: &[String]) -> Result<ItemInfo> {
     let vault = s.resolve(vault)?;
-    let listing = Listing::new(s.vault(&vault));
-    let item = listing.find(query)?;
-    let info = listing.info(item, false, false);
-    let delete = DataOp::delete(item.id);
-    write(s, vault, vec![delete])?;
-    Ok(info)
+    let item = find_live(s.vault(&vault), query)?;
+    remove_id(s, vault, item.id, &[])
 }
 
 /// Deletes the exact item selected before consent, never re-running a search.
-pub fn remove_id(s: &mut Engine, vault: VaultId, id: ItemId) -> Result<ItemInfo> {
-    let stored = s
-        .vaults
-        .get(&vault)
-        .ok_or_else(|| anyhow!("no such vault"))?;
+pub fn remove_id(
+    s: &mut Engine,
+    vault: VaultId,
+    id: ItemId,
+    delete_keys: &[String],
+) -> Result<ItemInfo> {
+    let stored = s.held_vault(&vault)?;
     let item = stored
         .item_without_files(&id)
         .filter(|item| !item.deleted)
         .ok_or_else(|| anyhow!("no such item"))?;
     let info = live_summary(stored, &item);
-    write(s, vault, vec![DataOp::delete(id)])?;
+    let keys = accounts::checked_children(stored, &item, delete_keys)?;
+    let mut ops = vec![DataOp::delete(id)];
+    ops.extend(keys.into_iter().map(|key| {
+        if delete_keys.is_empty() {
+            DataOp::remove(key, deadbolt_core::accounts::LINK)
+        } else {
+            DataOp::delete(key)
+        }
+    }));
+    write(s, vault, ops)?;
     Ok(info)
 }
 
