@@ -353,7 +353,7 @@ fn rejected_otps_keep_passwordless_bitwarden_logins_and_their_passkeys_separate(
         "otpauth://totp/Work:sam?secret=JBSWY3DPEHPK3PXP&digits=5",
         "otpauth://totp/Work:sam?secret=JBSWY3DPEHPK3PXQ&digits=5",
     ];
-    for (pair, otp) in items.chunks_exact_mut(2).zip(otps) {
+    for (pair, otp) in items.as_chunks_mut::<2>().0.iter_mut().zip(otps) {
         pair[0].fields.push(field("otp", otp));
     }
     let plan = session.prepare_bitwarden(vault, items.clone()).unwrap();
