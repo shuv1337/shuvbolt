@@ -275,6 +275,12 @@ reconnects them.
   site, or Apple's sign-in embed in iCloud) and a request asking for
   extension outputs Shuvbolt doesn't make are held for the logins alone, with
   no Shuvbolt passkey offered.
+- **Standalone Chromium menu:** when both a login and its linked passkeys
+  are offered, the login shows a passkey count. Click it or press Enter to
+  choose the password, provider or a specific passkey. Opening the choices
+  neither fills nor signs. If the login isn't offered, eligible keys keep
+  their own rows. The site's modal passkey prompt still lists credentials
+  individually.
 - **Locked, then unlocked:** while Deadbolt is locked or not running it has no
   menu, so a conditional request goes to the browser and its dropdown works
   as if Deadbolt weren't installed. The page hook keeps that browser request

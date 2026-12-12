@@ -1,16 +1,14 @@
 // Row formatting, provider marks, and text-matching helpers for the inline menu.
 
-import type { MenuPasskey } from "../messages"
-import type { Account, FormCard, FormIdentity } from "../protocol"
+import type { FormCard, FormIdentity } from "../protocol"
+import type { LoginRow } from "./choices"
 import { provider as providerOf } from "../signin"
 import { avatar, h } from "../ui/dom"
 import { brandBySlug } from "../ui/site-icon"
 
 /** A row: a login to fill, a passkey the page's sign-in is waiting for, a "Sign in with …" login, or a generated password. */
 export type Row =
-  | { passkey: MenuPasskey }
-  | { account: Account }
-  | { provider: Account }
+  | LoginRow
   | { generate: true }
   | { identity: FormIdentity }
   | { card: FormCard }
@@ -90,6 +88,7 @@ export function matches(item: Row, q: string): boolean {
   if ("generate" in item) return false
   // Unlocking is what the list is for while it's locked, whatever's typed.
   if ("unlock" in item) return true
+  if ("methods" in item && item.methods.some((method) => matches(method, q))) return true
   const hay =
     "identity" in item
       ? [item.identity.title, item.identity.summary]

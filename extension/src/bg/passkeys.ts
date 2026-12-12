@@ -95,9 +95,12 @@ interface Pending extends FrameTarget {
   attempt?: (choice: PasskeyChoice) => Promise<PasskeyReply>
   /** A passphrase check is at the daemon: a second answer waits for it. */
   attempting?: boolean
+  /** Arrival order while competing for the document's conditional slot. */
+  menuGeneration?: number
   /** An autofill sign-in: the passkeys the inline menu may offer. */
   conditional?: {
     passkeys: Passkey[]
+    links?: Map<string, string>
     challenge: string
     rpId?: string
     userVerification: UserVerification
@@ -239,6 +242,8 @@ interface Lister {
 }
 
 export class Passkeys {
+  private menuGeneration = 0
+  menuChanged?: (target: FrameTarget) => void
   readonly surface = new CeremonySurface((tab, id, choice) => this.choose(tab, id, choice))
   /** Only the guarded provider chain supplies this one-ceremony authority. */
   automatic?: (target: FrameTarget, keys: Passkey[], optional?: boolean) => Promise<{ ref: string; signal: AbortSignal } | null | undefined>
@@ -411,6 +416,7 @@ export class Passkeys {
     if (options.hasUnsupportedExtensions && !conditional) return FALLBACK
     if (options.kind === "create" && (options.attestation === "direct" || options.attestation === "enterprise")) return FALLBACK
     p.automaticOptional = conditional
+    if (conditional) p.menuGeneration = ++this.menuGeneration
     const automatic = !conditional && this.automaticSession?.(p)
     if (automatic) this.bindAutomatic(p, automatic)
     const same = await this.sameOrigin(p)
@@ -511,11 +517,31 @@ export class Passkeys {
     const automatic = await this.automaticGet(p, passkeys, o, canVerify, true)
     if (automatic !== undefined) return automatic
     if (!passkeys.length && !(await this.hasLogins(p))) return FALLBACK
-    // One autofill sign-in per document; a newer one replaces it.
-    for (const other of this.pending.values()) if (other !== p && other.conditional && other.documentId === p.documentId) this.finish(other, fail("NotAllowedError"))
+    this.live(p)
+    // Only an eligible call displaces earlier requests, including any still
+    // listing. A pick already signing no longer competes for the slot.
+    for (const other of this.pending.values()) {
+      if (other.documentId === p.documentId && other.menuGeneration && other.menuGeneration < p.menuGeneration!)
+        this.finish(other, fail("NotAllowedError"))
+    }
     p.conditional = { passkeys, challenge: o.challenge, rpId: o.rpId, userVerification: o.userVerification, canVerify, passphrase, timeout: o.timeout }
+    if (passkeys.length) {
+      this.menuChanged?.(p)
+      void this.attachLinks(p, passkeys)
+    }
     // Answered by menuPick, or ended by a cancel or navigation.
     return new Promise<HookReply>(() => {})
+  }
+
+  private async attachLinks(p: Pending, keys: Passkey[]) {
+    try {
+      const links = await this.host.menuLinks?.(p.origin, p.rpId, keys.map((k) => k.ref))
+      if (!links?.size || !p.conditional || this.conditionalFor(p) !== p) return
+      p.conditional.links = links
+      this.menuChanged?.(p)
+    } catch {
+      // Optional enrichment: the standalone choices are already usable.
+    }
   }
 
   /** Whether Deadbolt has logins for `p`'s origin, which its inline menu offers. */
@@ -721,6 +747,7 @@ export class Passkeys {
     }
     p.stop.abort()
     this.pending.delete(p.key)
+    if (p.conditional?.passkeys.length) this.menuChanged?.(p)
     clearTimeout(p.timer)
     // Lets a waiting prompt unwind; its answer comes too late to matter.
     p.choose?.({ action: "cancel" })
@@ -807,6 +834,7 @@ export class Passkeys {
     if (!choice || choice.signal.aborted) return fail("NotAllowedError")
     const key = keys.find((k) => k.ref === choice.ref)
     if (!key) return fail("NotAllowedError")
+    p.menuGeneration = undefined
     p.automaticUsed = true
     this.bindAutomatic(p, choice.signal)
     this.live(p)
@@ -862,8 +890,11 @@ export class Passkeys {
   /** Passkeys the inline menu on `focused` in this document may offer, for its waiting autofill sign-in. */
   menuPasskeys(target: FrameTarget, focused: FieldRole): MenuPasskey[] {
     if (!(IDENTIFIER_ROLES.includes(focused) || focused === "password")) return []
-    const p = this.conditionalFor(target)
-    return p?.conditional?.passkeys.map(({ ref, vault, username }) => ({ ref, vault, username })) ?? []
+    const call = this.conditionalFor(target)?.conditional
+    return call?.passkeys.map(({ ref, vault, username, created }) => {
+      const parent = call.links?.get(ref)
+      return { ref, vault, username, ...(parent ? { parent, created } : {}) }
+    }) ?? []
   }
 
   private conditionalFor(target: FrameTarget): Pending | undefined {
@@ -884,6 +915,7 @@ export class Passkeys {
     const { challenge, rpId, userVerification, timeout } = p.conditional
     let { passphrase } = p.conditional
     // Used once: a second pick while this one signs gets nothing.
+    p.menuGeneration = undefined
     p.conditional = undefined
     try {
       if (userVerification === "required" && (passphrase || passkey.verified)) {

@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test"
+import { Autofill } from "../src/bg/autofill"
 import { HostError } from "../src/bg/backend"
 import { Host } from "../src/bg/host"
 import { parseOptions, Passkeys, rpIdFor } from "../src/bg/passkeys"
@@ -8,7 +9,7 @@ import { clientExtensions, serializeCreate, serializeGet } from "../src/passkey-
 import type { HookReply, PasskeyChoice, PasskeyPrompt, ToBackground } from "../src/messages"
 import { parseHostMessage, PROTOCOL, type RequestBody as Request } from "../src/protocol"
 import { passkeyCard, passkeyFocus } from "../src/ui/passkey"
-import { ID, installChrome, menuSender, pageSender, POPUP_URL, settle, type FakeChrome } from "./chrome"
+import { ACCOUNTS, fakeHost, ID, installChrome, menuSender, pageSender, POPUP_URL, settle, type FakeChrome } from "./chrome"
 
 const REF = `${"a".repeat(64)}:${"7".repeat(32)}`
 const OTHER = `${"a".repeat(64)}:${"8".repeat(32)}`
@@ -664,6 +665,90 @@ describe("autofill sign-in (conditional mediation)", () => {
   })
 
   const conditional = get({ mediation: "conditional" })
+  test.each([false, true])("only allowed keys are looked up; a lookup failure leaves the original pick usable (failure: %s)", async (failure) => {
+    const lookups: unknown[] = []
+    Object.assign(h.host, {
+      async menuLinks(...args: unknown[]) {
+        lookups.push(args)
+        if (failure) throw new Error("worker unavailable")
+        return new Map([[REF, OTHER]])
+      },
+    })
+    expect(await call("get", pageSender(), 1, get({ mediation: "conditional", allow: ["bm8"] }))).toEqual({ fallback: true })
+    expect(await call("get", pageSender(), 2, get({ mediation: "conditional", userVerification: "required" }))).toEqual({ fallback: true })
+    expect(lookups).toEqual([])
+    // The two excluded calls consumed the document's four listing tokens.
+    const sender = pageSender({ frameId: 3, documentId: "frame-doc" })
+    const frame = { ...target, frameId: 3, documentId: "frame-doc" }
+    const pending = call("get", sender, 3, get({ mediation: "conditional", rpId: "example.com", allow: ["Y3JlZA"] }))
+    await settle()
+    expect(lookups).toEqual([[target.origin, "example.com", [REF]]])
+    const keys = passkeys.menuPasskeys(frame, "email")
+    expect(keys.map((k) => [k.ref, k.parent])).toEqual([[REF, failure ? undefined : OTHER]])
+    expect(await passkeys.menuPick(frame, OTHER)).toBeNull()
+    expect(kinds()).not.toContain("passkey-get")
+    expect(await passkeys.menuPick(frame, REF)).toEqual({ ok: true })
+    expect(await pending).toMatchObject({ credential: { credentialId: "Y3JlZA" } })
+  })
+
+  test.each(["listing", "links"])("a newer challenge owns the menu even when the older %s finishes last, without an abort", async (stage) => {
+    const held = gate()
+    if (stage === "listing") h.gates.list = held.wait
+    else Object.assign(h.host, { menuLinks: async () => { await held.wait; return new Map([[REF, OTHER]]) } })
+    const first = call("get", pageSender(), 1, { ...conditional, rpId: "example.com", challenge: b64("the older challenge") })
+    await settle()
+    expect(passkeys.menuPasskeys(target, "username")).toEqual(stage === "listing" ? [] : [{ ref: REF, username: "alex", vault: "Personal" }])
+    h.gates.list = undefined
+    Object.assign(h.host, { menuLinks: undefined })
+    const second = call("get", pageSender(), 2, conditional)
+    await settle()
+    held.open()
+    await settle()
+    expect(await first).toMatchObject({ error: { name: "NotAllowedError" } })
+    expect(passkeys.menuPasskeys(target, "username")[0].parent).toBeUndefined()
+    expect(await passkeys.menuPick(target, REF)).toEqual({ ok: true })
+    expect(h.requests.at(-1)).toMatchObject({ type: "passkey-get", challenge: CHALLENGE })
+    expect(await second).toMatchObject({ credential: { credentialId: "Y3JlZA" } })
+  })
+
+  test("an open login menu gets standalone keys immediately and refreshes again when links arrive", async () => {
+    const held = gate()
+    Object.assign(h.host, { menuLinks: async () => { await held.wait; return new Map([[REF, ACCOUNTS[0].ref]]) } })
+    const autofill = new Autofill(fakeHost().host, passkeys)
+    const { token } = await autofill.query(pageSender(), ["email", "password"], "email", 1, true)
+    const load = () => autofill.menuLoad(token!, menuSender(), target.origin)
+    expect(await load()).toMatchObject({ kind: "accounts" })
+    const refresh = { type: "db:menu-refresh", token }
+    const pending = call("get", pageSender(), 1, conditional)
+    await settle()
+    expect(fake.sent).toContainEqual(refresh)
+    expect(await load()).toMatchObject({ passkeys: [{ ref: REF, vault: "Personal", username: "alex" }] })
+    expect(passkeys.menuPasskeys(target, "email")[0].parent).toBeUndefined()
+    fake.sent.length = 0
+    held.open()
+    await settle()
+    expect(fake.sent).toContainEqual(refresh)
+    expect(await load()).toMatchObject({ passkeys: [{ ref: REF, parent: ACCOUNTS[0].ref }] })
+    passkeys.cancelFrom(pageSender(), 1)
+    expect(await pending).toMatchObject({ error: { name: "AbortError" } })
+  })
+
+  test("cancelling during the worker lookup cannot replace a later conditional request", async () => {
+    const held = gate()
+    Object.assign(h.host, { menuLinks: async () => { await held.wait; return new Map([[REF, OTHER]]) } })
+    const pending = call("get", pageSender(), 1, conditional)
+    await settle()
+    expect(passkeys.cancelFrom(pageSender(), 1)).toBe(true)
+    expect(await pending).toMatchObject({ error: { name: "AbortError" } })
+    Object.assign(h.host, { menuLinks: undefined })
+    const later = call("get", pageSender(), 2, conditional)
+    await settle()
+    held.open()
+    await settle()
+    expect(await passkeys.menuPick(target, REF)).toEqual({ ok: true })
+    expect(await later).toMatchObject({ credential: { credentialId: "Y3JlZA" } })
+  })
+
   /** Apple's sign-in frame in App Store Connect: another origin of the top page's site. */
   const LOGIN_FRAME = { frameId: 8, url: "https://idmsa.example.com/signin", origin: "https://idmsa.example.com", documentId: "idmsa-doc" }
   const loginFrame = { tabId: 1, frameId: 8, documentId: "idmsa-doc", origin: "https://idmsa.example.com" }

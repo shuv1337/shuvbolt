@@ -123,25 +123,29 @@ async function approvePasskey(page: Page, action: "Save" | "Sign in", passphrase
   await prompt.getByRole("button", { name: action, exact: true }).click()
 }
 
-async function passkeyGrace(a: Page, b: Page, first: Page, second: Page) {
-  await grace(first, 300)
-  await a.goto(`${site}/passkey`)
+async function register(page: Page, userName: string, passphrase?: string) {
+  await page.goto(`${site}/passkey`)
   const registration = await generateRegistrationOptions({
-    rpID: "localhost", rpName: "Grace test", userName: "grace@example.com", supportedAlgorithmIDs: [-7],
-    authenticatorSelection: { residentKey: "required", userVerification: "required" },
+    rpID: "localhost", rpName: "Example", userName, supportedAlgorithmIDs: [-7],
+    authenticatorSelection: { residentKey: "required", userVerification: passphrase ? "required" : "preferred" },
   })
-  const created = a.evaluate(async (options) => {
+  const created = page.evaluate(async (options) => {
     const publicKey = PublicKeyCredential.parseCreationOptionsFromJSON({ ...options, extensions: undefined })
     return (await navigator.credentials.create({ publicKey }) as PublicKeyCredential).toJSON() as RegistrationResponseJSON
   }, registration)
   void created.catch(() => {})
-  await approvePasskey(a, "Save", "correct horse battery staple")
+  await approvePasskey(page, "Save", passphrase)
   const verified = await verifyRegistrationResponse({
     response: await created, expectedOrigin: site, expectedRPID: "localhost",
-    expectedChallenge: registration.challenge, requireUserVerification: true,
+    expectedChallenge: registration.challenge, requireUserVerification: !!passphrase,
   })
-  if (!verified.verified) throw new Error("required-UV registration failed")
-  const { credential } = verified.registrationInfo
+  if (!verified.verified) throw new Error("passkey registration failed")
+  return verified.registrationInfo.credential
+}
+
+async function passkeyGrace(a: Page, b: Page, first: Page, second: Page) {
+  await grace(first, 300)
+  const credential = await register(a, "grace@example.com", "correct horse battery staple")
 
   const sign = async (page: Page, passphrase?: string) => {
     await page.goto(`${site}/passkey`)
@@ -165,6 +169,54 @@ async function passkeyGrace(a: Page, b: Page, first: Page, second: Page) {
   await sign(b, "another good passphrase")
   await grace(first, 0)
   await sign(a, "correct horse battery staple")
+}
+
+/** A second credential for localhost links to the existing Example login.
+ * The site's allow list excludes the grace test credential. */
+async function conditionalMenu(page: Page) {
+  const credential = await register(page, "ada")
+  for (const keyboard of [false, true]) for (const key of [false, true]) {
+    await page.goto(`${site}/login`)
+    const options = await generateAuthenticationOptions({
+      rpID: "localhost", userVerification: "preferred", allowCredentials: [{ id: credential.id }],
+    })
+    const assertion = page.evaluate(async (options) => {
+      document.querySelector("#email")!.setAttribute("autocomplete", "username webauthn")
+      const publicKey = PublicKeyCredential.parseRequestOptionsFromJSON({ ...options, extensions: undefined })
+      return (await navigator.credentials.get({ publicKey, mediation: "conditional" }) as PublicKeyCredential).toJSON() as AuthenticationResponseJSON
+    }, options)
+    let answered = false
+    void assertion.then(() => answered = true, () => answered = true)
+    await page.waitForTimeout(500)
+    await page.click("#email")
+    const menu = () => page.frames().find((f) => f.url().startsWith(`chrome-extension://${ID}/menu.html`))
+    await until("a single grouped login", async () => (await menu()?.locator("button.row").count()) === 1 && (await menu()?.getByText("1 passkey").isVisible()) === true, 15_000)
+    const rows = menu()!.locator("button.row")
+    await page.waitForTimeout(1200)
+    if (keyboard) {
+      await page.keyboard.press("ArrowDown")
+      await page.keyboard.press("Enter")
+    } else await rows.first().click()
+    await rows.filter({ hasText: "Use password" }).waitFor()
+    await page.waitForTimeout(1200)
+    if (answered || await page.inputValue("#password")) throw new Error("opening the choices used a credential")
+    if (keyboard) {
+      if (key) await page.keyboard.press("ArrowDown")
+      await page.keyboard.press("Enter")
+    } else await rows.filter({ hasText: key ? "Passkey ·" : "Use password" }).click()
+    if (key) {
+      await until("conditional assertion", async () => answered, 15_000)
+      const checked = await verifyAuthenticationResponse({
+        response: await assertion, credential, expectedOrigin: site, expectedRPID: "localhost",
+        expectedChallenge: options.challenge, requireUserVerification: false,
+      })
+      if (!checked.verified || await page.inputValue("#password")) throw new Error("expected only a passkey assertion")
+    } else {
+      await until("password fill", async () => (await page.inputValue("#password")) === "hunter22!x", 15_000)
+      if (answered || await page.inputValue("#email") !== "ada") throw new Error("expected only a login fill")
+    }
+  }
+  await page.close()
 }
 
 try {
@@ -235,6 +287,9 @@ try {
 
   step("Passkey verification grace: A reuses UV; B and A after disabling prompt again")
   await passkeyGrace(await a.newPage(), await b.newPage(), first, second)
+
+  step("A: grouped password and passkey picks by pointer and keyboard")
+  await conditionalMenu(await a.newPage())
 
   step("B: lock, then unlock")
   await ask(second, { type: "lock" })
