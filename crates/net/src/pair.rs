@@ -34,6 +34,14 @@
 //! ("burns" it): it has had its one guess. The legitimate dialer never fails it, because
 //! one that typed a wrong code finds no device at all, so a failed proof means someone
 //! is guessing. With one guess per code, four words (44 bits) are plenty.
+//!
+//! Two clocks bound the dialer, and they never overlap. Finding the existing device
+//! (its record, the dial and both confirmations) has a deadline,
+//! [`PairingOptions::find_timeout`], and running out of it is [`Error::PairingNotFound`].
+//! From `OFFER` on there is no deadline, because the welcome is the vault's whole
+//! history and may take minutes through a relay; each read and write must move bytes
+//! within [`PairingOptions::idle_timeout`] instead, on the dialer's side and for what
+//! the listener sends, and standing still that long is [`Error::PairingStalled`].
 
 use std::{
     convert::Infallible,
@@ -61,6 +69,7 @@ use crate::{
     Blob, Node, PAIR_ALPN, PAIR_EXPORTER_LABEL, PAIR_LABEL, PairingCode, PeerAddr, PeerId,
     error::{Error, HandlerError, Refusal, Result, close, close_with, from_conn, linger, refuse},
     frame::{self, tag},
+    progress::{self, Progress},
     rendezvous::{Client, Lookup, Record, current_bucket},
 };
 
@@ -75,6 +84,11 @@ const MAX_PROVING: usize = 16;
 /// How long the dialer looks for the new device's record and retries dialing it.
 pub const DEFAULT_FIND_TIMEOUT: Duration = Duration::from_secs(30);
 const FIND_INTERVAL: Duration = Duration::from_millis(500);
+/// How long the exchange that follows the code may stand still: twice the 30 seconds
+/// after which the transport gives up a connection that carries nothing, so a path
+/// that died is reported as that, and well past a relay's pauses while it throttles a
+/// connection (it reads on as its budget refills, so bytes keep arriving, slowly).
+pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Records older than this are ignored: a code's lifetime plus clock skew.
 const RECORD_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 const REPUBLISH_INTERVAL: Duration = Duration::from_secs(2);
@@ -166,9 +180,13 @@ pub trait Inviter: Send + Sync {
 pub struct PairingOptions {
     /// How long the code works. Default 5 minutes.
     pub ttl: Duration,
-    /// How long [`Node::pair`] looks for the device waiting with the code. Default 30
+    /// How long [`Node::pair`] looks for the device waiting with the code: finding its
+    /// record, dialing it and proving the code, not the exchange after. Default 30
     /// seconds.
     pub find_timeout: Duration,
+    /// How long a read or write of the exchange after the code may move no bytes,
+    /// however long the whole of it takes. Default 60 seconds.
+    pub idle_timeout: Duration,
 }
 
 impl Default for PairingOptions {
@@ -176,6 +194,7 @@ impl Default for PairingOptions {
         Self {
             ttl: DEFAULT_PAIRING_TTL,
             find_timeout: DEFAULT_FIND_TIMEOUT,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
         }
     }
 }
@@ -187,6 +206,7 @@ pub struct PairingListener {
     lookup: Arc<Lookup>,
     slot: u64,
     expires_at: Instant,
+    idle: Duration,
     rx: mpsc::Receiver<Connection>,
     publication: Publication,
 }
@@ -396,6 +416,9 @@ impl PairingStream {
     /// New-device exchange: proves the code to the existing device, then joins. Close
     /// the stream on error; cancel this future if the authenticated connection closes
     /// meanwhile.
+    /// Simulation-only: the iroh dialer adapter drives `claim`/`enter` itself, each
+    /// under its own clock.
+    #[cfg(feature = "sim")]
     pub async fn join<J: Joiner>(
         self,
         send: &mut (impl AsyncWrite + Unpin),
@@ -403,6 +426,17 @@ impl PairingStream {
         max: usize,
         joiner: &J,
     ) -> Result<PairingOutcome> {
+        self.claim(send, recv).await?;
+        self.enter(send, recv, max, joiner).await
+    }
+
+    /// The dialer's half of the proof: runs the PAKE and checks the listener's
+    /// confirmation. The existing device is found once this returns.
+    async fn claim(
+        &self,
+        send: &mut (impl AsyncWrite + Unpin),
+        recv: &mut (impl AsyncRead + Unpin),
+    ) -> Result<()> {
         let (spake, message) = self.start();
         let mut first = self.lookup.to_vec();
         first.extend_from_slice(&message);
@@ -414,6 +448,18 @@ impl PairingStream {
         if !verify(&key, LISTENER_LABEL, &confirm) {
             return Err(Error::PairingCodeMismatch);
         }
+        Ok(())
+    }
+
+    /// The dialer's exchange once both sides proved the code: the offer, the join
+    /// and the welcome, as long as that is.
+    async fn enter<J: Joiner>(
+        self,
+        send: &mut (impl AsyncWrite + Unpin),
+        recv: &mut (impl AsyncRead + Unpin),
+        max: usize,
+        joiner: &J,
+    ) -> Result<PairingOutcome> {
         let ctx = self.context();
         let mut offer = frame::expect_or_refuse(recv, tag::OFFER, max).await?;
         let offer = std::mem::take(&mut *offer);
@@ -548,14 +594,18 @@ impl PairingListener {
 
         let Proven {
             conn,
-            mut send,
+            send,
             mut recv,
             pairing,
         } = proven;
         let remote = *conn.remote_id().as_bytes();
         let max = self.node.inner.max_frame_len;
+        // The welcome must keep leaving. What the dialer sends back is not bounded
+        // here: it answers only after checking the whole welcome, the last of which
+        // may still be on its way, and a dialer that is gone closes the connection.
+        let mut send = Progress::new(send, self.idle);
         let result = tokio::select! {
-            result = pairing.invite(&mut send, &mut recv, max, inviter) => result,
+            result = pairing.invite(&mut send, &mut recv, max, inviter) => result.map_err(stalled),
             _ = conn.closed() => Err(from_conn(&conn, Error::Closed("closed".into()))),
         };
         match result {
@@ -642,6 +692,14 @@ fn time_out(conn: &Connection) -> Error {
     Error::Timeout
 }
 
+/// A read or write that stood still after the code was proven, said as that.
+fn stalled(error: Error) -> Error {
+    match error {
+        Error::Io(error) if progress::stalled(&error) => Error::PairingStalled,
+        other => other,
+    }
+}
+
 impl Node {
     /// Starts waiting for the new device to pair with `code` (existing-device side):
     /// publishes this node's address under the code's rendezvous key and accepts
@@ -673,6 +731,7 @@ impl Node {
             lookup,
             slot,
             expires_at,
+            idle: options.idle_timeout,
             rx,
             publication,
         })
@@ -723,18 +782,9 @@ impl Node {
                         n0_future::time::sleep(FIND_INTERVAL).await;
                         continue;
                     }
-                    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
-                    let attempt = tokio::time::timeout_at(
-                        deadline,
-                        self.pair_with(&addr, code, lookup, joiner),
-                    );
-                    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
-                    let attempt = n0_future::time::timeout(
-                        deadline.saturating_duration_since(Instant::now()),
-                        self.pair_with(&addr, code, lookup, joiner),
-                    );
-                    let attempt = attempt.await.unwrap_or(Err(Error::PairingNotFound));
-                    match attempt {
+                    let idle = options.idle_timeout;
+                    let attempt = self.pair_with(&addr, code, lookup, joiner, deadline, idle);
+                    match attempt.await {
                         // The record may still carry an address the device has left.
                         Err(Error::Connect(error)) if Instant::now() < deadline => {
                             debug!(%error, "dialing the existing device");
@@ -761,26 +811,34 @@ impl Node {
         }
     }
 
+    /// Dials `addr` and pairs with it. `find` is the deadline for finding the device
+    /// there: the dial and the proof of the code. The exchange after has none, only
+    /// `idle` for each of its reads and writes.
     async fn pair_with<J: Joiner>(
         &self,
         addr: &PeerAddr,
         code: &PairingCode,
         lookup: PeerId,
         joiner: &J,
+        find: Instant,
+        idle: Duration,
     ) -> Result<PairingOutcome> {
         let local = self.id();
-        let conn = self
+        let dial = self
             .inner
             .endpoint
-            .connect(addr.to_endpoint_addr()?, PAIR_ALPN)
+            .connect(addr.to_endpoint_addr()?, PAIR_ALPN);
+        let conn = until(find, dial)
             .await
+            .ok_or(Error::PairingNotFound)?
             .map_err(|e| Error::Connect(e.to_string()))?;
         if *conn.remote_id().as_bytes() != addr.id {
             conn.close(close::PROTOCOL, b"unexpected peer");
             return Err(Error::Protocol("connected to unexpected peer".into()));
         }
         let max = self.inner.max_frame_len;
-        let (mut send, mut recv) = match conn.open_bi().await {
+        let opened = until(find, conn.open_bi()).await;
+        let (mut send, mut recv) = match opened.ok_or(Error::PairingNotFound)? {
             Ok(streams) => streams,
             Err(e) => return Err(close_with(&conn, Error::Closed(e.to_string())).await),
         };
@@ -796,9 +854,20 @@ impl Node {
                 transcript: transcript(&conn, &addr.id, &local)?,
                 seed: random_seed()?,
             };
+            let closed = || from_conn(&conn, Error::Closed("closed".into()));
+            let claim = async {
+                tokio::select! {
+                    result = stream.claim(&mut send, &mut recv) => result,
+                    _ = conn.closed() => Err(closed()),
+                }
+            };
+            until(find, claim).await.ok_or(Error::PairingNotFound)??;
+            // Found: from here the deadline is no longer this exchange's.
+            let mut send = Progress::new(&mut send, idle);
+            let mut recv = Progress::new(&mut recv, idle);
             tokio::select! {
-                result = stream.join(&mut send, &mut recv, max, joiner) => result,
-                _ = conn.closed() => Err(from_conn(&conn, Error::Closed("closed".into()))),
+                result = stream.enter(&mut send, &mut recv, max, joiner) => result.map_err(stalled),
+                _ = conn.closed() => Err(closed()),
             }
         }
         .await;
@@ -1158,6 +1227,13 @@ mod tests {
             .expect("timed out")
     }
 
+    const IDLE: Duration = DEFAULT_IDLE_TIMEOUT;
+
+    /// A find deadline for a dial straight at a device.
+    fn soon() -> Instant {
+        Instant::now() + DEFAULT_FIND_TIMEOUT
+    }
+
     #[tokio::test]
     async fn the_old_pairing_alpn_is_rejected_without_waiting_for_a_code() {
         let dir = tempfile::tempdir().unwrap();
@@ -1224,7 +1300,8 @@ mod tests {
             .unwrap();
         let waiting = tokio::spawn(async move { listener.complete(&Invites).await });
         let guess = PairingCode::generate().unwrap();
-        let attempt = within(attacker.pair_with(&new.addr(), &guess, lookup, &Joins)).await;
+        let attempt =
+            within(attacker.pair_with(&new.addr(), &guess, lookup, &Joins, soon(), IDLE)).await;
         assert!(
             matches!(attempt, Err(Error::PairingCodeMismatch)),
             "{attempt:?}"
@@ -1503,7 +1580,8 @@ mod tests {
             .await
             .unwrap();
         let waiting = tokio::spawn(async move { listener.complete(&Invites).await });
-        let attempt = within(stale.pair_with(&new.addr(), &old, old_lookup, &Joins)).await;
+        let attempt =
+            within(stale.pair_with(&new.addr(), &old, old_lookup, &Joins, soon(), IDLE)).await;
         assert!(
             matches!(attempt, Err(Error::PairingCodeUsed)),
             "{attempt:?}"
