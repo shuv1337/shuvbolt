@@ -40,8 +40,10 @@
 //! [`PairingOptions::find_timeout`], and running out of it is [`Error::PairingNotFound`].
 //! From `OFFER` on there is no deadline, because the welcome is the vault's whole
 //! history and may take minutes through a relay; each read and write must move bytes
-//! within [`PairingOptions::idle_timeout`] instead, on the dialer's side and for what
-//! the listener sends, and standing still that long is [`Error::PairingStalled`].
+//! within [`PairingOptions::idle_timeout`] instead: all of the dialer's, and the
+//! listener's up to the end of the welcome. Standing still that long is
+//! [`Error::PairingStalled`]. Only the listener's wait for `RESULT` has no clock of its
+//! own (see [`PairingListener::complete`]).
 
 use std::{
     convert::Infallible,
@@ -502,6 +504,9 @@ pub struct ProvenPairing {
 impl ProvenPairing {
     /// Existing-device exchange, after the transport adapter consumed the code: admits
     /// the device that proved it.
+    /// Simulation-only: the iroh listener adapter drives `welcome` and reads the
+    /// result itself, each under its own clock.
+    #[cfg(feature = "sim")]
     pub async fn invite(
         self,
         send: &mut (impl AsyncWrite + Unpin),
@@ -509,6 +514,21 @@ impl ProvenPairing {
         max: usize,
         inviter: &impl Inviter,
     ) -> Result<PairingOutcome> {
+        let ctx = self.welcome(send, recv, max, inviter).await?;
+        frame::read_result(recv, max).await?;
+        Ok(PairingOutcome { peer: ctx.remote })
+    }
+
+    /// The existing device's exchange up to the end of the welcome: its confirmation
+    /// and offer, the new device's join, and the welcome sent whole. What the new
+    /// device makes of it comes after, in `RESULT`.
+    async fn welcome(
+        self,
+        send: &mut (impl AsyncWrite + Unpin),
+        recv: &mut (impl AsyncRead + Unpin),
+        max: usize,
+        inviter: &impl Inviter,
+    ) -> Result<PairingContext> {
         let ctx = self.stream.context();
         frame::write(send, tag::CONFIRM, &mac(&self.key, LISTENER_LABEL)).await?;
         // A handler's refusal goes back as RESULT, in place of the step it
@@ -528,8 +548,7 @@ impl ProvenPairing {
         if let Err(error) = send.shutdown().await {
             debug!(%error, "pairing send closed; peer result determines success");
         }
-        frame::read_result(recv, max).await?;
-        Ok(PairingOutcome { peer: ctx.remote })
+        Ok(ctx)
     }
 }
 
@@ -553,6 +572,11 @@ impl PairingListener {
     /// spending the code. The first one that names it ends it: with a pairing if its
     /// confirmation holds, with [`Error::PairingCodeMismatch`] however else its proof
     /// fails (the cause is logged).
+    ///
+    /// Once a dialer proved the code nothing has a deadline, the code's lifetime
+    /// included. Up to the end of the welcome each read and write must move bytes
+    /// within [`PairingOptions::idle_timeout`]; the wait for the dialer's result after
+    /// it ends only with that result, the connection, or the caller dropping this.
     pub async fn complete(mut self, inviter: &impl Inviter) -> Result<PairingOutcome> {
         let local = self.node.id();
         let claimed = Arc::new(AtomicBool::new(false));
@@ -594,18 +618,28 @@ impl PairingListener {
 
         let Proven {
             conn,
-            send,
+            mut send,
             mut recv,
             pairing,
         } = proven;
         let remote = *conn.remote_id().as_bytes();
         let max = self.node.inner.max_frame_len;
-        // The welcome must keep leaving. What the dialer sends back is not bounded
-        // here: it answers only after checking the whole welcome, the last of which
-        // may still be on its way, and a dialer that is gone closes the connection.
-        let mut send = Progress::new(send, self.idle);
+        let idle = self.idle;
+        let exchange = async {
+            // The join must come and the welcome must keep leaving: the dialer has
+            // nothing to wait for before the one, and only has to read the other.
+            let mut send = Progress::new(&mut send, idle);
+            let mut join = Progress::new(&mut recv, idle);
+            let welcome = pairing.welcome(&mut send, &mut join, max, inviter);
+            let ctx = welcome.await.map_err(stalled)?;
+            // Its result is not bounded here: it answers only after checking the whole
+            // welcome, the last of which may still be on its way through a relay, and
+            // this side can't see that move. A dialer that is gone closes the connection.
+            frame::read_result(&mut recv, max).await?;
+            Ok(PairingOutcome { peer: ctx.remote })
+        };
         let result = tokio::select! {
-            result = pairing.invite(&mut send, &mut recv, max, inviter) => result.map_err(stalled),
+            result = exchange => result,
             _ = conn.closed() => Err(from_conn(&conn, Error::Closed("closed".into()))),
         };
         match result {

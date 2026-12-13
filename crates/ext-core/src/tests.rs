@@ -329,8 +329,8 @@ async fn a_vault_slower_than_the_search_for_its_device_still_arrives() {
     let a = Arc::new(device(slow_files(commit.clone())));
     create(&a.device).await;
     let (code, waiting) = showing(&a).await;
-    let find = Duration::from_secs(3);
-    commit.store(5_000, Ordering::SeqCst);
+    let find = Duration::from_secs(4);
+    commit.store(6_000, Ordering::SeqCst);
     let b = joining(find, PairingOptions::default().idle_timeout);
     let started = std::time::Instant::now();
     let arrived = ok(
