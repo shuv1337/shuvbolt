@@ -6,7 +6,8 @@
 // Paths are relative to the repository root. Needs the wasm32-unknown-unknown
 // target and wasm-bindgen-cli of the exact version the crate pins:
 //   rustup target add wasm32-unknown-unknown
-//   cargo install wasm-bindgen-cli --version <pinned> --locked
+//   cargo install wasm-bindgen-cli --version <pinned> --locked \
+//     --root "${XDG_CACHE_HOME:-$HOME/.cache}/shuvbolt/wasm-bindgen-<pinned>"
 
 import fs from "node:fs"
 import os from "node:os"
@@ -15,6 +16,48 @@ import path from "node:path"
 function fail(message: string, code = 1): never {
   console.error(message)
   process.exit(code)
+}
+
+function isExecutableFile(filePath: string): boolean {
+  try {
+    const stat = fs.statSync(filePath)
+    if (!stat.isFile()) return false
+    if (process.platform !== "win32") {
+      fs.accessSync(filePath, fs.constants.X_OK)
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+function resolveExplicitFile(raw: string): string | null {
+  const resolved = path.resolve(raw)
+  if (isExecutableFile(resolved)) return resolved
+  if (process.platform === "win32" && !resolved.toLowerCase().endsWith(".exe")) {
+    const withExe = `${resolved}.exe`
+    if (isExecutableFile(withExe)) return withExe
+  }
+  return null
+}
+
+function probeVersion(bin: string, cwd: string, env: Record<string, string | undefined>): string | null {
+  try {
+    const versionCheck = Bun.spawnSync([bin, "--version"], {
+      cwd,
+      env,
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    if (versionCheck.exitCode !== 0) return null
+    const firstLine =
+      new TextDecoder().decode(versionCheck.stdout).replace(/\r\n?/g, "\n").split("\n")[0]?.trim() ?? ""
+    if (!firstLine) return null
+    const token = firstLine.split(/\s+/)[1]?.trim() ?? ""
+    return token || null
+  } catch {
+    return null
+  }
 }
 
 const args = process.argv.slice(2)
@@ -42,34 +85,116 @@ if (!pkgName || !wantVersion) {
   )
 }
 
-const cargoHome = process.env.CARGO_HOME || path.join(os.homedir(), ".cargo")
-const cargoBin = path.join(cargoHome, "bin")
+const homeDir =
+  process.platform === "win32"
+    ? os.homedir()
+    : process.env.HOME !== undefined
+      ? process.env.HOME
+      : os.homedir()
+const cargoHome = process.env.CARGO_HOME || (homeDir ? path.join(homeDir, ".cargo") : "")
+const cargoBin = cargoHome ? path.join(cargoHome, "bin") : ""
 const pathKey =
   Object.keys(process.env).find((key) => key.toLowerCase() === "path") ?? "PATH"
 const currentPath = process.env[pathKey] ?? ""
+const effectivePath = cargoBin
+  ? currentPath
+    ? `${currentPath}${path.delimiter}${cargoBin}`
+    : cargoBin
+  : currentPath
 const env: Record<string, string | undefined> = {
   ...process.env,
-  [pathKey]: currentPath ? `${currentPath}${path.delimiter}${cargoBin}` : cargoBin,
+  [pathKey]: effectivePath,
 }
 
-let haveVersion = ""
-try {
-  const versionCheck = Bun.spawnSync(["wasm-bindgen", "--version"], {
-    cwd: repoRoot,
-    env,
-    stdout: "pipe",
-    stderr: "pipe",
-  })
-  if (versionCheck.exitCode === 0) {
-    const line = new TextDecoder().decode(versionCheck.stdout).trim()
-    haveVersion = line.split(/\s+/)[1]?.trim() ?? ""
+const exe = process.platform === "win32" ? ".exe" : ""
+const cacheBase =
+  process.env.XDG_CACHE_HOME ||
+  (process.platform === "win32"
+    ? process.env.LOCALAPPDATA || (homeDir ? path.join(homeDir, "AppData", "Local") : "")
+    : homeDir
+      ? path.join(homeDir, ".cache")
+      : "")
+const cacheRoot = cacheBase ? path.join(cacheBase, "shuvbolt", `wasm-bindgen-${wantVersion}`) : ""
+
+let wasmBindgenBin = ""
+let foundVer = ""
+let foundPath = ""
+
+function tryCandidate(candidate: string | null): boolean {
+  if (!candidate || !isExecutableFile(candidate)) return false
+  const ver = probeVersion(candidate, repoRoot, env)
+  if (ver === wantVersion) {
+    wasmBindgenBin = candidate
+    return true
   }
-} catch {
-  haveVersion = ""
+  if (ver && !foundVer) {
+    foundVer = ver
+    foundPath = candidate
+  }
+  return false
 }
 
-if (haveVersion !== wantVersion) {
-  console.error(`wasm-bindgen ${wantVersion} is needed (found: ${haveVersion || "none"}):`)
+// Resolve pinned wasm-bindgen in strict priority order:
+//   1. $WASM_BINDGEN (fail immediately if set and invalid/mismatched)
+//   2. <repo>/.tools/wasm-bindgen-<want>/bin/wasm-bindgen(.exe)
+//   3. <cache>/shuvbolt/wasm-bindgen-<want>/bin/wasm-bindgen(.exe)
+//   4. wasm-bindgen-<want> on PATH (with cargo bin appended)
+//   5. wasm-bindgen on PATH (with cargo bin appended)
+const envOverride = process.env.WASM_BINDGEN ?? ""
+if (envOverride !== "") {
+  const resolvedOverride =
+    envOverride.includes("/") || envOverride.includes("\\")
+      ? resolveExplicitFile(envOverride)
+      : (() => {
+          const found = Bun.which(envOverride, { PATH: effectivePath })
+          return found && isExecutableFile(found) ? found : null
+        })()
+  if (!resolvedOverride) {
+    fail(`WASM_BINDGEN=${envOverride} is missing or not executable (need wasm-bindgen ${wantVersion})`)
+  }
+  const overrideVer = probeVersion(resolvedOverride, repoRoot, env)
+  if (overrideVer !== wantVersion) {
+    fail(
+      `WASM_BINDGEN=${envOverride} reported version ${overrideVer || "none"}, expected ${wantVersion}`,
+    )
+  }
+  wasmBindgenBin = resolvedOverride
+} else {
+  const repoBin = path.join(
+    repoRoot,
+    ".tools",
+    `wasm-bindgen-${wantVersion}`,
+    "bin",
+    `wasm-bindgen${exe}`,
+  )
+  const cacheBin = cacheRoot ? path.join(cacheRoot, "bin", `wasm-bindgen${exe}`) : null
+  const suffixedBin = Bun.which(`wasm-bindgen-${wantVersion}`, { PATH: effectivePath })
+  const pathBin = Bun.which("wasm-bindgen", { PATH: effectivePath })
+
+  tryCandidate(repoBin) ||
+    tryCandidate(cacheBin) ||
+    tryCandidate(suffixedBin) ||
+    tryCandidate(pathBin)
+}
+
+if (!wasmBindgenBin) {
+  const foundDesc = foundVer ? `${foundVer} at ${foundPath}` : "none"
+  const cacheInstallRoot =
+    process.platform === "win32"
+      ? cacheRoot || path.join("%LOCALAPPDATA%", "shuvbolt", `wasm-bindgen-${wantVersion}`)
+      : `\${XDG_CACHE_HOME:-$HOME/.cache}/shuvbolt/wasm-bindgen-${wantVersion}`
+  console.error(`wasm-bindgen ${wantVersion} is needed (found: ${foundDesc}):`)
+  console.error(`  # side-by-side in user cache (shared across worktrees):`)
+  console.error(
+    `  cargo install wasm-bindgen-cli --version ${wantVersion} --locked --root "${cacheInstallRoot}"`,
+  )
+  console.error(`  # or repo-local:`)
+  console.error(
+    `  cargo install wasm-bindgen-cli --version ${wantVersion} --locked --root .tools/wasm-bindgen-${wantVersion}`,
+  )
+  console.error(`  # or point directly at a matching binary:`)
+  console.error(`  WASM_BINDGEN=/path/to/wasm-bindgen bun scripts/wasm.ts ${crateDir} ${outDir}`)
+  console.error(`  # or install globally:`)
   console.error(`  cargo install wasm-bindgen-cli --version ${wantVersion} --locked`)
   process.exit(1)
 }
@@ -125,7 +250,7 @@ const wasmFile = path.join(
 const resolvedOut = path.resolve(repoRoot, outDir)
 
 const bindgen = Bun.spawnSync(
-  ["wasm-bindgen", "--target", "web", "--out-dir", resolvedOut, wasmFile],
+  [wasmBindgenBin, "--target", "web", "--out-dir", resolvedOut, wasmFile],
   {
     cwd: repoRoot,
     env,
