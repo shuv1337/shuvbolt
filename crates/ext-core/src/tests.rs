@@ -354,12 +354,14 @@ async fn a_vault_that_never_comes_is_not_a_wrong_code() {
     let (code, waiting) = showing(&a).await;
     commit.store(600_000, Ordering::SeqCst);
     let b = joining(Duration::from_secs(10), Duration::from_secs(1));
-    let error = page(
+    let join = page(
         &b,
         json!({"type": "join-start", "code": code, "name": "Chrome on Linux"}),
-    )
-    .await
-    .unwrap_err();
+    );
+    let error = tokio::time::timeout(Duration::from_secs(20), join)
+        .await
+        .expect("the join never gave up")
+        .unwrap_err();
     assert_eq!(
         error.to_string(),
         "the other device stopped responding. Make a new code with Add device and try again"
