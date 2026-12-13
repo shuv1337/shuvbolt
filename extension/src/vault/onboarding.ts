@@ -13,7 +13,7 @@
 // desktop takes the computer's: nothing asks for one.
 
 import { h, svg } from "../ui/dom"
-import { ask, deviceName, type DeviceStatus } from "./request"
+import { ask, deviceName, VaultError, type DeviceStatus } from "./request"
 import { announce, button, field, GLYPHS, heading, note, page, panel, passphrasePair, textInput } from "./ui"
 
 const CODE_WORDS = 4
@@ -45,6 +45,13 @@ export function sentence(message: string): string {
 /** The lines the device gives for a code that can't join, said as they are (crates/ext-core's `explain_join`). */
 const JOIN_LINES = ["No device is showing that code.", "That code no longer works. Make a new one with Add device.", "That code is from this device. Type it on the other one."]
 
+/**
+ * How long a join may run before it is certainly receiving the vault: the
+ * device looks for the code's device for 30 s (after up to 5 s getting
+ * online), so one still running after this found it and proved the code.
+ */
+export const FOUND_MS = 45_000
+
 /** A failed request as one calm line under the field: the desktop's `failure_notice`. */
 export function failureLine(flow: "create" | "join", message: string): string {
   if (/set up meanwhile|already set up/i.test(message)) return "This device was set up meanwhile. Unlock it with the passphrase it was set up with."
@@ -63,6 +70,7 @@ export class Onboarding {
   private notice: Notice | null = null
   private code = ""
   private copyTimer: ReturnType<typeof setInterval> | undefined
+  private joinAttempt = 0
 
   constructor(
     private root: HTMLElement,
@@ -246,16 +254,33 @@ export class Onboarding {
   }
 
   private async startJoin(code: string) {
-    this.go({ kind: "progress", flow: "join", title: "Joining", steps: [], cancel: true })
+    const attempt = ++this.joinAttempt
+    const joining: Step = { kind: "progress", flow: "join", title: "Joining", steps: [], cancel: true }
+    this.go(joining)
+    // No deadline: the vault takes as long as its size and the relay need. Say so once that's what it is doing.
+    const receiving = setTimeout(() => {
+      if (attempt !== this.joinAttempt || this.step !== joining) return
+      this.go({ ...joining, about: "A large vault can take a few minutes. Keep this page open.", steps: [["Found the other device", "found"], ["Receiving the vault", "active"]] })
+    }, FOUND_MS)
     try {
       const arrived = await ask<Joined>("join-start", { code, name: deviceName() })
-      // Cancelled while it ran: what arrived is dropped.
-      if (this.step.kind !== "progress") return void (await ask("join-cancel").catch(() => null))
+      // Cancelled or superseded while it ran: drop what arrived unless a newer join owns the vault.
+      if (attempt !== this.joinAttempt || this.step.kind !== "progress") {
+        if (this.step.kind !== "progress" && this.step.kind !== "passphrase") await ask("join-cancel").catch(() => null)
+        return
+      }
       this.go({ kind: "passphrase", joined: arrived })
     } catch (err) {
-      if (this.step.kind !== "progress") return
+      if (attempt !== this.joinAttempt || this.step.kind !== "progress") return
+      if (err instanceof VaultError && err.code === "wait-lost") {
+        const status = await ask<DeviceStatus>("status").catch(() => null)
+        if (attempt !== this.joinAttempt || this.step.kind !== "progress") return
+        if (status?.joined) return this.go({ kind: "passphrase", joined: status.joined })
+      }
       // A wrong code keeps its words, to fix one.
       this.go({ kind: "join" }, { text: failureLine("join", (err as Error).message), danger: false })
+    } finally {
+      clearTimeout(receiving)
     }
   }
 
@@ -274,7 +299,9 @@ export class Onboarding {
   }
 
   private async cancelJoin() {
+    const attempt = ++this.joinAttempt
     await ask("join-cancel").catch(() => null)
+    if (attempt !== this.joinAttempt) return
     this.go({ kind: "join" }, { text: "Join cancelled. Nothing was saved.", danger: false })
   }
 }

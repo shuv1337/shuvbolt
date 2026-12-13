@@ -327,6 +327,10 @@ fn explain_join(error: deadbolt_net::Error) -> anyhow::Error {
              this device again"
         ),
         Error::PairingCodeMismatch => anyhow!("the code didn't match: add this device again"),
+        Error::PairingStalled => anyhow!(
+            "the other device stopped responding after it accepted the code: add this device \
+             again"
+        ),
         Error::OwnCode => {
             anyhow!("that code is from this device; type it on the device you are adding")
         }
@@ -1019,6 +1023,18 @@ mod tests {
         );
         a.lock().await;
         b.lock().await;
+    }
+
+    /// A join that stalled after the code was taken says so, in the words the app's
+    /// onboarding knows it by, and never that no device is showing the code.
+    #[test]
+    fn a_stalled_join_says_the_code_was_accepted() {
+        let said = explain_join(NetError::PairingStalled).to_string();
+        assert_eq!(
+            said,
+            "the other device stopped responding after it accepted the code: add this device \
+             again"
+        );
     }
 
     #[tokio::test]

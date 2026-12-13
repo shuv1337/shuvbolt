@@ -21,6 +21,7 @@ use crate::{
 pub(super) const PAIR_OPTIONS: PairingOptions = PairingOptions {
     ttl: Duration::from_secs(120),
     find_timeout: Duration::from_secs(30),
+    idle_timeout: deadbolt_net::DEFAULT_IDLE_TIMEOUT,
 };
 
 fn net_key(session: &MobileSession) -> [u8; 32] {

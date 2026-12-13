@@ -57,6 +57,10 @@ fn explain_join(error: deadbolt_net::Error) -> anyhow::Error {
             anyhow!("That code no longer works. Make a new one with Add device.")
         }
         Error::OwnCode => anyhow!("That code is from this device. Type it on the other one."),
+        // After "Couldn’t join.": the code was right, so the page mustn't say otherwise.
+        Error::PairingStalled => anyhow!(
+            "the other device stopped responding. Make a new code with Add device and try again"
+        ),
         Error::InvalidCode(why) => anyhow!("{why}"),
         Error::Remote(message) => anyhow!("the other device refused: {message}"),
         other => other.into(),

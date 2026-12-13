@@ -4,7 +4,7 @@
 import type { AutoLock } from "../bg/auto-lock"
 import { send } from "../ui/dom"
 
-type PageReply<T> = { ok: T } | { error: { code: string | null; message: string } }
+type PageReply<T> = { ok: T } | { error: { code: string | null; message: string } } | { pending: true }
 
 /** Why the vault refused: its code (`wrong_passphrase`, `locked`, …) and words. */
 export class VaultError extends Error {
@@ -16,8 +16,15 @@ export class VaultError extends Error {
   }
 }
 
+const WAITS = new Set(["join-start", "device-add-wait"])
+
 export async function ask<T = null>(type: string, fields: Record<string, unknown> = {}): Promise<T> {
-  const reply = await send<PageReply<T>>({ type: "db:vault", request: { type, ...fields } })
+  const waitId = WAITS.has(type) ? crypto.randomUUID() : undefined
+  let reply = await send<PageReply<T>>({ type: "db:vault", request: { type, ...fields }, ...(waitId ? { wait: { id: waitId, resume: false } } : {}) })
+  // A pairing wait still running (bg/local.ts `WAITS`): continuation turns rejoin it by id.
+  while (reply && "pending" in reply) {
+    reply = await send<PageReply<T>>({ type: "db:vault", request: { type, ...fields }, ...(waitId ? { wait: { id: waitId, resume: true } } : {}) })
+  }
   if (!reply) throw new VaultError(null, "Shuvbolt didn’t answer. Reload the page and try again.")
   if ("error" in reply) throw new VaultError(reply.error.code, reply.error.message)
   return reply.ok

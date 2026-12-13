@@ -9,6 +9,7 @@ export type { CredentialSignal } from "./protocol"
 
 import type { LearnSession, LearnStep, TimelineEvent } from "./learn"
 import type { AutoLock } from "./bg/auto-lock"
+import type { WaitTurn } from "./bg/vault-messages"
 import type { StoredIcon } from "./ui/icon-store"
 import type { Account, CardCopyField, CardField, Change, FieldRules, FormCard, FormField as HostField, FormIdentity, FormKind, HostStatus, IdentityField } from "./protocol"
 
@@ -275,7 +276,7 @@ export type ToBackground =
   | { type: "db:popup-unlock" }
   // the extension's own vault (bg/local.ts), from the vault page and the popup
   /** One request for the vault (crates/ext-core's `Page`). Answers with a PageReply. */
-  | { type: "db:vault"; request: { type: string; [key: string]: unknown } }
+  | { type: "db:vault"; request: { type: string; [key: string]: unknown }; wait?: WaitTurn }
   /** The auto-lock setting (bg/auto-lock.ts), changed when `set` is given. Answers with it. */
   | { type: "db:auto-lock"; set?: AutoLock }
   // passkeys (bg/passkeys.ts): the content script relays the page's hook

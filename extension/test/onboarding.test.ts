@@ -2,15 +2,17 @@
 // Welcome, Create (passphrase twice, the kit once) and Join (the code, then
 // this device's passphrase).
 
-import { beforeEach, expect, test } from "bun:test"
-import { Onboarding } from "../src/vault/onboarding"
+import { beforeEach, expect, jest, test } from "bun:test"
+import type { WaitTurn } from "../src/bg/vault-messages"
+import { FOUND_MS, Onboarding } from "../src/vault/onboarding"
 import type { DeviceStatus } from "../src/vault/request"
 import { installChrome, type FakeChrome } from "./chrome"
 
 let fake: FakeChrome
 let root: HTMLElement
 let asked: Array<Record<string, unknown>>
-let answers: Record<string, (request: Record<string, unknown>) => unknown>
+let messages: Array<{ request: Record<string, unknown>; wait?: WaitTurn }>
+let answers: Record<string, (request: Record<string, unknown>, wait?: WaitTurn) => unknown>
 let finished = 0
 
 const settle = () => new Promise((r) => setTimeout(r, 0))
@@ -20,14 +22,16 @@ beforeEach(() => {
   fake = installChrome()
   document.body.replaceChildren((root = document.createElement("main")))
   asked = []
+  messages = []
   finished = 0
   answers = {
     strength: (r) => ({ ok: { strength: String(r.passphrase).length < 8 ? "too-short" : "strong" } }),
   }
   fake.runtimeAnswer = (message) => {
-    const request = (message as { request: Record<string, unknown> }).request
+    const { request, wait } = message as { request: Record<string, unknown>; wait?: WaitTurn }
     asked.push(request)
-    return answers[String(request.type)]?.(request) ?? { ok: null }
+    messages.push({ request, wait })
+    return answers[String(request.type)]?.(request, wait) ?? { ok: null }
   }
 })
 
@@ -89,6 +93,119 @@ test("a whole code pasted into the empty field joins at once, and the passphrase
   expect(root.textContent).toContain("It unlocks Shuvbolt on this device. There’s no reset.")
   expect(button("Cancel")).toBeTruthy()
   expect(button("Open vault")).toBeTruthy()
+})
+
+test("a join that is still receiving the vault is asked again until it answers", async () => {
+  let turns = 0
+  answers["join-start"] = () => (++turns < 4 ? { pending: true } : { ok: { vault: "personal", inviter: "MacBook" } })
+  start({ state: "not-set-up" })
+  button("Join from another device").click()
+  await type(root.querySelector<HTMLInputElement>("input")!, "violin garden tiger lamp")
+  button("Join").click()
+  for (let i = 0; i < 6; i++) await settle()
+  const joinMessages = messages.filter((m) => m.request.type === "join-start")
+  expect(joinMessages).toHaveLength(4)
+  expect(new Set(joinMessages.map((m) => JSON.stringify(m.request))).size).toBe(1)
+  expect("wait" in joinMessages[0].request).toBe(false)
+  const id = joinMessages[0].wait!.id
+  expect(typeof id).toBe("string")
+  expect(id.length).toBeGreaterThan(0)
+  expect(joinMessages.map((m) => m.wait)).toEqual([
+    { id, resume: false },
+    { id, resume: true },
+    { id, resume: true },
+    { id, resume: true },
+  ])
+  expect(root.textContent).toContain("Create a passphrase")
+})
+
+test("a join continuation that gets wait-lost recovers via status without restarting join-start", async () => {
+  let turns = 0
+  answers["join-start"] = () => (++turns === 1 ? { pending: true } : { error: { code: "wait-lost", message: "The pairing wait was interrupted. Try again." } })
+  answers.status = () => ({ ok: { state: "not-set-up", joined: { vault: "personal", inviter: "MacBook" } } })
+  start({ state: "not-set-up" })
+  button("Join from another device").click()
+  await type(root.querySelector<HTMLInputElement>("input")!, "violin garden tiger lamp")
+  button("Join").click()
+  for (let i = 0; i < 6; i++) await settle()
+  const joinMessages = messages.filter((m) => m.request.type === "join-start")
+  expect(joinMessages).toHaveLength(2)
+  expect(joinMessages.map((m) => m.wait?.resume)).toEqual([false, true])
+  expect(messages.find((m) => m.request.type === "status")?.wait).toBeUndefined()
+  expect(root.textContent).toContain("Create a passphrase")
+})
+
+test("a late success or error from a cancelled join never clobbers or cancels a second attempt", async () => {
+  for (const outcome of ["success", "error"] as const) {
+    asked = []
+    messages = []
+    const joins: Array<(reply: unknown) => void> = []
+    answers["join-start"] = () => new Promise((r) => joins.push(r))
+    start({ state: "not-set-up" })
+    button("Join from another device").click()
+    await type(root.querySelector<HTMLInputElement>("input")!, "violin garden tiger lamp")
+    button("Join").click()
+    await settle()
+    expect(joins).toHaveLength(1)
+
+    // Cancel attempt 1, then immediately start attempt 2.
+    button("Cancel").click()
+    await settle()
+    await settle()
+    expect(asked.filter((a) => a.type === "join-cancel")).toHaveLength(1)
+    await type(root.querySelector<HTMLInputElement>("input")!, "amber river castle pine")
+    button("Join").click()
+    await settle()
+    expect(joins).toHaveLength(2)
+
+    // Attempt 1 settles late while attempt 2 is running.
+    joins[0](
+      outcome === "success"
+        ? { ok: { vault: "stale", inviter: "OldMac" } }
+        : { error: { code: null, message: "No device is showing that code." } },
+    )
+    await settle()
+    await settle()
+    expect(root.textContent).toContain("Joining")
+    expect(root.textContent).not.toContain("Create a passphrase")
+    expect(root.textContent).not.toContain("No device is showing that code.")
+    // No spurious join-cancel for attempt 2.
+    expect(asked.filter((a) => a.type === "join-cancel")).toHaveLength(1)
+
+    // Attempt 2 completes normally.
+    joins[1]({ ok: { vault: "personal", inviter: "Studio" } })
+    await settle()
+    await settle()
+    expect(root.textContent).toContain("Create a passphrase")
+  }
+})
+
+test("a long join says it found the device and is receiving the vault, and can still be cancelled", async () => {
+  answers["join-start"] = () => new Promise(() => {})
+  start({ state: "not-set-up" })
+  button("Join from another device").click()
+  await type(root.querySelector<HTMLInputElement>("input")!, "violin garden tiger lamp")
+  jest.useFakeTimers()
+  try {
+    button("Join").click()
+    jest.advanceTimersByTime(FOUND_MS - 1)
+    expect(root.textContent).toContain("Joining")
+    expect(root.textContent).not.toContain("Receiving the vault")
+    jest.advanceTimersByTime(1)
+    expect(root.textContent).toContain("Found the other device")
+    expect(root.textContent).toContain("Receiving the vault")
+    expect(root.textContent).toContain("A large vault can take a few minutes. Keep this page open.")
+    // Hours on, nothing here has given up.
+    jest.advanceTimersByTime(3 * 60 * 60_000)
+    expect(root.textContent).toContain("Receiving the vault")
+  } finally {
+    jest.useRealTimers()
+  }
+  button("Cancel").click()
+  await settle()
+  await settle()
+  expect(asked.some((a) => a.type === "join-cancel")).toBe(true)
+  expect(root.textContent).toContain("Join cancelled. Nothing was saved.")
 })
 
 test("a wrong code keeps its words and says why in one line", async () => {

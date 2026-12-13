@@ -56,6 +56,11 @@ pub enum Error {
     /// No device is waiting for the code: never was, expired or stopped.
     #[error("no device is waiting for that pairing code")]
     PairingNotFound,
+    /// Both devices proved the code, and then the exchange that follows it (the offer,
+    /// the join, the vault's history) stood still. The code is spent, and the existing
+    /// device may already count the new one as a member.
+    #[error("the pairing stalled: the other device stopped responding after the code was accepted")]
+    PairingStalled,
     /// The code was made on this device.
     #[error("that pairing code is from this device")]
     OwnCode,
@@ -186,6 +191,8 @@ pub(crate) async fn close_with(conn: &Connection, err: Error) -> Error {
         Error::FrameTooLarge { .. } => conn.close(close::PROTOCOL, b"frame too large"),
         Error::PairingCodeMismatch => conn.close(close::PAIRING_PROOF_FAILED, b"wrong code"),
         Error::PairingCodeUsed => conn.close(close::PAIRING_USED, PAIRING_USED_REASON),
+        // Said rather than left to a bare close, which the peer could only guess at.
+        Error::PairingStalled => conn.close(close::ABORTED, b"the pairing stalled"),
         Error::Io(_) | Error::Closed(_) => return settle(conn, err).await,
         _ => {}
     }

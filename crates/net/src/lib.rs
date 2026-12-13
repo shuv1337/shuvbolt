@@ -44,6 +44,7 @@ mod error;
 mod frame;
 mod node;
 mod pair;
+mod progress;
 mod qr;
 mod rendezvous;
 pub mod schedule;
@@ -58,8 +59,8 @@ pub use node::{
     PeerAddr, Relays,
 };
 pub use pair::{
-    DEFAULT_FIND_TIMEOUT, DEFAULT_PAIRING_TTL, Inviter, Joiner, PairingContext, PairingListener,
-    PairingOptions, PairingOutcome, WelcomeSink,
+    DEFAULT_FIND_TIMEOUT, DEFAULT_IDLE_TIMEOUT, DEFAULT_PAIRING_TTL, Inviter, Joiner,
+    PairingContext, PairingListener, PairingOptions, PairingOutcome, WelcomeSink,
 };
 #[cfg(feature = "sim")]
 pub use pair::{PairingStream, ProofError, ProvenPairing};

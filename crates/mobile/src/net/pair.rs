@@ -58,6 +58,12 @@ pub(crate) fn join_error(error: deadbolt_net::Error) -> MobileError {
             "That code no longer works. Make a new one with Add device."
         }
         Error::OwnCode => "That code is from this device. Type it on the other one.",
+        Error::PairingStalled => {
+            return MobileError::Network {
+                message: "The other device stopped responding. Make a new code with Add device."
+                    .into(),
+            };
+        }
         Error::Remote(message) => {
             return MobileError::Forbidden {
                 message: format!("Couldn’t join. The other device refused: {message}"),
@@ -470,5 +476,22 @@ impl MobileSession {
     ) -> Result<MobileVaultInfo> {
         let state = self.state.clone();
         run_async(async move { state.join_with_code(code, options).await })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A join that stalled after the code was taken is the network's failure,
+    /// said as that: the code was right and a device was showing it.
+    #[test]
+    fn a_stalled_join_is_not_a_wrong_code() {
+        let error = join_error(deadbolt_net::Error::PairingStalled);
+        assert!(
+            matches!(&error, MobileError::Network { message }
+                if message == "The other device stopped responding. Make a new code with Add device."),
+            "{error:?}"
+        );
     }
 }

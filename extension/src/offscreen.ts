@@ -5,6 +5,7 @@
 // starts a fresh, locked one. Only the service worker may ask (checked by its
 // exact URL).
 
+import { Waits } from "./bg/waits"
 import { VAULT_EVENT, VAULT_LOCK, VAULT_REQUEST, type VaultEvent, type VaultEventMessage, type VaultRequest, type VaultResponse, type WorkerRequest, type WorkerResponse } from "./bg/vault-messages"
 
 const BACKGROUND = chrome.runtime.getURL("background.js")
@@ -12,6 +13,7 @@ const BACKGROUND = chrome.runtime.getURL("background.js")
 let worker: Worker | null = null
 let nextId = 1
 const pending = new Map<number, (response: VaultResponse) => void>()
+const waits = new Waits((json) => post({ kind: "page", json }))
 
 function tell(event: VaultEvent) {
   void chrome.runtime.sendMessage({ type: VAULT_EVENT, event } satisfies VaultEventMessage).catch(() => {})
@@ -42,6 +44,7 @@ function stop(message: string) {
   worker = null
   for (const answer of pending.values()) answer({ error: message })
   pending.clear()
+  waits.clear()
 }
 
 function fail(message: string) {
@@ -81,6 +84,11 @@ chrome.runtime.onMessage.addListener((message: { type?: unknown }, sender, respo
     respond({ error: "Shuvbolt didn't understand that request." } satisfies VaultResponse)
     return
   }
-  void post({ kind: m.kind, json: m.json }).then(respond)
+  const wait = m.kind === "page" && typeof m.wait?.id === "string" && m.wait.id !== "" && typeof m.wait?.resume === "boolean" ? m.wait : undefined
+  if (m.wait !== undefined && !wait) {
+    respond({ error: "Shuvbolt didn't understand that request." } satisfies VaultResponse)
+    return
+  }
+  void (wait ? waits.turn(wait, m.json) : post({ kind: m.kind, json: m.json })).then(respond)
   return true
 })

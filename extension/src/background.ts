@@ -334,7 +334,7 @@ async function handle(message: ToBackground, sender: chrome.runtime.MessageSende
       if (message.request.type === "clear-passkey-grace" || message.request.type === "menu-links") return null
       if (["passkey-grace", "set-passkey-grace"].includes(message.request.type) && !fromExtensionPage(sender, VAULT_PAGE)) return null
       if (message.request.type === "lock") return host.lock().then(() => ({ ok: null }))
-      return host.page(message.request)
+      return host.page(message.request, message.wait)
     case "db:auto-lock":
       if (!(fromExtensionPage(sender, VAULT_PAGE) || fromExtensionPage(sender, "popup.html"))) return null
       if (message.set) await writeAutoLock(message.set)
