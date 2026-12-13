@@ -45,7 +45,10 @@ the host's IO in their place:
 - **Pairing (`pair.rs`).** Four-word codes (`deadbolt/pair/4`), wire-compatible
   with `deadbolt devices add`, the desktop app and the phone. A device in the
   vault shows the code (Add device); the new device types it (Join). Using the
-  code is the whole approval.
+  code is the whole approval. The new device looks for the code's device for
+  30 seconds; once the code is proven the vault may take as long as its size
+  and the relay need, as long as bytes keep moving (60 seconds without any is a
+  stall, said as that and not as a wrong code).
 - **Requests (`browser.rs`, `device.rs`).** The pages' requests are
   `deadbolt_proto::browser`'s, the same messages `deadbolt browser-host` answers,
   with the same shape checks and rate limits, answered from the engine

@@ -57,6 +57,11 @@ policy; review conflicts in the Retry fix rather than blindly choosing a side.
 Check changed identifiers with `git grep`, and re-review any changes to
 upstream release/install workflows or updater entry points.
 Recheck the fork's restricted-token Windows DACL tests in `os` and `pack` (#25/#29) when syncing upstream hardening changes.
+Pairing diverges in `crates/net` (#42): upstream bounds the whole dialer exchange,
+the welcome's transfer included, by `find_timeout`; the fork ends that deadline at
+the proof of the code and bounds what follows by `PairingOptions::idle_timeout`
+(`progress.rs`), reporting a stall as `Error::PairingStalled`. Keep the fork's
+split in `pair.rs` conflicts unless upstream fixes it the same way. No wire change.
 
 ```sh
 bun run check:fork
