@@ -2,8 +2,8 @@
 // Welcome, Create (passphrase twice, the kit once) and Join (the code, then
 // this device's passphrase).
 
-import { beforeEach, expect, test } from "bun:test"
-import { Onboarding } from "../src/vault/onboarding"
+import { beforeEach, expect, jest, test } from "bun:test"
+import { FOUND_MS, Onboarding } from "../src/vault/onboarding"
 import type { DeviceStatus } from "../src/vault/request"
 import { installChrome, type FakeChrome } from "./chrome"
 
@@ -89,6 +89,47 @@ test("a whole code pasted into the empty field joins at once, and the passphrase
   expect(root.textContent).toContain("It unlocks Shuvbolt on this device. There’s no reset.")
   expect(button("Cancel")).toBeTruthy()
   expect(button("Open vault")).toBeTruthy()
+})
+
+test("a join that is still receiving the vault is asked again until it answers", async () => {
+  let turns = 0
+  answers["join-start"] = () => (++turns < 4 ? { pending: true } : { ok: { vault: "personal", inviter: "MacBook" } })
+  start({ state: "not-set-up" })
+  button("Join from another device").click()
+  await type(root.querySelector<HTMLInputElement>("input")!, "violin garden tiger lamp")
+  button("Join").click()
+  for (let i = 0; i < 6; i++) await settle()
+  expect(asked.filter((a) => a.type === "join-start")).toHaveLength(4)
+  expect(new Set(asked.filter((a) => a.type === "join-start").map((a) => JSON.stringify(a))).size).toBe(1)
+  expect(root.textContent).toContain("Create a passphrase")
+})
+
+test("a long join says it found the device and is receiving the vault, and can still be cancelled", async () => {
+  answers["join-start"] = () => new Promise(() => {})
+  start({ state: "not-set-up" })
+  button("Join from another device").click()
+  await type(root.querySelector<HTMLInputElement>("input")!, "violin garden tiger lamp")
+  jest.useFakeTimers()
+  try {
+    button("Join").click()
+    jest.advanceTimersByTime(FOUND_MS - 1)
+    expect(root.textContent).toContain("Joining")
+    expect(root.textContent).not.toContain("Receiving the vault")
+    jest.advanceTimersByTime(1)
+    expect(root.textContent).toContain("Found the other device")
+    expect(root.textContent).toContain("Receiving the vault")
+    expect(root.textContent).toContain("A large vault can take a few minutes. Keep this page open.")
+    // Hours on, nothing here has given up.
+    jest.advanceTimersByTime(3 * 60 * 60_000)
+    expect(root.textContent).toContain("Receiving the vault")
+  } finally {
+    jest.useRealTimers()
+  }
+  button("Cancel").click()
+  await settle()
+  await settle()
+  expect(asked.some((a) => a.type === "join-cancel")).toBe(true)
+  expect(root.textContent).toContain("Join cancelled. Nothing was saved.")
 })
 
 test("a wrong code keeps its words and says why in one line", async () => {

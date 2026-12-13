@@ -19,7 +19,16 @@ export interface VaultRequest {
   type: typeof VAULT_REQUEST
   kind: "browser" | "page"
   json: string
+  /**
+   * A pairing wait, which may run for minutes: answered `pending` after
+   * `WAIT_MS` if it's still running, and the same request asked again then
+   * rejoins it. Chrome ends a service worker whose one request takes five
+   * minutes, so no request through it may last as long as a vault's transfer.
+   */
+  wait?: true
 }
+/** How long one turn of a pairing wait is held: well inside the service worker's 30 idle seconds. */
+export const WAIT_MS = 20_000
 /** Service worker to offscreen: lock now, and end the worker holding the keys. Answered with true. */
 export interface VaultLock {
   type: typeof VAULT_LOCK
@@ -30,8 +39,8 @@ export interface VaultEventMessage {
   event: VaultEvent
 }
 
-/** The vault's answer, or why there is none. */
-export type VaultResponse = { json: string } | { error: string }
+/** The vault's answer, or why there is none. `pending`: a `wait` still running. */
+export type VaultResponse = { json: string } | { error: string } | { pending: true }
 
 /** Offscreen document to its worker. */
 export type WorkerRequest = { id: number; kind: "browser" | "page"; json: string } | { id: number; kind: "lock" }

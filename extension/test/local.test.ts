@@ -1,11 +1,12 @@
 // The extension's own vault, as the background sees it (bg/local.ts), over a
 // fake offscreen document; and the auto-lock rules (bg/auto-lock.ts).
 
-import { beforeEach, describe, expect, spyOn, test } from "bun:test"
+import { beforeEach, describe, expect, jest, spyOn, test } from "bun:test"
 import { AutoLocker, cleanAutoLock, DEFAULT_AUTO_LOCK, idleOver, LOCK_KEY } from "../src/bg/auto-lock"
 import { HostError } from "../src/bg/backend"
 import { backoff, LocalVault, type Offscreen } from "../src/bg/local"
-import type { VaultRequest, VaultResponse } from "../src/bg/vault-messages"
+import { WAIT_MS, type VaultRequest, type VaultResponse } from "../src/bg/vault-messages"
+import { Waits } from "../src/bg/waits"
 import type { Status } from "../src/messages"
 import { PROTOCOL } from "../src/protocol"
 import { Settings } from "../src/vault/settings"
@@ -58,6 +59,53 @@ describe("LocalVault", () => {
     const ref = `${"a".repeat(64)}:${"1".repeat(32)}`
     expect(await vault.menuLinks("https://www.example.com", "example.com", [ref])).toEqual(new Map())
   }, 2000)
+
+  test("pairing's waits have no deadline here: an answer long after the old one is the answer", async () => {
+    for (const [type, old] of [["join-start", 120_000], ["device-add-wait", 6 * 60_000]] as const) {
+      const asked: VaultRequest[] = []
+      let answer!: (response: VaultResponse) => void
+      const vault = new LocalVault({ request: (message) => (asked.push(message), new Promise((r) => (answer = r))), lock: async () => {} })
+      let reply: unknown
+      jest.useFakeTimers()
+      try {
+        void vault.page({ type }).then((r) => (reply = r))
+        jest.advanceTimersByTime(10 * old)
+      } finally {
+        jest.useRealTimers()
+      }
+      await settle()
+      expect(reply).toBeUndefined()
+      // The device's own word ends it, whatever it is.
+      answer({ json: JSON.stringify({ ok: { vault: "personal", inviter: "studio" } }) })
+      await settle()
+      expect(reply).toEqual({ ok: { vault: "personal", inviter: "studio" } })
+      expect(asked).toMatchObject([{ kind: "page", wait: true }])
+    }
+  })
+
+  test("everything else a page asks still gives up in time, and asks for no turns", async () => {
+    const asked: VaultRequest[] = []
+    const vault = new LocalVault({ request: (message) => (asked.push(message), new Promise(() => {})), lock: async () => {} })
+    jest.useFakeTimers()
+    try {
+      const reply = vault.page({ type: "device-add" })
+      jest.advanceTimersByTime(60_000)
+      expect(await reply).toEqual({ error: { code: null, message: "Shuvbolt didn't answer in time." } })
+      expect(asked[0].wait).toBeUndefined()
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  test("a pairing wait still running is passed on as pending, and counts as no use", async () => {
+    const { off } = offscreen(() => null)
+    off.request = async () => ({ pending: true })
+    const vault = new LocalVault(off)
+    let uses = 0
+    vault.used = () => uses++
+    expect(await vault.page({ type: "join-start", code: "violin-garden-tiger-lamp", name: "Chrome" })).toEqual({ pending: true })
+    expect(uses).toBe(0)
+  })
 
   test("hello says where the device stands, as its own", async () => {
     for (const [said, state] of [
@@ -335,4 +383,62 @@ test("Settings loads grace, disables it while saving, and restores the stored ch
   expect(seconds).toBe(300)
   expect(reads).toBe(2)
   expect(pane.querySelector(".note.danger:not([hidden])")?.textContent).toContain("Couldn’t save")
+})
+
+describe("Waits", () => {
+  const join = JSON.stringify({ type: "join-start", code: "violin-garden-tiger-lamp", name: "Chrome" })
+
+  test("a wait is asked in turns: pending while it runs, rejoined and never started twice, then its answer", async () => {
+    const started: string[] = []
+    let answer!: (response: VaultResponse) => void
+    const waits = new Waits((json) => (started.push(json), new Promise((r) => (answer = r))))
+    jest.useFakeTimers()
+    try {
+      // Seven minutes of turns: longer than any one request through the service worker may run.
+      for (let turn = 0; turn < 21; turn++) {
+        const reply = waits.turn(join)
+        jest.advanceTimersByTime(WAIT_MS)
+        expect(await reply).toEqual({ pending: true })
+      }
+      const last = waits.turn(join)
+      answer({ json: "{\"ok\":null}" })
+      expect(await last).toEqual({ json: "{\"ok\":null}" })
+      expect(started).toEqual([join])
+      // Answered: the same request is a new wait.
+      void waits.turn(join)
+      expect(started).toHaveLength(2)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  test("an answer nobody came back for is dropped, not given to the next wait", async () => {
+    const answers: Array<(response: VaultResponse) => void> = []
+    const waits = new Waits(() => new Promise((r) => answers.push(r)))
+    jest.useFakeTimers()
+    try {
+      const first = waits.turn(join)
+      jest.advanceTimersByTime(WAIT_MS)
+      expect(await first).toEqual({ pending: true })
+      // The page closed; the wait ends on its own.
+      answers[0]({ error: "The code expired. Codes work for 5 minutes." })
+      await Promise.resolve()
+      jest.advanceTimersByTime(WAIT_MS)
+      const next = waits.turn(join)
+      expect(answers).toHaveLength(2)
+      answers[1]({ json: "{\"ok\":null}" })
+      expect(await next).toEqual({ json: "{\"ok\":null}" })
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  test("the worker ending forgets every wait", async () => {
+    let starts = 0
+    const waits = new Waits(() => (starts++, new Promise(() => {})))
+    void waits.turn(join)
+    waits.clear()
+    void waits.turn(join)
+    expect(starts).toBe(2)
+  })
 })

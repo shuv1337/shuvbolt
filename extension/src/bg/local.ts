@@ -19,23 +19,30 @@ import { VAULT_EVENT, VAULT_LOCK, VAULT_REQUEST, type VaultEventMessage, type Va
 export const OFFSCREEN_PAGE = "offscreen.html"
 export const VAULT_PAGE = "vault.html"
 const TIMEOUT_MS = 30_000
-/** Optional grouping gets a short deadline; KDF and pairing need longer. */
+/** Optional grouping gets a short deadline; a KDF needs longer. */
 const PAGE_TIMEOUT_MS: Partial<Record<string, number>> = {
   "menu-links": 500,
   create: 120_000,
   unlock: 120_000,
-  "join-start": 120_000,
   "join-finish": 120_000,
   "change-passphrase": 120_000,
   forget: 120_000,
   "device-add": 60_000,
-  "device-add-wait": 6 * 60_000,
 }
+/**
+ * Pairing's two waits have no deadline here. A vault's history takes as long
+ * as its size and the relay need, and the device itself gives up a transfer
+ * that stands still (crates/net's `idle_timeout`) or a code nobody used. A
+ * deadline here would only stop the page waiting while the device went on
+ * and joined. They end with the device's answer or the page's cancel
+ * (`join-cancel`, `device-add-cancel`), and are asked in turns (`WAIT_MS`).
+ */
+const WAITS = new Set(["join-start", "device-add-wait"])
 /** Requests whose passkey ceremony may check the passphrase. */
 const CEREMONY_MS = 120_000
 
-/** What the vault answers a page: its value, or why not. */
-export type PageReply<T = unknown> = { ok: T } | { error: { code: ErrorCode | "not-initialized" | null; message: string } }
+/** What the vault answers a page: its value, or why not. `pending`: a pairing wait still running; ask again. */
+export type PageReply<T = unknown> = { ok: T } | { error: { code: ErrorCode | "not-initialized" | null; message: string } } | { pending: true }
 
 /**
  * Wrong passphrases in a row, and until when another try is refused: after
@@ -49,6 +56,7 @@ export const backoff = (fails: number) => (fails < FREE_TRIES ? 0 : Math.min(MAX
 
 /** Only a checked passphrase settles a guess. Unlock returns false if already open. */
 function guessResult(reply: Reply | PageReply) {
+  if ("pending" in reply) return undefined
   if ("ok" in reply) return reply.ok === true ? "right" : undefined
   if ("type" in reply && (reply.type === "passkey-created" || reply.type === "passkey-assertion")) return reply.verified ? "right" : undefined
   const error = "error" in reply ? reply.error : reply.type === "error" ? reply : undefined
@@ -176,23 +184,24 @@ export class LocalVault implements VaultBackend {
     }
   }
 
+  /** `timeout` null: a pairing wait, answered `pending` while it runs and never timed out here. */
   private async ask<T extends Reply | PageReply>(
-    kind: "browser" | "page", body: Record<string, unknown>, timeout: number,
+    kind: "browser" | "page", body: Record<string, unknown>, timeout: number | null,
     decode: (json: string) => T, checks: boolean, signal?: AbortSignal,
-  ): Promise<T> {
+  ): Promise<T | { pending: true }> {
     if (signal?.aborted) throw cancelled()
     let timer: ReturnType<typeof setTimeout> | undefined
     const request = async () => {
       if (signal?.aborted) throw cancelled()
-      const response = await this.offscreen.request({ type: VAULT_REQUEST, kind, json: JSON.stringify(body) })
+      const response = await this.offscreen.request({ type: VAULT_REQUEST, kind, json: JSON.stringify(body), ...(timeout === null ? { wait: true } : {}) })
       if (!response) throw new HostError("failed", "Shuvbolt's vault isn't running.")
       if ("error" in response) throw new HostError("failed", response.error)
-      return decode(response.json)
+      return "pending" in response ? response : decode(response.json)
     }
     // Cancelling the prompt stops waiting, not the worker's KDF or its accounting.
-    const answer = checks ? this.guess(request) : request()
+    const answer = checks ? this.guess(request as () => Promise<T>) : request()
     const waited = new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new HostError("timeout", "Shuvbolt didn't answer in time.")), timeout)
+      if (timeout !== null) timer = setTimeout(() => reject(new HostError("timeout", "Shuvbolt didn't answer in time.")), timeout)
       signal?.addEventListener("abort", () => reject(cancelled()), { once: true })
     })
     try {
@@ -224,7 +233,7 @@ export class LocalVault implements VaultBackend {
     const ceremony = request.type === "passkey-create" || request.type === "passkey-get"
     const checks = ceremony && request.passphrase !== undefined && request.userVerification !== "discouraged"
     const expected = REPLY_TYPE[body.type as T]
-    const reply = await this.ask("browser", body, timeout ?? (ceremony ? CEREMONY_MS : TIMEOUT_MS), (json) => this.decode(json, id, expected), checks, signal)
+    const reply = (await this.ask("browser", body, timeout ?? (ceremony ? CEREMONY_MS : TIMEOUT_MS), (json) => this.decode(json, id, expected), checks, signal)) as Reply
     if (reply.type === "error") {
       // The vault locked under us: follow it.
       if (reply.code === "locked" && this.status.state === "ready") void this.hello()
@@ -265,11 +274,13 @@ export class LocalVault implements VaultBackend {
   async page<T = unknown>(body: { type: string; [key: string]: unknown }): Promise<PageReply<T>> {
     let reply: PageReply<T>
     try {
-      reply = await this.ask("page", body, PAGE_TIMEOUT_MS[body.type] ?? TIMEOUT_MS, (json) => JSON.parse(json) as PageReply<T>, body.type === "unlock")
+      const timeout = WAITS.has(body.type) ? null : (PAGE_TIMEOUT_MS[body.type] ?? TIMEOUT_MS)
+      reply = await this.ask("page", body, timeout, (json) => JSON.parse(json) as PageReply<T>, body.type === "unlock")
     } catch (err) {
       if (err instanceof HostError && err.code === "rate_limited") return { error: { code: err.code, message: err.message } }
       return { error: { code: null, message: (err as Error).message } }
     }
+    if ("pending" in reply) return reply
     if (!("error" in reply) && body.type !== "clear-passkey-grace" && body.type !== "menu-links") this.used()
     if (["create", "unlock", "join-finish", "lock", "forget"].includes(body.type)) await this.hello()
     return reply
