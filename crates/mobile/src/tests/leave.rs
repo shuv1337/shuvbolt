@@ -14,6 +14,7 @@ use crate::{MobileError, MobileSession};
 const PAIR_OPTIONS: PairingOptions = PairingOptions {
     ttl: Duration::from_secs(120),
     find_timeout: Duration::from_secs(30),
+    idle_timeout: deadbolt_net::DEFAULT_IDLE_TIMEOUT,
 };
 
 fn start_network(session: &MobileSession, rendezvous: &Path) {

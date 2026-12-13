@@ -5,6 +5,7 @@ mod files;
 mod menu_links;
 mod passkey_grace;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -279,6 +280,96 @@ async fn a_new_device_joins_with_the_code_another_shows_and_items_replicate() {
     let linked = synced["counts"].as_object().unwrap();
     assert_eq!(linked.len(), 1);
     assert_eq!(linked.values().next().unwrap(), 1);
+}
+
+/// Files whose IndexedDB takes `commit` milliseconds to hold each batch: the
+/// worker's commits, as slow as a busy browser makes them.
+fn slow_files(commit: Arc<AtomicU64>) -> Files {
+    let files = Files::load(Vec::new());
+    let worker = files.clone();
+    tokio::spawn(async move {
+        loop {
+            worker.dirty().await;
+            let (_, written) = worker.take();
+            tokio::time::sleep(Duration::from_millis(commit.load(Ordering::SeqCst))).await;
+            worker.flushed(written);
+        }
+    });
+    files
+}
+
+/// A device showing a code, and its wait for the device that uses it.
+async fn showing(a: &Arc<Fixture>) -> (String, tokio::task::JoinHandle<anyhow::Result<Value>>) {
+    let shown = ok(&a.device, json!({"type": "device-add"})).await;
+    let inviter = a.clone();
+    let waiting =
+        tokio::spawn(
+            async move { page(&inviter.device, json!({"type": "device-add-wait"})).await },
+        );
+    (shown["code"].as_str().unwrap().to_owned(), waiting)
+}
+
+/// A new device that looks for the code's device for `find` and lets the
+/// exchange after stand still for `idle`.
+fn joining(find: Duration, idle: Duration) -> Device {
+    device(Files::memory()).device.with_pairing(PairingOptions {
+        find_timeout: find,
+        idle_timeout: idle,
+        ..PairingOptions::default()
+    })
+}
+
+/// The vault takes longer to come than the new device looks for the code's
+/// device (here its inviter is slow to store the admission, as a vault's
+/// history is slow through a relay): it still joins, because it found the
+/// device long before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vault_slower_than_the_search_for_its_device_still_arrives() {
+    let commit = Arc::new(AtomicU64::new(0));
+    let a = Arc::new(device(slow_files(commit.clone())));
+    create(&a.device).await;
+    let (code, waiting) = showing(&a).await;
+    let find = Duration::from_secs(3);
+    commit.store(5_000, Ordering::SeqCst);
+    let b = joining(find, PairingOptions::default().idle_timeout);
+    let started = std::time::Instant::now();
+    let arrived = ok(
+        &b,
+        json!({"type": "join-start", "code": code, "name": "Chrome on Linux"}),
+    )
+    .await;
+    assert!(started.elapsed() > find, "{:?}", started.elapsed());
+    assert_eq!(arrived["vault"], "personal");
+    commit.store(0, Ordering::SeqCst);
+    assert_eq!(waiting.await.unwrap().unwrap()["name"], "Chrome on Linux");
+}
+
+/// A vault that never comes, from a device that was found and took the code:
+/// the page says that, not that no device is showing the code.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_vault_that_never_comes_is_not_a_wrong_code() {
+    let commit = Arc::new(AtomicU64::new(0));
+    let a = Arc::new(device(slow_files(commit.clone())));
+    create(&a.device).await;
+    let (code, waiting) = showing(&a).await;
+    commit.store(600_000, Ordering::SeqCst);
+    let b = joining(Duration::from_secs(10), Duration::from_secs(1));
+    let error = page(
+        &b,
+        json!({"type": "join-start", "code": code, "name": "Chrome on Linux"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "the other device stopped responding. Make a new code with Add device and try again"
+    );
+    assert_eq!(b.status(), HostStatus::NotSetUp);
+    let refused = waiting.await.unwrap().unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "The new device refused: the pairing stalled"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

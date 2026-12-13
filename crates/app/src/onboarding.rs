@@ -758,6 +758,11 @@ fn failure_notice(flow: Flow, failure: &Failure) -> Notice {
             Severity::Caution,
             "That code no longer works. Make a new one with Add device.".to_owned(),
         )
+    } else if message.contains("stopped responding after it accepted the code") {
+        (
+            Severity::Neutral,
+            "The other device stopped responding. Make a new code with Add device.".to_owned(),
+        )
     } else if message.contains("from this device") {
         (
             Severity::Neutral,

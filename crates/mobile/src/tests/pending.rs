@@ -126,8 +126,8 @@ fn a_failed_join_keeps_its_key_and_can_be_retried() {
     let pending = MobilePendingJoin::new("Beta".into()).unwrap();
 
     let quick = PairingOptions {
-        ttl: Duration::from_secs(120),
         find_timeout: Duration::from_secs(2),
+        ..PAIR_OPTIONS
     };
     let missing = pending.join_iroh_with_options(
         "violin-garden-tiger-lamp".into(),

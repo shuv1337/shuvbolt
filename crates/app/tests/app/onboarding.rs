@@ -565,6 +565,32 @@ fn a_wrong_code_keeps_its_words() {
     assert!(find(&rt, "notice").is_none(), "no box");
 }
 
+/// A join that stalled after the other device took the code says that, in the
+/// daemon's words for it (`explain_join`): the code was right.
+#[test]
+fn a_stalled_join_is_not_a_wrong_code() {
+    let mut rt = runtime("code", true);
+    settle(&mut rt, 0.1);
+    rt.update(|s, _| s.submit_join());
+    rt.state.onboarding.worker = Worker::scripted_with_seq(
+        rt.state.onboarding.seq(),
+        vec![(
+            0.0,
+            Progress::Joined(Err(failure(
+                "the other device stopped responding after it accepted the code: add this \
+                 device again",
+            ))),
+        )],
+    );
+    settle(&mut rt, 0.4);
+    assert_eq!(rt.state.onboarding.step, Step::Join);
+    assert!(shows(
+        &rt,
+        "The other device stopped responding. Make a new code with Add device."
+    ));
+    assert!(!shows(&rt, "No device is showing that code."));
+}
+
 /// A whole code pasted into the empty field joins at once.
 #[test]
 fn pasting_a_whole_code_joins() {
