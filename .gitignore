@@ -6,5 +6,5 @@ dist
 /site/src/receive/wasm
 /crates/ffi/bindgen/target
 /.sync/
-.tools/
+/.tools/
 /tear-tests/target

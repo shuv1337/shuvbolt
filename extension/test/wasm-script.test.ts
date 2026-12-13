@@ -35,16 +35,21 @@ function makeWasmBindgenStub(
   filePath: string,
   opts: {
     readonly id: string
-    readonly version: string
+    readonly version?: string
+    readonly rawVersionPrintf?: string
     readonly versionExitCode?: number
   },
 ): void {
   const exitCode = opts.versionExitCode ?? 0
+  const versionLine =
+    opts.rawVersionPrintf !== undefined
+      ? `  printf '${opts.rawVersionPrintf}'`
+      : `  printf 'wasm-bindgen %s\\n' '${opts.version ?? ""}'`
   const script = [
     "#!/bin/sh",
     "set -eu",
     'if [ "${1:-}" = "--version" ]; then',
-    `  printf 'wasm-bindgen %s\\n' '${opts.version}'`,
+    versionLine,
     `  exit ${exitCode}`,
     "fi",
     'out_dir=""',
@@ -114,95 +119,101 @@ type Fixture = {
   readonly run: (
     runner: ScriptRunner,
     extraEnv?: Record<string, string | undefined>,
+    opts?: { readonly cwd?: string },
   ) => { readonly exitCode: number; readonly stdout: string; readonly stderr: string; readonly selected: string | null }
   readonly cleanup: () => void
 }
 
 function createFixture(): Fixture {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "shuvbolt-wasm-test-"))
-  const repoRoot = path.join(tmpRoot, "repo")
-  const fakeBin = path.join(tmpRoot, "fake-bin")
-  const sysBin = path.join(tmpRoot, "sys-bin")
-  const fakeHome = path.join(tmpRoot, "home")
-  const fakeCargoHome = path.join(tmpRoot, "cargo-home")
-  const fakeXdgCache = path.join(tmpRoot, "xdg-cache")
-  const targetDir = path.join(tmpRoot, "target")
-  const outDir = path.join(repoRoot, OUT_DIR)
+  try {
+    const repoRoot = path.join(tmpRoot, "repo")
+    const fakeBin = path.join(tmpRoot, "fake-bin")
+    const sysBin = path.join(tmpRoot, "sys-bin")
+    const fakeHome = path.join(tmpRoot, "home")
+    const fakeCargoHome = path.join(tmpRoot, "cargo-home")
+    const fakeXdgCache = path.join(tmpRoot, "xdg-cache")
+    const targetDir = path.join(tmpRoot, "target")
+    const outDir = path.join(repoRoot, OUT_DIR)
 
-  fs.mkdirSync(path.join(repoRoot, "scripts"), { recursive: true })
-  fs.mkdirSync(path.join(repoRoot, CRATE_DIR), { recursive: true })
-  fs.mkdirSync(fakeBin, { recursive: true })
-  fs.mkdirSync(fakeHome, { recursive: true })
-  fs.mkdirSync(path.join(fakeCargoHome, "bin"), { recursive: true })
-  fs.mkdirSync(fakeXdgCache, { recursive: true })
-  makeIsolatedSysBin(sysBin)
+    fs.mkdirSync(path.join(repoRoot, "scripts"), { recursive: true })
+    fs.mkdirSync(path.join(repoRoot, CRATE_DIR), { recursive: true })
+    fs.mkdirSync(fakeBin, { recursive: true })
+    fs.mkdirSync(fakeHome, { recursive: true })
+    fs.mkdirSync(path.join(fakeCargoHome, "bin"), { recursive: true })
+    fs.mkdirSync(fakeXdgCache, { recursive: true })
+    makeIsolatedSysBin(sysBin)
 
-  fs.copyFileSync(path.join(REPO_ROOT, "scripts", "wasm.sh"), path.join(repoRoot, "scripts", "wasm.sh"))
-  fs.chmodSync(path.join(repoRoot, "scripts", "wasm.sh"), 0o755)
-  fs.copyFileSync(path.join(REPO_ROOT, "scripts", "wasm.ts"), path.join(repoRoot, "scripts", "wasm.ts"))
-  fs.chmodSync(path.join(repoRoot, "scripts", "wasm.ts"), 0o755)
+    fs.copyFileSync(path.join(REPO_ROOT, "scripts", "wasm.sh"), path.join(repoRoot, "scripts", "wasm.sh"))
+    fs.chmodSync(path.join(repoRoot, "scripts", "wasm.sh"), 0o755)
+    fs.copyFileSync(path.join(REPO_ROOT, "scripts", "wasm.ts"), path.join(repoRoot, "scripts", "wasm.ts"))
+    fs.chmodSync(path.join(repoRoot, "scripts", "wasm.ts"), 0o755)
 
-  fs.writeFileSync(
-    path.join(repoRoot, CRATE_DIR, "Cargo.toml"),
-    [
-      "[package]",
-      'name = "fake-wasm"',
-      'version = "0.1.0"',
-      "",
-      "[dependencies]",
-      `wasm-bindgen = "=${WANT_VERSION}"`,
-      "",
-    ].join("\n"),
-  )
+    fs.writeFileSync(
+      path.join(repoRoot, CRATE_DIR, "Cargo.toml"),
+      [
+        "[package]",
+        'name = "fake-wasm"',
+        'version = "0.1.0"',
+        "",
+        "[dependencies]",
+        `wasm-bindgen = "=${WANT_VERSION}"`,
+        "",
+      ].join("\n"),
+    )
 
-  makeCargoStub(path.join(fakeBin, "cargo"), targetDir)
+    makeCargoStub(path.join(fakeBin, "cargo"), targetDir)
 
-  const run: Fixture["run"] = (runner, extraEnv = {}) => {
-    fs.rmSync(outDir, { recursive: true, force: true })
-    const env: Record<string, string> = {
-      PATH: `${fakeBin}:${sysBin}`,
-      HOME: fakeHome,
-      CARGO_HOME: fakeCargoHome,
-      XDG_CACHE_HOME: fakeXdgCache,
-    }
-    for (const [key, value] of Object.entries(extraEnv)) {
-      if (value === undefined) {
-        delete env[key]
-      } else {
-        env[key] = value
+    const run: Fixture["run"] = (runner, extraEnv = {}, opts = {}) => {
+      fs.rmSync(outDir, { recursive: true, force: true })
+      const env: Record<string, string> = {
+        PATH: `${fakeBin}:${sysBin}`,
+        HOME: fakeHome,
+        CARGO_HOME: fakeCargoHome,
+        XDG_CACHE_HOME: fakeXdgCache,
+      }
+      for (const [key, value] of Object.entries(extraEnv)) {
+        if (value === undefined) {
+          delete env[key]
+        } else {
+          env[key] = value
+        }
+      }
+      const res = Bun.spawnSync(runner.cmd(repoRoot), {
+        cwd: opts.cwd ?? repoRoot,
+        env,
+        stdout: "pipe",
+        stderr: "pipe",
+      })
+      const selectedFile = path.join(outDir, "selected.txt")
+      const selected = fs.existsSync(selectedFile) ? fs.readFileSync(selectedFile, "utf8").split("\n")[0] ?? null : null
+      return {
+        exitCode: res.exitCode ?? 1,
+        stdout: new TextDecoder().decode(res.stdout),
+        stderr: new TextDecoder().decode(res.stderr),
+        selected,
       }
     }
-    const res = Bun.spawnSync(runner.cmd(repoRoot), {
-      cwd: repoRoot,
-      env,
-      stdout: "pipe",
-      stderr: "pipe",
-    })
-    const selectedFile = path.join(outDir, "selected.txt")
-    const selected = fs.existsSync(selectedFile) ? fs.readFileSync(selectedFile, "utf8").split("\n")[0] ?? null : null
-    return {
-      exitCode: res.exitCode ?? 1,
-      stdout: new TextDecoder().decode(res.stdout),
-      stderr: new TextDecoder().decode(res.stderr),
-      selected,
-    }
-  }
 
-  return {
-    tmpRoot,
-    repoRoot,
-    fakeBin,
-    sysBin,
-    fakeHome,
-    fakeCargoHome,
-    fakeXdgCache,
-    outDir,
-    run,
-    cleanup: () => fs.rmSync(tmpRoot, { recursive: true, force: true }),
+    return {
+      tmpRoot,
+      repoRoot,
+      fakeBin,
+      sysBin,
+      fakeHome,
+      fakeCargoHome,
+      fakeXdgCache,
+      outDir,
+      run,
+      cleanup: () => fs.rmSync(tmpRoot, { recursive: true, force: true }),
+    }
+  } catch (err) {
+    fs.rmSync(tmpRoot, { recursive: true, force: true })
+    throw err
   }
 }
 
-describe("scripts/wasm.{sh,ts} pinned wasm-bindgen resolution", () => {
+describe.skipIf(process.platform === "win32")("scripts/wasm.{sh,ts} pinned wasm-bindgen resolution", () => {
   for (const runner of RUNNERS) {
     describe(runner.name, () => {
       test("$WASM_BINDGEN matching want wins over wrong-version wasm-bindgen on PATH", () => {
@@ -403,6 +414,67 @@ describe("scripts/wasm.{sh,ts} pinned wasm-bindgen resolution", () => {
           const res = fx.run(runner)
           expect(res.exitCode).toBe(0)
           expect(res.selected).toBe("path-valid")
+        } finally {
+          fx.cleanup()
+        }
+      })
+
+      test("relative CARGO_HOME resolves against repoRoot when invoked from a subdirectory", () => {
+        const fx = createFixture()
+        try {
+          const siteDir = path.join(fx.repoRoot, "site")
+          fs.mkdirSync(siteDir, { recursive: true })
+          makeWasmBindgenStub(path.join(fx.repoRoot, ".cargo", "bin", "wasm-bindgen"), {
+            id: "relative-cargo-home",
+            version: WANT_VERSION,
+          })
+
+          const res = fx.run(runner, { CARGO_HOME: ".cargo" }, { cwd: siteDir })
+          expect(res.exitCode).toBe(0)
+          expect(res.selected).toBe("relative-cargo-home")
+        } finally {
+          fx.cleanup()
+        }
+      })
+
+      test("rejects malformed --version output with embedded CR or wrong tool name while accepting CRLF", () => {
+        const fx = createFixture()
+        try {
+          const embeddedCrBin = path.join(fx.tmpRoot, "custom", "embedded-cr")
+          makeWasmBindgenStub(embeddedCrBin, {
+            id: "embedded-cr",
+            rawVersionPrintf: "wasm-bindgen 0.2.12\\r9\\n",
+          })
+          const embeddedRes = fx.run(runner, { WASM_BINDGEN: embeddedCrBin })
+          expect(embeddedRes.exitCode).not.toBe(0)
+          expect(embeddedRes.selected).toBeNull()
+
+          const otherToolBin = path.join(fx.tmpRoot, "custom", "other-tool")
+          makeWasmBindgenStub(otherToolBin, {
+            id: "other-tool",
+            rawVersionPrintf: `other-tool ${WANT_VERSION}\\n`,
+          })
+          const otherRes = fx.run(runner, { WASM_BINDGEN: otherToolBin })
+          expect(otherRes.exitCode).not.toBe(0)
+          expect(otherRes.selected).toBeNull()
+
+          // Also verify candidate fallback rejects both malformed outputs and accepts valid CRLF.
+          makeWasmBindgenStub(
+            path.join(fx.repoRoot, ".tools", `wasm-bindgen-${WANT_VERSION}`, "bin", "wasm-bindgen"),
+            { id: "bad-cr-repo", rawVersionPrintf: "wasm-bindgen 0.2.12\\r9\\n" },
+          )
+          makeWasmBindgenStub(
+            path.join(fx.fakeXdgCache, "shuvbolt", `wasm-bindgen-${WANT_VERSION}`, "bin", "wasm-bindgen"),
+            { id: "bad-tool-cache", rawVersionPrintf: `other-tool ${WANT_VERSION}\\n` },
+          )
+          makeWasmBindgenStub(path.join(fx.fakeBin, "wasm-bindgen"), {
+            id: "crlf-valid",
+            rawVersionPrintf: `wasm-bindgen ${WANT_VERSION}\\r\\n`,
+          })
+
+          const crlfRes = fx.run(runner)
+          expect(crlfRes.exitCode).toBe(0)
+          expect(crlfRes.selected).toBe("crlf-valid")
         } finally {
           fx.cleanup()
         }

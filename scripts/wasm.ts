@@ -50,10 +50,11 @@ function probeVersion(bin: string, cwd: string, env: Record<string, string | und
       stderr: "pipe",
     })
     if (versionCheck.exitCode !== 0) return null
-    const firstLine =
-      new TextDecoder().decode(versionCheck.stdout).replace(/\r\n?/g, "\n").split("\n")[0]?.trim() ?? ""
-    if (!firstLine) return null
-    const token = firstLine.split(/\s+/)[1]?.trim() ?? ""
+    const rawFirstLine = new TextDecoder().decode(versionCheck.stdout).split(/\r?\n/)[0] ?? ""
+    if (!rawFirstLine || rawFirstLine.includes("\r")) return null
+    const parts = rawFirstLine.trim().split(/[ \t]+/)
+    if (parts[0] !== "wasm-bindgen") return null
+    const token = parts[1] ?? ""
     return token || null
   } catch {
     return null
@@ -146,7 +147,7 @@ if (envOverride !== "") {
     envOverride.includes("/") || envOverride.includes("\\")
       ? resolveExplicitFile(envOverride)
       : (() => {
-          const found = Bun.which(envOverride, { PATH: effectivePath })
+          const found = Bun.which(envOverride, { PATH: effectivePath, cwd: repoRoot })
           return found && isExecutableFile(found) ? found : null
         })()
   if (!resolvedOverride) {
@@ -168,8 +169,8 @@ if (envOverride !== "") {
     `wasm-bindgen${exe}`,
   )
   const cacheBin = cacheRoot ? path.join(cacheRoot, "bin", `wasm-bindgen${exe}`) : null
-  const suffixedBin = Bun.which(`wasm-bindgen-${wantVersion}`, { PATH: effectivePath })
-  const pathBin = Bun.which("wasm-bindgen", { PATH: effectivePath })
+  const suffixedBin = Bun.which(`wasm-bindgen-${wantVersion}`, { PATH: effectivePath, cwd: repoRoot })
+  const pathBin = Bun.which("wasm-bindgen", { PATH: effectivePath, cwd: repoRoot })
 
   tryCandidate(repoBin) ||
     tryCandidate(cacheBin) ||

@@ -43,7 +43,7 @@ fi
 
 probe_version() {
   _probe_out=$("$1" --version 2>/dev/null) || return 1
-  printf '%s\n' "$_probe_out" | tr -d '\r' | awk 'NR == 1 { print $2; exit }'
+  printf '%s\n' "$_probe_out" | awk 'NR == 1 { sub(/\r$/, ""); if (index($0, "\r") == 0 && $1 == "wasm-bindgen") print $2; exit }'
 }
 
 wasm_bindgen=""
