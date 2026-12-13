@@ -112,8 +112,8 @@ mod tests {
         };
         let mut frame = vec![0u8; 64 * chunk.len()];
         let started = tokio::time::Instant::now();
-        let (read, ()) = tokio::join!(near.read_exact(&mut frame), feed);
-        read.unwrap();
+        let read = async { near.read_exact(&mut frame).await.unwrap() };
+        tokio::join!(read, feed);
         assert!(started.elapsed() > 60 * IDLE, "{:?}", started.elapsed());
         assert!(frame.iter().all(|byte| *byte == 7));
     }

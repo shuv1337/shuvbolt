@@ -202,22 +202,19 @@ async fn a_welcome_outlasting_the_find_timeout_still_arrives() {
         size: 64 * 1024,
         ..Default::default()
     };
+    // Its own task, so its pauses hold up the welcome and not the new device, which
+    // has to be waiting on the stream for its clocks to count.
+    let invited = tokio::spawn(async move { listener.complete(&inviter).await });
     let joiner = NewDevice::default();
     let started = std::time::Instant::now();
-    let (invited, joined) = within(async {
-        tokio::join!(
-            listener.complete(&inviter),
-            new.node.pair(&code, options, &joiner)
-        )
-    })
-    .await;
+    let joined = within(new.node.pair(&code, options, &joiner)).await;
     assert!(
         started.elapsed() > options.find_timeout.max(options.idle_timeout),
         "the welcome took only {:?}",
         started.elapsed()
     );
     assert_eq!(joined.unwrap().peer, existing.id());
-    assert_eq!(invited.unwrap().peer, new.id());
+    assert_eq!(within(invited).await.unwrap().unwrap().peer, new.id());
     let welcome = joiner.welcome.lock().unwrap().take().unwrap();
     assert_eq!(welcome.len(), 10);
     assert!(welcome.iter().all(|entry| entry.len() == 64 * 1024));
