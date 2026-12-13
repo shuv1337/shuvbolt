@@ -10,6 +10,12 @@ export const VAULT_EVENT = "db-vault:event"
 /** What the vault says on its own. `stopped`: its worker failed, and with it the unlocked vault. */
 export type VaultEvent = "locked" | "unlocked" | "items" | "devices" | "stopped"
 
+/** One turn of a pairing wait (`join-start`, `device-add-wait`): `id` identifies the attempt; `resume` only rejoins it. */
+export interface WaitTurn {
+  id: string
+  resume: boolean
+}
+
 /**
  * Service worker to offscreen: one request. `browser`: a page's request
  * (`deadbolt_proto::browser`); `page`: one of the extension's own pages'
@@ -21,11 +27,12 @@ export interface VaultRequest {
   json: string
   /**
    * A pairing wait, which may run for minutes: answered `pending` after
-   * `WAIT_MS` if it's still running, and the same request asked again then
-   * rejoins it. Chrome ends a service worker whose one request takes five
-   * minutes, so no request through it may last as long as a vault's transfer.
+   * `WAIT_MS` if it's still running, and continuation turns (`resume: true`)
+   * rejoin it by `id` without starting another. Chrome ends a service worker
+   * whose one request takes five minutes, so no request through it may last
+   * as long as a vault's transfer.
    */
-  wait?: true
+  wait?: WaitTurn
 }
 /** How long one turn of a pairing wait is held: well inside the service worker's 30 idle seconds. */
 export const WAIT_MS = 20_000
@@ -39,8 +46,8 @@ export interface VaultEventMessage {
   event: VaultEvent
 }
 
-/** The vault's answer, or why there is none. `pending`: a `wait` still running. */
-export type VaultResponse = { json: string } | { error: string } | { pending: true }
+/** The vault's answer, or why there is none. `pending`: a `wait` still running; `lost`: a continuation missed its wait. */
+export type VaultResponse = { json: string } | { error: string } | { pending: true } | { lost: true }
 
 /** Offscreen document to its worker. */
 export type WorkerRequest = { id: number; kind: "browser" | "page"; json: string } | { id: number; kind: "lock" }

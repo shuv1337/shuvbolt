@@ -2,10 +2,10 @@
 // document holds them. One runs for as long as a vault's history takes
 // through a relay, which no single request through the service worker may:
 // Chrome ends a worker whose one request takes five minutes. So a wait is
-// asked in turns. A turn answers `pending` after `WAIT_MS`, and the same
-// request asked again rejoins the wait rather than starting another.
+// asked in turns. A turn answers `pending` after `WAIT_MS`, and continuation
+// turns (`resume: true`) rejoin it by `id` rather than starting another.
 
-import { WAIT_MS, type VaultResponse } from "./vault-messages"
+import { WAIT_MS, type VaultResponse, type WaitTurn } from "./vault-messages"
 
 export class Waits {
   private running = new Map<string, Promise<VaultResponse>>()
@@ -15,24 +15,25 @@ export class Waits {
     private ms = WAIT_MS,
   ) {}
 
-  /** One turn of the wait `json` asks for: its answer, or `pending` while it still runs. */
-  async turn(json: string): Promise<VaultResponse> {
-    let wait = this.running.get(json)
-    if (!wait) {
-      const started = (wait = this.start(json))
-      this.running.set(json, started)
-      // An answer nobody came back for (its page closed) isn't the next wait's.
-      void started.then(() => setTimeout(() => this.forget(json, started), this.ms))
+  /** One turn of the wait `wait` names: its answer, `pending` while it runs, or `lost` if a continuation missed it. */
+  async turn(wait: WaitTurn, json: string): Promise<VaultResponse> {
+    let running = this.running.get(wait.id)
+    if (!running) {
+      if (wait.resume) return { lost: true }
+      const started = (running = this.start(json))
+      this.running.set(wait.id, started)
+      // An answer nobody came back for (its page closed) isn't kept forever.
+      void started.then(() => setTimeout(() => this.forget(wait.id, started), this.ms))
     }
     let timer: ReturnType<typeof setTimeout> | undefined
-    const response = await Promise.race([wait, new Promise<VaultResponse>((r) => (timer = setTimeout(() => r({ pending: true }), this.ms)))])
+    const response = await Promise.race([running, new Promise<VaultResponse>((r) => (timer = setTimeout(() => r({ pending: true }), this.ms)))])
     clearTimeout(timer)
-    if (!("pending" in response)) this.forget(json, wait)
+    if (!("pending" in response)) this.forget(wait.id, running)
     return response
   }
 
-  private forget(json: string, wait: Promise<VaultResponse>) {
-    if (this.running.get(json) === wait) this.running.delete(json)
+  private forget(id: string, running: Promise<VaultResponse>) {
+    if (this.running.get(id) === running) this.running.delete(id)
   }
 
   /** The worker ended, and every wait with it. */

@@ -84,6 +84,11 @@ chrome.runtime.onMessage.addListener((message: { type?: unknown }, sender, respo
     respond({ error: "Shuvbolt didn't understand that request." } satisfies VaultResponse)
     return
   }
-  void (m.wait === true && m.kind === "page" ? waits.turn(m.json) : post({ kind: m.kind, json: m.json })).then(respond)
+  const wait = m.kind === "page" && typeof m.wait?.id === "string" && m.wait.id !== "" && typeof m.wait?.resume === "boolean" ? m.wait : undefined
+  if (m.wait !== undefined && !wait) {
+    respond({ error: "Shuvbolt didn't understand that request." } satisfies VaultResponse)
+    return
+  }
+  void (wait ? waits.turn(wait, m.json) : post({ kind: m.kind, json: m.json })).then(respond)
   return true
 })

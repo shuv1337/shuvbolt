@@ -13,7 +13,7 @@
 // desktop takes the computer's: nothing asks for one.
 
 import { h, svg } from "../ui/dom"
-import { ask, deviceName, type DeviceStatus } from "./request"
+import { ask, deviceName, VaultError, type DeviceStatus } from "./request"
 import { announce, button, field, GLYPHS, heading, note, page, panel, passphrasePair, textInput } from "./ui"
 
 const CODE_WORDS = 4
@@ -70,6 +70,7 @@ export class Onboarding {
   private notice: Notice | null = null
   private code = ""
   private copyTimer: ReturnType<typeof setInterval> | undefined
+  private joinAttempt = 0
 
   constructor(
     private root: HTMLElement,
@@ -253,20 +254,29 @@ export class Onboarding {
   }
 
   private async startJoin(code: string) {
+    const attempt = ++this.joinAttempt
     const joining: Step = { kind: "progress", flow: "join", title: "Joining", steps: [], cancel: true }
     this.go(joining)
     // No deadline: the vault takes as long as its size and the relay need. Say so once that's what it is doing.
     const receiving = setTimeout(() => {
-      if (this.step !== joining) return
+      if (attempt !== this.joinAttempt || this.step !== joining) return
       this.go({ ...joining, about: "A large vault can take a few minutes. Keep this page open.", steps: [["Found the other device", "found"], ["Receiving the vault", "active"]] })
     }, FOUND_MS)
     try {
       const arrived = await ask<Joined>("join-start", { code, name: deviceName() })
-      // Cancelled while it ran: what arrived is dropped.
-      if (this.step.kind !== "progress") return void (await ask("join-cancel").catch(() => null))
+      // Cancelled or superseded while it ran: drop what arrived unless a newer join owns the vault.
+      if (attempt !== this.joinAttempt || this.step.kind !== "progress") {
+        if (this.step.kind !== "progress" && this.step.kind !== "passphrase") await ask("join-cancel").catch(() => null)
+        return
+      }
       this.go({ kind: "passphrase", joined: arrived })
     } catch (err) {
-      if (this.step.kind !== "progress") return
+      if (attempt !== this.joinAttempt || this.step.kind !== "progress") return
+      if (err instanceof VaultError && err.code === "wait-lost") {
+        const status = await ask<DeviceStatus>("status").catch(() => null)
+        if (attempt !== this.joinAttempt || this.step.kind !== "progress") return
+        if (status?.joined) return this.go({ kind: "passphrase", joined: status.joined })
+      }
       // A wrong code keeps its words, to fix one.
       this.go({ kind: "join" }, { text: failureLine("join", (err as Error).message), danger: false })
     } finally {
@@ -289,7 +299,9 @@ export class Onboarding {
   }
 
   private async cancelJoin() {
+    const attempt = ++this.joinAttempt
     await ask("join-cancel").catch(() => null)
+    if (attempt !== this.joinAttempt) return
     this.go({ kind: "join" }, { text: "Join cancelled. Nothing was saved.", danger: false })
   }
 }
