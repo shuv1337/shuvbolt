@@ -78,7 +78,9 @@ page: **Create a vault** or **Join from another device**.
   admission instead of adding another device; Create, erasing, or the inviter
   refusing the key as removed drop it, and a worker restart starts over with a
   new one (the key is never stored before the passphrase). Add device names a
-  device it admitted that didn't finish joining.
+  device it admitted that didn't finish joining. Cancelling a join that vault
+  A's device had already admitted and then joining vault B leaves this device
+  a silent member of A, which A's device was told about.
 
 The device names itself after the browser and system ("Chrome on macOS").
 

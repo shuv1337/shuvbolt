@@ -413,11 +413,15 @@ new$ deadbolt join violin-garden-tiger-lamp
   `MobilePendingJoin`): a fresh key pairs on a node that refuses all sync
   (four words or a `dbjoin1:` invite), and `finish` creates the store on that
   key once the passphrase is chosen. So does the browser extension (`Fresh`).
-  A joiner that isn't set up keeps its key in memory across attempts
-  (`MobilePendingJoin`, the extension's and the daemon's `JoinKey`) until it
-  is set up, erased, or refused as removed, so a retry finishes the admission a
-  failed attempt left rather than adding another member; restarting the worker
-  or the daemon starts over with a new key.
+  The extension and the daemon keep a joiner's key in memory across attempts
+  (`JoinKey`) until it is set up, erased, or refused as removed, so a retry
+  finishes the admission a failed attempt left rather than adding another
+  member; restarting the worker or the daemon starts over with a new key. They
+  differ from the phone on purpose: `MobilePendingJoin` keeps its key only
+  across failed attempts, and iOS drops it on Cancel or Back, while these keep
+  it through a cancel (a cancelled attempt may already have been admitted, and
+  a new key would leave that member behind) and drop it when the inviter
+  refuses it as removed (it could never join again).
 
 ## Removing a device
 
