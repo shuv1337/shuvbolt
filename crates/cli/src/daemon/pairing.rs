@@ -42,6 +42,13 @@ fn handler_error(error: anyhow::Error) -> HandlerError {
     format!("{error:#}").into()
 }
 
+fn begin(daemon: &Daemon) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+    daemon
+        .pairing
+        .try_lock()
+        .map_err(|_| anyhow!("another setup or pairing is already running on this device"))
+}
+
 /// The offer to the device whose pairing connection runs on transport key
 /// `peer`.
 pub(super) fn offer(
@@ -425,10 +432,7 @@ pub async fn join(
     passphrase: Option<Secret>,
 ) -> Result<Reply> {
     let code: PairingCode = code.parse()?;
-    let _pairing = daemon
-        .pairing
-        .try_lock()
-        .map_err(|_| anyhow!("another pairing is already running on this device"))?;
+    let _pairing = begin(daemon)?;
     let set_up = crate::disk::is_initialized(&daemon.paths.data);
     // DELETABLE(v1-migrate): joining would hide a v1 store.
     if !set_up {
@@ -589,10 +593,7 @@ pub async fn add(
     vault: Option<String>,
     mode: QrPairMode,
 ) -> Result<Reply> {
-    let _pairing = daemon
-        .pairing
-        .try_lock()
-        .map_err(|_| anyhow!("another pairing is already running on this device"))?;
+    let _pairing = begin(daemon)?;
     tokio::select! {
         result = daemon.wait_ready() => result?,
         _ = conv.closed() => bail!("cancelled"),
@@ -1296,6 +1297,70 @@ mod tests {
         assert!(lock(&b.join_key).is_none(), "no key beside a store");
         a.lock().await;
         b.lock().await;
+    }
+
+    /// Create waits for an in-flight memory join, then makes a different
+    /// device and drops that onboarding's key. Once Create owns pairing, a
+    /// newly arriving join is refused before it can copy the seed.
+    #[tokio::test]
+    async fn create_and_a_memory_join_are_mutually_exclusive() {
+        let b_dir = tempfile::tempdir().unwrap();
+        let b = Daemon::new(super::super::tests::test_paths(b_dir.path()), true, KDF);
+        let (_, _, joining_device) = attempt(&b);
+        let in_flight = b.pairing.lock().await;
+        let creating = tokio::spawn({
+            let b = b.clone();
+            async move {
+                b.setup(Zeroizing::new("pass".into()), "created".into())
+                    .await
+            }
+        });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !crate::disk::is_initialized(&b.paths.data),
+            "Create waits for the join to drop its seed copy"
+        );
+        drop(in_flight);
+        creating.await.unwrap().unwrap();
+        assert_ne!(dev(&b), joining_device, "Create made its own device");
+        assert!(lock(&b.join_key).is_none(), "Create dropped the join key");
+        b.lock().await;
+
+        let c_dir = tempfile::tempdir().unwrap();
+        let c = Daemon::new(super::super::tests::test_paths(c_dir.path()), true, KDF);
+        let transition = c.transition.lock().await;
+        let creating = tokio::spawn({
+            let c = c.clone();
+            async move {
+                c.setup(Zeroizing::new("pass".into()), "created".into())
+                    .await
+            }
+        });
+        let mut refused = None;
+        for _ in 0..1_000 {
+            match begin(&c) {
+                Err(error) => {
+                    refused = Some(error);
+                    break;
+                }
+                Ok(not_started) => drop(not_started),
+            }
+            tokio::task::yield_now().await;
+        }
+        let refused = refused.expect("Create took pairing before transition");
+        assert_eq!(
+            refused.to_string(),
+            "another setup or pairing is already running on this device"
+        );
+        assert!(
+            lock(&c.join_key).is_none(),
+            "the refused join copied no seed"
+        );
+        drop(transition);
+        creating.await.unwrap().unwrap();
+        c.lock().await;
     }
 
     /// Failures at either end after the exchange: an inviter that locked

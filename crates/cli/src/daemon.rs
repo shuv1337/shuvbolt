@@ -312,7 +312,8 @@ pub struct Daemon {
     /// Cleared on unlock until membership was synced with reachable peers.
     pub(crate) ready: watch::Sender<bool>,
     pub(crate) sync_now: Notify,
-    /// Serializes setup, unlock and lock.
+    /// Serializes setup, unlock and lock. When both lifecycle locks are
+    /// needed, `pairing` is always taken before `transition`.
     transition: tokio::sync::Mutex<()>,
     /// Held by the one join or pair running.
     pub(crate) pairing: tokio::sync::Mutex<()>,
@@ -650,6 +651,9 @@ impl Daemon {
         device_name: String,
     ) -> Result<()> {
         self.cancel_biometric_prompt();
+        // Create and a memory-backed join cannot overlap: the join owns a
+        // copy of `join_key`. Pairing before transition matches join-finish.
+        let _pairing = self.pairing.lock().await;
         let _transition = self.transition.lock().await;
         self.settle_activity(true);
         *lock(&self.biometric_cooldown_until) = None;
