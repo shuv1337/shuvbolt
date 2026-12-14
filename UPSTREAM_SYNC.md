@@ -62,6 +62,10 @@ the welcome's transfer included, by `find_timeout`; the fork ends that deadline 
 the proof of the code and bounds what follows by `PairingOptions::idle_timeout`
 (`progress.rs`), reporting a stall as `Error::PairingStalled`. Keep the fork's
 split in `pair.rs` conflicts unless upstream fixes it the same way. No wire change.
+The fork also bounds the inviter's wait for `RESULT` (#45): `answer` in `pair.rs`
+waits for `SendStream::stopped` within one idle bound, then for the answer within
+four more, so a proven joiner gone quiet with its connection alive is
+`Error::PairingStalled` instead of holding the code's slot. No wire change.
 `scripts/wasm.{sh,ts}` resolve the pinned `wasm-bindgen` in order: `$WASM_BINDGEN` (hard-fail on mismatch), `.tools/wasm-bindgen-<ver>/bin`, `${XDG_CACHE_HOME:-$HOME/.cache}/shuvbolt/wasm-bindgen-<ver>/bin`, `wasm-bindgen-<ver>` on `PATH`, then `wasm-bindgen` on `PATH` (#46).
 
 ```sh

@@ -57,8 +57,9 @@ pub enum Error {
     #[error("no device is waiting for that pairing code")]
     PairingNotFound,
     /// Both devices proved the code, and then the exchange that follows it (the offer,
-    /// the join, the vault's history) stood still. The code is spent, and the existing
-    /// device may already count the new one as a member.
+    /// the join, the vault's history) stood still, or the new device never answered
+    /// the welcome. The code is spent, and the existing device may already count the
+    /// new one as a member.
     #[error("the pairing stalled: the other device stopped responding after the code was accepted")]
     PairingStalled,
     /// The code was made on this device.
