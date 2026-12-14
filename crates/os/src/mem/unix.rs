@@ -412,6 +412,9 @@ mod decision_tests {
         assert!(!core_limit_suppresses_dumps(Some(
             "@@/run/systemd/coredump"
         )));
+        assert!(!core_limit_suppresses_dumps(Some(
+            "@/run/systemd/coredumpd/kernel"
+        )));
         assert!(!core_limit_suppresses_dumps(None));
     }
 }
