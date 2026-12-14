@@ -27,19 +27,50 @@ fn outcome_of(status: libc::c_int) -> Outcome {
 }
 
 /// Hardens this whole process: no core dumps, and on Linux no same-user
-/// `ptrace` or `/proc/<pid>/mem`; with [`HardeningOptions::deny_debugger`],
-/// no debugger on macOS. Call it first thing, before any key is in memory.
-/// Child processes inherit the core limit, and none of it can be undone.
+/// `ptrace` or `/proc/<pid>/mem` except for a GUI under restrictive Yama;
+/// with [`HardeningOptions::deny_debugger`], no debugger on macOS. Call it
+/// first thing, before any key is in memory. Child processes inherit the core
+/// limit, and none of the protections applied can be undone.
 pub fn harden_process(options: HardeningOptions) -> HardeningReport {
+    let core_dumps = no_core_dumps();
     HardeningReport {
-        core_dumps: no_core_dumps(),
-        dumpable: not_dumpable(),
+        core_dumps,
+        dumpable: if should_make_non_dumpable(yama_ptrace_scope(), core_dumps, options.gui) {
+            not_dumpable()
+        } else {
+            Outcome::Disabled
+        },
         debugger: if options.deny_debugger {
             deny_debugger()
         } else {
             Outcome::Disabled
         },
     }
+}
+
+#[cfg(target_os = "linux")]
+fn yama_ptrace_scope() -> Option<u32> {
+    std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn yama_ptrace_scope() -> Option<u32> {
+    None
+}
+
+/// A non-dumpable Linux process makes `/proc/<pid>/root` inaccessible to the
+/// same-user desktop portal. Yama scope 1+ still blocks unrelated same-user
+/// processes from inspecting a GUI; keep non-dumpable everywhere else.
+fn should_make_non_dumpable(
+    yama_ptrace_scope: Option<u32>,
+    core_dumps: Outcome,
+    gui: bool,
+) -> bool {
+    !gui || core_dumps != Outcome::Applied || !yama_ptrace_scope.is_some_and(|scope| scope >= 1)
 }
 
 fn no_core_dumps() -> Outcome {
@@ -267,4 +298,32 @@ pub(super) fn tests_memlock_limit() -> libc::rlimit {
 pub(super) fn tests_get_dumpable() -> libc::c_int {
     // SAFETY: `PR_GET_DUMPABLE` takes no arguments and touches no memory of ours.
     unsafe { libc::prctl(libc::PR_GET_DUMPABLE) }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn tests_yama_ptrace_scope() -> Option<u32> {
+    yama_ptrace_scope()
+}
+
+#[cfg(test)]
+mod decision_tests {
+    use super::*;
+
+    #[test]
+    fn gui_uses_yama_only_after_core_dumps_are_suppressed() {
+        for scope in [Some(1), Some(2), Some(3)] {
+            assert!(!should_make_non_dumpable(scope, Outcome::Applied, true));
+            assert!(should_make_non_dumpable(scope, Outcome::Failed(1), true));
+        }
+        for scope in [None, Some(0)] {
+            assert!(should_make_non_dumpable(scope, Outcome::Applied, true));
+        }
+    }
+
+    #[test]
+    fn non_gui_processes_stay_non_dumpable() {
+        for scope in [None, Some(0), Some(1), Some(3)] {
+            assert!(should_make_non_dumpable(scope, Outcome::Applied, false));
+        }
+    }
 }

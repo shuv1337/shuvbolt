@@ -341,6 +341,16 @@ fn holder<'a>(holders: &'a [(Shortcut, String)], chord: Option<&Shortcut>) -> Op
         .map(|(_, owner)| owner.as_str())
 }
 
+fn portal_blocked_by_hardening(error: &ShortcutError) -> bool {
+    cfg!(target_os = "linux")
+        && matches!(error, ShortcutError::Backend(why)
+            if why.contains("Unable to open /proc/") && why.contains("/root"))
+}
+
+fn portal_hardening_message() -> String {
+    "Shuvbolt's process protection blocks desktop portals on this system, so the global shortcut can't be registered.".to_owned()
+}
+
 /// Why a chord wasn't taken, under the recorder: `holders` name who has it.
 fn refusal(
     error: &ShortcutError,
@@ -359,6 +369,7 @@ fn refusal(
             "This desktop doesn't support global shortcuts.".to_owned()
         }
         (ShortcutError::PermissionDenied, _) => "Permission to use it was declined.".to_owned(),
+        (other, _) if portal_blocked_by_hardening(other) => portal_hardening_message(),
         (other, _) => format!("It couldn't be registered: {other}."),
     }
 }
@@ -529,6 +540,7 @@ pub fn notice(s: &App, k: &Kit) -> Option<El> {
         ),
         ShortcutError::Unsupported => "This desktop doesn't support global shortcuts.".to_owned(),
         ShortcutError::PermissionDenied => "Permission to use it was declined.".to_owned(),
+        other if portal_blocked_by_hardening(other) => portal_hardening_message(),
         other => format!("It couldn't be registered: {other}."),
     };
     Some(offer_card(

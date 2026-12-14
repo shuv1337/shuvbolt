@@ -122,6 +122,30 @@ fn a_conflict_at_launch_shows_a_notice_that_leads_to_settings() {
     assert!(rt.find("shortcut-notice").is_some());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_portal_hardening_failure_explains_why_the_shortcut_is_unavailable() {
+    let default = shortcut::default();
+    let mut rt = main_window(Hotkey::new(Some(default.clone()), vec![default]));
+    rt.update(|s, _| {
+        s.hotkey.error = Some(ShortcutError::Backend(
+            "org.freedesktop.DBus.Error.AccessDenied: Portal operation not allowed: Unable to open /proc/123/root".into(),
+        ));
+    });
+    settle(&mut rt, 0.1);
+    let explanation = "Shuvbolt's process protection blocks desktop portals on this system, so the global shortcut can't be registered.";
+    assert!(
+        shows(&rt, explanation),
+        "the vault notice explains the protection"
+    );
+
+    open_shortcut_settings(&mut rt);
+    assert!(
+        shows(&rt, explanation),
+        "Settings uses the same explanation"
+    );
+}
+
 #[test]
 fn recording_the_already_active_shortcut_from_settings_keys_keeps_it() {
     let chosen = parse("ctrl+alt+k");
