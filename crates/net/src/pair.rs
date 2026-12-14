@@ -744,10 +744,17 @@ const ANSWER_IDLES: u32 = 4;
 
 /// The new device's `RESULT` once the welcome is written. Up to one stream receive
 /// window (1.25 MB) of it may still be on its way when the last write returns:
-/// `delivered` must say it arrived within `idle` (1.25 MB in 60 s is 21 KB/s, a sixth
-/// of the slowest relay measured), and the answer must come [`ANSWER_IDLES`] idle
-/// bounds after that. So a device that proved the code and then went quiet, with
-/// its connection kept alive, frees this one as [`Error::PairingStalled`].
+/// `delivered` must say it arrived within `idle`, and the answer must come
+/// [`ANSWER_IDLES`] idle bounds after that. So a device that proved the code and then
+/// went quiet, with its connection kept alive, frees this one as
+/// [`Error::PairingStalled`].
+///
+/// A native new device acknowledges the welcome as it arrives, whatever its handler
+/// does. A browser runs its transport on the same thread as its check of the welcome,
+/// so its last acknowledgement can wait behind that check: `delivered` may then hold
+/// up to 30 s of checking (the transport's idle timeout ends the connection after
+/// that), leaving the tail 1.25 MB in 30 s, 42 KB/s, a third of the slowest relay
+/// measured.
 async fn answer(
     delivered: impl Future,
     recv: &mut (impl AsyncRead + Unpin),
@@ -756,6 +763,8 @@ async fn answer(
 ) -> Result<()> {
     let mut result = std::pin::pin!(frame::read_result(recv, max));
     tokio::select! {
+        // An answer ready with the timer wins.
+        biased;
         // A refusal needn't wait for the rest of the welcome.
         result = &mut result => return result,
         delivered = n0_future::time::timeout(idle, delivered) => if delivered.is_err() {

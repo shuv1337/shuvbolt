@@ -447,9 +447,11 @@ impl deadbolt_net::WelcomeSink for SlowSink {
     }
 }
 
-const SLOW_IDLE: Duration = Duration::from_secs(1);
+/// Reading and checking take 2.4 s each, both past this and 4.8 s together: 3.2 s
+/// under the existing device's 8 s budget, and 5 s under the test's watchdog.
+const SLOW_IDLE: Duration = Duration::from_secs(2);
 /// Three entries take longer than the idle bound to read.
-const TAKE_EACH: Duration = Duration::from_millis(400);
+const TAKE_EACH: Duration = Duration::from_millis(800);
 
 /// A new device slow to read the end of the welcome and slow to check it.
 struct Careful;
