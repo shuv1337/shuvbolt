@@ -52,23 +52,25 @@ pub fn harden_process(options: HardeningOptions) -> HardeningReport {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn core_dumps_suppressed(core_dumps: Outcome) -> bool {
-    if core_dumps != Outcome::Applied {
-        return false;
-    }
-    #[cfg(target_os = "linux")]
-    return core_limit_suppresses_dumps(
-        std::fs::read_to_string("/proc/sys/kernel/core_pattern")
-            .ok()
-            .as_deref(),
-    );
-    #[cfg(not(target_os = "linux"))]
-    true
+    core_dumps == Outcome::Applied
+        && core_limit_suppresses_dumps(
+            std::fs::read_to_string("/proc/sys/kernel/core_pattern")
+                .ok()
+                .as_deref(),
+        )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn core_dumps_suppressed(core_dumps: Outcome) -> bool {
+    core_dumps == Outcome::Applied
 }
 
 /// The kernel enforces `RLIMIT_CORE` for file patterns. Pipe handlers receive
 /// dumps regardless of the limit; systemd-coredump is the verified exception,
 /// checking the passed limit itself before it accepts any process memory.
+#[cfg(target_os = "linux")]
 fn core_limit_suppresses_dumps(core_pattern: Option<&str>) -> bool {
     let Some(pattern) = core_pattern else {
         return false;
@@ -370,6 +372,7 @@ mod decision_tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn core_limit_is_trusted_only_for_files_and_systemd_coredump() {
         assert!(core_limit_suppresses_dumps(Some("core.%p\n")));
