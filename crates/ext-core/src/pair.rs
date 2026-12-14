@@ -109,6 +109,19 @@ struct ExistingDevice {
     session: Arc<Session>,
     vault: VaultId,
     added: Mutex<Option<DeviceInfo>>,
+    /// The admission's changes, until told: here once durable, or by
+    /// `wait_add` if the exchange ended first.
+    untold: Mutex<Option<deadbolt_engine::Changes>>,
+}
+
+impl ExistingDevice {
+    /// Tells this device's pages and peers about the admission, once.
+    fn tell(&self) {
+        if let Some(changes) = lock(&self.untold).take() {
+            self.session.tell_changes(&changes);
+            self.session.push_changes();
+        }
+    }
 }
 
 impl Inviter for ExistingDevice {
@@ -144,10 +157,10 @@ impl Inviter for ExistingDevice {
         };
         // Admitted from here on, whatever becomes of the exchange.
         *lock(&self.added) = Some(info);
+        *lock(&self.untold) = Some(changes);
         // The new device's Add is this device's frame: durable before it goes.
         self.session.durable().await;
-        self.session.tell_changes(&changes);
-        self.session.push_changes();
+        self.tell();
         let session = Arc::downgrade(&self.session);
         Ok(history.outgoing(move |history| {
             let session = session.upgrade().ok_or_else(|| handler_error("locked"))?;
@@ -205,13 +218,14 @@ impl Session {
                 .ok_or_else(|| anyhow!("already waiting for that code"))?;
             (adding.vault, listener, adding.cancel.subscribe())
         };
-        let inviter = ExistingDevice {
+        let inviter = Arc::new(ExistingDevice {
             session: self.clone(),
             vault,
             added: Mutex::new(None),
-        };
+            untold: Mutex::new(None),
+        });
         let result = tokio::select! {
-            result = listener.complete(&inviter) => result.map(drop).map_err(explain_add),
+            result = listener.complete(&*inviter) => result.map(drop).map_err(explain_add),
             _ = cancelled.wait_for(|c| *c) => Err(anyhow!("cancelled")),
             () = self.closing() => Err(anyhow!("locked")),
         };
@@ -220,7 +234,14 @@ impl Session {
         match (result, added) {
             (Ok(()), Some(added)) => Ok(added),
             (Ok(()), None) => Err(anyhow!("pairing finished without adding the device")),
-            (Err(error), Some(added)) => Err(left_behind(&added, &error)),
+            (Err(error), Some(added)) => {
+                // Ended before the welcome told anyone: tell once it's durable.
+                n0_future::task::spawn(async move {
+                    inviter.session.durable().await;
+                    inviter.tell();
+                });
+                Err(left_behind(&added, &error))
+            }
             (Err(error), None) => Err(error),
         }
     }

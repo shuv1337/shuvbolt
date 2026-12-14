@@ -502,13 +502,20 @@ impl Device {
                 }
             }
         };
-        let session = fresh.persist(
-            &self.files,
-            passphrase.expose().as_bytes(),
-            self.params,
-            self.events.clone(),
-            self.net_config.clone(),
-        )?;
+        let session = fresh
+            .persist(
+                &self.files,
+                passphrase.expose().as_bytes(),
+                self.params,
+                self.events.clone(),
+                self.net_config.clone(),
+            )
+            .inspect_err(|_| {
+                // A store made before the failure holds the key now, not memory.
+                if is_initialized(&self.files) {
+                    lock(&self.join_key).take();
+                }
+            })?;
         session.durable().await;
         let vault = session.read(|engine| {
             engine

@@ -377,6 +377,7 @@ const LEFT_BEHIND: &str = "Chrome on Linux was added but didn’t finish joining
 /// One join from `b` that `a` admits and that then fails (`a` stores the
 /// admission slower than `b` waits for the vault); returns what `a` said.
 async fn admitted_then_failed(a: &Arc<Fixture>, commit: &AtomicU64, b: &Device) -> String {
+    a.events.lock().unwrap().clear();
     let (code, waiting) = showing(a).await;
     commit.store(3_000, Ordering::SeqCst);
     let joined = page(
@@ -389,6 +390,15 @@ async fn admitted_then_failed(a: &Arc<Fixture>, commit: &AtomicU64, b: &Device) 
     commit.store(0, Ordering::SeqCst);
     a.device.session().unwrap().durable().await;
     assert_eq!(b.status(), HostStatus::NotSetUp);
+    // Its pages hear of the device the failed exchange left.
+    eventually(async || {
+        a.events
+            .lock()
+            .unwrap()
+            .contains(&Event::Devices)
+            .then_some(())
+    })
+    .await;
     said
 }
 
