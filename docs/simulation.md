@@ -114,8 +114,10 @@ simulator shares the CLI's `Offer`, join consent and welcome helpers; its
 adapter omits display and live addresses. Rendezvous, code expiry, single use,
 burning on a wrong guess, TLS exporter wiring and the dialer's two clocks (the
 find deadline ends at the proof of the code; the exchange after is bounded by
-progress, `PairingOptions::idle_timeout`) remain covered by the
-real-iroh tests in `crates/net/src/pair.rs` and `crates/net/tests/net/pair.rs`.
+progress, `PairingOptions::idle_timeout`) and the inviter's wait for `RESULT`
+(the welcome acknowledged within one idle bound, the answer within four more)
+remain covered by the real-iroh tests in `crates/net/src/pair.rs` and
+`crates/net/tests/net/pair.rs`.
 Focused regressions interleave outgoing frame pulls with a new attachment and a
 durable removal. The stream stops at the original signed frontier, aborting on
 loss of the last shared vault or on a pairing removal after the welcome header.
