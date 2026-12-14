@@ -20,6 +20,7 @@ use deadbolt_proto::browser::{Body, HostStatus, Request};
 use deadbolt_proto::daemon::{
     DeviceInfo, ErrorCode, FieldInput, ItemInfo, PassphraseStrength, Secret, passphrase_strength,
 };
+use n0_future::time::Instant;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -64,6 +65,22 @@ pub struct Device {
     net_config: NetConfig,
     pairing: PairingOptions,
     version: String,
+    last_unlock_timing: Mutex<Option<UnlockTiming>>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UnlockTiming {
+    total_ms: f64,
+    kdf_ms: f64,
+    local_ms: f64,
+    engine_ms: f64,
+    durable_ms: f64,
+    publish_ms: f64,
+}
+
+fn elapsed_ms(since: Instant) -> f64 {
+    since.elapsed().as_secs_f64() * 1_000.0
 }
 
 /// A page's request.
@@ -239,6 +256,7 @@ impl Device {
             net_config,
             pairing: PairingOptions::default(),
             version: version.into(),
+            last_unlock_timing: Mutex::default(),
         }
     }
 
@@ -250,6 +268,13 @@ impl Device {
 
     pub fn files(&self) -> &Files {
         &self.files
+    }
+
+    #[cfg(any(test, all(target_family = "wasm", target_os = "unknown")))]
+    pub(crate) fn last_unlock_timing(&self) -> Option<String> {
+        lock(&self.last_unlock_timing)
+            .as_ref()
+            .and_then(|timing| serde_json::to_string(timing).ok())
     }
 
     /// The unlocked session, if it is.
@@ -439,6 +464,7 @@ impl Device {
     /// Tell the background whether a passphrase was actually checked: an
     /// already-open vault must not reset the shared guess counter.
     async fn unlock(&self, passphrase: Secret) -> Result<Value> {
+        let total_at = Instant::now();
         let _setup = self.setup.lock().await;
         match &mut *lock(&self.phase) {
             Phase::Unlocked(_) => return Ok(Value::Bool(false)),
@@ -447,11 +473,11 @@ impl Device {
             } => *clear_grace_on_unlock = false,
             _ => return Err(fail(ErrorCode::NotInitialized, "Shuvbolt isn't set up yet")),
         }
-        let store = Arc::new(ExtStore::unlock(
-            &self.files,
-            passphrase.expose().as_bytes(),
-        )?);
+        let (store, store_timing) = ExtStore::unlock(&self.files, passphrase.expose().as_bytes())?;
+        let store = Arc::new(store);
+        let engine_at = Instant::now();
         let engine = Engine::open(Box::new(Shared(store.clone())), Box::new(WallClock))?;
+        let engine_ms = elapsed_ms(engine_at);
         let session = Session::new(store, engine, self.events.clone(), self.net_config.clone());
         session.read(|engine| {
             lock(&session.passkey_grace).record(
@@ -460,8 +486,20 @@ impl Device {
                 WallClock.sample(),
             );
         });
+        let durable_at = Instant::now();
         session.durable().await;
+        let durable_ms = elapsed_ms(durable_at);
+        let publish_at = Instant::now();
         self.open(session);
+        let publish_ms = elapsed_ms(publish_at);
+        *lock(&self.last_unlock_timing) = Some(UnlockTiming {
+            total_ms: elapsed_ms(total_at),
+            kdf_ms: store_timing.kdf_ms,
+            local_ms: store_timing.local_ms,
+            engine_ms,
+            durable_ms,
+            publish_ms,
+        });
         Ok(Value::Bool(true))
     }
 

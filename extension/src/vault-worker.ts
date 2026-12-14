@@ -4,7 +4,7 @@
 // transaction, and answers requests. The unlocked vault lives in this
 // worker's memory and nowhere else: ending the worker locks it.
 
-import type { WorkerRequest, WorkerResponse } from "./bg/vault-messages"
+import type { UnlockTiming, WorkerRequest, WorkerResponse } from "./bg/vault-messages"
 import { openStore, persist, readChunks } from "./vault/idb"
 
 declare const DEADBOLT_E2E: boolean
@@ -13,6 +13,7 @@ interface Core {
   page(json: string): Promise<string>
   browser(json: string): Promise<string>
   lock(): void
+  lastUnlockTiming(): string | undefined
 }
 interface Loader {
   add(path: string, at: number, bytes: Uint8Array): void
@@ -30,25 +31,51 @@ const scope = self as unknown as {
 }
 
 const GLUE = new URL("wasm/deadbolt_ext_core.js", scope.location.href)
-let core: Promise<Core> | null = null
+interface RunningCore {
+  device: Core
+  startup: Pick<UnlockTiming, "startupMs" | "wasmMs" | "idbMs" | "storeBytes" | "walBytes" | "packBytes" | "chunks">
+}
+
+let core: Promise<RunningCore> | null = null
 /** Set once the engine trapped: its memory is unusable, so nothing more runs here. */
 let dead: string | null = null
 
-function start(): Promise<Core> {
+function start(): Promise<RunningCore> {
   core ??= (async () => {
+    const workerAt = performance.now()
     const glue = (await import(GLUE.href)) as Glue
+    const wasmAt = performance.now()
     await glue.default({ module_or_path: new URL("deadbolt_ext_core_bg.wasm", GLUE) })
+    const wasmMs = performance.now() - wasmAt
     // An offscreen document's worker can't read the manifest through chrome.runtime.
     const manifest = (await (await fetch(new URL("manifest.json", scope.location.href))).json()) as { version: string; version_name?: string }
+    const idbAt = performance.now()
     const db = await openStore()
+    const chunks = await readChunks(db)
+    const idbMs = performance.now() - idbAt
+    const storeBytes = chunks.reduce((sum, [, , bytes]) => sum + bytes.byteLength, 0)
+    const walBytes = chunks.filter(([path]) => /(?:^|\/)wal-\d+\.log$/.test(path)).reduce((sum, [, , bytes]) => sum + bytes.byteLength, 0)
+    const packBytes = chunks.filter(([path]) => /(?:^|\/)gen-\d+\.pack$/.test(path)).reduce((sum, [, , bytes]) => sum + bytes.byteLength, 0)
     const loader = new glue.Loader()
-    for (const [path, at, bytes] of await readChunks(db)) loader.add(path, at, bytes)
-    return loader.start(
+    for (const [path, at, bytes] of chunks) loader.add(path, at, bytes)
+    const device = loader.start(
       (ops) => persist(db, ops as Parameters<typeof persist>[1]),
       (event) => scope.postMessage({ event: event as "locked" }),
       manifest.version_name ?? manifest.version,
       DEADBOLT_E2E,
     )
+    return {
+      device,
+      startup: {
+        startupMs: performance.now() - workerAt,
+        wasmMs,
+        idbMs,
+        storeBytes,
+        walBytes,
+        packBytes,
+        chunks: chunks.length,
+      },
+    }
   })()
   // A failed start is tried again on the next request.
   core.catch(() => (core = null))
@@ -73,21 +100,27 @@ self.addEventListener("error", (event: ErrorEvent) => {
 scope.onmessage = async (event) => {
   const request = event.data
   if (dead) return scope.postMessage({ id: request.id, error: dead, fatal: true })
-  let device: Core
+  let running: RunningCore
   try {
-    device = await start()
+    running = await start()
   } catch (err) {
     if (fatal(err, request.id)) return
     console.error("Shuvbolt: the vault didn't start", err)
     return scope.postMessage({ id: request.id, error: "Shuvbolt's vault didn't start. Reload the extension and try again." })
   }
+  const { device } = running
   try {
     if (request.kind === "lock") {
       device.lock()
       return scope.postMessage({ id: request.id, json: "null" })
     }
     const json = request.kind === "page" ? await device.page(request.json) : await device.browser(request.json)
-    scope.postMessage({ id: request.id, json })
+    const unlock = request.kind === "page" && JSON.parse(request.json)?.type === "unlock" && JSON.parse(json)?.ok === true
+    const rust = unlock ? device.lastUnlockTiming() : undefined
+    const stages = rust ? JSON.parse(rust) as Omit<UnlockTiming, keyof RunningCore["startup"] | "totalMs" | "workerMs"> & { totalMs: number } : undefined
+    const unlockTiming = stages ? { ...running.startup, ...stages, workerMs: stages.totalMs } : undefined
+    if (unlockTiming) delete (unlockTiming as { totalMs?: number }).totalMs
+    scope.postMessage({ id: request.id, json, ...(unlockTiming ? { unlockTiming } : {}) })
   } catch (err) {
     // A trap (a Rust panic is one) leaves the engine's memory half-changed.
     if (fatal(err, request.id)) return

@@ -15,6 +15,7 @@ use deadbolt_core::v2::{Frame, LogKind};
 use deadbolt_engine::VaultStore;
 use deadbolt_pack::local::{self, LocalState};
 use deadbolt_pack::{DeviceRoot, NoopAnchor, RollbackAnchor, RollbackToken, VaultDir, VaultReader};
+use n0_future::time::Instant;
 use zeroize::Zeroizing;
 
 use crate::files::{DirBlocks, Files};
@@ -136,6 +137,11 @@ pub struct ExtStore {
     inner: Mutex<Option<Inner>>,
 }
 
+pub(crate) struct StoreUnlockTiming {
+    pub kdf_ms: f64,
+    pub local_ms: f64,
+}
+
 pub(crate) fn closed() -> anyhow::Error {
     deadbolt_engine::fail(
         deadbolt_proto::daemon::ErrorCode::Locked,
@@ -180,11 +186,14 @@ impl ExtStore {
     }
 
     /// Opens the store with `passphrase`; `wrong_passphrase` if it isn't.
-    pub fn unlock(files: &Files, passphrase: &[u8]) -> Result<Self> {
+    pub(crate) fn unlock(files: &Files, passphrase: &[u8]) -> Result<(Self, StoreUnlockTiming)> {
         let (device, _) = VaultDir::open(files.dir(DEVICE_DIR))?;
         let slots = local::peek_slots(device.blocks())?
             .ok_or_else(|| anyhow!("this device isn't set up"))?;
+        let kdf_at = Instant::now();
         let root = kdf::open_passphrase_slot(&slots, passphrase)?;
+        let kdf_ms = kdf_at.elapsed().as_secs_f64() * 1_000.0;
+        let local_at = Instant::now();
         let state = local::open(
             device.blocks(),
             &NoopAnchor,
@@ -198,7 +207,11 @@ impl ExtStore {
             .ok_or_else(|| anyhow!("local state has no device seed"))?;
         let meta = decode_meta(meta)?;
         let seed = Zeroizing::new(*seed);
-        Ok(Self::new(files.clone(), device, root, seed, state, meta))
+        let local_ms = local_at.elapsed().as_secs_f64() * 1_000.0;
+        Ok((
+            Self::new(files.clone(), device, root, seed, state, meta),
+            StoreUnlockTiming { kdf_ms, local_ms },
+        ))
     }
 
     fn new(

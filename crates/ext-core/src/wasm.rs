@@ -147,6 +147,12 @@ impl Core {
         })
     }
 
+    /// Numbers-only local diagnostic for the last successful unlock.
+    #[wasm_bindgen(js_name = lastUnlockTiming)]
+    pub fn last_unlock_timing(&self) -> Option<String> {
+        self.device.last_unlock_timing()
+    }
+
     /// A request for a page (`deadbolt_proto::browser::Request`), as JSON.
     /// Resolves to its `Body`, an `error` included.
     pub fn browser(&self, json: String) -> Promise {
