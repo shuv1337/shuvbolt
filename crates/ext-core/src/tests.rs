@@ -375,8 +375,8 @@ async fn a_vault_that_never_comes_is_not_a_wrong_code() {
 const LEFT_BEHIND: &str = "Chrome on Linux was added but didn’t finish joining. Remove it in Devices if it doesn’t try again.";
 
 /// One join from `b` that `a` admits and that then fails (`a` stores the
-/// admission slower than `b` waits for the vault); returns what `a` said.
-async fn admitted_then_failed(a: &Arc<Fixture>, commit: &AtomicU64, b: &Device) -> String {
+/// admission slower than `b` waits for the vault), leaving its tell pending.
+async fn admission_with_tell_pending(a: &Arc<Fixture>, commit: &AtomicU64, b: &Device) -> String {
     a.events.lock().unwrap().clear();
     let (code, waiting) = showing(a).await;
     commit.store(3_000, Ordering::SeqCst);
@@ -387,6 +387,13 @@ async fn admitted_then_failed(a: &Arc<Fixture>, commit: &AtomicU64, b: &Device) 
     .await;
     assert!(joined.is_err(), "{joined:?}");
     let said = waiting.await.unwrap().unwrap_err().to_string();
+    assert!(!a.device.session().unwrap().store.files().is_durable());
+    said
+}
+
+/// The pending tell finishes normally once the admission is durable.
+async fn admitted_then_failed(a: &Arc<Fixture>, commit: &AtomicU64, b: &Device) -> String {
+    let said = admission_with_tell_pending(a, commit, b).await;
     commit.store(0, Ordering::SeqCst);
     a.device.session().unwrap().durable().await;
     assert_eq!(b.status(), HostStatus::NotSetUp);
@@ -400,6 +407,71 @@ async fn admitted_then_failed(a: &Arc<Fixture>, commit: &AtomicU64, b: &Device) 
     })
     .await;
     said
+}
+
+/// A deferred admission tell belongs to the session: lock ends it without a
+/// notification and without keeping either the session or its keyed store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn locking_ends_a_pending_admission_tell() {
+    let commit = Arc::new(AtomicU64::new(0));
+    let a = Arc::new(device(slow_files(commit.clone())));
+    create(&a.device).await;
+    let b = joining(Duration::from_secs(10), Duration::from_secs(1));
+    admission_with_tell_pending(&a, &commit, &b).await;
+    let session = a.device.session().unwrap();
+    let weak_session = Arc::downgrade(&session);
+    let weak_store = Arc::downgrade(&session.store);
+    a.device.lock();
+    drop(session);
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        weak_session.upgrade().is_none(),
+        "the tell retained the session"
+    );
+    assert!(
+        weak_store.upgrade().is_none(),
+        "the tell retained the store"
+    );
+    assert!(!a.events.lock().unwrap().contains(&Event::Devices));
+}
+
+/// Erase also closes the session before its file deletion becomes durable;
+/// the old admission must not be told while that flush catches up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn erasing_ends_a_pending_admission_tell() {
+    let commit = Arc::new(AtomicU64::new(0));
+    let a = Arc::new(device(slow_files(commit.clone())));
+    create(&a.device).await;
+    let b = joining(Duration::from_secs(10), Duration::from_secs(1));
+    admission_with_tell_pending(&a, &commit, &b).await;
+    let session = a.device.session().unwrap();
+    let weak_session = Arc::downgrade(&session);
+    let weak_store = Arc::downgrade(&session.store);
+    let erasing = tokio::spawn({
+        let a = a.clone();
+        async move {
+            page(
+                &a.device,
+                json!({"type": "forget", "passphrase": "correct horse battery"}),
+            )
+            .await
+        }
+    });
+    eventually(async || session.is_closed().then_some(())).await;
+    commit.store(0, Ordering::SeqCst);
+    erasing.await.unwrap().unwrap();
+    drop(session);
+    assert!(
+        weak_session.upgrade().is_none(),
+        "the tell retained the session"
+    );
+    assert!(
+        weak_store.upgrade().is_none(),
+        "the tell retained the store"
+    );
+    assert!(!a.events.lock().unwrap().contains(&Event::Devices));
 }
 
 /// `b` joins `a`'s vault with a new code and sets its passphrase.

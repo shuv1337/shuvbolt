@@ -118,9 +118,33 @@ impl ExistingDevice {
     /// Tells this device's pages and peers about the admission, once.
     fn tell(&self) {
         if let Some(changes) = lock(&self.untold).take() {
-            self.session.tell_changes(&changes);
-            self.session.push_changes();
+            self.session.tell_if_open(&changes);
         }
+    }
+
+    /// Tells once durability catches up, but only for this session's lifetime.
+    /// The task holds neither the session nor its store while it waits.
+    fn defer_tell(&self) {
+        let Some(changes) = lock(&self.untold).take() else {
+            return;
+        };
+        let session = Arc::downgrade(&self.session);
+        let files = self.session.store.files().clone();
+        let mut closed = self.session.closed.subscribe();
+        if *closed.borrow() {
+            return;
+        }
+        n0_future::task::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = closed.wait_for(|closed| *closed) => {}
+                () = files.durable() => {
+                    if let Some(session) = session.upgrade() {
+                        session.tell_if_open(&changes);
+                    }
+                }
+            }
+        });
     }
 }
 
@@ -236,10 +260,7 @@ impl Session {
             (Ok(()), None) => Err(anyhow!("pairing finished without adding the device")),
             (Err(error), Some(added)) => {
                 // Ended before the welcome told anyone: tell once it's durable.
-                n0_future::task::spawn(async move {
-                    inviter.session.durable().await;
-                    inviter.tell();
-                });
+                inviter.defer_tell();
                 Err(left_behind(&added, &error))
             }
             (Err(error), None) => Err(error),
