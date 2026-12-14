@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, jest, spyOn, test } from "bun:test"
 import { AutoLocker, cleanAutoLock, DEFAULT_AUTO_LOCK, idleOver, LOCK_KEY } from "../src/bg/auto-lock"
 import { HostError } from "../src/bg/backend"
 import { backoff, LocalVault, type Offscreen } from "../src/bg/local"
-import { WAIT_MS, type VaultRequest, type VaultResponse } from "../src/bg/vault-messages"
+import { UNLOCK_TIMING_KEY, WAIT_MS, type VaultRequest, type VaultResponse } from "../src/bg/vault-messages"
 import { Waits } from "../src/bg/waits"
 import type { Status } from "../src/messages"
 import { PROTOCOL } from "../src/protocol"
@@ -201,6 +201,48 @@ describe("LocalVault", () => {
     await vault.connect()
     expect(await vault.unlockPrompt()).toEqual({ type: "unlock-prompt", app: true })
     expect(opened).toBe(1)
+  })
+
+  test("a successful unlock keeps its numbers-only worker breakdown after the ready hello", async () => {
+    const timing = {
+      startupMs: 50, wasmMs: 20, idbMs: 15,
+      storeBytes: 7_340_032, walBytes: 7_200_000, packBytes: 0, chunks: 4_071,
+      workerMs: 570, kdfMs: 119, localMs: 1, engineMs: 437, durableMs: 1, publishMs: 1,
+    }
+    const off: Offscreen = {
+      async request(message) {
+        if (message.kind === "browser") return { json: JSON.stringify(hello("ready")) }
+        return { json: JSON.stringify({ ok: true }), unlockTiming: timing }
+      },
+      async lock() {},
+    }
+    const vault = new LocalVault(off)
+    expect(await vault.page({ type: "unlock", passphrase: "right" })).toEqual({ ok: true })
+    expect(fake.local[UNLOCK_TIMING_KEY]).toMatchObject({ ...timing, totalMs: expect.any(Number) })
+    expect(fake.local[UNLOCK_TIMING_KEY]).not.toHaveProperty("passphrase")
+  })
+
+  test("the unlock event produces one status render, not a second hello and render", async () => {
+    const unlock = Promise.withResolvers<{ ok: boolean }>()
+    const asked: VaultRequest[] = []
+    const off: Offscreen = {
+      async request(message) {
+        asked.push(message)
+        const answer = message.kind === "browser" ? hello("ready") : await unlock.promise
+        return { json: JSON.stringify(answer) }
+      },
+      async lock() {},
+    }
+    const vault = new LocalVault(off)
+    let renders = 0
+    vault.onChange(() => renders++)
+    const pending = vault.page({ type: "unlock", passphrase: "right" })
+    await settle(1)
+    vault.heard("unlocked")
+    unlock.resolve({ ok: true })
+    expect(await pending).toEqual({ ok: true })
+    expect(asked.map(({ json }) => JSON.parse(json).type)).toEqual(["unlock", "hello"])
+    expect(renders).toBe(1)
   })
 
   test("Record's logs never reach the vault", async () => {
@@ -404,6 +446,28 @@ test("Settings loads grace, disables it while saving, and restores the stored ch
   expect(seconds).toBe(300)
   expect(reads).toBe(2)
   expect(pane.querySelector(".note.danger:not([hidden])")?.textContent).toContain("Couldn’t save")
+})
+
+test("Settings shows the last unlock as numbers only, including worker stages and store shape", async () => {
+  fake.local[UNLOCK_TIMING_KEY] = {
+    startupMs: 50, wasmMs: 20, idbMs: 15,
+    storeBytes: 7_340_032, walBytes: 7_200_000, packBytes: 0, chunks: 4_071,
+    workerMs: 570, kdfMs: 119, localMs: 1, engineMs: 437,
+    durableMs: 1, publishMs: 1, totalMs: 621,
+  }
+  fake.runtimeAnswer = (message) => {
+    const { type, request } = message as { type: string; request: { type: string } }
+    if (type === "db:auto-lock") return DEFAULT_AUTO_LOCK
+    if (request.type === "passkey-grace") return { ok: { seconds: 0 } }
+    return { ok: null }
+  }
+  const pane = document.createElement("div")
+  await new Settings(pane).render()
+  const text = pane.querySelector(".unlock-timing")?.textContent ?? ""
+  expect(text).toContain("621 ms total · 7.0 MB store · 4071 chunks")
+  expect(text).toContain("Argon2 119 ms · local 1 ms · engine 437 ms")
+  expect(text).toContain("WAL 6.9 MB · pack 0 KB")
+  expect(text).not.toMatch(/[a-f0-9]{32}/)
 })
 
 describe("Waits", () => {
