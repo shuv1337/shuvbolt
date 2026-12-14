@@ -382,6 +382,111 @@ async fn a_new_device_silent_after_the_code_stalls_the_existing_device() {
     );
 }
 
+/// A new device that takes the whole welcome and then never answers, with its
+/// connection alive: a frozen page, a check that never returns.
+struct Mute;
+
+impl Joiner for Mute {
+    type Welcome = Frames;
+    async fn join(&self, _: &PairingContext, _: Vec<u8>) -> Result<Vec<u8>, HandlerError> {
+        Ok(b"join".to_vec())
+    }
+    async fn receive(&self, _: &PairingContext, _: Frames) -> Result<(), HandlerError> {
+        std::future::pending().await
+    }
+}
+
+/// A welcome small enough to be written whole at once, so the new device's reads
+/// are the only thing between the last write and its answer.
+const SMALL: SlowDevice = SlowDevice {
+    first_after: Duration::ZERO,
+    every: Duration::ZERO,
+    entries: 3,
+    size: 64 * 1024,
+};
+
+/// A new device silent after the welcome frees the existing device, where it used to
+/// hold its one pairing for as long as the connection lived; the code stays spent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_device_silent_after_the_welcome_stalls_the_existing_device() {
+    let existing = TestNode::new(Store::with(&[])).await;
+    let new = TestNode::new(Store::with(&[])).await;
+    let other = TestNode::new(Store::with(&[])).await;
+    let code = code();
+    let idle = Duration::from_millis(500);
+    let listener = within(existing.node.start_pairing(&code, bounds(T, idle)))
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let (invited, joined) = within(async {
+        tokio::join!(
+            listener.complete(&SMALL),
+            new.node.pair(&code, PairingOptions::default(), &Mute)
+        )
+    })
+    .await;
+    assert!(matches!(invited, Err(Error::PairingStalled)), "{invited:?}");
+    // It had four idle bounds to answer once the welcome reached it.
+    assert!(started.elapsed() >= 4 * idle, "{:?}", started.elapsed());
+    assert!(
+        matches!(&joined, Err(Error::Remote(why)) if why == "the pairing stalled"),
+        "{joined:?}"
+    );
+    let again = within(other.node.pair(&code, quick(), &NewDevice::default())).await;
+    assert!(matches!(again, Err(Error::PairingCodeUsed)), "{again:?}");
+}
+
+/// A welcome sink that takes each entry slowly, holding up its reader's task alone.
+#[derive(Default)]
+struct SlowSink;
+
+impl deadbolt_net::WelcomeSink for SlowSink {
+    fn push(&mut self, _: Blob) -> Result<(), HandlerError> {
+        pause(TAKE_EACH);
+        Ok(())
+    }
+}
+
+const SLOW_IDLE: Duration = Duration::from_secs(1);
+/// Three entries take longer than the idle bound to read.
+const TAKE_EACH: Duration = Duration::from_millis(400);
+
+/// A new device slow to read the end of the welcome and slow to check it.
+struct Careful;
+
+impl Joiner for Careful {
+    type Welcome = SlowSink;
+    async fn join(&self, _: &PairingContext, _: Vec<u8>) -> Result<Vec<u8>, HandlerError> {
+        Ok(b"join".to_vec())
+    }
+    async fn receive(&self, _: &PairingContext, _: SlowSink) -> Result<(), HandlerError> {
+        tokio::time::sleep(SLOW_IDLE + SLOW_IDLE / 5).await;
+        Ok(())
+    }
+}
+
+/// Reading the welcome's last bytes and checking it each take longer than the idle
+/// bound and together less than the four the existing device gives: the welcome
+/// counts as delivered once the transport acknowledged it, read or not, and the
+/// check has a budget of its own, so the pairing still completes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_device_slow_to_read_and_check_the_welcome_still_pairs() {
+    let existing = TestNode::new(Store::with(&[])).await;
+    let new = TestNode::new(Store::with(&[])).await;
+    let code = code();
+    let options = bounds(T, SLOW_IDLE);
+    let listener = within(existing.node.start_pairing(&code, options))
+        .await
+        .unwrap();
+    // Its own task: the new device's slow reads hold up only theirs.
+    let invited = tokio::spawn(async move { listener.complete(&SMALL).await });
+    let started = std::time::Instant::now();
+    let joined = within(new.node.pair(&code, PairingOptions::default(), &Careful)).await;
+    assert_eq!(joined.unwrap().peer, existing.id());
+    assert_eq!(within(invited).await.unwrap().unwrap().peer, new.id());
+    assert!(started.elapsed() > 2 * SLOW_IDLE, "{:?}", started.elapsed());
+}
+
 /// A mistyped code names another rendezvous key, so it finds no device and spends
 /// nothing: the right code still works afterwards.
 #[tokio::test(flavor = "multi_thread")]

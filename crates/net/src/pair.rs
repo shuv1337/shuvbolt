@@ -42,8 +42,8 @@
 //! history and may take minutes through a relay; each read and write must move bytes
 //! within [`PairingOptions::idle_timeout`] instead: all of the dialer's, and the
 //! listener's up to the end of the welcome. Standing still that long is
-//! [`Error::PairingStalled`]. Only the listener's wait for `RESULT` has no clock of its
-//! own (see [`PairingListener::complete`]).
+//! [`Error::PairingStalled`], and so is a dialer that never answers the welcome (see
+//! [`PairingListener::complete`]).
 
 use std::{
     convert::Infallible,
@@ -187,7 +187,8 @@ pub struct PairingOptions {
     /// seconds.
     pub find_timeout: Duration,
     /// How long a read or write of the exchange after the code may move no bytes,
-    /// however long the whole of it takes. Default 60 seconds.
+    /// however long the whole of it takes. Default 60 seconds. The new device gets
+    /// four of them to check the welcome and answer once it has all of it.
     pub idle_timeout: Duration,
 }
 
@@ -573,10 +574,11 @@ impl PairingListener {
     /// confirmation holds, with [`Error::PairingCodeMismatch`] however else its proof
     /// fails (the cause is logged).
     ///
-    /// Once a dialer proved the code nothing has a deadline, the code's lifetime
-    /// included. Up to the end of the welcome each read and write must move bytes
-    /// within [`PairingOptions::idle_timeout`]; the wait for the dialer's result after
-    /// it ends only with that result, the connection, or the caller dropping this.
+    /// Once a dialer proved the code the code's lifetime no longer counts. Up to the
+    /// end of the welcome each read and write must move bytes within
+    /// [`PairingOptions::idle_timeout`]; then the welcome must reach the dialer within
+    /// one more, and its result come within four after that (it checks the whole
+    /// welcome first). Running out of any of them is [`Error::PairingStalled`].
     pub async fn complete(mut self, inviter: &impl Inviter) -> Result<PairingOutcome> {
         let local = self.node.id();
         let claimed = Arc::new(AtomicBool::new(false));
@@ -626,16 +628,17 @@ impl PairingListener {
         let max = self.node.inner.max_frame_len;
         let idle = self.idle;
         let exchange = async {
-            // The join must come and the welcome must keep leaving: the dialer has
-            // nothing to wait for before the one, and only has to read the other.
-            let mut send = Progress::new(&mut send, idle);
-            let mut join = Progress::new(&mut recv, idle);
-            let welcome = pairing.welcome(&mut send, &mut join, max, inviter);
-            let ctx = welcome.await.map_err(stalled)?;
-            // Its result is not bounded here: it answers only after checking the whole
-            // welcome, the last of which may still be on its way through a relay, and
-            // this side can't see that move. A dialer that is gone closes the connection.
-            frame::read_result(&mut recv, max).await?;
+            let ctx = {
+                // The join must come and the welcome must keep leaving: the dialer has
+                // nothing to wait for before the one, and only has to read the other.
+                let mut send = Progress::new(&mut send, idle);
+                let mut join = Progress::new(&mut recv, idle);
+                let welcome = pairing.welcome(&mut send, &mut join, max, inviter);
+                welcome.await.map_err(stalled)?
+            };
+            // `stopped` resolves once the dialer's transport has acknowledged the whole
+            // welcome (read or not), or it stopped the stream, or the connection ended.
+            answer(send.stopped(), &mut recv, max, idle).await?;
             Ok(PairingOutcome { peer: ctx.remote })
         };
         let result = tokio::select! {
@@ -731,6 +734,38 @@ fn stalled(error: Error) -> Error {
     match error {
         Error::Io(error) if progress::stalled(&error) => Error::PairingStalled,
         other => other,
+    }
+}
+
+/// How many idle bounds the new device gets to check the welcome and answer, once all
+/// of it has reached it: checking a vault's history is its own work, with nothing on
+/// the wire to measure, so it gets a budget (4 minutes by default) and not a clock.
+const ANSWER_IDLES: u32 = 4;
+
+/// The new device's `RESULT` once the welcome is written. Up to one stream receive
+/// window (1.25 MB) of it may still be on its way when the last write returns:
+/// `delivered` must say it arrived within `idle` (1.25 MB in 60 s is 21 KB/s, a sixth
+/// of the slowest relay measured), and the answer must come [`ANSWER_IDLES`] idle
+/// bounds after that. So a device that proved the code and then went quiet, with
+/// its connection kept alive, frees this one as [`Error::PairingStalled`].
+async fn answer(
+    delivered: impl Future,
+    recv: &mut (impl AsyncRead + Unpin),
+    max: usize,
+    idle: Duration,
+) -> Result<()> {
+    let mut result = std::pin::pin!(frame::read_result(recv, max));
+    tokio::select! {
+        // A refusal needn't wait for the rest of the welcome.
+        result = &mut result => return result,
+        delivered = n0_future::time::timeout(idle, delivered) => if delivered.is_err() {
+            return Err(Error::PairingStalled);
+        },
+    }
+    let budget = idle.saturating_mul(ANSWER_IDLES);
+    match n0_future::time::timeout(budget, result).await {
+        Ok(result) => result,
+        Err(_) => Err(Error::PairingStalled),
     }
 }
 
@@ -1789,5 +1824,68 @@ mod tests {
             .unwrap();
         let done = within(waiting).await.unwrap();
         assert!(matches!(done, Err(Error::PairingCodeMismatch)), "{done:?}");
+    }
+
+    /// The existing device's wait for `RESULT` once the welcome is written, on paused
+    /// time: the welcome's tail reaches the new device `tail` after the last write,
+    /// and its answer (`said`) comes `checked` after that (or after the last write,
+    /// with no tail); `None` is never.
+    async fn answered(
+        tail: Option<Duration>,
+        checked: Option<Duration>,
+        said: Result<(), String>,
+    ) -> (Result<()>, Duration) {
+        let (mut near, mut far) = tokio::io::duplex(1024);
+        let (acked, delivered) = tokio::sync::oneshot::channel::<()>();
+        let new_device = async move {
+            let mut acked = Some(acked);
+            if let Some(tail) = tail {
+                tokio::time::sleep(tail).await;
+                acked.take().unwrap().send(()).unwrap();
+            }
+            if let Some(checked) = checked {
+                tokio::time::sleep(checked).await;
+                frame::write_result(&mut far, &said).await.unwrap();
+            }
+            // Its connection stays alive, and so does a tail never acknowledged.
+            std::future::pending::<()>().await;
+            drop((acked, far));
+        };
+        let started = tokio::time::Instant::now();
+        let waiting = tokio::time::timeout(10 * IDLE, answer(delivered, &mut near, 1024, IDLE));
+        tokio::select! {
+            result = waiting => (result.expect("still waiting"), started.elapsed()),
+            () = new_device => unreachable!(),
+        }
+    }
+
+    /// A new device that proved the code and goes quiet after the welcome, its
+    /// connection alive, frees the existing device: at the idle bound if the tail
+    /// never reaches it, four idle bounds after the tail if it never answers.
+    #[tokio::test(start_paused = true)]
+    async fn a_new_device_that_never_answers_the_welcome_stalls() {
+        let never_delivered = answered(None, None, Ok(())).await;
+        assert!(matches!(never_delivered.0, Err(Error::PairingStalled)));
+        assert_eq!(never_delivered.1, IDLE);
+
+        let tail = IDLE - Duration::from_secs(1);
+        let never_answered = answered(Some(tail), None, Ok(())).await;
+        assert!(matches!(never_answered.0, Err(Error::PairingStalled)));
+        assert_eq!(never_answered.1, tail + 4 * IDLE);
+    }
+
+    /// A slow tail and a check of the welcome far longer than the idle bound, both
+    /// within theirs, still pair; and a refusal is read without waiting for the tail.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_new_device_still_answers_and_a_refusal_comes_at_once() {
+        let tail = IDLE - Duration::from_secs(1);
+        let check = 4 * IDLE - Duration::from_secs(1);
+        let slow = answered(Some(tail), Some(check), Ok(())).await;
+        assert!(slow.0.is_ok(), "{slow:?}");
+        assert_eq!(slow.1, tail + check);
+
+        let refused = answered(None, Some(Duration::ZERO), Err("no".into())).await;
+        assert!(matches!(&refused.0, Err(Error::Remote(why)) if why == "no"));
+        assert_eq!(refused.1, Duration::ZERO);
     }
 }
