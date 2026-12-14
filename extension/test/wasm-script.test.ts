@@ -8,6 +8,14 @@ const WANT_VERSION = "0.2.129"
 const WRONG_VERSION = "0.2.130"
 const CRATE_DIR = "crates/fake-wasm"
 const OUT_DIR = "out-wasm"
+const SPEED_CRATES = ["curve25519-dalek", "ed25519-dalek", "sha2", "argon2", "blake2"]
+
+test("the size-optimized wasm release keeps unlock crypto optimized for speed", () => {
+  const cargo = fs.readFileSync(path.join(REPO_ROOT, "Cargo.toml"), "utf8")
+  for (const crate of SPEED_CRATES) {
+    expect(cargo).toContain(`[profile.release.package.${crate}]\nopt-level = 3`)
+  }
+})
 
 type ScriptRunner = {
   readonly name: "wasm.sh" | "wasm.ts"

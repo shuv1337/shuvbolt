@@ -75,6 +75,7 @@ device admitted that didn't finish joining, and the daemon records it with
 `activity::unjoined` (`Outcome::Failed`, shown as "Added, didn’t join"). No
 membership rule or wire change; keep these unless upstream does the same.
 `scripts/wasm.{sh,ts}` resolve the pinned `wasm-bindgen` in order: `$WASM_BINDGEN` (hard-fail on mismatch), `.tools/wasm-bindgen-<ver>/bin`, `${XDG_CACHE_HOME:-$HOME/.cache}/shuvbolt/wasm-bindgen-<ver>/bin`, `wasm-bindgen-<ver>` on `PATH`, then `wasm-bindgen` on `PATH` (#46).
+The size-optimized browser Wasm release keeps Argon2 and the frame-signature crypto crates at `opt-level = 3`; otherwise large standalone vaults pay size-optimized cryptography on every unlock.
 
 ```sh
 bun run check:fork
