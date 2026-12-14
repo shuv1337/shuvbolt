@@ -8,11 +8,13 @@
 //!
 //! Both run only after the two devices proved the code to each other
 //! (`deadbolt_net::pair`). A device that isn't set up joins on a node of its
-//! own with a fresh device key, and keeps that key and the vault it received
-//! in memory ([`Fresh`]) until the client sends a passphrase; only then is the
-//! store created. The inviter commits the `Add` before it sends the welcome, so
-//! a join abandoned at the passphrase leaves a member that was never seen,
-//! which `devices remove` takes out like any other.
+//! own with a device key ([`JoinKey`]) it keeps until it is set up, and keeps
+//! the vault it received in memory ([`Fresh`]) until the client sends a
+//! passphrase; only then is the store created. The inviter commits the `Add`
+//! before it sends the welcome, so a join abandoned at the passphrase leaves a
+//! member that was never seen, which `devices remove` takes out like any
+//! other, and a join that fails after it is finished by the next attempt,
+//! which comes with the same key.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -23,13 +25,13 @@ use crate::lock;
 use anyhow::{Context, Result, anyhow, bail};
 use deadbolt_core::v2::DeviceKeys;
 use deadbolt_core::{DeviceId, VaultId};
-use deadbolt_net::application;
+use deadbolt_net::application::{self, RemovedKey};
 pub(super) use deadbolt_net::application::{Offer, Welcomed};
 use deadbolt_net::{
     Blob, HandlerError, Inviter, Joiner, Node, PairingCode, PairingContext, PairingOptions, PeerId,
     SyncHandler,
 };
-use tracing::info;
+use tracing::{info, warn};
 use zeroize::Zeroizing;
 
 use super::session::{Addr, Loaded, clean_name};
@@ -38,6 +40,13 @@ use crate::protocol::{CallerInfo, DeviceInfo, Event, QrPairMode, Reply, Secret, 
 
 fn handler_error(error: anyhow::Error) -> HandlerError {
     format!("{error:#}").into()
+}
+
+fn begin(daemon: &Daemon) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+    daemon
+        .pairing
+        .try_lock()
+        .map_err(|_| anyhow!("another setup or pairing is already running on this device"))
 }
 
 /// The offer to the device whose pairing connection runs on transport key
@@ -215,6 +224,73 @@ impl SyncHandler for NoSync {
     }
 }
 
+/// The key and name a device that isn't set up joins with, the same on every
+/// attempt until it is set up, so a retry finishes the admission a failed
+/// attempt left instead of adding another device. In the daemon's memory
+/// only: a restart starts over with a new key, and so does an attempt
+/// refused as removed.
+pub(super) struct JoinKey {
+    seed: Zeroizing<[u8; 32]>,
+    name: String,
+}
+
+impl Daemon {
+    /// This onboarding's join key, made now if it has none, named `name`.
+    /// None once the device is set up: its key is the store's.
+    fn join_key(&self, name: Option<String>) -> Result<(Zeroizing<[u8; 32]>, String)> {
+        let mut pending = lock(&self.join_key);
+        if crate::disk::is_initialized(&self.paths.data) {
+            pending.take();
+            bail!("this device was set up meanwhile: join again");
+        }
+        if let Some(key) = &*pending {
+            return Ok((key.seed.clone(), key.name.clone()));
+        }
+        let name = clean_name(&name.unwrap_or_else(|| crate::prompt::device_name(None)));
+        if name.is_empty() {
+            bail!("the device name cannot be empty");
+        }
+        let mut seed = Zeroizing::new([0u8; 32]);
+        getrandom::fill(seed.as_mut_slice())?;
+        *pending = Some(JoinKey {
+            seed: seed.clone(),
+            name: name.clone(),
+        });
+        Ok((seed, name))
+    }
+
+    /// Drops the join key if this device's store exists, whatever became of
+    /// the setup that made it: an unencrypted key never outlives setup.
+    pub(super) fn end_join_key(&self) {
+        if crate::disk::is_initialized(&self.paths.data) {
+            lock(&self.join_key).take();
+        }
+    }
+}
+
+impl Memory {
+    /// An attempt's device, on the onboarding's join key; its node's address
+    /// comes once the node runs.
+    fn of(daemon: &Daemon, name: Option<String>) -> Result<Self> {
+        let (seed, name) = daemon.join_key(name)?;
+        Ok(Self {
+            seed,
+            name,
+            addr: Addr::default(),
+        })
+    }
+}
+
+/// What an attempt to join came to. A refusal of a removed key drops the
+/// join key: it can never join, so the next attempt makes another.
+fn joined<T>(daemon: &Daemon, result: deadbolt_net::Result<T>) -> Result<()> {
+    result.map(drop).map_err(explain_join).inspect_err(|error| {
+        if error.is::<RemovedKey>() {
+            lock(&daemon.join_key).take();
+        }
+    })
+}
+
 /// Where the joining device keeps what it gets.
 enum Home<'a> {
     /// The unlocked store: the welcome is stored as it arrives.
@@ -317,6 +393,9 @@ fn explain_add(error: deadbolt_net::Error) -> anyhow::Error {
 /// What a failed join tells the person at the new device.
 fn explain_join(error: deadbolt_net::Error) -> anyhow::Error {
     use deadbolt_net::Error;
+    if let Some(removed) = RemovedKey::from_refusal(&error) {
+        return removed.into();
+    }
     match error {
         Error::PairingNotFound => anyhow!(
             "no device is showing that code: check it, or add this device again (codes work \
@@ -353,10 +432,7 @@ pub async fn join(
     passphrase: Option<Secret>,
 ) -> Result<Reply> {
     let code: PairingCode = code.parse()?;
-    let _pairing = daemon
-        .pairing
-        .try_lock()
-        .map_err(|_| anyhow!("another pairing is already running on this device"))?;
+    let _pairing = begin(daemon)?;
     let set_up = crate::disk::is_initialized(&daemon.paths.data);
     // DELETABLE(v1-migrate): joining would hide a v1 store.
     if !set_up {
@@ -370,25 +446,14 @@ pub async fn join(
         if passphrase.as_ref().is_some_and(|p| p.expose().is_empty()) {
             bail!("the passphrase cannot be empty");
         }
-        let name = clean_name(&device_name.unwrap_or_else(|| crate::prompt::device_name(None)));
-        if name.is_empty() {
-            bail!("the device name cannot be empty");
-        }
-        let mut seed = Zeroizing::new([0u8; 32]);
-        getrandom::fill(seed.as_mut_slice())?;
-        let node = fresh_node(daemon, &seed).await?;
-        (node.clone(), Some((node, seed, name)))
+        let mut memory = Memory::of(daemon, device_name)?;
+        let node = fresh_node(daemon, &memory.seed).await?;
+        memory.addr = Addr::from(node.addr());
+        (node.clone(), Some((node, memory)))
     };
     let (fresh_node, home) = match home {
         None => (None, Home::Store(daemon)),
-        Some((node, seed, name)) => (
-            Some(node.clone()),
-            Home::Memory(Box::new(Memory {
-                seed,
-                name,
-                addr: Addr::from(node.addr()),
-            })),
-        ),
+        Some((node, memory)) => (Some(node), Home::Memory(Box::new(memory))),
     };
     let device = NewDevice {
         home,
@@ -397,7 +462,7 @@ pub async fn join(
         joined: Mutex::default(),
     };
     let result = tokio::select! {
-        result = node.pair(&code, find_options(), &device) => result.map_err(explain_join),
+        result = node.pair(&code, find_options(), &device) => joined(daemon, result),
         _ = conv.closed() => Err(anyhow!("cancelled")),
     };
     // A device that isn't set up needs its node only to pair.
@@ -528,10 +593,7 @@ pub async fn add(
     vault: Option<String>,
     mode: QrPairMode,
 ) -> Result<Reply> {
-    let _pairing = daemon
-        .pairing
-        .try_lock()
-        .map_err(|_| anyhow!("another pairing is already running on this device"))?;
+    let _pairing = begin(daemon)?;
     tokio::select! {
         result = daemon.wait_ready() => result?,
         _ = conv.closed() => bail!("cancelled"),
@@ -571,14 +633,7 @@ pub async fn add(
         vault,
         added: Mutex::default(),
     };
-    let typed = async {
-        listener.complete(&inviter).await.map_err(explain_add)?;
-        let device = lock(&inviter.added)
-            .take()
-            .ok_or_else(|| anyhow!("pairing finished without adding the device"))?;
-        let vault = daemon.with(|s| Ok(s.vault_info(&vault)))?;
-        Ok::<_, anyhow::Error>((device, vault))
-    };
+    let typed = async { completed(daemon, vault, &inviter, listener.complete(&inviter).await) };
     // A phone's QR invite runs beside the code. One that can't start (no
     // local network, no remote) leaves the code alone.
     let scanned = async {
@@ -597,11 +652,42 @@ pub async fn add(
             }
         }
     };
-    let (device, vault) = tokio::select! {
-        added = typed => added?,
-        added = scanned => added?,
-        _ = conv.closed() => bail!("cancelled"),
+    let outcome = tokio::select! {
+        added = typed => added,
+        added = scanned => added,
+        _ = conv.closed() => Err(anyhow!("cancelled")),
     };
+    let (device, vault) = added(daemon, caller, vault, &inviter, outcome)?;
+    Ok(Reply::Device { vault, device })
+}
+
+/// What the typed code's pairing came to: the device added, and its vault.
+fn completed(
+    daemon: &Daemon,
+    vault: VaultId,
+    inviter: &ExistingDevice<'_>,
+    result: deadbolt_net::Result<impl Sized>,
+) -> Result<(DeviceInfo, VaultInfo)> {
+    result.map_err(explain_add)?;
+    // The vault first: if it fails, the admission is still there to report.
+    let vault = daemon.with(|s| Ok(s.vault_info(&vault)))?;
+    let device = lock(&inviter.added)
+        .take()
+        .ok_or_else(|| anyhow!("pairing finished without adding the device"))?;
+    Ok((device, vault))
+}
+
+/// Records how an add ended: the device added, in Activity; or one admitted
+/// that didn't finish joining ([`left_behind`]).
+fn added(
+    daemon: &Daemon,
+    caller: &CallerInfo,
+    vault: VaultId,
+    inviter: &ExistingDevice<'_>,
+    outcome: Result<(DeviceInfo, VaultInfo)>,
+) -> Result<(DeviceInfo, VaultInfo)> {
+    let (device, vault) =
+        outcome.map_err(|error| left_behind(daemon, caller, vault, inviter, error))?;
     info!(
         vault = %short_id(&vault.id),
         device = %short_id(&device.id),
@@ -614,7 +700,38 @@ pub async fn add(
         device.name.clone().unwrap_or_else(|| short_id(&device.id)),
     ));
     daemon.push_changes();
-    Ok(Reply::Device { vault, device })
+    Ok((device, vault))
+}
+
+/// A failed add that had already admitted the device: Activity records it as
+/// unconfirmed, and the error names it. It's a member until it joins again
+/// with the same key, or someone removes it.
+fn left_behind(
+    daemon: &Daemon,
+    caller: &CallerInfo,
+    vault: VaultId,
+    inviter: &ExistingDevice<'_>,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    let Some(device) = lock(&inviter.added).take() else {
+        return error;
+    };
+    warn!(
+        vault = %short_id(vault),
+        device = %short_id(&device.id),
+        "an added device didn't finish joining: {error:#}"
+    );
+    let name = device.name.unwrap_or_else(|| short_id(&device.id));
+    daemon.record(deadbolt_engine::activity::unjoined(
+        caller.clone(),
+        crate::config::now(),
+        vault.to_string(),
+        name.clone(),
+    ));
+    anyhow!(
+        "{name} was added but didn't finish joining ({error:#}). Remove it in Devices if it \
+         doesn't try again"
+    )
 }
 
 #[cfg(test)]
@@ -1023,6 +1140,272 @@ mod tests {
         );
         a.lock().await;
         b.lock().await;
+    }
+
+    /// A new device that sends its join, then refuses the welcome: the
+    /// inviter has admitted it by then.
+    struct Refusing<'a>(NewDevice<'a>);
+
+    impl Joiner for Refusing<'_> {
+        type Welcome = application::WelcomeReplay;
+        async fn join(
+            &self,
+            ctx: &PairingContext,
+            offer: Vec<u8>,
+        ) -> Result<Vec<u8>, HandlerError> {
+            self.0.join(ctx, offer).await
+        }
+        async fn receive(
+            &self,
+            _: &PairingContext,
+            _: application::WelcomeReplay,
+        ) -> Result<(), HandlerError> {
+            Err("the connection dropped".into())
+        }
+    }
+
+    /// One attempt of a device that isn't set up, on its daemon's join key.
+    fn attempt<'a>(daemon: &Daemon) -> (NewDevice<'a>, PeerId, DeviceId) {
+        let memory = Memory::of(daemon, Some("beta".into())).unwrap();
+        let keys = DeviceKeys::from_seed(&memory.seed);
+        let device = NewDevice {
+            home: Home::Memory(Box::new(memory)),
+            offer: Mutex::default(),
+            welcomed: Mutex::default(),
+            joined: Mutex::default(),
+        };
+        (device, *keys.net_public().as_bytes(), keys.device_id())
+    }
+
+    fn inviting(daemon: &Arc<Daemon>, vault: VaultId) -> ExistingDevice<'_> {
+        ExistingDevice {
+            daemon,
+            vault,
+            added: Mutex::default(),
+        }
+    }
+
+    fn members(daemon: &Daemon, vault: VaultId) -> usize {
+        daemon
+            .with(|s| Ok(s.vault(&vault).members().count()))
+            .unwrap()
+    }
+
+    /// A device that isn't set up keeps its key across attempts: a join that
+    /// failed after the inviter admitted it is finished by the retry, which
+    /// adds no one, and the inviter says what the failure left.
+    #[tokio::test]
+    async fn a_new_device_retrying_a_failed_join_keeps_its_key() {
+        let a_dir = tempfile::tempdir().unwrap();
+        let b_dir = tempfile::tempdir().unwrap();
+        let a = test_daemon(a_dir.path(), "alpha").await;
+        let vault = a.with(|s| s.create_vault("personal")).unwrap();
+        let b = Daemon::new(super::super::tests::test_paths(b_dir.path()), true, KDF);
+
+        let inviter = inviting(&a, vault);
+        let (first, b_id, b_dev) = attempt(&b);
+        let (invited, joined) = exchange(&inviter, id(&a), &Refusing(first), b_id).await;
+        assert!(joined.is_err());
+        let caller = super::super::caller::nobody();
+        let said = added(
+            &a,
+            &caller,
+            vault,
+            &inviter,
+            completed(&a, vault, &inviter, invited),
+        );
+        assert_eq!(
+            said.unwrap_err().to_string(),
+            "beta was added but didn't finish joining (the new device refused: the connection \
+             dropped). Remove it in Devices if it doesn't try again"
+        );
+        let Reply::Activity { entries } = a.activity_list(None, None, None).unwrap() else {
+            panic!("expected activity");
+        };
+        let entry = entries.iter().find(|e| e.command == "device-add").unwrap();
+        assert_eq!(entry.outcome, crate::protocol::Outcome::Failed);
+        assert_eq!(entry.items[0].title, "beta");
+        assert_eq!(members(&a, vault), 2, "the failed join left a member");
+
+        let (again, retry_id, _) = attempt(&b);
+        let inviter = inviting(&a, vault);
+        let (invited, joined) = exchange(&inviter, id(&a), &again, retry_id).await;
+        joined.unwrap();
+        let (device, _) = added(
+            &a,
+            &caller,
+            vault,
+            &inviter,
+            completed(&a, vault, &inviter, invited),
+        )
+        .unwrap();
+        assert_eq!(device.name.as_deref(), Some("beta"));
+        assert_eq!(members(&a, vault), 2, "the retry added no one");
+        let NewDevice { home, welcomed, .. } = again;
+        let Home::Memory(memory) = home else {
+            unreachable!()
+        };
+        let Memory { seed, name, .. } = *memory;
+        let fresh = Fresh {
+            seed,
+            name,
+            welcomed: welcomed.into_inner().unwrap().unwrap(),
+        };
+        b.setup_joined(fresh, Secret::new("pass")).await.unwrap();
+        assert_eq!(dev(&b), b_dev);
+        assert!(
+            lock(&b.join_key).is_none(),
+            "set up: the key is the device's"
+        );
+        a.lock().await;
+        b.lock().await;
+    }
+
+    /// A key the inviter removed is dropped when it's refused, and setting
+    /// up by creating a vault drops it too: the next join starts over.
+    #[tokio::test]
+    async fn a_removed_or_abandoned_join_key_is_dropped() {
+        let a_dir = tempfile::tempdir().unwrap();
+        let b_dir = tempfile::tempdir().unwrap();
+        let a = test_daemon(a_dir.path(), "alpha").await;
+        let vault = a.with(|s| s.create_vault("personal")).unwrap();
+        let b = Daemon::new(super::super::tests::test_paths(b_dir.path()), true, KDF);
+        let (first, b_id, b_dev) = attempt(&b);
+        let (invited, _) = exchange(&inviting(&a, vault), id(&a), &Refusing(first), b_id).await;
+        assert!(invited.is_err());
+        a.with(|s| s.update(vault, |v, key| Ok(v.remove(key, b_dev)?)))
+            .unwrap();
+        let (again, retry_id, _) = attempt(&b);
+        let (_, outcome) = exchange(&inviting(&a, vault), id(&a), &again, retry_id).await;
+        let refused = joined(&b, outcome).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "the other device refused: that device was removed from personal and can't rejoin it"
+        );
+        let (_, _, next) = attempt(&b);
+        assert_ne!(next, b_dev, "a new key");
+        // Only the refusal's exact words are one.
+        let near = NetError::Remote("that device can't rejoin it".into());
+        assert!(RemovedKey::from_refusal(&near).is_none());
+
+        b.setup(Zeroizing::new("pass".into()), "beta".into())
+            .await
+            .unwrap();
+        assert!(lock(&b.join_key).is_none(), "Create ends the onboarding");
+        // A join that started before the setup finished gets no new key.
+        assert!(Memory::of(&b, None).is_err());
+        assert!(lock(&b.join_key).is_none(), "no key beside a store");
+        a.lock().await;
+        b.lock().await;
+    }
+
+    /// Create waits for an in-flight memory join, then makes a different
+    /// device and drops that onboarding's key. Once Create owns pairing, a
+    /// newly arriving join is refused before it can copy the seed.
+    #[tokio::test]
+    async fn create_and_a_memory_join_are_mutually_exclusive() {
+        let b_dir = tempfile::tempdir().unwrap();
+        let b = Daemon::new(super::super::tests::test_paths(b_dir.path()), true, KDF);
+        let (_, _, joining_device) = attempt(&b);
+        let in_flight = b.pairing.lock().await;
+        let creating = tokio::spawn({
+            let b = b.clone();
+            async move {
+                b.setup(Zeroizing::new("pass".into()), "created".into())
+                    .await
+            }
+        });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !crate::disk::is_initialized(&b.paths.data),
+            "Create waits for the join to drop its seed copy"
+        );
+        drop(in_flight);
+        creating.await.unwrap().unwrap();
+        assert_ne!(dev(&b), joining_device, "Create made its own device");
+        assert!(lock(&b.join_key).is_none(), "Create dropped the join key");
+        b.lock().await;
+
+        let c_dir = tempfile::tempdir().unwrap();
+        let c = Daemon::new(super::super::tests::test_paths(c_dir.path()), true, KDF);
+        let transition = c.transition.lock().await;
+        let creating = tokio::spawn({
+            let c = c.clone();
+            async move {
+                c.setup(Zeroizing::new("pass".into()), "created".into())
+                    .await
+            }
+        });
+        let mut refused = None;
+        for _ in 0..1_000 {
+            match begin(&c) {
+                Err(error) => {
+                    refused = Some(error);
+                    break;
+                }
+                Ok(not_started) => drop(not_started),
+            }
+            tokio::task::yield_now().await;
+        }
+        let refused = refused.expect("Create took pairing before transition");
+        assert_eq!(
+            refused.to_string(),
+            "another setup or pairing is already running on this device"
+        );
+        assert!(
+            lock(&c.join_key).is_none(),
+            "the refused join copied no seed"
+        );
+        drop(transition);
+        creating.await.unwrap().unwrap();
+        c.lock().await;
+    }
+
+    /// Failures at either end after the exchange: an inviter that locked
+    /// still names the device it admitted, and a joiner whose setup fails once
+    /// the store exists (here it was set up meanwhile) keeps no unencrypted key.
+    #[tokio::test]
+    async fn a_failed_setup_from_a_join_drops_its_key() {
+        let a_dir = tempfile::tempdir().unwrap();
+        let b_dir = tempfile::tempdir().unwrap();
+        let a = test_daemon(a_dir.path(), "alpha").await;
+        let vault = a.with(|s| s.create_vault("personal")).unwrap();
+        let b = Daemon::new(super::super::tests::test_paths(b_dir.path()), true, KDF);
+        let (joiner, b_id, _) = attempt(&b);
+        let inviter = inviting(&a, vault);
+        let (invited, joined) = exchange(&inviter, id(&a), &joiner, b_id).await;
+        joined.unwrap();
+        // The inviter locked as the exchange ended: it still names the device.
+        a.lock().await;
+        let caller = super::super::caller::nobody();
+        let said = added(
+            &a,
+            &caller,
+            vault,
+            &inviter,
+            completed(&a, vault, &inviter, invited),
+        );
+        assert!(
+            said.unwrap_err()
+                .to_string()
+                .starts_with("beta was added but didn't finish"),
+        );
+        let NewDevice { home, welcomed, .. } = joiner;
+        let Home::Memory(memory) = home else {
+            unreachable!()
+        };
+        let Memory { seed, name, .. } = *memory;
+        let fresh = Fresh {
+            seed,
+            name,
+            welcomed: welcomed.into_inner().unwrap().unwrap(),
+        };
+        drop(Loaded::setup(b_dir.path(), b"other", "gamma", KDF).unwrap());
+        let failed = b.setup_joined(fresh, Secret::new("pass")).await;
+        assert!(failed.is_err());
+        assert!(lock(&b.join_key).is_none(), "the store exists: no join key");
     }
 
     /// A join that stalled after the code was taken says so, in the words the app's

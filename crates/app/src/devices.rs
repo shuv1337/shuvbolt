@@ -362,8 +362,12 @@ impl App {
                     }
                     Err(failure) if failure.locked() => self.on_locked(tx),
                     // A code that ran out is followed by the next, ring full again.
-                    Err(failure) if failure.message.contains("expired") => self.issue_code(),
-                    Err(failure) => d.problem = Some(sentence(&failure.message)),
+                    Err(failure) if code_ran_out(&failure.message) => self.issue_code(),
+                    Err(failure) => {
+                        d.problem = Some(sentence(&failure.message));
+                        // It may have been admitted before it failed: list it.
+                        self.load_devices();
+                    }
                 }
             }
             _ => return false,
@@ -562,6 +566,12 @@ pub(super) fn green() -> Color {
 }
 
 /// The daemon's message, as a sentence.
+/// Whether a failed add is the daemon's code expiring (`explain_add`), by its
+/// exact words: a device or a cause may say "expired" too.
+fn code_ran_out(message: &str) -> bool {
+    message.starts_with("the code expired (")
+}
+
 fn sentence(message: &str) -> String {
     crate::onboarding::sentence(message)
 }
@@ -787,6 +797,15 @@ mod tests {
             connected,
             last_seen,
         }
+    }
+
+    #[test]
+    fn only_the_code_expiring_issues_the_next_code() {
+        assert!(code_ran_out("the code expired (codes work for 5 minutes)"));
+        assert!(!code_ran_out(
+            "expired was added but didn't finish joining (the new device refused: the code \
+             expired). Remove it in Devices if it doesn't try again"
+        ));
     }
 
     #[test]

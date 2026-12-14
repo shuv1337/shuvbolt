@@ -42,8 +42,31 @@ pub enum Error {
     VaultNotHeld,
     #[error("this device is no longer a member of {0}")]
     NotMember(String),
-    #[error("that device was removed from {0} and can't rejoin it")]
+    #[error("{}{}{}", REMOVED.0, .0, REMOVED.1)]
     Removed(String),
+}
+
+/// [`Error::Removed`]'s words, around the vault's name: what an inviter sends
+/// a removed device, and what [`RemovedKey`] reads.
+const REMOVED: (&str, &str) = ("that device was removed from ", " and can't rejoin it");
+
+/// A join the inviter refused as [`Error::Removed`]: that device key can
+/// never join the vault again, so a joiner keeping its key across attempts
+/// starts the next one with a new key.
+#[derive(Debug, thiserror::Error)]
+#[error("the other device refused: {0}")]
+pub struct RemovedKey(String);
+
+impl RemovedKey {
+    pub fn from_refusal(error: &crate::Error) -> Option<Self> {
+        match error {
+            crate::Error::Remote(message) => message
+                .strip_prefix(REMOVED.0)
+                .and_then(|vault| vault.strip_suffix(REMOVED.1))
+                .map(|_| Self(message.clone())),
+            _ => None,
+        }
+    }
 }
 
 pub use deadbolt_proto::peer::{Addr, Hint, clean_name};

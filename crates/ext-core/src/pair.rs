@@ -2,12 +2,14 @@
 //! and the phone's: a device in the vault shows a code (Add device), and the
 //! new device types it (Join). Using the code is the whole approval.
 //!
-//! A device that isn't set up joins on a node of its own with a fresh device
-//! key, and keeps that key and the vault it received in memory ([`Fresh`])
-//! until its passphrase is chosen; only then is anything stored, so a join
-//! abandoned before the passphrase saves nothing here (the inviter has
-//! already admitted it: a member that was never seen, which Devices removes
-//! like any other).
+//! A device that isn't set up joins on a node of its own with a device key
+//! ([`JoinKey`]) it keeps for the whole onboarding, and keeps that key and the
+//! vault it received in memory ([`Fresh`]) until its passphrase is chosen;
+//! only then is anything stored, so a join abandoned before the passphrase
+//! saves nothing here (the inviter has already admitted it: a member that was
+//! never seen, which Devices removes like any other). An attempt that fails
+//! after the inviter admitted the key is finished by the next one, which
+//! comes with the same key, rather than adding another member.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -16,7 +18,9 @@ use anyhow::{Result, anyhow};
 use deadbolt_core::VaultId;
 use deadbolt_core::v2::DeviceKeys;
 use deadbolt_engine::Engine;
-use deadbolt_net::application::{self, Addr, Offer, WelcomeReplay, Welcomed, clean_name};
+use deadbolt_net::application::{
+    self, Addr, Offer, RemovedKey, WelcomeReplay, Welcomed, clean_name,
+};
 use deadbolt_net::{
     Blob, HandlerError, Inviter, Joiner, Node, PairingCode, PairingContext, PairingListener,
     PairingOptions, PeerId, SyncHandler,
@@ -46,11 +50,24 @@ fn explain_add(error: deadbolt_net::Error) -> anyhow::Error {
     }
 }
 
+/// A failed add that had already admitted `device`: it's a member until it
+/// joins again with the same key, or someone removes it.
+fn left_behind(device: &DeviceInfo, error: &anyhow::Error) -> anyhow::Error {
+    tracing::warn!("an added device didn't finish joining: {error:#}");
+    let name = device.name.as_deref().unwrap_or("The new device");
+    anyhow!(
+        "{name} was added but didn’t finish joining. Remove it in Devices if it doesn’t try again."
+    )
+}
+
 /// What a failed join tells the person at the new device, in the desktop
 /// app's lines (crates/app/src/onboarding.rs `failure_notice`); anything else
 /// the page says after "Couldn’t join.".
 fn explain_join(error: deadbolt_net::Error) -> anyhow::Error {
     use deadbolt_net::Error;
+    if let Some(removed) = RemovedKey::from_refusal(&error) {
+        return removed.into();
+    }
     match error {
         Error::PairingNotFound => anyhow!("No device is showing that code."),
         Error::PairingCodeUsed | Error::PairingCodeMismatch | Error::PairingExpired => {
@@ -92,6 +109,43 @@ struct ExistingDevice {
     session: Arc<Session>,
     vault: VaultId,
     added: Mutex<Option<DeviceInfo>>,
+    /// The admission's changes, until told: here once durable, or by
+    /// `wait_add` if the exchange ended first.
+    untold: Mutex<Option<deadbolt_engine::Changes>>,
+}
+
+impl ExistingDevice {
+    /// Tells this device's pages and peers about the admission, once.
+    fn tell(&self) {
+        if let Some(changes) = lock(&self.untold).take() {
+            self.session.tell_if_open(&changes);
+        }
+    }
+
+    /// Tells once durability catches up, but only for this session's lifetime.
+    /// The task holds neither the session nor its store while it waits.
+    fn defer_tell(&self) {
+        let Some(changes) = lock(&self.untold).take() else {
+            return;
+        };
+        let session = Arc::downgrade(&self.session);
+        let files = self.session.store.files().clone();
+        let mut closed = self.session.closed.subscribe();
+        if *closed.borrow() {
+            return;
+        }
+        n0_future::task::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = closed.wait_for(|closed| *closed) => {}
+                () = files.durable() => {
+                    if let Some(session) = session.upgrade() {
+                        session.tell_if_open(&changes);
+                    }
+                }
+            }
+        });
+    }
 }
 
 impl Inviter for ExistingDevice {
@@ -125,11 +179,12 @@ impl Inviter for ExistingDevice {
             let info = engine.device_info(&device, &HashSet::new());
             (history, info, std::mem::take(&mut engine.changes))
         };
+        // Admitted from here on, whatever becomes of the exchange.
+        *lock(&self.added) = Some(info);
+        *lock(&self.untold) = Some(changes);
         // The new device's Add is this device's frame: durable before it goes.
         self.session.durable().await;
-        self.session.tell_changes(&changes);
-        self.session.push_changes();
-        *lock(&self.added) = Some(info);
+        self.tell();
         let session = Arc::downgrade(&self.session);
         Ok(history.outgoing(move |history| {
             let session = session.upgrade().ok_or_else(|| handler_error("locked"))?;
@@ -187,21 +242,29 @@ impl Session {
                 .ok_or_else(|| anyhow!("already waiting for that code"))?;
             (adding.vault, listener, adding.cancel.subscribe())
         };
-        let inviter = ExistingDevice {
+        let inviter = Arc::new(ExistingDevice {
             session: self.clone(),
             vault,
             added: Mutex::new(None),
-        };
+            untold: Mutex::new(None),
+        });
         let result = tokio::select! {
-            result = listener.complete(&inviter) => result.map(drop).map_err(explain_add),
+            result = listener.complete(&*inviter) => result.map(drop).map_err(explain_add),
             _ = cancelled.wait_for(|c| *c) => Err(anyhow!("cancelled")),
             () = self.closing() => Err(anyhow!("locked")),
         };
         lock(&self.adding).take();
-        result?;
-        lock(&inviter.added)
-            .take()
-            .ok_or_else(|| anyhow!("pairing finished without adding the device"))
+        let added = lock(&inviter.added).take();
+        match (result, added) {
+            (Ok(()), Some(added)) => Ok(added),
+            (Ok(()), None) => Err(anyhow!("pairing finished without adding the device")),
+            (Err(error), Some(added)) => {
+                // Ended before the welcome told anyone: tell once it's durable.
+                inviter.defer_tell();
+                Err(left_behind(&added, &error))
+            }
+            (Err(error), None) => Err(error),
+        }
     }
 
     /// Ends the code showing, if any.
@@ -210,12 +273,31 @@ impl Session {
     }
 }
 
+/// The key and name a device that isn't set up joins with, the same for
+/// every attempt until it is set up, in memory only.
+#[derive(Clone)]
+pub struct JoinKey {
+    seed: Zeroizing<[u8; 32]>,
+    name: String,
+}
+
+impl JoinKey {
+    pub fn new(name: &str) -> Result<Self> {
+        let name = clean_name(name);
+        if name.is_empty() {
+            return Err(anyhow!("the device name cannot be empty"));
+        }
+        let mut seed = Zeroizing::new([0u8; 32]);
+        getrandom::fill(seed.as_mut_slice()).map_err(|e| anyhow!("rng: {e}"))?;
+        Ok(Self { seed, name })
+    }
+}
+
 /// A device that joined before it was set up: its key, its name and the
 /// vault it received, in memory until the passphrase. Dropping it forgets
 /// them all.
 pub struct Fresh {
-    seed: Zeroizing<[u8; 32]>,
-    name: String,
+    key: JoinKey,
     welcomed: Welcomed,
 }
 
@@ -244,11 +326,11 @@ impl Fresh {
         events: Events,
         net_config: NetConfig,
     ) -> Result<Arc<Session>> {
-        let store = Arc::new(ExtStore::init(files, passphrase, &self.seed, params)?);
+        let store = Arc::new(ExtStore::init(files, passphrase, &self.key.seed, params)?);
         let mut engine = Engine::create(
             Box::new(Shared(store.clone())),
             Box::new(WallClock),
-            &self.name,
+            &self.key.name,
         )?;
         let Welcomed {
             vault,
@@ -341,28 +423,23 @@ impl Joiner for NewDevice {
     }
 }
 
-/// Joins the vault of the device showing `code` as a new device named
-/// `name`, holding what arrives in memory.
+/// Joins the vault of the device showing `code` as the new device `key`,
+/// holding what arrives in memory. A refusal of a removed key is a
+/// [`RemovedKey`].
 pub async fn join_fresh(
     code: &str,
-    name: &str,
+    key: &JoinKey,
     net_config: &NetConfig,
     options: PairingOptions,
 ) -> Result<Fresh> {
     let code: PairingCode = code.trim().parse().map_err(explain_join)?;
-    let name = clean_name(name);
-    if name.is_empty() {
-        return Err(anyhow!("the device name cannot be empty"));
-    }
-    let mut seed = Zeroizing::new([0u8; 32]);
-    getrandom::fill(seed.as_mut_slice()).map_err(|e| anyhow!("rng: {e}"))?;
-    let keys = DeviceKeys::from_seed(&seed);
+    let keys = DeviceKeys::from_seed(&key.seed);
     let config = net_config(*keys.net_key().to_bytes());
     let node = Node::spawn(config, Arc::new(|_: &PeerId| false), NoSync).await?;
     node.online(std::time::Duration::from_secs(5)).await;
     let device = NewDevice {
         keys,
-        name: name.clone(),
+        name: key.name.clone(),
         addr: Addr::from(node.addr()),
         offer: Mutex::default(),
         welcomed: Mutex::default(),
@@ -374,8 +451,7 @@ pub async fn join_fresh(
         .take()
         .ok_or_else(|| anyhow!("pairing finished without a vault"))?;
     Ok(Fresh {
-        seed,
-        name,
+        key: key.clone(),
         welcomed,
     })
 }

@@ -312,10 +312,14 @@ pub struct Daemon {
     /// Cleared on unlock until membership was synced with reachable peers.
     pub(crate) ready: watch::Sender<bool>,
     pub(crate) sync_now: Notify,
-    /// Serializes setup, unlock and lock.
+    /// Serializes setup, unlock and lock. When both lifecycle locks are
+    /// needed, `pairing` is always taken before `transition`.
     transition: tokio::sync::Mutex<()>,
     /// Held by the one join or pair running.
     pub(crate) pairing: tokio::sync::Mutex<()>,
+    /// The key a device that isn't set up joins with, kept across attempts
+    /// until setup (`pairing::JoinKey`).
+    join_key: Mutex<Option<pairing::JoinKey>>,
     /// Serializes remote sync, set and remove per vault so `SyncAnchor`
     /// updates cannot regress or cross-contaminate across stores.
     remote_locks: Mutex<HashMap<VaultId, Arc<tokio::sync::Mutex<()>>>>,
@@ -402,6 +406,7 @@ impl Daemon {
             sync_now: Notify::new(),
             transition: tokio::sync::Mutex::new(()),
             pairing: tokio::sync::Mutex::new(()),
+            join_key: Mutex::default(),
             remote_locks: Mutex::default(),
             interrupts: watch::channel(0).0,
             biometric_was_enrolled: AtomicBool::new(initial_slot.is_some() || reset),
@@ -646,6 +651,9 @@ impl Daemon {
         device_name: String,
     ) -> Result<()> {
         self.cancel_biometric_prompt();
+        // Create and a memory-backed join cannot overlap: the join owns a
+        // copy of `join_key`. Pairing before transition matches join-finish.
+        let _pairing = self.pairing.lock().await;
         let _transition = self.transition.lock().await;
         self.settle_activity(true);
         *lock(&self.biometric_cooldown_until) = None;
@@ -666,7 +674,9 @@ impl Daemon {
         let loaded = tokio::task::spawn_blocking(move || {
             Loaded::setup(&dir, passphrase.as_bytes(), &device_name, params)
         })
-        .await??;
+        .await;
+        self.end_join_key();
+        let loaded = loaded??;
         self.biometric_was_enrolled.store(false, Ordering::SeqCst);
         self.mark_touch_id_enrolled();
         self.remember_slot(None);
@@ -676,6 +686,16 @@ impl Daemon {
     /// First run through a join: creates the store with the device key that
     /// joined and stores the vault it received, then unlocks.
     async fn setup_joined(
+        self: &Arc<Self>,
+        joined: pairing::Fresh,
+        passphrase: crate::protocol::Secret,
+    ) -> Result<crate::protocol::VaultInfo> {
+        let joined = self.setup_joined_store(joined, passphrase).await;
+        self.end_join_key();
+        joined
+    }
+
+    async fn setup_joined_store(
         self: &Arc<Self>,
         joined: pairing::Fresh,
         passphrase: crate::protocol::Secret,
@@ -1376,6 +1396,7 @@ impl Daemon {
         verified_unlock: bool,
         transition: &tokio::sync::MutexGuard<'_, ()>,
     ) -> Result<()> {
+        lock(&self.join_key).take();
         loaded.ensure_usable()?;
         let timeout = self.requested_timeout(timeout_secs)?;
         let config = self.node_config(loaded.node_key())?;
