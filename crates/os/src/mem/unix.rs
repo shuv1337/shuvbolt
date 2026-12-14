@@ -69,7 +69,10 @@ fn core_dumps_suppressed(core_dumps: Outcome) -> bool {
 
 /// The kernel enforces `RLIMIT_CORE` for file patterns. Pipe handlers receive
 /// dumps regardless of the limit; systemd-coredump is the verified exception,
-/// checking the passed limit itself before it accepts any process memory.
+/// checking the `%c` limit in its canonical argument position before it accepts
+/// any process memory. Future `@`/`@@` socket patterns fail closed until their
+/// limit handling is verified, which keeps the GUI non-dumpable and portals
+/// unavailable on those systems.
 #[cfg(target_os = "linux")]
 fn core_limit_suppresses_dumps(core_pattern: Option<&str>) -> bool {
     let Some(pattern) = core_pattern else {
@@ -81,11 +84,15 @@ fn core_limit_suppresses_dumps(core_pattern: Option<&str>) -> bool {
     let Some(command) = pattern.strip_prefix('|') else {
         return true;
     };
-    command
-        .split_ascii_whitespace()
-        .next()
-        .and_then(|path| path.rsplit('/').next())
-        == Some("systemd-coredump")
+    let mut args = command.split_ascii_whitespace();
+    if !matches!(
+        args.next(),
+        Some("/usr/lib/systemd/systemd-coredump" | "/lib/systemd/systemd-coredump")
+    ) || !matches!(args.next(), Some("%P" | "%p"))
+    {
+        return false;
+    }
+    args.by_ref().take(5).eq(["%u", "%g", "%s", "%t", "%c"])
 }
 
 #[cfg(target_os = "linux")]
@@ -377,11 +384,26 @@ mod decision_tests {
     fn core_limit_is_trusted_only_for_files_and_systemd_coredump() {
         assert!(core_limit_suppresses_dumps(Some("core.%p\n")));
         assert!(core_limit_suppresses_dumps(Some(
-            "|/usr/lib/systemd/systemd-coredump %P %u %g"
+            "|/usr/lib/systemd/systemd-coredump %P %u %g %s %t %c %h %d %F %I"
         )));
-        assert!(!core_limit_suppresses_dumps(Some(
-            "|/usr/bin/custom-handler %P"
+        assert!(core_limit_suppresses_dumps(Some(
+            "|/lib/systemd/systemd-coredump %p %u %g %s %t %c %h"
         )));
+        for rejected in [
+            "|/usr/lib/systemd/systemd-coredump %P %u %g %s %t",
+            "|/usr/lib/systemd/systemd-coredump %P %u %g %s %c %t",
+            "|/usr/lib/systemd/systemd-coredump %P %u %g %s %t 9223372036854775808",
+            "|/usr/lib/systemd/systemd-coredump %P %u %g %s %t 1073741824",
+            "|/usr/lib/systemd/systemd-coredump %P %u",
+            "|/usr/lib/systemd/systemd-coredump --pid=%P %u %g %s %t %c",
+            "|/usr/lib/systemd/systemd-coredump --backtrace %P %u %g %s %t %c",
+            "|systemd-coredump %P %u %g %s %t %c",
+            "|/tmp/systemd-coredump %P %u %g %s %t %c",
+            "|/usr/local/lib/systemd/systemd-coredump %P %u %g %s %t %c",
+            "|/usr/bin/custom-handler %P %u %g %s %t %c",
+        ] {
+            assert!(!core_limit_suppresses_dumps(Some(rejected)), "{rejected}");
+        }
         assert!(!core_limit_suppresses_dumps(Some(
             "@@/run/systemd/coredump"
         )));
