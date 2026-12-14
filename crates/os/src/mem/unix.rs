@@ -26,11 +26,15 @@ fn outcome_of(status: libc::c_int) -> Outcome {
     }
 }
 
-/// Hardens this whole process: no core dumps, and on Linux no same-user
-/// `ptrace` or `/proc/<pid>/mem` except for a GUI under restrictive Yama;
-/// with [`HardeningOptions::deny_debugger`], no debugger on macOS. Call it
-/// first thing, before any key is in memory. Child processes inherit the core
-/// limit, and none of the protections applied can be undone.
+/// Hardens this whole process: no core dumps, and on Linux non-GUI processes
+/// refuse same-user attach-class access. A GUI under restrictive Yama may stay
+/// dumpable so portals work: unrelated same-UID processes still cannot attach,
+/// but can read its `/proc` metadata, and an ancestor can attach. The UI may
+/// hold item values, a passphrase during entry, generated passwords, OTPs and
+/// recovery material; that is the accepted cost. With
+/// [`HardeningOptions::deny_debugger`], no debugger on macOS. Call it first
+/// thing, before any key is in memory. Child processes inherit the core limit,
+/// and none of the protections applied can be undone.
 pub fn harden_process(options: HardeningOptions) -> HardeningReport {
     let core_dumps = no_core_dumps();
     HardeningReport {
@@ -110,8 +114,9 @@ fn yama_ptrace_scope() -> Option<u32> {
 }
 
 /// A non-dumpable Linux process makes `/proc/<pid>/root` inaccessible to the
-/// same-user desktop portal. Yama scope 1+ still blocks unrelated same-user
-/// processes from inspecting a GUI; keep non-dumpable everywhere else.
+/// same-user desktop portal. Yama scope 1+ blocks attach-class access from
+/// unrelated same-UID processes, but not readable `/proc` metadata, and an
+/// ancestor can attach; keep non-dumpable everywhere else.
 fn should_make_non_dumpable(
     yama_ptrace_scope: Option<u32>,
     core_dumps_suppressed: bool,

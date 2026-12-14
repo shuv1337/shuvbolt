@@ -31,9 +31,14 @@ pub struct HardeningOptions {
     pub deny_debugger: bool,
     /// GUI process. On Linux, a successfully core-suppressed GUI stays
     /// dumpable when Yama `ptrace_scope` is at least 1, so desktop portals can
-    /// identify it through `/proc`; unrelated same-user inspection remains
-    /// blocked by Yama. On Windows, skips policies incompatible with common
-    /// GPU/COM/Win32 drivers.
+    /// identify it. Yama blocks attach-class access (`ptrace`,
+    /// `/proc/<pid>/mem`, `process_vm_readv`, `pidfd_getfd`) from unrelated
+    /// same-UID processes, but they can read `/proc/<pid>` metadata including
+    /// `environ`, `maps`, `auxv`, `fd` targets, `cwd` and `root`; an ancestor
+    /// can still attach. The UI can hold item values, a passphrase during
+    /// entry, generated passwords, OTPs and recovery material; that exposure
+    /// is accepted to keep portals working. On Windows, skips policies
+    /// incompatible with common GPU/COM/Win32 drivers.
     pub gui: bool,
 }
 
