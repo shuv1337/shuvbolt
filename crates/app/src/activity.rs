@@ -176,6 +176,8 @@ fn action(entry: &ActivityEntry) -> String {
     match entry.outcome {
         Outcome::Refused => return "Refused".into(),
         Outcome::Locked => return "Locked out".into(),
+        // Admitted, but it never finished joining.
+        Outcome::Failed if entry.command == "device-add" => return "Added, didn’t join".into(),
         Outcome::Failed => return "Failed".into(),
         Outcome::Allowed => {}
     }
@@ -414,6 +416,12 @@ mod tests {
             ..entry.clone()
         };
         assert_eq!(action(&refused), "Refused");
+        let unjoined = ActivityEntry {
+            command: "device-add".into(),
+            outcome: Outcome::Failed,
+            ..entry.clone()
+        };
+        assert_eq!(action(&unjoined), "Added, didn’t join");
         let unknown = ActivityEntry {
             command: "vault-rename".into(),
             ..entry.clone()

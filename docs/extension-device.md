@@ -68,11 +68,19 @@ page: **Create a vault** or **Join from another device**.
   and shows its recovery kit once.
 - **Join** takes the code another device's **Devices › Add device** shows (or
   `deadbolt devices add`), in one large field; a whole code pasted in joins at
-  once. The pairing runs then, on a node with a fresh device key, and the vault
+  once. The pairing runs then, on a node with the device key this onboarding
+  keeps in the worker's memory (`JoinKey`) for every attempt, and the vault
   it brings waits in the worker's memory (`Fresh`, as the daemon's "Welcome &
   passphrase last") while this device's passphrase is chosen. Only then is
   anything stored; cancelling before saves nothing (the inviter has already
   admitted it, a member never seen, which Devices removes like any other).
+  A failed or cancelled attempt keeps the key, so trying again finishes that
+  admission instead of adding another device; Create, erasing, or the inviter
+  refusing the key as removed drop it, and a worker restart starts over with a
+  new one (the key is never stored before the passphrase). Add device names a
+  device it admitted that didn't finish joining. Cancelling a join that vault
+  A's device had already admitted and then joining vault B leaves this device
+  a silent member of A, which A's device was told about.
 
 The device names itself after the browser and system ("Chrome on macOS").
 

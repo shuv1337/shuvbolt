@@ -66,6 +66,14 @@ The fork also bounds the inviter's wait for `RESULT` (#45): `answer` in `pair.rs
 waits for `SendStream::stopped` within one idle bound, then for the answer within
 four more, so a proven joiner gone quiet with its connection alive is
 `Error::PairingStalled` instead of holding the code's slot. No wire change.
+A joiner that isn't set up keeps its key across attempts (#44): `JoinKey` in
+`crates/ext-core/src/pair.rs` (the worker's `Device::join_key`) and
+`crates/cli/src/daemon/pairing.rs` (`Daemon::join_key`), dropped on setup, erase
+or `application::RemovedKey` (exact `REMOVED` words), never beside an initialized
+store (`Daemon::end_join_key`). The inviter's `left_behind` (both files) names a
+device admitted that didn't finish joining, and the daemon records it with
+`activity::unjoined` (`Outcome::Failed`, shown as "Added, didn’t join"). No
+membership rule or wire change; keep these unless upstream does the same.
 `scripts/wasm.{sh,ts}` resolve the pinned `wasm-bindgen` in order: `$WASM_BINDGEN` (hard-fail on mismatch), `.tools/wasm-bindgen-<ver>/bin`, `${XDG_CACHE_HOME:-$HOME/.cache}/shuvbolt/wasm-bindgen-<ver>/bin`, `wasm-bindgen-<ver>` on `PATH`, then `wasm-bindgen` on `PATH` (#46).
 Linux GUI hardening diverges in `deadbolt-os`: after suppressing core dumps with a kernel-enforced file pattern or the verified `systemd-coredump` handler, a GUI under Yama `ptrace_scope >= 1` stays dumpable so XDG desktop portals can identify it through `/proc/<pid>/root`; non-GUI processes, unknown pipe handlers and systems without restrictive Yama remain non-dumpable.
 

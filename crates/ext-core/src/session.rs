@@ -168,6 +168,17 @@ impl Session {
         }
     }
 
+    /// Tells pages and peers only while this session still owns them. Holding
+    /// the watch borrow makes this notification finish before `close`, or not
+    /// start after it.
+    pub(crate) fn tell_if_open(&self, changes: &deadbolt_engine::Changes) {
+        let closed = self.closed.borrow();
+        if !*closed {
+            self.tell_changes(changes);
+            self.push_changes();
+        }
+    }
+
     /// Resolves once everything written so far is in IndexedDB.
     pub async fn durable(&self) {
         self.store.files().durable().await;

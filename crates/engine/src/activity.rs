@@ -632,6 +632,14 @@ pub fn admitted(caller: CallerInfo, time: u64, vault: String, device: String) ->
     }
 }
 
+/// [`admitted`] for a device that never finished joining: unconfirmed.
+pub fn unjoined(caller: CallerInfo, time: u64, vault: String, device: String) -> ActivityEntry {
+    ActivityEntry {
+        outcome: Outcome::Failed,
+        ..admitted(caller, time, vault, device)
+    }
+}
+
 /// The entry for something the app showed or copied.
 pub fn reported(
     caller: CallerInfo,

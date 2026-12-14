@@ -402,7 +402,9 @@ new$ deadbolt join violin-garden-tiger-lamp
   || dialer || TLS exporter)` and exchange key confirmations before any vault
   metadata or join consent flows. One failed PAKE confirmation burns the code
   loudly (`2^-44` online guess chance). The member admits the device that
-  proved the code at once and records it in Activity (`device-add`).
+  proved the code at once and records it in Activity (`device-add`); an
+  exchange that fails after that is recorded as unconfirmed, and the error
+  names the device that was added but didn't finish joining.
 - **Welcome & passphrase last (`crates/cli/src/daemon/pairing.rs`,
   `crates/ext-core/src/pair.rs`):** the joiner verifies the streamed genesis and frames in memory before prompting for a new
   device passphrase and persisting to disk; interrupted joins after `Add` can
@@ -411,6 +413,15 @@ new$ deadbolt join violin-garden-tiger-lamp
   `MobilePendingJoin`): a fresh key pairs on a node that refuses all sync
   (four words or a `dbjoin1:` invite), and `finish` creates the store on that
   key once the passphrase is chosen. So does the browser extension (`Fresh`).
+  The extension and the daemon keep a joiner's key in memory across attempts
+  (`JoinKey`) until it is set up, erased, or refused as removed, so a retry
+  finishes the admission a failed attempt left rather than adding another
+  member; restarting the worker or the daemon starts over with a new key. They
+  differ from the phone on purpose: `MobilePendingJoin` keeps its key only
+  across failed attempts, and iOS drops it on Cancel or Back, while these keep
+  it through a cancel (a cancelled attempt may already have been admitted, and
+  a new key would leave that member behind) and drop it when the inviter
+  refuses it as removed (it could never join again).
 
 ## Removing a device
 
