@@ -670,8 +670,9 @@ impl Daemon {
         let loaded = tokio::task::spawn_blocking(move || {
             Loaded::setup(&dir, passphrase.as_bytes(), &device_name, params)
         })
-        .await??;
-        lock(&self.join_key).take();
+        .await;
+        self.end_join_key();
+        let loaded = loaded??;
         self.biometric_was_enrolled.store(false, Ordering::SeqCst);
         self.mark_touch_id_enrolled();
         self.remember_slot(None);
@@ -681,6 +682,16 @@ impl Daemon {
     /// First run through a join: creates the store with the device key that
     /// joined and stores the vault it received, then unlocks.
     async fn setup_joined(
+        self: &Arc<Self>,
+        joined: pairing::Fresh,
+        passphrase: crate::protocol::Secret,
+    ) -> Result<crate::protocol::VaultInfo> {
+        let joined = self.setup_joined_store(joined, passphrase).await;
+        self.end_join_key();
+        joined
+    }
+
+    async fn setup_joined_store(
         self: &Arc<Self>,
         joined: pairing::Fresh,
         passphrase: crate::protocol::Secret,
@@ -702,7 +713,6 @@ impl Daemon {
         let (loaded, vault) =
             tokio::task::spawn_blocking(move || joined.persist(&dir, &passphrase, params))
                 .await??;
-        lock(&self.join_key).take();
         self.biometric_was_enrolled.store(false, Ordering::SeqCst);
         self.mark_touch_id_enrolled();
         self.remember_slot(None);
@@ -1382,6 +1392,7 @@ impl Daemon {
         verified_unlock: bool,
         transition: &tokio::sync::MutexGuard<'_, ()>,
     ) -> Result<()> {
+        lock(&self.join_key).take();
         loaded.ensure_usable()?;
         let timeout = self.requested_timeout(timeout_secs)?;
         let config = self.node_config(loaded.node_key())?;

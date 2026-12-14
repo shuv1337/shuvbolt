@@ -229,8 +229,13 @@ pub(super) struct JoinKey {
 
 impl Daemon {
     /// This onboarding's join key, made now if it has none, named `name`.
+    /// None once the device is set up: its key is the store's.
     fn join_key(&self, name: Option<String>) -> Result<(Zeroizing<[u8; 32]>, String)> {
         let mut pending = lock(&self.join_key);
+        if crate::disk::is_initialized(&self.paths.data) {
+            pending.take();
+            bail!("this device was set up meanwhile: join again");
+        }
         if let Some(key) = &*pending {
             return Ok((key.seed.clone(), key.name.clone()));
         }
@@ -247,12 +252,36 @@ impl Daemon {
         Ok((seed, name))
     }
 
-    /// Drops the join key once it can never join: the inviter removed it.
-    fn join_failed(&self, error: &anyhow::Error) {
-        if error.is::<RemovedKey>() {
+    /// Drops the join key if this device's store exists, whatever became of
+    /// the setup that made it: an unencrypted key never outlives setup.
+    pub(super) fn end_join_key(&self) {
+        if crate::disk::is_initialized(&self.paths.data) {
             lock(&self.join_key).take();
         }
     }
+}
+
+impl Memory {
+    /// An attempt's device, on the onboarding's join key; its node's address
+    /// comes once the node runs.
+    fn of(daemon: &Daemon, name: Option<String>) -> Result<Self> {
+        let (seed, name) = daemon.join_key(name)?;
+        Ok(Self {
+            seed,
+            name,
+            addr: Addr::default(),
+        })
+    }
+}
+
+/// What an attempt to join came to. A refusal of a removed key drops the
+/// join key: it can never join, so the next attempt makes another.
+fn joined<T>(daemon: &Daemon, result: deadbolt_net::Result<T>) -> Result<()> {
+    result.map(drop).map_err(explain_join).inspect_err(|error| {
+        if error.is::<RemovedKey>() {
+            lock(&daemon.join_key).take();
+        }
+    })
 }
 
 /// Where the joining device keeps what it gets.
@@ -413,20 +442,14 @@ pub async fn join(
         if passphrase.as_ref().is_some_and(|p| p.expose().is_empty()) {
             bail!("the passphrase cannot be empty");
         }
-        let (seed, name) = daemon.join_key(device_name)?;
-        let node = fresh_node(daemon, &seed).await?;
-        (node.clone(), Some((node, seed, name)))
+        let mut memory = Memory::of(daemon, device_name)?;
+        let node = fresh_node(daemon, &memory.seed).await?;
+        memory.addr = Addr::from(node.addr());
+        (node.clone(), Some((node, memory)))
     };
     let (fresh_node, home) = match home {
         None => (None, Home::Store(daemon)),
-        Some((node, seed, name)) => (
-            Some(node.clone()),
-            Home::Memory(Box::new(Memory {
-                seed,
-                name,
-                addr: Addr::from(node.addr()),
-            })),
-        ),
+        Some((node, memory)) => (Some(node), Home::Memory(Box::new(memory))),
     };
     let device = NewDevice {
         home,
@@ -435,14 +458,14 @@ pub async fn join(
         joined: Mutex::default(),
     };
     let result = tokio::select! {
-        result = node.pair(&code, find_options(), &device) => result.map_err(explain_join),
+        result = node.pair(&code, find_options(), &device) => joined(daemon, result),
         _ = conv.closed() => Err(anyhow!("cancelled")),
     };
     // A device that isn't set up needs its node only to pair.
     if let Some(node) = &fresh_node {
         node.shutdown().await;
     }
-    result.inspect_err(|error| daemon.join_failed(error))?;
+    result?;
     let NewDevice {
         home,
         welcomed,
@@ -609,14 +632,7 @@ pub async fn add(
         vault,
         added: Mutex::default(),
     };
-    let typed = async {
-        listener.complete(&inviter).await.map_err(explain_add)?;
-        let device = lock(&inviter.added)
-            .take()
-            .ok_or_else(|| anyhow!("pairing finished without adding the device"))?;
-        let vault = daemon.with(|s| Ok(s.vault_info(&vault)))?;
-        Ok::<_, anyhow::Error>((device, vault))
-    };
+    let typed = async { completed(daemon, vault, &inviter, listener.complete(&inviter).await) };
     // A phone's QR invite runs beside the code. One that can't start (no
     // local network, no remote) leaves the code alone.
     let scanned = async {
@@ -635,13 +651,42 @@ pub async fn add(
             }
         }
     };
-    let added = tokio::select! {
+    let outcome = tokio::select! {
         added = typed => added,
         added = scanned => added,
         _ = conv.closed() => Err(anyhow!("cancelled")),
     };
+    let (device, vault) = added(daemon, caller, vault, &inviter, outcome)?;
+    Ok(Reply::Device { vault, device })
+}
+
+/// What the typed code's pairing came to: the device added, and its vault.
+fn completed(
+    daemon: &Daemon,
+    vault: VaultId,
+    inviter: &ExistingDevice<'_>,
+    result: deadbolt_net::Result<impl Sized>,
+) -> Result<(DeviceInfo, VaultInfo)> {
+    result.map_err(explain_add)?;
+    // The vault first: if it fails, the admission is still there to report.
+    let vault = daemon.with(|s| Ok(s.vault_info(&vault)))?;
+    let device = lock(&inviter.added)
+        .take()
+        .ok_or_else(|| anyhow!("pairing finished without adding the device"))?;
+    Ok((device, vault))
+}
+
+/// Records how an add ended: the device added, in Activity; or one admitted
+/// that didn't finish joining ([`left_behind`]).
+fn added(
+    daemon: &Daemon,
+    caller: &CallerInfo,
+    vault: VaultId,
+    inviter: &ExistingDevice<'_>,
+    outcome: Result<(DeviceInfo, VaultInfo)>,
+) -> Result<(DeviceInfo, VaultInfo)> {
     let (device, vault) =
-        added.map_err(|error| left_behind(daemon, caller, vault, &inviter, error))?;
+        outcome.map_err(|error| left_behind(daemon, caller, vault, inviter, error))?;
     info!(
         vault = %short_id(&vault.id),
         device = %short_id(&device.id),
@@ -654,7 +699,7 @@ pub async fn add(
         device.name.clone().unwrap_or_else(|| short_id(&device.id)),
     ));
     daemon.push_changes();
-    Ok(Reply::Device { vault, device })
+    Ok((device, vault))
 }
 
 /// A failed add that had already admitted the device: Activity records it as
@@ -1120,13 +1165,8 @@ mod tests {
 
     /// One attempt of a device that isn't set up, on its daemon's join key.
     fn attempt<'a>(daemon: &Daemon) -> (NewDevice<'a>, PeerId, DeviceId) {
-        let (seed, name) = daemon.join_key(Some("beta".into())).unwrap();
-        let keys = DeviceKeys::from_seed(&seed);
-        let memory = Memory {
-            seed,
-            name,
-            addr: Addr::default(),
-        };
+        let memory = Memory::of(daemon, Some("beta".into())).unwrap();
+        let keys = DeviceKeys::from_seed(&memory.seed);
         let device = NewDevice {
             home: Home::Memory(Box::new(memory)),
             offer: Mutex::default(),
@@ -1166,30 +1206,39 @@ mod tests {
         let (invited, joined) = exchange(&inviter, id(&a), &Refusing(first), b_id).await;
         assert!(joined.is_err());
         let caller = super::super::caller::nobody();
-        let said = left_behind(
+        let said = added(
             &a,
             &caller,
             vault,
             &inviter,
-            explain_add(invited.unwrap_err()),
+            completed(&a, vault, &inviter, invited),
         );
         assert_eq!(
-            said.to_string(),
+            said.unwrap_err().to_string(),
             "beta was added but didn't finish joining (the new device refused: the connection \
              dropped). Remove it in Devices if it doesn't try again"
         );
         let Reply::Activity { entries } = a.activity_list(None, None, None).unwrap() else {
             panic!("expected activity");
         };
-        let added = entries.iter().find(|e| e.command == "device-add").unwrap();
-        assert_eq!(added.outcome, crate::protocol::Outcome::Failed);
-        assert_eq!(added.items[0].title, "beta");
+        let entry = entries.iter().find(|e| e.command == "device-add").unwrap();
+        assert_eq!(entry.outcome, crate::protocol::Outcome::Failed);
+        assert_eq!(entry.items[0].title, "beta");
         assert_eq!(members(&a, vault), 2, "the failed join left a member");
 
         let (again, retry_id, _) = attempt(&b);
-        let (invited, joined) = exchange(&inviting(&a, vault), id(&a), &again, retry_id).await;
-        invited.unwrap();
+        let inviter = inviting(&a, vault);
+        let (invited, joined) = exchange(&inviter, id(&a), &again, retry_id).await;
         joined.unwrap();
+        let (device, _) = added(
+            &a,
+            &caller,
+            vault,
+            &inviter,
+            completed(&a, vault, &inviter, invited),
+        )
+        .unwrap();
+        assert_eq!(device.name.as_deref(), Some("beta"));
         assert_eq!(members(&a, vault), 2, "the retry added no one");
         let NewDevice { home, welcomed, .. } = again;
         let Home::Memory(memory) = home else {
@@ -1226,22 +1275,72 @@ mod tests {
         a.with(|s| s.update(vault, |v, key| Ok(v.remove(key, b_dev)?)))
             .unwrap();
         let (again, retry_id, _) = attempt(&b);
-        let (_, joined) = exchange(&inviting(&a, vault), id(&a), &again, retry_id).await;
-        let refused = explain_join(joined.unwrap_err());
+        let (_, outcome) = exchange(&inviting(&a, vault), id(&a), &again, retry_id).await;
+        let refused = joined(&b, outcome).unwrap_err();
         assert_eq!(
             refused.to_string(),
             "the other device refused: that device was removed from personal and can't rejoin it"
         );
-        b.join_failed(&refused);
         let (_, _, next) = attempt(&b);
         assert_ne!(next, b_dev, "a new key");
+        // Only the refusal's exact words are one.
+        let near = NetError::Remote("that device can't rejoin it".into());
+        assert!(RemovedKey::from_refusal(&near).is_none());
 
         b.setup(Zeroizing::new("pass".into()), "beta".into())
             .await
             .unwrap();
         assert!(lock(&b.join_key).is_none(), "Create ends the onboarding");
+        // A join that started before the setup finished gets no new key.
+        assert!(Memory::of(&b, None).is_err());
+        assert!(lock(&b.join_key).is_none(), "no key beside a store");
         a.lock().await;
         b.lock().await;
+    }
+
+    /// Failures at either end after the exchange: an inviter that locked
+    /// still names the device it admitted, and a joiner whose setup fails once
+    /// the store exists (here it was set up meanwhile) keeps no unencrypted key.
+    #[tokio::test]
+    async fn a_failed_setup_from_a_join_drops_its_key() {
+        let a_dir = tempfile::tempdir().unwrap();
+        let b_dir = tempfile::tempdir().unwrap();
+        let a = test_daemon(a_dir.path(), "alpha").await;
+        let vault = a.with(|s| s.create_vault("personal")).unwrap();
+        let b = Daemon::new(super::super::tests::test_paths(b_dir.path()), true, KDF);
+        let (joiner, b_id, _) = attempt(&b);
+        let inviter = inviting(&a, vault);
+        let (invited, joined) = exchange(&inviter, id(&a), &joiner, b_id).await;
+        joined.unwrap();
+        // The inviter locked as the exchange ended: it still names the device.
+        a.lock().await;
+        let caller = super::super::caller::nobody();
+        let said = added(
+            &a,
+            &caller,
+            vault,
+            &inviter,
+            completed(&a, vault, &inviter, invited),
+        );
+        assert!(
+            said.unwrap_err()
+                .to_string()
+                .starts_with("beta was added but didn't finish"),
+        );
+        let NewDevice { home, welcomed, .. } = joiner;
+        let Home::Memory(memory) = home else {
+            unreachable!()
+        };
+        let Memory { seed, name, .. } = *memory;
+        let fresh = Fresh {
+            seed,
+            name,
+            welcomed: welcomed.into_inner().unwrap().unwrap(),
+        };
+        drop(Loaded::setup(b_dir.path(), b"other", "gamma", KDF).unwrap());
+        let failed = b.setup_joined(fresh, Secret::new("pass")).await;
+        assert!(failed.is_err());
+        assert!(lock(&b.join_key).is_none(), "the store exists: no join key");
     }
 
     /// A join that stalled after the code was taken says so, in the words the app's
