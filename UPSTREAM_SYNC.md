@@ -67,7 +67,7 @@ waits for `SendStream::stopped` within one idle bound, then for the answer withi
 four more, so a proven joiner gone quiet with its connection alive is
 `Error::PairingStalled` instead of holding the code's slot. No wire change.
 `scripts/wasm.{sh,ts}` resolve the pinned `wasm-bindgen` in order: `$WASM_BINDGEN` (hard-fail on mismatch), `.tools/wasm-bindgen-<ver>/bin`, `${XDG_CACHE_HOME:-$HOME/.cache}/shuvbolt/wasm-bindgen-<ver>/bin`, `wasm-bindgen-<ver>` on `PATH`, then `wasm-bindgen` on `PATH` (#46).
-Linux GUI hardening diverges in `deadbolt-os`: after suppressing core dumps, a GUI under Yama `ptrace_scope >= 1` stays dumpable so XDG desktop portals can identify it through `/proc/<pid>/root`; non-GUI processes and systems without restrictive Yama remain non-dumpable.
+Linux GUI hardening diverges in `deadbolt-os`: after suppressing core dumps with a kernel-enforced file pattern or the verified `systemd-coredump` handler, a GUI under Yama `ptrace_scope >= 1` stays dumpable so XDG desktop portals can identify it through `/proc/<pid>/root`; non-GUI processes, unknown pipe handlers and systems without restrictive Yama remain non-dumpable.
 
 ```sh
 bun run check:fork

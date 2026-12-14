@@ -168,8 +168,9 @@ mod tests {
             assert_eq!(report.debugger, Outcome::Disabled);
             #[cfg(target_os = "linux")]
             {
-                let portal_compatible =
-                    gui && unix::tests_yama_ptrace_scope().is_some_and(|scope| scope >= 1);
+                let portal_compatible = gui
+                    && unix::tests_yama_ptrace_scope().is_some_and(|scope| scope >= 1)
+                    && unix::tests_core_dumps_suppressed(report.core_dumps);
                 assert_eq!(
                     report.dumpable,
                     if portal_compatible {

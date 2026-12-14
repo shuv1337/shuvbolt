@@ -35,7 +35,11 @@ pub fn harden_process(options: HardeningOptions) -> HardeningReport {
     let core_dumps = no_core_dumps();
     HardeningReport {
         core_dumps,
-        dumpable: if should_make_non_dumpable(yama_ptrace_scope(), core_dumps, options.gui) {
+        dumpable: if should_make_non_dumpable(
+            yama_ptrace_scope(),
+            core_dumps_suppressed(core_dumps),
+            options.gui,
+        ) {
             not_dumpable()
         } else {
             Outcome::Disabled
@@ -46,6 +50,40 @@ pub fn harden_process(options: HardeningOptions) -> HardeningReport {
             Outcome::Disabled
         },
     }
+}
+
+fn core_dumps_suppressed(core_dumps: Outcome) -> bool {
+    if core_dumps != Outcome::Applied {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    return core_limit_suppresses_dumps(
+        std::fs::read_to_string("/proc/sys/kernel/core_pattern")
+            .ok()
+            .as_deref(),
+    );
+    #[cfg(not(target_os = "linux"))]
+    true
+}
+
+/// The kernel enforces `RLIMIT_CORE` for file patterns. Pipe handlers receive
+/// dumps regardless of the limit; systemd-coredump is the verified exception,
+/// checking the passed limit itself before it accepts any process memory.
+fn core_limit_suppresses_dumps(core_pattern: Option<&str>) -> bool {
+    let Some(pattern) = core_pattern else {
+        return false;
+    };
+    if pattern.starts_with('@') {
+        return false;
+    }
+    let Some(command) = pattern.strip_prefix('|') else {
+        return true;
+    };
+    command
+        .split_ascii_whitespace()
+        .next()
+        .and_then(|path| path.rsplit('/').next())
+        == Some("systemd-coredump")
 }
 
 #[cfg(target_os = "linux")]
@@ -67,10 +105,10 @@ fn yama_ptrace_scope() -> Option<u32> {
 /// processes from inspecting a GUI; keep non-dumpable everywhere else.
 fn should_make_non_dumpable(
     yama_ptrace_scope: Option<u32>,
-    core_dumps: Outcome,
+    core_dumps_suppressed: bool,
     gui: bool,
 ) -> bool {
-    !gui || core_dumps != Outcome::Applied || !yama_ptrace_scope.is_some_and(|scope| scope >= 1)
+    !gui || !core_dumps_suppressed || !yama_ptrace_scope.is_some_and(|scope| scope >= 1)
 }
 
 fn no_core_dumps() -> Outcome {
@@ -305,6 +343,11 @@ pub(super) fn tests_yama_ptrace_scope() -> Option<u32> {
     yama_ptrace_scope()
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn tests_core_dumps_suppressed(core_dumps: Outcome) -> bool {
+    core_dumps_suppressed(core_dumps)
+}
+
 #[cfg(test)]
 mod decision_tests {
     use super::*;
@@ -312,18 +355,33 @@ mod decision_tests {
     #[test]
     fn gui_uses_yama_only_after_core_dumps_are_suppressed() {
         for scope in [Some(1), Some(2), Some(3)] {
-            assert!(!should_make_non_dumpable(scope, Outcome::Applied, true));
-            assert!(should_make_non_dumpable(scope, Outcome::Failed(1), true));
+            assert!(!should_make_non_dumpable(scope, true, true));
+            assert!(should_make_non_dumpable(scope, false, true));
         }
         for scope in [None, Some(0)] {
-            assert!(should_make_non_dumpable(scope, Outcome::Applied, true));
+            assert!(should_make_non_dumpable(scope, true, true));
         }
     }
 
     #[test]
     fn non_gui_processes_stay_non_dumpable() {
         for scope in [None, Some(0), Some(1), Some(3)] {
-            assert!(should_make_non_dumpable(scope, Outcome::Applied, false));
+            assert!(should_make_non_dumpable(scope, true, false));
         }
+    }
+
+    #[test]
+    fn core_limit_is_trusted_only_for_files_and_systemd_coredump() {
+        assert!(core_limit_suppresses_dumps(Some("core.%p\n")));
+        assert!(core_limit_suppresses_dumps(Some(
+            "|/usr/lib/systemd/systemd-coredump %P %u %g"
+        )));
+        assert!(!core_limit_suppresses_dumps(Some(
+            "|/usr/bin/custom-handler %P"
+        )));
+        assert!(!core_limit_suppresses_dumps(Some(
+            "@@/run/systemd/coredump"
+        )));
+        assert!(!core_limit_suppresses_dumps(None));
     }
 }
