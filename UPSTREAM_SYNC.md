@@ -65,7 +65,8 @@ split in `pair.rs` conflicts unless upstream fixes it the same way. No wire chan
 A joiner that isn't set up keeps its key across attempts (#44): `JoinKey` in
 `crates/ext-core/src/pair.rs` (the worker's `Device::join_key`) and
 `crates/cli/src/daemon/pairing.rs` (`Daemon::join_key`), dropped on setup, erase
-or `application::RemovedKey`. The inviter's `left_behind` (both files) names a
+or `application::RemovedKey` (exact `REMOVED` words), never beside an initialized
+store (`Daemon::end_join_key`). The inviter's `left_behind` (both files) names a
 device admitted that didn't finish joining, and the daemon records it with
 `activity::unjoined` (`Outcome::Failed`, shown as "Added, didn’t join"). No
 membership rule or wire change; keep these unless upstream does the same.
