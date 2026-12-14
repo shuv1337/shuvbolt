@@ -62,6 +62,13 @@ the welcome's transfer included, by `find_timeout`; the fork ends that deadline 
 the proof of the code and bounds what follows by `PairingOptions::idle_timeout`
 (`progress.rs`), reporting a stall as `Error::PairingStalled`. Keep the fork's
 split in `pair.rs` conflicts unless upstream fixes it the same way. No wire change.
+A joiner that isn't set up keeps its key across attempts (#44): `JoinKey` in
+`crates/ext-core/src/pair.rs` (the worker's `Device::join_key`) and
+`crates/cli/src/daemon/pairing.rs` (`Daemon::join_key`), dropped on setup, erase
+or `application::RemovedKey`. The inviter's `left_behind` (both files) names a
+device admitted that didn't finish joining, and the daemon records it with
+`activity::unjoined` (`Outcome::Failed`, shown as "Added, didn’t join"). No
+membership rule or wire change; keep these unless upstream does the same.
 `scripts/wasm.{sh,ts}` resolve the pinned `wasm-bindgen` in order: `$WASM_BINDGEN` (hard-fail on mismatch), `.tools/wasm-bindgen-<ver>/bin`, `${XDG_CACHE_HOME:-$HOME/.cache}/shuvbolt/wasm-bindgen-<ver>/bin`, `wasm-bindgen-<ver>` on `PATH`, then `wasm-bindgen` on `PATH` (#46).
 
 ```sh

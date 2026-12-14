@@ -363,7 +363,11 @@ impl App {
                     Err(failure) if failure.locked() => self.on_locked(tx),
                     // A code that ran out is followed by the next, ring full again.
                     Err(failure) if failure.message.contains("expired") => self.issue_code(),
-                    Err(failure) => d.problem = Some(sentence(&failure.message)),
+                    Err(failure) => {
+                        d.problem = Some(sentence(&failure.message));
+                        // It may have been admitted before it failed: list it.
+                        self.load_devices();
+                    }
                 }
             }
             _ => return false,

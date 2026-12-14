@@ -316,6 +316,9 @@ pub struct Daemon {
     transition: tokio::sync::Mutex<()>,
     /// Held by the one join or pair running.
     pub(crate) pairing: tokio::sync::Mutex<()>,
+    /// The key a device that isn't set up joins with, kept across attempts
+    /// until setup (`pairing::JoinKey`).
+    join_key: Mutex<Option<pairing::JoinKey>>,
     /// Serializes remote sync, set and remove per vault so `SyncAnchor`
     /// updates cannot regress or cross-contaminate across stores.
     remote_locks: Mutex<HashMap<VaultId, Arc<tokio::sync::Mutex<()>>>>,
@@ -402,6 +405,7 @@ impl Daemon {
             sync_now: Notify::new(),
             transition: tokio::sync::Mutex::new(()),
             pairing: tokio::sync::Mutex::new(()),
+            join_key: Mutex::default(),
             remote_locks: Mutex::default(),
             interrupts: watch::channel(0).0,
             biometric_was_enrolled: AtomicBool::new(initial_slot.is_some() || reset),
@@ -667,6 +671,7 @@ impl Daemon {
             Loaded::setup(&dir, passphrase.as_bytes(), &device_name, params)
         })
         .await??;
+        lock(&self.join_key).take();
         self.biometric_was_enrolled.store(false, Ordering::SeqCst);
         self.mark_touch_id_enrolled();
         self.remember_slot(None);
@@ -697,6 +702,7 @@ impl Daemon {
         let (loaded, vault) =
             tokio::task::spawn_blocking(move || joined.persist(&dir, &passphrase, params))
                 .await??;
+        lock(&self.join_key).take();
         self.biometric_was_enrolled.store(false, Ordering::SeqCst);
         self.mark_touch_id_enrolled();
         self.remember_slot(None);

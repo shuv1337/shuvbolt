@@ -46,6 +46,24 @@ pub enum Error {
     Removed(String),
 }
 
+/// A join the inviter refused as [`Error::Removed`]: that device key can
+/// never join the vault again, so a joiner keeping its key across attempts
+/// starts the next one with a new key.
+#[derive(Debug, thiserror::Error)]
+#[error("the other device refused: {0}")]
+pub struct RemovedKey(String);
+
+impl RemovedKey {
+    pub fn from_refusal(error: &crate::Error) -> Option<Self> {
+        match error {
+            crate::Error::Remote(message) if message.contains("can't rejoin") => {
+                Some(Self(message.clone()))
+            }
+            _ => None,
+        }
+    }
+}
+
 pub use deadbolt_proto::peer::{Addr, Hint, clean_name};
 
 impl From<PeerAddr> for Addr {

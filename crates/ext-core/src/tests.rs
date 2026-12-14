@@ -368,10 +368,105 @@ async fn a_vault_that_never_comes_is_not_a_wrong_code() {
     );
     assert_eq!(b.status(), HostStatus::NotSetUp);
     let refused = waiting.await.unwrap().unwrap_err();
+    assert_eq!(refused.to_string(), LEFT_BEHIND);
+}
+
+/// What Add device says when the device it admitted didn't finish joining.
+const LEFT_BEHIND: &str = "Chrome on Linux was added but didn’t finish joining. Remove it in Devices if it doesn’t try again.";
+
+/// One join from `b` that `a` admits and that then fails (`a` stores the
+/// admission slower than `b` waits for the vault); returns what `a` said.
+async fn admitted_then_failed(a: &Arc<Fixture>, commit: &AtomicU64, b: &Device) -> String {
+    let (code, waiting) = showing(a).await;
+    commit.store(3_000, Ordering::SeqCst);
+    let joined = page(
+        b,
+        json!({"type": "join-start", "code": code, "name": "Chrome on Linux"}),
+    )
+    .await;
+    assert!(joined.is_err(), "{joined:?}");
+    let said = waiting.await.unwrap().unwrap_err().to_string();
+    commit.store(0, Ordering::SeqCst);
+    a.device.session().unwrap().durable().await;
+    assert_eq!(b.status(), HostStatus::NotSetUp);
+    said
+}
+
+/// `b` joins `a`'s vault with a new code and sets its passphrase.
+async fn joins(a: &Arc<Fixture>, b: &Device) -> anyhow::Result<()> {
+    let (code, waiting) = showing(a).await;
+    page(
+        b,
+        json!({"type": "join-start", "code": code, "name": "Chrome on Linux"}),
+    )
+    .await?;
+    page(
+        b,
+        json!({"type": "join-finish", "passphrase": "another good passphrase"}),
+    )
+    .await?;
+    waiting.await.unwrap()?;
+    Ok(())
+}
+
+/// The ids of the devices in the vault, and which one is `d`.
+async fn members(d: &Device) -> (Vec<String>, String) {
+    let devices = ok(d, json!({"type": "devices"})).await;
+    let devices = devices["devices"].as_array().unwrap();
+    let id = |d: &Value| d["id"].as_str().unwrap().to_owned();
+    let this = devices.iter().find(|d| d["this"] == true).map(id).unwrap();
+    (devices.iter().map(id).collect(), this)
+}
+
+/// A join that failed after the inviter admitted the new device is retried
+/// with the same key: the retry finishes that admission and adds no one else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retried_join_finishes_the_admission_a_failed_one_left() {
+    let commit = Arc::new(AtomicU64::new(0));
+    let a = Arc::new(device(slow_files(commit.clone())));
+    create(&a.device).await;
+    let b = joining(Duration::from_secs(10), Duration::from_secs(1));
+    assert_eq!(admitted_then_failed(&a, &commit, &b).await, LEFT_BEHIND);
+    let (admitted, _) = members(&a.device).await;
+    assert_eq!(admitted.len(), 2, "the failed join left a member");
+    joins(&a, &b).await.unwrap();
+    let (after, _) = members(&a.device).await;
+    assert_eq!(after, admitted, "the retry added no one");
+    let (_, joined) = members(&b).await;
+    assert!(
+        admitted.contains(&joined),
+        "{joined} joined with the admitted key"
+    );
+}
+
+/// A key the inviter removed is refused, and the next attempt starts over
+/// with a new one; so does a join after erasing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_or_erased_join_starts_over_with_a_new_key() {
+    let commit = Arc::new(AtomicU64::new(0));
+    let a = Arc::new(device(slow_files(commit.clone())));
+    create(&a.device).await;
+    let b = joining(Duration::from_secs(10), Duration::from_secs(1));
+    admitted_then_failed(&a, &commit, &b).await;
+    let (admitted, this) = members(&a.device).await;
+    let ghost = admitted.iter().find(|id| **id != this).unwrap().clone();
+    ok(&a.device, json!({"type": "device-remove", "id": ghost})).await;
+    let refused = joins(&a, &b).await.unwrap_err();
     assert_eq!(
         refused.to_string(),
-        "The new device refused: the pairing stalled"
+        "the other device refused: that device was removed from personal and can't rejoin it"
     );
+    joins(&a, &b).await.unwrap();
+    let (_, joined) = members(&b).await;
+    assert_ne!(joined, ghost);
+
+    let c = joining(Duration::from_secs(10), Duration::from_secs(1));
+    admitted_then_failed(&a, &commit, &c).await;
+    let (before, _) = members(&a.device).await;
+    ok(&c, json!({"type": "forget"})).await;
+    joins(&a, &c).await.unwrap();
+    let (after, _) = members(&a.device).await;
+    assert_eq!(after.len(), before.len() + 1, "erasing dropped the key");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

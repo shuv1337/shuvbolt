@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use crate::browser::Refusal;
 use crate::files::Files;
 use crate::kdf::KdfParams;
-use crate::pair::{Fresh, join_fresh};
+use crate::pair::{Fresh, JoinKey, join_fresh};
 use crate::passkey_grace;
 use crate::session::{Session, Shared, WallClock, lock};
 use crate::store::{ExtStore, closed, is_initialized};
@@ -54,6 +54,11 @@ pub struct Device {
     setup: tokio::sync::Mutex<()>,
     /// Ends a join that's still pairing (Cancel).
     join_cancelled: tokio::sync::Notify,
+    /// The key every join attempt uses until this device is set up (Create,
+    /// or a join's passphrase), erased, or refused as removed; or the worker
+    /// restarts, since it's never stored. Cancelling an attempt keeps it: a
+    /// cancelled attempt may already have been admitted.
+    join_key: Mutex<Option<JoinKey>>,
     events: Events,
     params: KdfParams,
     net_config: NetConfig,
@@ -228,6 +233,7 @@ impl Device {
             phase: Mutex::new(phase),
             setup: tokio::sync::Mutex::new(()),
             join_cancelled: tokio::sync::Notify::new(),
+            join_key: Mutex::default(),
             events,
             params,
             net_config,
@@ -410,6 +416,7 @@ impl Device {
         if name.is_empty() {
             bail!("The device needs a name.");
         }
+        lock(&self.join_key).take();
         let mut seed = zeroize::Zeroizing::new([0u8; 32]);
         getrandom::fill(seed.as_mut_slice()).map_err(|e| anyhow!("rng: {e}"))?;
         let store = Arc::new(ExtStore::init(
@@ -464,10 +471,19 @@ impl Device {
             Phase::Empty | Phase::Joined(_) => {}
             _ => bail!("This device is already set up."),
         }
+        let key = match &mut *lock(&self.join_key) {
+            Some(key) => key.clone(),
+            pending => pending.insert(JoinKey::new(name)?).clone(),
+        };
         let fresh = tokio::select! {
-            fresh = join_fresh(code, name, &self.net_config, self.pairing) => fresh?,
+            fresh = join_fresh(code, &key, &self.net_config, self.pairing) => fresh,
             () = self.join_cancelled.notified() => bail!("Join cancelled. Nothing was saved."),
         };
+        let fresh = fresh.inspect_err(|error| {
+            if error.is::<deadbolt_net::application::RemovedKey>() {
+                lock(&self.join_key).take();
+            }
+        })?;
         let arrived = serde_json::to_value(fresh.arrived())?;
         *lock(&self.phase) = Phase::Joined(Box::new(fresh));
         Ok(arrived)
@@ -500,6 +516,7 @@ impl Device {
                 .ok()
                 .map(|id| engine.vault(&id).name().to_owned())
         });
+        lock(&self.join_key).take();
         self.open(session.clone());
         // The welcome committed this device's Add and card: tell everyone.
         session.push_changes();
@@ -520,6 +537,7 @@ impl Device {
         }
         self.files.clear();
         self.files.durable().await;
+        lock(&self.join_key).take();
         *lock(&self.phase) = Phase::Empty;
         (self.events)(Event::Locked);
         Ok(Value::Null)
