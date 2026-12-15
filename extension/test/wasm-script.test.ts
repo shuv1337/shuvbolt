@@ -10,6 +10,30 @@ const CRATE_DIR = "crates/fake-wasm"
 const OUT_DIR = "out-wasm"
 const SPEED_CRATES = ["curve25519-dalek", "ed25519-dalek", "sha2", "argon2", "blake2"]
 
+test("every speed override is still in ext-core's wasm32 dependency graph", () => {
+  const run = Bun.spawnSync(
+    ["cargo", "metadata", "--format-version", "1", "--filter-platform", "wasm32-unknown-unknown", "--locked"],
+    { cwd: REPO_ROOT, stdout: "pipe", stderr: "pipe" },
+  )
+  expect(run.exitCode).toBe(0)
+  const metadata = JSON.parse(new TextDecoder().decode(run.stdout)) as {
+    packages: Array<{ id: string; name: string }>
+    resolve: { nodes: Array<{ id: string; dependencies: string[] }> }
+  }
+  const root = metadata.packages.find((pkg) => pkg.name === "deadbolt-ext-core")!
+  const nodes = new Map(metadata.resolve.nodes.map((node) => [node.id, node.dependencies]))
+  const seen = new Set<string>()
+  const pending = [root.id]
+  while (pending.length) {
+    const id = pending.pop()!
+    if (seen.has(id)) continue
+    seen.add(id)
+    pending.push(...(nodes.get(id) ?? []))
+  }
+  const names = new Set(metadata.packages.filter((pkg) => seen.has(pkg.id)).map((pkg) => pkg.name))
+  for (const dependency of SPEED_CRATES) expect(names.has(dependency)).toBe(true)
+})
+
 type ScriptRunner = {
   readonly name: "wasm.sh" | "wasm.ts"
   readonly cmd: (repoRoot: string) => [string, ...string[]]
@@ -221,12 +245,13 @@ describe.skipIf(process.platform === "win32")("scripts/wasm.{sh,ts} pinned wasm-
   for (const runner of RUNNERS) {
     describe(runner.name, () => {
       test("speed overrides apply to ext-core's Wasm build only", () => {
-        for (const [packageName, optimized] of [["deadbolt-ext-core", true], ["fake-wasm", false]] as const) {
+        for (const [packageName, optimized] of [["deadbolt-ext-core", true], ["deadbolt-send-web", false]] as const) {
           const fx = createFixture(packageName)
           try {
             makeWasmBindgenStub(path.join(fx.fakeBin, "wasm-bindgen"), { id: "path", version: WANT_VERSION })
             const res = fx.run(runner)
             expect(res.exitCode).toBe(0)
+            expect(res.build).toContain("--release")
             expect(res.build.split("\n")[1]).toBe("z")
             for (const dependency of SPEED_CRATES) {
               const config = `--config profile.release.package.${dependency}.opt-level=3`
