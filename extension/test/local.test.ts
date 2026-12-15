@@ -267,6 +267,85 @@ describe("LocalVault", () => {
     expect(renders).toBe(1)
   })
 
+  test("an unlock event after the page response reuses the page's in-flight hello", async () => {
+    const unlock = Promise.withResolvers<{ ok: boolean }>()
+    const helloReply = Promise.withResolvers<ReturnType<typeof hello>>()
+    const asked: VaultRequest[] = []
+    const vault = new LocalVault({
+      async request(message) {
+        asked.push(message)
+        return { json: JSON.stringify(message.kind === "browser" ? await helloReply.promise : await unlock.promise) }
+      },
+      lock: async () => {},
+    })
+    let renders = 0
+    vault.onChange(() => renders++)
+    const pending = vault.page({ type: "unlock", passphrase: "right" })
+    unlock.resolve({ ok: true })
+    await settle(1)
+    expect(asked.map(({ json }) => JSON.parse(json).type)).toEqual(["unlock", "hello"])
+    vault.heard("unlocked")
+    helloReply.resolve(hello("ready"))
+    expect(await pending).toEqual({ ok: true })
+    expect(asked.map(({ json }) => JSON.parse(json).type)).toEqual(["unlock", "hello"])
+    expect(renders).toBe(1)
+  })
+
+  test("an unlock event after the page timeout still promotes the ready vault", async () => {
+    const asked: VaultRequest[] = []
+    const vault = new LocalVault({
+      request: async (message) => {
+        asked.push(message)
+        if (message.kind === "browser") return { json: JSON.stringify(hello("ready")) }
+        return new Promise(() => {})
+      },
+      lock: async () => {},
+    })
+    let renders = 0
+    vault.onChange(() => renders++)
+    jest.useFakeTimers()
+    try {
+      const pending = vault.page({ type: "unlock", passphrase: "right" })
+      jest.advanceTimersByTime(120_000)
+      expect(await pending).toEqual({ error: { code: null, message: "Shuvbolt didn't answer in time." } })
+    } finally {
+      jest.useRealTimers()
+    }
+    vault.heard("unlocked")
+    await settle()
+    expect(asked.map(({ json }) => JSON.parse(json).type)).toEqual(["unlock", "hello"])
+    expect(vault.status.state).toBe("ready")
+    expect(renders).toBe(1)
+  })
+
+  test("an unlock event survives a rejected passphrase-tries write", async () => {
+    const set = chrome.storage.session.set.bind(chrome.storage.session)
+    chrome.storage.session.set = (async (items: Record<string, unknown>) => {
+      if ("deadbolt.passphraseTries" in items) throw new Error("storage unavailable")
+      return set(items)
+    }) as typeof chrome.storage.session.set
+    const unlock = Promise.withResolvers<{ ok: boolean }>()
+    const asked: VaultRequest[] = []
+    const vault = new LocalVault({
+      request: async (message) => {
+        asked.push(message)
+        return { json: JSON.stringify(message.kind === "browser" ? hello("ready") : await unlock.promise) }
+      },
+      lock: async () => {},
+    })
+    let renders = 0
+    vault.onChange(() => renders++)
+    const pending = vault.page({ type: "unlock", passphrase: "right" })
+    await settle(1)
+    vault.heard("unlocked")
+    unlock.resolve({ ok: true })
+    expect(await pending).toEqual({ error: { code: null, message: "storage unavailable" } })
+    await settle()
+    expect(vault.status.state).toBe("ready")
+    expect(asked.map(({ json }) => JSON.parse(json).type)).toEqual(["unlock", "hello"])
+    expect(renders).toBe(1)
+  })
+
   test("Record's logs never reach the vault", async () => {
     const { off, asked } = offscreen(() => hello("locked"))
     const vault = new LocalVault(off, async () => {})

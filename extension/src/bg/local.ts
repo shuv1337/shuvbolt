@@ -70,6 +70,7 @@ export interface Offscreen {
 }
 
 let creating: Promise<void> | null = null
+type UnlockHello = { hello?: Promise<void> }
 
 async function ensureDocument() {
   const url = chrome.runtime.getURL(OFFSCREEN_PAGE)
@@ -110,6 +111,7 @@ export class LocalVault implements VaultBackend {
   private ready: Promise<void> | null = null
   private nextId = 1
   private checking = false
+  private pageUnlock: UnlockHello | null = null
   /** Hears each use, for the idle lock. */
   used: () => void = () => {}
 
@@ -136,9 +138,9 @@ export class LocalVault implements VaultBackend {
         this.setStatus({ state: "locked", detail: "Unlock Shuvbolt to fill passwords", device: true }, "locked")
         break
       case "unlocked":
-        // Page unlock does its own hello; skip a duplicate status/render.
-        if (this.checking) break
-        void this.hello("unlocked")
+        if (this.status.state === "ready" || this.pageUnlock?.hello) break
+        if (this.pageUnlock) this.pageUnlock.hello = this.hello("unlocked")
+        else void this.hello("unlocked")
         break
       case "stopped":
         void this.hello()
@@ -284,6 +286,15 @@ export class LocalVault implements VaultBackend {
 
   /** One of the extension's own pages' requests (crates/ext-core's `Page`). */
   async page<T = unknown>(body: { type: string; [key: string]: unknown }, wait?: WaitTurn): Promise<PageReply<T>> {
+    const unlock = body.type === "unlock" && !this.pageUnlock ? (this.pageUnlock = {}) : undefined
+    try {
+      return await this.pageRequest<T>(body, wait, unlock)
+    } finally {
+      if (unlock && this.pageUnlock === unlock) this.pageUnlock = null
+    }
+  }
+
+  private async pageRequest<T>(body: { type: string; [key: string]: unknown }, wait?: WaitTurn, unlock?: UnlockHello): Promise<PageReply<T>> {
     const started = performance.now()
     let workerTiming: UnlockTiming | undefined
     let reply: PageReply<T> | { lost: true }
@@ -299,7 +310,11 @@ export class LocalVault implements VaultBackend {
     if ("lost" in reply) return { error: { code: "wait-lost", message: "The pairing wait was interrupted. Try again." } }
     if ("pending" in reply) return reply
     if (!("error" in reply) && body.type !== "clear-passkey-grace" && body.type !== "menu-links") this.used()
-    if (["create", "unlock", "join-finish", "lock", "forget"].includes(body.type)) await this.hello()
+    if (body.type === "unlock") {
+      const hello = unlock?.hello ?? this.hello("ok" in reply && reply.ok === true ? "unlocked" : undefined)
+      if (unlock) unlock.hello = hello
+      await hello
+    } else if (["create", "join-finish", "lock", "forget"].includes(body.type)) await this.hello()
     if (body.type === "unlock" && "ok" in reply && reply.ok === true && workerTiming) {
       const timing: UnlockTiming = {
         ...workerTiming,
