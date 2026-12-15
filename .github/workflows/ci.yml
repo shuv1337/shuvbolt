@@ -130,7 +130,7 @@ jobs:
                 ;;
               # Workspace-wide Rust config.
               Cargo.toml|Cargo.lock|rust-toolchain.toml|clippy.toml|.cargo/*|rustfmt.toml|.rustfmt.toml)
-                rlc=true; rmc=true; rla=true; rma=true; rwin=true; wasm=true; pk=true; deny=true; mach=true; site=true
+                rlc=true; rmc=true; rla=true; rma=true; rwin=true; wasm=true; ext=true; pk=true; deny=true; mach=true; site=true
                 ;;
               deny.toml)
                 deny=true

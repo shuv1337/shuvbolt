@@ -75,6 +75,7 @@ device admitted that didn't finish joining, and the daemon records it with
 `activity::unjoined` (`Outcome::Failed`, shown as "Added, didn’t join"). No
 membership rule or wire change; keep these unless upstream does the same.
 `scripts/wasm.{sh,ts}` resolve the pinned `wasm-bindgen` in order: `$WASM_BINDGEN` (hard-fail on mismatch), `.tools/wasm-bindgen-<ver>/bin`, `${XDG_CACHE_HOME:-$HOME/.cache}/shuvbolt/wasm-bindgen-<ver>/bin`, `wasm-bindgen-<ver>` on `PATH`, then `wasm-bindgen` on `PATH` (#46).
+The `deadbolt-ext-core` Wasm build alone keeps Argon2 and the frame-signature crypto crates at `opt-level = 3`; other release builds retain their own profiles.
 The standalone extension keeps a validated, numbers-only last-unlock breakdown in trusted-context session storage for Settings; its best-effort read/write never changes unlock, and a page unlock owns its one post-unlock hello so the popup does not load and render twice.
 
 ```sh

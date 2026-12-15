@@ -131,7 +131,15 @@ if [ -z "$wasm_bindgen" ]; then
 fi
 # Browser downloads favour size; keep the native release profile unchanged.
 # Apply this to dependencies too, including the public-suffix lookup tables.
-CARGO_PROFILE_RELEASE_OPT_LEVEL=z cargo build -p "$package" --target wasm32-unknown-unknown --release --locked
+set -- cargo build -p "$package" --target wasm32-unknown-unknown --release --locked
+if [ "$package" = deadbolt-ext-core ]; then
+  # Unlock derives a key and verifies every stored frame. Keep only this
+  # extension build's crypto fast inside the otherwise size-first Wasm build.
+  for dependency in curve25519-dalek ed25519-dalek sha2 argon2 blake2; do
+    set -- "$@" --config "profile.release.package.$dependency.opt-level=3"
+  done
+fi
+CARGO_PROFILE_RELEASE_OPT_LEVEL=z "$@"
 # Wherever cargo put it: CARGO_TARGET_DIR, a config's build.target-dir, or target/.
 target=$(cargo metadata --format-version 1 --no-deps --locked | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')
 "$wasm_bindgen" --target web --out-dir "$out" \
