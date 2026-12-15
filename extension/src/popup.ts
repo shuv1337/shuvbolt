@@ -200,7 +200,7 @@ function statusBody(status: Status): HTMLElement | null {
   if (DEADBOLT_NATIVE && !ownVault(status)) return nativeStatusBody(status)
   // This extension's own vault: set up and unlocked here.
   if (status.state === "connecting") return state("Connecting to Shuvbolt…")
-  return deviceBody(status, () => void render(true)) ?? null
+  return deviceBody(status, () => {}) ?? null
 }
 
 /** The fake-host e2e build's screens: a vault behind `shuvbolt browser-host`. */

@@ -14,7 +14,7 @@ import type { Status } from "../messages"
 import { isRef, parseHostMessage, PROTOCOL, REPLY_TYPE, type Capability, type Change, type ErrorCode, type Reply, type ReplyFor, type RequestBody, type UnlockPromptReply } from "../protocol"
 import { cancelled, HostError, type Listener, type SendOptions, type VaultBackend } from "./backend"
 import { appendLearnLine, deleteLearnLog, learnLog, learnSession } from "./learn-log"
-import { VAULT_EVENT, VAULT_LOCK, VAULT_REQUEST, type VaultEventMessage, type VaultRequest, type VaultResponse, type WaitTurn } from "./vault-messages"
+import { UNLOCK_TIMING_KEY, VAULT_EVENT, VAULT_LOCK, VAULT_REQUEST, type UnlockTiming, type VaultEventMessage, type VaultRequest, type VaultResponse, type WaitTurn } from "./vault-messages"
 
 export const OFFSCREEN_PAGE = "offscreen.html"
 export const VAULT_PAGE = "vault.html"
@@ -70,6 +70,7 @@ export interface Offscreen {
 }
 
 let creating: Promise<void> | null = null
+type UnlockHello = { hello?: Promise<void> }
 
 async function ensureDocument() {
   const url = chrome.runtime.getURL(OFFSCREEN_PAGE)
@@ -110,13 +111,16 @@ export class LocalVault implements VaultBackend {
   private ready: Promise<void> | null = null
   private nextId = 1
   private checking = false
+  private pageUnlock: UnlockHello | null = null
   /** Hears each use, for the idle lock. */
   used: () => void = () => {}
 
   constructor(
     private offscreen: Offscreen = chromeOffscreen,
     private openUnlock: () => Promise<void> = openUnlockPage,
-  ) {}
+  ) {
+    void chrome.storage.session.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" }).catch(() => {})
+  }
 
   /** Follows the offscreen document's events. Call once, in the service worker. */
   listen() {
@@ -134,8 +138,12 @@ export class LocalVault implements VaultBackend {
         this.setStatus({ state: "locked", detail: "Unlock Shuvbolt to fill passwords", device: true }, "locked")
         break
       case "unlocked":
+        if (this.status.state === "ready" || this.pageUnlock?.hello) break
+        if (this.pageUnlock) this.pageUnlock.hello = this.hello("unlocked")
+        else void this.hello("unlocked")
+        break
       case "stopped":
-        void this.hello(event === "unlocked" ? "unlocked" : undefined)
+        void this.hello()
         break
       case "items":
       case "devices":
@@ -188,6 +196,7 @@ export class LocalVault implements VaultBackend {
   private async ask<T extends Reply | PageReply>(
     kind: "browser" | "page", body: Record<string, unknown>, timeout: number | null,
     decode: (json: string) => T, checks: boolean, signal?: AbortSignal, wait?: WaitTurn,
+    timing?: (value: UnlockTiming) => void,
   ): Promise<T | { pending: true } | { lost: true }> {
     if (signal?.aborted) throw cancelled()
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -200,6 +209,7 @@ export class LocalVault implements VaultBackend {
         if (!wait) throw new HostError("failed", "The pairing wait was interrupted. Try again.")
         return response
       }
+      if ("unlockTiming" in response && response.unlockTiming) timing?.(response.unlockTiming)
       return "pending" in response ? response : decode(response.json)
     }
     // Cancelling the prompt stops waiting, not the worker's KDF or its accounting.
@@ -276,12 +286,23 @@ export class LocalVault implements VaultBackend {
 
   /** One of the extension's own pages' requests (crates/ext-core's `Page`). */
   async page<T = unknown>(body: { type: string; [key: string]: unknown }, wait?: WaitTurn): Promise<PageReply<T>> {
+    const unlock = body.type === "unlock" && !this.pageUnlock ? (this.pageUnlock = {}) : undefined
+    try {
+      return await this.pageRequest<T>(body, wait, unlock)
+    } finally {
+      if (unlock && this.pageUnlock === unlock) this.pageUnlock = null
+    }
+  }
+
+  private async pageRequest<T>(body: { type: string; [key: string]: unknown }, wait?: WaitTurn, unlock?: UnlockHello): Promise<PageReply<T>> {
+    const started = performance.now()
+    let workerTiming: UnlockTiming | undefined
     let reply: PageReply<T> | { lost: true }
     try {
       const isWait = WAITS.has(body.type)
       const timeout = isWait ? null : (PAGE_TIMEOUT_MS[body.type] ?? TIMEOUT_MS)
       const turn = isWait ? (wait ?? { id: crypto.randomUUID(), resume: false }) : undefined
-      reply = await this.ask("page", body, timeout, (json) => JSON.parse(json) as PageReply<T>, body.type === "unlock", undefined, turn)
+      reply = await this.ask("page", body, timeout, (json) => JSON.parse(json) as PageReply<T>, body.type === "unlock", undefined, turn, (value) => (workerTiming = value))
     } catch (err) {
       if (err instanceof HostError && err.code === "rate_limited") return { error: { code: err.code, message: err.message } }
       return { error: { code: null, message: (err as Error).message } }
@@ -289,7 +310,20 @@ export class LocalVault implements VaultBackend {
     if ("lost" in reply) return { error: { code: "wait-lost", message: "The pairing wait was interrupted. Try again." } }
     if ("pending" in reply) return reply
     if (!("error" in reply) && body.type !== "clear-passkey-grace" && body.type !== "menu-links") this.used()
-    if (["create", "unlock", "join-finish", "lock", "forget"].includes(body.type)) await this.hello()
+    if (body.type === "unlock") {
+      const owner = unlock ?? this.pageUnlock ?? undefined
+      const hello = owner?.hello ?? this.hello("ok" in reply && reply.ok === true ? "unlocked" : undefined)
+      if (owner) owner.hello = hello
+      await hello
+    } else if (["create", "join-finish", "lock", "forget"].includes(body.type)) await this.hello()
+    if (body.type === "unlock" && "ok" in reply && reply.ok === true && workerTiming) {
+      const timing: UnlockTiming = {
+        ...workerTiming,
+        totalMs: performance.now() - started,
+      }
+      void chrome.storage.session.set({ [UNLOCK_TIMING_KEY]: timing }).catch(() => {})
+    }
+    if (body.type === "forget" && "ok" in reply) void chrome.storage.session.remove(UNLOCK_TIMING_KEY).catch(() => {})
     return reply
   }
 
