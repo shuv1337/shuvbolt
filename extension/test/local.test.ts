@@ -291,6 +291,30 @@ describe("LocalVault", () => {
     expect(renders).toBe(1)
   })
 
+  test("a second unlock while the first's hello is in flight shares that hello", async () => {
+    const helloReply = Promise.withResolvers<ReturnType<typeof hello>>()
+    const asked: VaultRequest[] = []
+    const vault = new LocalVault({
+      async request(message) {
+        asked.push(message)
+        return { json: JSON.stringify(message.kind === "browser" ? await helloReply.promise : { ok: true }) }
+      },
+      lock: async () => {},
+    })
+    let renders = 0
+    vault.onChange(() => renders++)
+    const first = vault.page({ type: "unlock", passphrase: "right" })
+    await settle(1)
+    const second = vault.page({ type: "unlock", passphrase: "right" })
+    await settle(1)
+    vault.heard("unlocked")
+    helloReply.resolve(hello("ready"))
+    expect(await first).toEqual({ ok: true })
+    expect(await second).toEqual({ ok: true })
+    expect(asked.map(({ json }) => JSON.parse(json).type)).toEqual(["unlock", "hello", "unlock"])
+    expect(renders).toBe(1)
+  })
+
   test("an unlock event after the page timeout still promotes the ready vault", async () => {
     const asked: VaultRequest[] = []
     const vault = new LocalVault({

@@ -311,8 +311,9 @@ export class LocalVault implements VaultBackend {
     if ("pending" in reply) return reply
     if (!("error" in reply) && body.type !== "clear-passkey-grace" && body.type !== "menu-links") this.used()
     if (body.type === "unlock") {
-      const hello = unlock?.hello ?? this.hello("ok" in reply && reply.ok === true ? "unlocked" : undefined)
-      if (unlock) unlock.hello = hello
+      const owner = unlock ?? this.pageUnlock ?? undefined
+      const hello = owner?.hello ?? this.hello("ok" in reply && reply.ok === true ? "unlocked" : undefined)
+      if (owner) owner.hello = hello
       await hello
     } else if (["create", "join-finish", "lock", "forget"].includes(body.type)) await this.hello()
     if (body.type === "unlock" && "ok" in reply && reply.ok === true && workerTiming) {
