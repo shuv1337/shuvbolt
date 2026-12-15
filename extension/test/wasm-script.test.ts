@@ -217,6 +217,27 @@ function createFixture(packageName = "fake-wasm"): Fixture {
   }
 }
 
+test("every speed override names a crate ext-core depends on", () => {
+  type Locked = { name: string; dependencies?: string[] }
+  const lock = Bun.TOML.parse(fs.readFileSync(path.join(REPO_ROOT, "Cargo.lock"), "utf8")) as {
+    package: Locked[]
+  }
+  const byName = new Map<string, Locked[]>()
+  for (const pkg of lock.package) byName.set(pkg.name, [...(byName.get(pkg.name) ?? []), pkg])
+  const reached = new Set<string>()
+  const queue = ["deadbolt-ext-core"]
+  while (queue.length > 0) {
+    const name = queue.pop()!
+    if (reached.has(name)) continue
+    reached.add(name)
+    for (const pkg of byName.get(name) ?? []) {
+      for (const dependency of pkg.dependencies ?? []) queue.push(dependency.split(" ")[0])
+    }
+  }
+  expect(reached.has("deadbolt-ext-core")).toBe(true)
+  for (const dependency of SPEED_CRATES) expect(reached.has(dependency), dependency).toBe(true)
+})
+
 describe.skipIf(process.platform === "win32")("scripts/wasm.{sh,ts} pinned wasm-bindgen resolution", () => {
   for (const runner of RUNNERS) {
     describe(runner.name, () => {
