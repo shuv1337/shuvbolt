@@ -36,6 +36,12 @@ const TIMING = {
   coldStart: 0, startupMs: 50, wasmMs: 20, idbMs: 15,
   storeBytes: 7_340_032, walBytes: 7_200_000, packBytes: 0, chunks: 4_071,
   workerMs: 570, kdfMs: 119, localMs: 1, engineMs: 437, durableMs: 1, publishMs: 1,
+  firstPopupMs: 820, requestWaitMs: 210, workerStallMs: 70, durableWaitMs: 35,
+  syncPeersTried: 5, syncPeersReached: 2, syncFramesIn: 12, syncFramesOut: 7, syncBytesIn: 24_000, syncBytesOut: 8_000,
+}
+const DIAGNOSTICS = {
+  workerStallMs: 92, durableWaitMs: 48,
+  syncPeersTried: 6, syncPeersReached: 3, syncFramesIn: 14, syncFramesOut: 9, syncBytesIn: 28_000, syncBytesOut: 10_000,
 }
 
 beforeEach(() => {
@@ -227,7 +233,7 @@ describe("LocalVault", () => {
   test("a successful unlock keeps its numbers-only worker breakdown after the ready hello", async () => {
     const off: Offscreen = {
       async request(message) {
-        if (message.kind === "browser") return { json: JSON.stringify(hello("ready")) }
+        if (message.kind === "browser") return { json: JSON.stringify(hello("ready")), diagnostics: DIAGNOSTICS }
         return { json: JSON.stringify({ ok: true }), unlockTiming: TIMING }
       },
       async lock() {},
@@ -236,9 +242,18 @@ describe("LocalVault", () => {
     expect(await vault.page({ type: "unlock", passphrase: "right" })).toEqual({ ok: true })
     await settle()
     expect(fake.sessionAccessLevels).toContain("TRUSTED_CONTEXTS" as chrome.storage.AccessLevel)
-    expect(fake.session[UNLOCK_TIMING_KEY]).toMatchObject({ ...TIMING, totalMs: expect.any(Number) })
+    expect(fake.session[UNLOCK_TIMING_KEY]).toMatchObject({
+      ...TIMING,
+      totalMs: expect.any(Number),
+      firstPopupMs: 0, requestWaitMs: 0, workerStallMs: 0, durableWaitMs: 0,
+      syncPeersTried: 0, syncPeersReached: 0, syncFramesIn: 0, syncFramesOut: 0, syncBytesIn: 0, syncBytesOut: 0,
+    })
     expect(fake.session[UNLOCK_TIMING_KEY]).not.toHaveProperty("passphrase")
     expect(fake.local[UNLOCK_TIMING_KEY]).toBeUndefined()
+    await vault.reconnectNow()
+    vault.popupLoaded(performance.now() - 250)
+    await settle()
+    expect(fake.session[UNLOCK_TIMING_KEY]).toMatchObject({ ...DIAGNOSTICS, firstPopupMs: expect.any(Number), requestWaitMs: expect.any(Number) })
     expect(await vault.page({ type: "forget", passphrase: "right" })).toEqual({ ok: true })
     await settle()
     expect(fake.session[UNLOCK_TIMING_KEY]).toBeUndefined()
@@ -604,6 +619,8 @@ test("Settings shows the last unlock as numbers only, including worker stages an
   expect(text).toContain("Argon2 119 ms · local 1 ms · engine 437 ms")
   expect(text).toContain("Worker started earlier · 50 ms")
   expect(text).toContain("WAL 6.9 MB · pack 0 KB")
+  expect(text).toContain("First popup 820 ms · longest request 210 ms · worker stall 70 ms · durable wait 35 ms")
+  expect(text).toContain("Sync 2/5 peers · in 12 frames / 23 KB · out 7 frames / 8 KB")
   expect(text).not.toMatch(/[a-f0-9]{32}/)
 })
 

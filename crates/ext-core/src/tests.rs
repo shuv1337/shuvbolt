@@ -312,6 +312,46 @@ fn slow_files(commit: Arc<AtomicU64>) -> Files {
     files
 }
 
+/// A read doesn't join a slow flush started by sync-like work, while a write
+/// still waits through its own IndexedDB watermark before it is acknowledged.
+#[tokio::test]
+async fn browser_requests_wait_only_for_their_own_writes() {
+    let commit = Arc::new(AtomicU64::new(0));
+    let f = device(slow_files(commit.clone()));
+    create(&f.device).await;
+    commit.store(500, Ordering::SeqCst);
+
+    // The session's direct browser path stands in for an unrelated incoming
+    // sync batch: it has written in memory, but its flush is still in flight.
+    let pending =
+        f.device
+            .session()
+            .unwrap()
+            .browser(save("https://sync.example", "sync", "pending"));
+    assert!(pending.is_ok());
+    let read = tokio::time::timeout(
+        Duration::from_millis(100),
+        f.device.browser(Request::List {
+            origin: "https://example.com".into(),
+        }),
+    )
+    .await
+    .expect("a read waited for the unrelated flush");
+    assert!(matches!(read, Body::List { .. }));
+
+    let mut write = Box::pin(
+        f.device
+            .browser(save("https://example.com", "ada", "hunter22!x")),
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), write.as_mut())
+            .await
+            .is_err(),
+        "the write was acknowledged before its flush"
+    );
+    assert!(matches!(write.await, Body::Save { .. }));
+}
+
 /// A device showing a code, and its wait for the device that uses it.
 async fn showing(a: &Arc<Fixture>) -> (String, tokio::task::JoinHandle<anyhow::Result<Value>>) {
     let shown = ok(&a.device, json!({"type": "device-add"})).await;

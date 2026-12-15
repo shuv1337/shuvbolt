@@ -29,7 +29,7 @@ function start(): Worker {
     const answer = m.id === undefined ? undefined : pending.get(m.id)
     if (!answer || m.id === undefined) return
     pending.delete(m.id)
-    answer("error" in m ? { error: m.error } : { json: m.json, ...(m.unlockTiming ? { unlockTiming: m.unlockTiming } : {}) })
+    answer("error" in m ? { error: m.error } : { json: m.json, ...(m.unlockTiming ? { unlockTiming: m.unlockTiming } : {}), ...(m.diagnostics ? { diagnostics: m.diagnostics } : {}) })
   }
   w.onerror = (event) => {
     event.preventDefault()

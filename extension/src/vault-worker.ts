@@ -4,7 +4,7 @@
 // transaction, and answers requests. The unlocked vault lives in this
 // worker's memory and nowhere else: ending the worker locks it.
 
-import type { UnlockTiming, WorkerRequest, WorkerResponse } from "./bg/vault-messages"
+import type { UnlockTiming, WorkerDiagnostics, WorkerRequest, WorkerResponse } from "./bg/vault-messages"
 import { openStore, persist, readChunks } from "./vault/idb"
 
 declare const DEADBOLT_E2E: boolean
@@ -14,6 +14,7 @@ interface Core {
   browser(json: string): Promise<string>
   lock(): void
   lastUnlockTiming(): string | undefined
+  diagnostics(): string | undefined
 }
 interface Loader {
   add(path: string, at: number, bytes: Uint8Array): void
@@ -52,6 +53,32 @@ function unlockTiming(request: WorkerRequest, json: string, running: RunningCore
 let core: Promise<RunningCore> | null = null
 /** Set once the engine trapped: its memory is unusable, so nothing more runs here. */
 let dead: string | null = null
+let workerStallMs = 0
+let monitorUntil = 0
+let monitorTimer: ReturnType<typeof setTimeout> | undefined
+
+function monitorFirstMinute() {
+  monitorUntil = performance.now() + 60_000
+  workerStallMs = 0
+  let last = performance.now()
+  clearTimeout(monitorTimer)
+  const tick = () => {
+    const now = performance.now()
+    workerStallMs = Math.max(workerStallMs, now - last - 50)
+    last = now
+    if (now < monitorUntil) monitorTimer = setTimeout(tick, 50)
+  }
+  monitorTimer = setTimeout(tick, 50)
+}
+
+function diagnostics(running: RunningCore): WorkerDiagnostics | undefined {
+  try {
+    const value = JSON.parse(running.device.diagnostics() ?? "null") as Omit<WorkerDiagnostics, "workerStallMs"> | null
+    return value ? { ...value, workerStallMs } : undefined
+  } catch {
+    return undefined
+  }
+}
 
 function start(): Promise<RunningCore> {
   core ??= (async () => {
@@ -130,7 +157,9 @@ scope.onmessage = async (event) => {
     }
     const json = request.kind === "page" ? await device.page(request.json) : await device.browser(request.json)
     const timing = unlockTiming(request, json, running, coldStart)
-    scope.postMessage({ id: request.id, json, ...(timing ? { unlockTiming: timing } : {}) })
+    if (timing) monitorFirstMinute()
+    const diagnostic = diagnostics(running)
+    scope.postMessage({ id: request.id, json, ...(timing ? { unlockTiming: timing } : {}), ...(diagnostic ? { diagnostics: diagnostic } : {}) })
   } catch (err) {
     // A trap (a Rust panic is one) leaves the engine's memory half-changed.
     if (fatal(err, request.id)) return

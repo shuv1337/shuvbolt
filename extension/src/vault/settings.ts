@@ -11,7 +11,7 @@ const idleWords = (minutes: number) => (minutes === 0 ? "Only when the browser q
 const graceChoices = [[0, "Off"], [60, "1 min"], [300, "5 min"], [900, "15 min"], [3600, "1 h"]] as const
 const ms = (value: number | undefined) => `${Math.round(value ?? 0)} ms`
 const size = (bytes: number) => bytes < 1024 * 1024 ? `${Math.round(bytes / 1024)} KB` : `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-const TIMING_FIELDS = ["coldStart", "startupMs", "wasmMs", "idbMs", "storeBytes", "walBytes", "packBytes", "chunks", "workerMs", "kdfMs", "localMs", "engineMs", "durableMs", "publishMs", "totalMs"] as const
+const TIMING_FIELDS = ["coldStart", "startupMs", "wasmMs", "idbMs", "storeBytes", "walBytes", "packBytes", "chunks", "workerMs", "kdfMs", "localMs", "engineMs", "durableMs", "publishMs", "totalMs", "firstPopupMs", "requestWaitMs", "workerStallMs", "durableWaitMs", "syncPeersTried", "syncPeersReached", "syncFramesIn", "syncFramesOut", "syncBytesIn", "syncBytesOut"] as const
 
 function validTiming(value: unknown): value is UnlockTiming & { totalMs: number } {
   if (!value || typeof value !== "object") return false
@@ -25,6 +25,8 @@ function unlockDiagnostic(timing: UnlockTiming & { totalMs: number }): HTMLEleme
     h("p", { class: "muted" }, `Argon2 ${ms(timing.kdfMs)} · local ${ms(timing.localMs)} · engine ${ms(timing.engineMs)} · durable ${ms(timing.durableMs)} · publish ${ms(timing.publishMs)}`),
     h("p", { class: "muted" }, `Worker started ${timing.coldStart ? "during this unlock" : "earlier"} · ${ms(timing.startupMs)} · Wasm ${ms(timing.wasmMs)} · IndexedDB ${ms(timing.idbMs)}`),
     h("p", { class: "muted" }, `WAL ${size(timing.walBytes)} · pack ${size(timing.packBytes)}`),
+    h("p", { class: "muted" }, `First popup ${ms(timing.firstPopupMs)} · longest request ${ms(timing.requestWaitMs)} · worker stall ${ms(timing.workerStallMs)} · durable wait ${ms(timing.durableWaitMs)}`),
+    h("p", { class: "muted" }, `Sync ${timing.syncPeersReached}/${timing.syncPeersTried} peers · in ${timing.syncFramesIn} frames / ${size(timing.syncBytesIn)} · out ${timing.syncFramesOut} frames / ${size(timing.syncBytesOut)}`),
   )
 }
 

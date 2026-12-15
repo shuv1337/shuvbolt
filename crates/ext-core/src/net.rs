@@ -291,9 +291,13 @@ impl SyncHandler for Handler {
         Ok(history.outgoing(move |history| {
             let session = weak.upgrade().ok_or_else(|| handler_error("locked"))?;
             let mut engine = session.engine();
-            history
+            let next = history
                 .next(&EngineState(&mut engine), true)
-                .map_err(|e| handler_error(format!("{e:#}")))
+                .map_err(|e| handler_error(format!("{e:#}")));
+            if let Ok(Some(blob)) = &next {
+                session.sync_out(blob.len());
+            }
+            next
         }))
     }
 
@@ -305,6 +309,7 @@ impl SyncHandler for Handler {
         done: bool,
     ) -> Result<(), HandlerError> {
         let session = self.session()?;
+        session.sync_in(entries.len(), entries.iter().map(|entry| entry.len()).sum());
         let (result, changes, members_changed) = {
             let mut engine = session.engine();
             let peers_before = engine.peer_set();
@@ -365,7 +370,9 @@ async fn attempt(
     id: DeviceId,
     addr: PeerAddr,
     mut kept: Option<SyncConnection>,
+    session: Weak<Session>,
 ) -> (DeviceId, Attempt, Option<SyncConnection>) {
+    let mut reached = false;
     loop {
         let (conn, reused) = match kept.take() {
             Some(conn) => (conn, true),
@@ -375,6 +382,10 @@ async fn attempt(
                 Err(_) => return (id, Attempt::Unreachable, None),
             },
         };
+        if !reached && let Some(session) = session.upgrade() {
+            session.sync_reached();
+            reached = true;
+        }
         return match timeout(PEER_SYNC_TIMEOUT, conn.sync()).await {
             Ok(Ok(outcome)) => {
                 if outcome.sent + outcome.received > 0 {
@@ -427,8 +438,15 @@ async fn run(session: Weak<Session>, net: Weak<Net>) {
                 schedule.finished(&id, Attempt::Unreachable, now());
                 continue;
             };
+            session.sync_tried();
             let conn = kept.remove(&id);
-            sessions.spawn(attempt(net.node.clone(), id, addr, conn));
+            sessions.spawn(attempt(
+                net.node.clone(),
+                id,
+                addr,
+                conn,
+                Arc::downgrade(&session),
+            ));
         }
         drop(net);
         let next = schedule.next_due();

@@ -14,7 +14,7 @@ import type { Status } from "../messages"
 import { isRef, parseHostMessage, PROTOCOL, REPLY_TYPE, type Capability, type Change, type ErrorCode, type Reply, type ReplyFor, type RequestBody, type UnlockPromptReply } from "../protocol"
 import { cancelled, HostError, type Listener, type SendOptions, type VaultBackend } from "./backend"
 import { appendLearnLine, deleteLearnLog, learnLog, learnSession } from "./learn-log"
-import { UNLOCK_TIMING_KEY, VAULT_EVENT, VAULT_LOCK, VAULT_REQUEST, type UnlockTiming, type VaultEventMessage, type VaultRequest, type VaultResponse, type WaitTurn } from "./vault-messages"
+import { UNLOCK_TIMING_KEY, VAULT_EVENT, VAULT_LOCK, VAULT_REQUEST, type UnlockTiming, type VaultEventMessage, type VaultRequest, type VaultResponse, type WaitTurn, type WorkerDiagnostics } from "./vault-messages"
 
 export const OFFSCREEN_PAGE = "offscreen.html"
 export const VAULT_PAGE = "vault.html"
@@ -112,6 +112,9 @@ export class LocalVault implements VaultBackend {
   private nextId = 1
   private checking = false
   private pageUnlock: UnlockHello | null = null
+  private unlockedAt = 0
+  private unlockDiagnostic: UnlockTiming | undefined
+  private diagnosticWrite: Promise<void> = Promise.resolve()
   /** Hears each use, for the idle lock. */
   used: () => void = () => {}
 
@@ -201,6 +204,7 @@ export class LocalVault implements VaultBackend {
     decode: (json: string) => T, checks: boolean, signal?: AbortSignal, wait?: WaitTurn,
     timing?: (value: UnlockTiming) => void,
   ): Promise<T | { pending: true } | { lost: true }> {
+    const started = performance.now()
     if (signal?.aborted) throw cancelled()
     let timer: ReturnType<typeof setTimeout> | undefined
     const request = async () => {
@@ -213,6 +217,7 @@ export class LocalVault implements VaultBackend {
         return response
       }
       if ("unlockTiming" in response && response.unlockTiming) timing?.(response.unlockTiming)
+      if ("diagnostics" in response) this.recordDiagnostics(response.diagnostics, performance.now() - started)
       return "pending" in response ? response : decode(response.json)
     }
     // Cancelling the prompt stops waiting, not the worker's KDF or its accounting.
@@ -225,6 +230,41 @@ export class LocalVault implements VaultBackend {
       return await Promise.race([answer, waited])
     } finally {
       clearTimeout(timer)
+    }
+  }
+
+  private recordDiagnostics(worker: WorkerDiagnostics | undefined, requestWaitMs: number) {
+    const timing = this.unlockDiagnostic
+    if (!timing || performance.now() - this.unlockedAt > 60_000) return
+    let changed = false
+    if (requestWaitMs > timing.requestWaitMs) {
+      timing.requestWaitMs = requestWaitMs
+      changed = true
+    }
+    if (worker) {
+      for (const field of ["workerStallMs", "durableWaitMs", "syncPeersTried", "syncPeersReached", "syncFramesIn", "syncFramesOut", "syncBytesIn", "syncBytesOut"] as const) {
+        if (worker[field] !== timing[field]) {
+          timing[field] = worker[field]
+          changed = true
+        }
+      }
+    }
+    if (!changed) return
+    const stored = { ...timing }
+    this.diagnosticWrite = this.diagnosticWrite.then(() => chrome.storage.session.set({ [UNLOCK_TIMING_KEY]: stored }).catch(() => {}))
+  }
+
+  /** The popup's whole load, including its hello and account queries. */
+  popupLoaded(started: number) {
+    const timing = this.unlockDiagnostic
+    if (!timing || performance.now() - this.unlockedAt > 60_000) return
+    const waited = performance.now() - started
+    const first = timing.firstPopupMs === 0
+    timing.firstPopupMs ||= performance.now() - this.unlockedAt
+    this.recordDiagnostics(undefined, waited)
+    if (first && waited <= timing.requestWaitMs) {
+      const stored = { ...timing }
+      this.diagnosticWrite = this.diagnosticWrite.then(() => chrome.storage.session.set({ [UNLOCK_TIMING_KEY]: stored }).catch(() => {}))
     }
   }
 
@@ -323,10 +363,25 @@ export class LocalVault implements VaultBackend {
       const timing: UnlockTiming = {
         ...workerTiming,
         totalMs: performance.now() - started,
+        firstPopupMs: 0,
+        requestWaitMs: 0,
+        workerStallMs: 0,
+        durableWaitMs: 0,
+        syncPeersTried: 0,
+        syncPeersReached: 0,
+        syncFramesIn: 0,
+        syncFramesOut: 0,
+        syncBytesIn: 0,
+        syncBytesOut: 0,
       }
+      this.unlockedAt = performance.now()
+      this.unlockDiagnostic = timing
       void chrome.storage.session.set({ [UNLOCK_TIMING_KEY]: timing }).catch(() => {})
     }
-    if (body.type === "forget" && "ok" in reply) void chrome.storage.session.remove(UNLOCK_TIMING_KEY).catch(() => {})
+    if (body.type === "forget" && "ok" in reply) {
+      this.unlockDiagnostic = undefined
+      void chrome.storage.session.remove(UNLOCK_TIMING_KEY).catch(() => {})
+    }
     return reply
   }
 
