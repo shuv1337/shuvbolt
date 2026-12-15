@@ -93,24 +93,6 @@ opt-level = 3
 [profile.dev.package.blake2]
 opt-level = 3
 
-# The browser build overrides the release profile to `z` for download size.
-# Keep unlock's password derivation and signature checks optimized for speed:
-# a large vault verifies every stored frame before it opens.
-[profile.release.package.curve25519-dalek]
-opt-level = 3
-
-[profile.release.package.ed25519-dalek]
-opt-level = 3
-
-[profile.release.package.sha2]
-opt-level = 3
-
-[profile.release.package.argon2]
-opt-level = 3
-
-[profile.release.package.blake2]
-opt-level = 3
-
 # Cargo does not inherit `[patch.crates-io]` from a git dependency; keep these
 # at the same rev as `crates/app/Cargo.toml` (see Rune's root `Cargo.toml`).
 [patch.crates-io]
