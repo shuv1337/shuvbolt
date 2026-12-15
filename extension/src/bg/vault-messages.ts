@@ -36,6 +36,7 @@ export interface VaultRequest {
 }
 /** How long one turn of a pairing wait is held: well inside the service worker's 30 idle seconds. */
 export const WAIT_MS = 20_000
+export type WaitTiming = { totalMs: number; turns: number }
 /** Service worker to offscreen: lock now, and end the worker holding the keys. Answered with true. */
 export interface VaultLock {
   type: typeof VAULT_LOCK
@@ -49,12 +50,20 @@ export interface VaultEventMessage {
 /** Numbers-only timings for one successful unlock. */
 export type UnlockTiming = Record<
   "coldStart" | "startupMs" | "wasmMs" | "idbMs" | "storeBytes" | "walBytes" | "packBytes" | "chunks" |
-  "workerMs" | "kdfMs" | "localMs" | "engineMs" | "durableMs" | "publishMs", number
+  "workerMs" | "kdfMs" | "localMs" | "engineMs" | "durableMs" | "publishMs" |
+  "firstPopupMs" | "requestWaitMs" | "workerStallMs" | "durableWaitMs" |
+  "syncPeersTried" | "syncPeersReached" | "syncFramesIn" | "syncFramesOut" | "syncBytesIn" | "syncBytesOut", number
 > & { totalMs?: number }
 export const UNLOCK_TIMING_KEY = "deadbolt.lastUnlockTiming"
+export type JoinTiming = Record<"totalMs" | "bytesReceived" | "waitTurns" | "longestGapMs", number>
+export const JOIN_TIMING_KEY = "deadbolt.lastJoinTiming"
+
+export type WorkerDiagnostics = Pick<UnlockTiming,
+  "workerStallMs" | "durableWaitMs" | "syncPeersTried" | "syncPeersReached" |
+  "syncFramesIn" | "syncFramesOut" | "syncBytesIn" | "syncBytesOut">
 
 /** The vault's answer, or why there is none. `pending`: a `wait` still running; `lost`: a continuation missed its wait. */
-export type VaultResponse = { json: string; unlockTiming?: UnlockTiming } | { error: string } | { pending: true } | { lost: true }
+export type VaultResponse = ({ json: string; unlockTiming?: UnlockTiming; diagnostics?: WorkerDiagnostics } | { error: string } | { pending: true } | { lost: true }) & { waitTiming?: WaitTiming }
 
 /** Offscreen document to its worker. */
 export type WorkerRequest = { id: number; kind: "browser" | "page"; json: string } | { id: number; kind: "lock" }
@@ -63,4 +72,4 @@ export type WorkerRequest = { id: number; kind: "browser" | "page"; json: string
  * trap, such as a Rust panic), so its memory can't be trusted: the worker is
  * ended, and the next request starts a fresh, locked one.
  */
-export type WorkerResponse = { id: number; json: string; unlockTiming?: UnlockTiming } | { id?: number; error: string; fatal?: true } | { event: VaultEvent }
+export type WorkerResponse = { id: number; json: string; unlockTiming?: UnlockTiming; diagnostics?: WorkerDiagnostics } | { id?: number; error: string; fatal?: true } | { event: VaultEvent }

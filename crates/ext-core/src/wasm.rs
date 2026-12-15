@@ -153,6 +153,11 @@ impl Core {
         self.device.last_unlock_timing()
     }
 
+    /// Numbers-only post-unlock diagnostics for Settings.
+    pub fn diagnostics(&self) -> Option<String> {
+        self.device.diagnostics()
+    }
+
     /// A request for a page (`deadbolt_proto::browser::Request`), as JSON.
     /// Resolves to its `Body`, an `error` included.
     pub fn browser(&self, json: String) -> Promise {

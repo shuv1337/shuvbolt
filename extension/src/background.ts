@@ -263,13 +263,19 @@ async function handle(message: ToBackground, sender: chrome.runtime.MessageSende
         : { ok: false, message: "This offer has expired.", gone: true }
     case "db:popup-load": {
       if (!fromExtensionPage(sender, "popup.html")) return null
+      const started = performance.now()
       // Its cards and addresses load beside its logins, for the origin the logins did.
       await host.reconnectNow()
+      // The local unlock and setup screens don't need a page scan.
+      if (!DEADBOLT_NATIVE && host.status.state !== "ready") {
+        return { status: host.status, accounts: [] }
+      }
       // First: a tab given its script here has reported its forms by the time they're read below, so this very popup offers to fill them.
       const unreachable = await unreachableTab(message.tabId, host.status.state)
-      const origin = host.status.state === "ready" ? (await topTarget(message.tabId)).target?.origin : undefined
+      const page = await topTarget(message.tabId)
+      const origin = host.status.state === "ready" ? page.target?.origin : undefined
       const [reply, formItems]: [PopupReply, PopupForms | undefined] = await Promise.all([
-        autofill.popupLoad(message.tabId),
+        autofill.popupLoad(message.tabId, page),
         origin ? forms.popupState(message.tabId, origin, autofill.showsLogin(message.tabId)) : undefined,
       ])
       if (unreachable && !reply.unfillable) reply.unreachable = true
@@ -278,7 +284,9 @@ async function handle(message: ToBackground, sender: chrome.runtime.MessageSende
       const offer = reply.status.state === "ready" ? saver.pending(message.tabId) : undefined
       const passkey = reply.status.state === "ready" ? passkeys.prompt(message.tabId) : undefined
       const savingOff = reply.status.state === "ready" ? await saver.savingOff(message.tabId) : undefined
-      return { ...reply, ...(offer ? { offer } : {}), ...(passkey ? { passkey } : {}), ...(savingOff ? { savingOff } : {}) }
+      const loaded = { ...reply, ...(offer ? { offer } : {}), ...(passkey ? { passkey } : {}), ...(savingOff ? { savingOff } : {}) }
+      if (host instanceof LocalVault) host.popupLoaded(started)
+      return loaded
     }
     case "db:popup-record":
       return fromExtensionPage(sender, "popup.html") ? learner.status(message.tabId) : null

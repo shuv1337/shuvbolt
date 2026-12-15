@@ -14,7 +14,7 @@ import type { Status } from "../messages"
 import { isRef, parseHostMessage, PROTOCOL, REPLY_TYPE, type Capability, type Change, type ErrorCode, type Reply, type ReplyFor, type RequestBody, type UnlockPromptReply } from "../protocol"
 import { cancelled, HostError, type Listener, type SendOptions, type VaultBackend } from "./backend"
 import { appendLearnLine, deleteLearnLog, learnLog, learnSession } from "./learn-log"
-import { UNLOCK_TIMING_KEY, VAULT_EVENT, VAULT_LOCK, VAULT_REQUEST, type UnlockTiming, type VaultEventMessage, type VaultRequest, type VaultResponse, type WaitTurn } from "./vault-messages"
+import { JOIN_TIMING_KEY, UNLOCK_TIMING_KEY, VAULT_EVENT, VAULT_LOCK, VAULT_REQUEST, type JoinTiming, type UnlockTiming, type VaultEventMessage, type VaultRequest, type VaultResponse, type WaitTiming, type WaitTurn, type WorkerDiagnostics } from "./vault-messages"
 
 export const OFFSCREEN_PAGE = "offscreen.html"
 export const VAULT_PAGE = "vault.html"
@@ -40,6 +40,7 @@ const PAGE_TIMEOUT_MS: Partial<Record<string, number>> = {
 const WAITS = new Set(["join-start", "device-add-wait"])
 /** Requests whose passkey ceremony may check the passphrase. */
 const CEREMONY_MS = 120_000
+const DIAGNOSTIC_WRITE_MS = 1_000
 
 /** What the vault answers a page: its value, or why not. `pending`: a pairing wait still running; ask again. */
 export type PageReply<T = unknown> = { ok: T } | { error: { code: ErrorCode | "not-initialized" | "wait-lost" | null; message: string } } | { pending: true }
@@ -112,6 +113,12 @@ export class LocalVault implements VaultBackend {
   private nextId = 1
   private checking = false
   private pageUnlock: UnlockHello | null = null
+  private unlockedAt = 0
+  private unlockDiagnostic: UnlockTiming | undefined
+  private unlockRecord: UnlockTiming | undefined
+  private joinRecord: JoinTiming | undefined
+  private diagnosticWrite: Promise<void> = Promise.resolve()
+  private diagnosticTimer: ReturnType<typeof setTimeout> | undefined
   /** Hears each use, for the idle lock. */
   used: () => void = () => {}
 
@@ -135,6 +142,7 @@ export class LocalVault implements VaultBackend {
   heard(event: VaultEventMessage["event"]) {
     switch (event) {
       case "locked":
+        this.unlockDiagnostic = undefined
         this.setStatus({ state: "locked", detail: "Unlock Shuvbolt to fill passwords", device: true }, "locked")
         break
       case "unlocked":
@@ -159,6 +167,9 @@ export class LocalVault implements VaultBackend {
 
   private setStatus(status: Status, change?: Change, at = ++this.seq) {
     this.statusAt = at
+    // A popup load asks for a fresh hello. Echoing it as a change would
+    // make the popup load again, even when the vault hasn't changed.
+    if (!change && JSON.stringify(this.status) === JSON.stringify(status)) return
     this.status = status
     this.notify(status, change)
   }
@@ -197,7 +208,9 @@ export class LocalVault implements VaultBackend {
     kind: "browser" | "page", body: Record<string, unknown>, timeout: number | null,
     decode: (json: string) => T, checks: boolean, signal?: AbortSignal, wait?: WaitTurn,
     timing?: (value: UnlockTiming) => void,
+    waitTiming?: (value: WaitTiming) => void,
   ): Promise<T | { pending: true } | { lost: true }> {
+    const started = performance.now()
     if (signal?.aborted) throw cancelled()
     let timer: ReturnType<typeof setTimeout> | undefined
     const request = async () => {
@@ -210,6 +223,8 @@ export class LocalVault implements VaultBackend {
         return response
       }
       if ("unlockTiming" in response && response.unlockTiming) timing?.(response.unlockTiming)
+      if (response.waitTiming) waitTiming?.(response.waitTiming)
+      if ("diagnostics" in response) this.recordDiagnostics(response.diagnostics, performance.now() - started)
       return "pending" in response ? response : decode(response.json)
     }
     // Cancelling the prompt stops waiting, not the worker's KDF or its accounting.
@@ -223,6 +238,60 @@ export class LocalVault implements VaultBackend {
     } finally {
       clearTimeout(timer)
     }
+  }
+
+  private recordDiagnostics(worker: WorkerDiagnostics | undefined, requestWaitMs: number) {
+    const timing = this.unlockDiagnostic
+    if (!timing || performance.now() - this.unlockedAt > 60_000) {
+      this.unlockDiagnostic = undefined
+      return
+    }
+    let changed = false
+    if (Number.isFinite(requestWaitMs) && requestWaitMs > timing.requestWaitMs) {
+      timing.requestWaitMs = requestWaitMs
+      changed = true
+    }
+    if (worker) {
+      for (const field of ["workerStallMs", "durableWaitMs", "syncPeersTried", "syncPeersReached", "syncFramesIn", "syncFramesOut", "syncBytesIn", "syncBytesOut"] as const) {
+        if (Number.isFinite(worker[field]) && worker[field] > timing[field]) {
+          timing[field] = worker[field]
+          changed = true
+        }
+      }
+    }
+    if (changed) this.queueDiagnostics()
+  }
+
+  private queueDiagnostics() {
+    this.diagnosticTimer ??= setTimeout(() => {
+      this.diagnosticTimer = undefined
+      const unlock = this.unlockRecord
+      const join = this.joinRecord
+      this.diagnosticWrite = this.diagnosticWrite.then(async () => {
+        const values: Record<string, unknown> = {}
+        if (unlock && this.unlockRecord === unlock) values[UNLOCK_TIMING_KEY] = { ...unlock }
+        if (join && this.joinRecord === join) values[JOIN_TIMING_KEY] = { ...join }
+        if (Object.keys(values).length) await chrome.storage.session.set(values).catch(() => {})
+      })
+    }, DIAGNOSTIC_WRITE_MS)
+  }
+
+  private eraseDiagnostics(): Promise<void> {
+    this.unlockDiagnostic = this.unlockRecord = this.joinRecord = undefined
+    clearTimeout(this.diagnosticTimer)
+    this.diagnosticTimer = undefined
+    this.diagnosticWrite = this.diagnosticWrite.then(() => chrome.storage.session.remove([UNLOCK_TIMING_KEY, JOIN_TIMING_KEY]).catch(() => {}))
+    return this.diagnosticWrite
+  }
+
+  /** The popup's whole load, including its hello and account queries. */
+  popupLoaded(started: number) {
+    const timing = this.unlockDiagnostic
+    if (!timing || this.status.state !== "ready" || performance.now() - this.unlockedAt > 60_000) return
+    const waited = performance.now() - started
+    if (timing.firstPopupMs === 0) timing.firstPopupMs = performance.now() - this.unlockedAt
+    if (Number.isFinite(waited) && waited > timing.requestWaitMs) timing.requestWaitMs = waited
+    this.queueDiagnostics()
   }
 
   private decode(json: string, id: number, expected: Reply["type"]): Reply {
@@ -297,18 +366,22 @@ export class LocalVault implements VaultBackend {
   private async pageRequest<T>(body: { type: string; [key: string]: unknown }, wait?: WaitTurn, unlock?: UnlockHello): Promise<PageReply<T>> {
     const started = performance.now()
     let workerTiming: UnlockTiming | undefined
+    let workerWaitTiming: WaitTiming | undefined
     let reply: PageReply<T> | { lost: true }
     try {
       const isWait = WAITS.has(body.type)
       const timeout = isWait ? null : (PAGE_TIMEOUT_MS[body.type] ?? TIMEOUT_MS)
       const turn = isWait ? (wait ?? { id: crypto.randomUUID(), resume: false }) : undefined
-      reply = await this.ask("page", body, timeout, (json) => JSON.parse(json) as PageReply<T>, body.type === "unlock", undefined, turn, (value) => (workerTiming = value))
+      reply = await this.ask("page", body, timeout, (json) => JSON.parse(json) as PageReply<T>, body.type === "unlock", undefined, turn, (value) => (workerTiming = value), (value) => (workerWaitTiming = value))
     } catch (err) {
       if (err instanceof HostError && err.code === "rate_limited") return { error: { code: err.code, message: err.message } }
       return { error: { code: null, message: (err as Error).message } }
     }
     if ("lost" in reply) return { error: { code: "wait-lost", message: "The pairing wait was interrupted. Try again." } }
     if ("pending" in reply) return reply
+    // Invalidate queued snapshots as soon as the vault accepts the erase. The
+    // status hello below must not leave a window for an older write to land.
+    const diagnosticErase = body.type === "forget" && "ok" in reply ? this.eraseDiagnostics() : undefined
     if (!("error" in reply) && body.type !== "clear-passkey-grace" && body.type !== "menu-links") this.used()
     if (body.type === "unlock") {
       const owner = unlock ?? this.pageUnlock ?? undefined
@@ -320,10 +393,30 @@ export class LocalVault implements VaultBackend {
       const timing: UnlockTiming = {
         ...workerTiming,
         totalMs: performance.now() - started,
+        firstPopupMs: 0,
+        requestWaitMs: 0,
+        workerStallMs: 0,
+        durableWaitMs: 0,
+        syncPeersTried: 0,
+        syncPeersReached: 0,
+        syncFramesIn: 0,
+        syncFramesOut: 0,
+        syncBytesIn: 0,
+        syncBytesOut: 0,
       }
-      void chrome.storage.session.set({ [UNLOCK_TIMING_KEY]: timing }).catch(() => {})
+      this.unlockedAt = performance.now()
+      this.unlockRecord = this.unlockDiagnostic = timing
+      this.queueDiagnostics()
     }
-    if (body.type === "forget" && "ok" in reply) void chrome.storage.session.remove(UNLOCK_TIMING_KEY).catch(() => {})
+    if (body.type === "join-start" && "ok" in reply && workerWaitTiming) {
+      const arrived = reply.ok as Record<string, unknown>
+      const values = [workerWaitTiming.totalMs, workerWaitTiming.turns, arrived.joinBytes, arrived.joinGapMs]
+      if (values.every((value) => typeof value === "number" && Number.isFinite(value) && value >= 0) && Number.isInteger(workerWaitTiming.turns)) {
+        this.joinRecord = { totalMs: workerWaitTiming.totalMs, waitTurns: workerWaitTiming.turns, bytesReceived: arrived.joinBytes as number, longestGapMs: arrived.joinGapMs as number }
+        this.queueDiagnostics()
+      }
+    }
+    await diagnosticErase
     return reply
   }
 
@@ -346,6 +439,7 @@ export class LocalVault implements VaultBackend {
 
   /** Locks now: the vault's worker ends, and its keys with it. */
   async lock(): Promise<void> {
+    this.unlockDiagnostic = undefined
     await this.offscreen.lock().catch(() => {})
     if (this.status.state === "ready") this.setStatus({ state: "locked", detail: "Unlock Shuvbolt to fill passwords", device: true }, "locked")
   }

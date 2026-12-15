@@ -23,9 +23,10 @@ use deadbolt_net::application::{
 };
 use deadbolt_net::{
     Blob, HandlerError, Inviter, Joiner, Node, PairingCode, PairingContext, PairingListener,
-    PairingOptions, PeerId, SyncHandler,
+    PairingOptions, PeerId, SyncHandler, WelcomeSink,
 };
 use deadbolt_proto::daemon::DeviceInfo;
+use n0_future::time::Instant;
 use serde::Serialize;
 use tokio::sync::watch;
 use zeroize::Zeroizing;
@@ -299,6 +300,13 @@ impl JoinKey {
 pub struct Fresh {
     key: JoinKey,
     welcomed: Welcomed,
+    transfer: JoinTransfer,
+}
+
+#[derive(Clone, Copy, Default)]
+struct JoinTransfer {
+    bytes: u64,
+    longest_gap_ms: f64,
 }
 
 /// What the person sees once the vault has arrived.
@@ -307,6 +315,8 @@ pub struct Fresh {
 pub struct Arrived {
     pub vault: String,
     pub inviter: String,
+    pub join_bytes: u64,
+    pub join_gap_ms: f64,
 }
 
 impl Fresh {
@@ -314,6 +324,8 @@ impl Fresh {
         Arrived {
             vault: clean_name(self.welcomed.vault.name()),
             inviter: clean_name(&self.welcomed.inviter_name),
+            join_bytes: self.transfer.bytes,
+            join_gap_ms: self.transfer.longest_gap_ms,
         }
     }
 
@@ -381,11 +393,40 @@ struct NewDevice {
     name: String,
     addr: Addr,
     offer: Mutex<Option<Offer>>,
-    welcomed: Mutex<Option<Welcomed>>,
+    welcomed: Mutex<Option<(Welcomed, JoinTransfer)>>,
+}
+
+struct MeasuredWelcome {
+    replay: WelcomeReplay,
+    transfer: JoinTransfer,
+    last: Instant,
+}
+
+impl Default for MeasuredWelcome {
+    fn default() -> Self {
+        Self {
+            replay: WelcomeReplay::default(),
+            transfer: JoinTransfer::default(),
+            last: Instant::now(),
+        }
+    }
+}
+
+impl WelcomeSink for MeasuredWelcome {
+    fn push(&mut self, blob: Blob) -> Result<(), HandlerError> {
+        let now = Instant::now();
+        self.transfer.longest_gap_ms = self
+            .transfer
+            .longest_gap_ms
+            .max((now - self.last).as_secs_f64() * 1_000.0);
+        self.transfer.bytes += blob.len() as u64;
+        self.last = now;
+        self.replay.push(blob)
+    }
 }
 
 impl Joiner for NewDevice {
-    type Welcome = WelcomeReplay;
+    type Welcome = MeasuredWelcome;
 
     async fn join(&self, _: &PairingContext, offer: Vec<u8>) -> Result<Vec<u8>, HandlerError> {
         let (offer, vault) =
@@ -408,17 +449,17 @@ impl Joiner for NewDevice {
     async fn receive(
         &self,
         ctx: &PairingContext,
-        welcome: WelcomeReplay,
+        welcome: MeasuredWelcome,
     ) -> Result<(), HandlerError> {
         let offer = lock(&self.offer).take().ok_or("no offer")?;
         let inviter = offer
             .inviter()
             .map_err(|e| handler_error(format!("{e:#}")))?;
-        let welcomed = application::verify_welcome(&self.keys, inviter, offer, welcome)
+        let welcomed = application::verify_welcome(&self.keys, inviter, offer, welcome.replay)
             .map_err(|e| handler_error(format!("{e:#}")))?;
         application::check_transport(&welcomed.vault, &inviter, &ctx.remote)
             .map_err(|e| handler_error(format!("{e:#}")))?;
-        *lock(&self.welcomed) = Some(welcomed);
+        *lock(&self.welcomed) = Some((welcomed, welcome.transfer));
         Ok(())
     }
 }
@@ -447,11 +488,12 @@ pub async fn join_fresh(
     let result = node.pair(&code, options, &device).await;
     node.shutdown().await;
     result.map_err(explain_join)?;
-    let welcomed = lock(&device.welcomed)
+    let (welcomed, transfer) = lock(&device.welcomed)
         .take()
         .ok_or_else(|| anyhow!("pairing finished without a vault"))?;
     Ok(Fresh {
         key: key.clone(),
         welcomed,
+        transfer,
     })
 }

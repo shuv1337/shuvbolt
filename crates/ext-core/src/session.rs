@@ -11,6 +11,7 @@ use deadbolt_engine::store::get_json;
 use deadbolt_engine::{Clock, Engine, VaultStore};
 use deadbolt_net::schedule::Signals;
 use n0_future::time::{Instant, SystemTime};
+use serde::Serialize;
 use tokio::sync::{Notify, watch};
 
 use crate::passkey_grace::{self, PasskeyGrace, Sample};
@@ -104,6 +105,19 @@ pub struct Session {
     pub(crate) closed: watch::Sender<bool>,
     /// The code this device shows, while Add device waits.
     pub(crate) adding: Mutex<Option<crate::pair::Adding>>,
+    diagnostics: Mutex<Diagnostics>,
+}
+
+#[derive(Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Diagnostics {
+    pub(crate) durable_wait_ms: f64,
+    pub(crate) sync_peers_tried: u64,
+    pub(crate) sync_peers_reached: u64,
+    pub(crate) sync_frames_in: u64,
+    pub(crate) sync_frames_out: u64,
+    pub(crate) sync_bytes_in: u64,
+    pub(crate) sync_bytes_out: u64,
 }
 
 impl Session {
@@ -128,6 +142,7 @@ impl Session {
             wake: Notify::new(),
             closed: watch::channel(false).0,
             adding: Mutex::new(None),
+            diagnostics: Mutex::default(),
         })
     }
 
@@ -181,7 +196,55 @@ impl Session {
 
     /// Resolves once everything written so far is in IndexedDB.
     pub async fn durable(&self) {
-        self.store.files().durable().await;
+        self.durable_through(self.write_watermark()).await;
+    }
+
+    pub(crate) fn write_watermark(&self) -> u64 {
+        self.store.files().watermark()
+    }
+
+    pub(crate) async fn durable_through(&self, target: u64) {
+        let started = Instant::now();
+        self.store.files().durable_through(target).await;
+        let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
+        if let Some(mut diagnostics) = self.diagnostic_window() {
+            diagnostics.durable_wait_ms = diagnostics.durable_wait_ms.max(elapsed);
+        }
+    }
+
+    fn diagnostic_window(&self) -> Option<MutexGuard<'_, Diagnostics>> {
+        (self.started.elapsed() < Duration::from_secs(60)).then(|| lock(&self.diagnostics))
+    }
+
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+    pub(crate) fn diagnostics(&self) -> Diagnostics {
+        lock(&self.diagnostics).clone()
+    }
+
+    pub(crate) fn sync_tried(&self) {
+        if let Some(mut diagnostics) = self.diagnostic_window() {
+            diagnostics.sync_peers_tried += 1;
+        }
+    }
+
+    pub(crate) fn sync_reached(&self) {
+        if let Some(mut diagnostics) = self.diagnostic_window() {
+            diagnostics.sync_peers_reached += 1;
+        }
+    }
+
+    pub(crate) fn sync_in(&self, frames: usize, bytes: usize) {
+        if let Some(mut diagnostics) = self.diagnostic_window() {
+            diagnostics.sync_frames_in += frames as u64;
+            diagnostics.sync_bytes_in += bytes as u64;
+        }
+    }
+
+    pub(crate) fn sync_out(&self, bytes: usize) {
+        if let Some(mut diagnostics) = self.diagnostic_window() {
+            diagnostics.sync_frames_out += 1;
+            diagnostics.sync_bytes_out += bytes as u64;
+        }
     }
 
     /// Time since unlock, for the passwords made for pages.

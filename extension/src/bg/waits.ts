@@ -8,7 +8,7 @@
 import { WAIT_MS, type VaultResponse, type WaitTurn } from "./vault-messages"
 
 export class Waits {
-  private running = new Map<string, Promise<VaultResponse>>()
+  private running = new Map<string, { answer: Promise<VaultResponse>; started: number; turns: number }>()
 
   constructor(
     private start: (json: string) => Promise<VaultResponse>,
@@ -20,19 +20,21 @@ export class Waits {
     let running = this.running.get(wait.id)
     if (!running) {
       if (wait.resume) return { lost: true }
-      const started = (running = this.start(json))
-      this.running.set(wait.id, started)
+      const answer = this.start(json)
+      running = { answer, started: performance.now(), turns: 0 }
+      this.running.set(wait.id, running)
       // An answer nobody came back for (its page closed) isn't kept forever.
-      void started.then(() => setTimeout(() => this.forget(wait.id, started), this.ms))
+      void answer.then(() => setTimeout(() => this.forget(wait.id, running!), this.ms))
     }
+    running.turns++
     let timer: ReturnType<typeof setTimeout> | undefined
-    const response = await Promise.race([running, new Promise<VaultResponse>((r) => (timer = setTimeout(() => r({ pending: true }), this.ms)))])
+    const response = await Promise.race([running.answer, new Promise<VaultResponse>((r) => (timer = setTimeout(() => r({ pending: true }), this.ms)))])
     clearTimeout(timer)
     if (!("pending" in response)) this.forget(wait.id, running)
-    return response
+    return "pending" in response ? response : { ...response, waitTiming: { totalMs: performance.now() - running.started, turns: running.turns } }
   }
 
-  private forget(id: string, running: Promise<VaultResponse>) {
+  private forget(id: string, running: { answer: Promise<VaultResponse> }) {
     if (this.running.get(id) === running) this.running.delete(id)
   }
 

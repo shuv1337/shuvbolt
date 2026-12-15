@@ -219,7 +219,17 @@ impl Files {
 
     /// Resolves once every write made so far is durable.
     pub async fn durable(&self) {
-        let target = self.lock().written;
+        self.durable_through(self.watermark()).await;
+    }
+
+    /// The latest write made in memory. A caller can keep this watermark and
+    /// wait for exactly its own writes without joining later unrelated work.
+    pub fn watermark(&self) -> u64 {
+        self.lock().written
+    }
+
+    /// Resolves once `target` and every write before it is durable.
+    pub async fn durable_through(&self, target: u64) {
         let mut flushed = self.flushed.subscribe();
         // The sender lives as long as `self`, so this only ends when it's there.
         #[expect(

@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, jest, spyOn, test } from "bun:test"
 import { AutoLocker, cleanAutoLock, DEFAULT_AUTO_LOCK, idleOver, LOCK_KEY } from "../src/bg/auto-lock"
 import { HostError } from "../src/bg/backend"
 import { backoff, LocalVault, type Offscreen } from "../src/bg/local"
-import { UNLOCK_TIMING_KEY, WAIT_MS, type VaultRequest, type VaultResponse } from "../src/bg/vault-messages"
+import { JOIN_TIMING_KEY, UNLOCK_TIMING_KEY, WAIT_MS, type VaultRequest, type VaultResponse } from "../src/bg/vault-messages"
 import { Waits } from "../src/bg/waits"
 import type { Status } from "../src/messages"
 import { PROTOCOL } from "../src/protocol"
@@ -36,7 +36,14 @@ const TIMING = {
   coldStart: 0, startupMs: 50, wasmMs: 20, idbMs: 15,
   storeBytes: 7_340_032, walBytes: 7_200_000, packBytes: 0, chunks: 4_071,
   workerMs: 570, kdfMs: 119, localMs: 1, engineMs: 437, durableMs: 1, publishMs: 1,
+  firstPopupMs: 820, requestWaitMs: 210, workerStallMs: 70, durableWaitMs: 35,
+  syncPeersTried: 5, syncPeersReached: 2, syncFramesIn: 12, syncFramesOut: 7, syncBytesIn: 24_000, syncBytesOut: 8_000,
 }
+const DIAGNOSTICS = {
+  workerStallMs: 92, durableWaitMs: 48,
+  syncPeersTried: 6, syncPeersReached: 3, syncFramesIn: 14, syncFramesOut: 9, syncBytesIn: 28_000, syncBytesOut: 10_000,
+}
+const JOIN_TIMING = { totalMs: 61_250, bytesReceived: 5_242_880, waitTurns: 4, longestGapMs: 875 }
 
 beforeEach(() => {
   fake = installChrome()
@@ -148,6 +155,22 @@ describe("LocalVault", () => {
     }
   })
 
+  test("popup status checks don't feed back into more loads, but real changes still notify", async () => {
+    let state = "ready"
+    const { off } = offscreen(() => hello(state))
+    const vault = new LocalVault(off)
+    await vault.connect()
+    const events: string[] = []
+    vault.onChange((status, change) => events.push(change ?? status.state))
+    await vault.reconnectNow()
+    expect(events).toEqual([])
+    vault.heard("items")
+    state = "locked"
+    await vault.reconnectNow()
+    await vault.reconnectNow()
+    expect(events).toEqual(["items", "locked"])
+  })
+
   test("a vault that doesn't answer is unavailable, never ready", async () => {
     const off: Offscreen = { request: async () => ({ error: "Shuvbolt's vault didn't start." }), lock: async () => {} }
     const vault = new LocalVault(off, async () => {})
@@ -211,21 +234,37 @@ describe("LocalVault", () => {
   test("a successful unlock keeps its numbers-only worker breakdown after the ready hello", async () => {
     const off: Offscreen = {
       async request(message) {
-        if (message.kind === "browser") return { json: JSON.stringify(hello("ready")) }
+        if (message.kind === "browser") return { json: JSON.stringify(hello("ready")), diagnostics: DIAGNOSTICS }
         return { json: JSON.stringify({ ok: true }), unlockTiming: TIMING }
       },
       async lock() {},
     }
     const vault = new LocalVault(off)
-    expect(await vault.page({ type: "unlock", passphrase: "right" })).toEqual({ ok: true })
-    await settle()
-    expect(fake.sessionAccessLevels).toContain("TRUSTED_CONTEXTS" as chrome.storage.AccessLevel)
-    expect(fake.session[UNLOCK_TIMING_KEY]).toMatchObject({ ...TIMING, totalMs: expect.any(Number) })
-    expect(fake.session[UNLOCK_TIMING_KEY]).not.toHaveProperty("passphrase")
-    expect(fake.local[UNLOCK_TIMING_KEY]).toBeUndefined()
-    expect(await vault.page({ type: "forget", passphrase: "right" })).toEqual({ ok: true })
-    await settle()
-    expect(fake.session[UNLOCK_TIMING_KEY]).toBeUndefined()
+    jest.useFakeTimers()
+    try {
+      expect(await vault.page({ type: "unlock", passphrase: "right" })).toEqual({ ok: true })
+      jest.advanceTimersByTime(1_000)
+      await Promise.resolve()
+      expect(fake.sessionAccessLevels).toContain("TRUSTED_CONTEXTS" as chrome.storage.AccessLevel)
+      expect(fake.session[UNLOCK_TIMING_KEY]).toMatchObject({
+        ...TIMING,
+        totalMs: expect.any(Number),
+        firstPopupMs: 0, requestWaitMs: 0, workerStallMs: 0, durableWaitMs: 0,
+        syncPeersTried: 0, syncPeersReached: 0, syncFramesIn: 0, syncFramesOut: 0, syncBytesIn: 0, syncBytesOut: 0,
+      })
+      expect(fake.session[UNLOCK_TIMING_KEY]).not.toHaveProperty("passphrase")
+      expect(fake.local[UNLOCK_TIMING_KEY]).toBeUndefined()
+      await vault.reconnectNow()
+      vault.popupLoaded(performance.now() - 250)
+      jest.advanceTimersByTime(1_000)
+      await Promise.resolve()
+      expect(fake.session[UNLOCK_TIMING_KEY]).toMatchObject({ ...DIAGNOSTICS, firstPopupMs: expect.any(Number), requestWaitMs: expect.any(Number) })
+      expect(await vault.page({ type: "forget", passphrase: "right" })).toEqual({ ok: true })
+      await Promise.resolve()
+      expect(fake.session[UNLOCK_TIMING_KEY]).toBeUndefined()
+    } finally {
+      jest.useRealTimers()
+    }
   })
 
   test("a rejected diagnostic write cannot change a successful unlock", async () => {
@@ -240,8 +279,120 @@ describe("LocalVault", () => {
         : { json: JSON.stringify({ ok: true }), unlockTiming: TIMING },
       lock: async () => {},
     }
-    expect(await new LocalVault(off).page({ type: "unlock", passphrase: "right" })).toEqual({ ok: true })
-    await settle()
+    jest.useFakeTimers()
+    try {
+      expect(await new LocalVault(off).page({ type: "unlock", passphrase: "right" })).toEqual({ ok: true })
+      jest.advanceTimersByTime(1_000)
+      await Promise.resolve()
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  test("diagnostic updates coalesce and stop after lock", async () => {
+    let writes = 0
+    const stored = chrome.storage.session.set.bind(chrome.storage.session)
+    chrome.storage.session.set = (async (items: Record<string, unknown>) => {
+      if (UNLOCK_TIMING_KEY in items) writes++
+      return stored(items)
+    }) as typeof chrome.storage.session.set
+    const off: Offscreen = {
+      request: async (message) => message.kind === "browser"
+        ? { json: JSON.stringify(hello("ready")), diagnostics: DIAGNOSTICS }
+        : { json: JSON.stringify({ ok: true }), unlockTiming: TIMING },
+      lock: async () => {},
+    }
+    const vault = new LocalVault(off)
+    jest.useFakeTimers()
+    try {
+      await vault.page({ type: "unlock", passphrase: "right" })
+      vault.popupLoaded(performance.now() - 100)
+      vault.popupLoaded(performance.now() - 200)
+      jest.advanceTimersByTime(999)
+      expect(writes).toBe(0)
+      jest.advanceTimersByTime(1)
+      await Promise.resolve()
+      expect(writes).toBe(1)
+      await Promise.all([vault.reconnectNow(), vault.reconnectNow(), vault.reconnectNow()])
+      jest.advanceTimersByTime(1_000)
+      await Promise.resolve()
+      expect(writes).toBe(2)
+      await vault.lock()
+      await vault.reconnectNow()
+      jest.advanceTimersByTime(2_000)
+      await Promise.resolve()
+      expect(writes).toBe(2)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  test("erase waits behind a delayed diagnostic write and no queued write can restore it", async () => {
+    const delayed = Promise.withResolvers<void>()
+    const stored = chrome.storage.session.set.bind(chrome.storage.session)
+    let writes = 0
+    chrome.storage.session.set = (async (items: Record<string, unknown>) => {
+      if (UNLOCK_TIMING_KEY in items) {
+        writes++
+        await delayed.promise
+      }
+      return stored(items)
+    }) as typeof chrome.storage.session.set
+    const off: Offscreen = {
+      async request(message) {
+        if (message.kind === "browser") return { json: JSON.stringify(hello("ready")), diagnostics: DIAGNOSTICS }
+        const type = (JSON.parse(message.json) as { type: string }).type
+        return { json: JSON.stringify({ ok: true }), ...(type === "unlock" ? { unlockTiming: TIMING } : {}) }
+      },
+      lock: async () => {},
+    }
+    const vault = new LocalVault(off)
+    jest.useFakeTimers()
+    try {
+      await vault.page({ type: "unlock", passphrase: "right" })
+      jest.advanceTimersByTime(1_000)
+      await Promise.resolve()
+      expect(writes).toBe(1)
+      vault.popupLoaded(performance.now() - 300)
+      jest.advanceTimersByTime(1_000)
+      const forgotten = vault.page({ type: "forget", passphrase: "right" })
+      delayed.resolve()
+      expect(await forgotten).toEqual({ ok: true })
+      expect(writes).toBe(1)
+      expect(fake.session[UNLOCK_TIMING_KEY]).toBeUndefined()
+      expect(fake.session[JOIN_TIMING_KEY]).toBeUndefined()
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
+  test("a completed join keeps only its numeric transfer diagnostic and erase removes it", async () => {
+    const off: Offscreen = {
+      async request(message) {
+        const body = JSON.parse(message.json) as { type: string }
+        if (message.kind === "browser") return { json: JSON.stringify(hello("ready")) }
+        if (body.type === "join-start") return {
+          json: JSON.stringify({ ok: { vault: "Personal", inviter: "Studio", joinBytes: 5_242_880, joinGapMs: 875 } }),
+          waitTiming: { totalMs: 61_250, turns: 4 },
+        }
+        return { json: JSON.stringify({ ok: true }) }
+      },
+      lock: async () => {},
+    }
+    const vault = new LocalVault(off)
+    jest.useFakeTimers()
+    try {
+      expect(await vault.page({ type: "join-start", code: "violin-garden-tiger-lamp", name: "Chrome" }, { id: "join", resume: false })).toMatchObject({ ok: { vault: "Personal" } })
+      jest.advanceTimersByTime(1_000)
+      await Promise.resolve()
+      expect(fake.session[JOIN_TIMING_KEY]).toEqual({ totalMs: 61_250, bytesReceived: 5_242_880, waitTurns: 4, longestGapMs: 875 })
+      expect(JSON.stringify(fake.session[JOIN_TIMING_KEY])).not.toContain("Studio")
+      await vault.page({ type: "forget", passphrase: "right" })
+      await Promise.resolve()
+      expect(fake.session[JOIN_TIMING_KEY]).toBeUndefined()
+    } finally {
+      jest.useRealTimers()
+    }
   })
 
   test("the unlock event produces one status render, not a second hello and render", async () => {
@@ -575,6 +726,7 @@ test("Settings loads grace, disables it while saving, and restores the stored ch
 
 test("Settings shows the last unlock as numbers only, including worker stages and store shape", async () => {
   fake.session[UNLOCK_TIMING_KEY] = { ...TIMING, totalMs: 621 }
+  fake.session[JOIN_TIMING_KEY] = JOIN_TIMING
   fake.runtimeAnswer = (message) => {
     const { type, request } = message as { type: string; request: { type: string } }
     if (type === "db:auto-lock") return DEFAULT_AUTO_LOCK
@@ -588,7 +740,12 @@ test("Settings shows the last unlock as numbers only, including worker stages an
   expect(text).toContain("Argon2 119 ms · local 1 ms · engine 437 ms")
   expect(text).toContain("Worker started earlier · 50 ms")
   expect(text).toContain("WAL 6.9 MB · pack 0 KB")
+  expect(text).toContain("First popup 820 ms · longest request 210 ms · worker stall 70 ms · durable wait 35 ms")
+  expect(text).toContain("Sync 2/5 peers · in 12 frames / 23 KB · out 7 frames / 8 KB")
   expect(text).not.toMatch(/[a-f0-9]{32}/)
+  const join = pane.querySelector(".join-timing")?.textContent ?? ""
+  expect(join).toContain("61250 ms total · 5.0 MB received · 4 wait turns")
+  expect(join).toContain("Longest gap without bytes 875 ms")
 })
 
 test("Settings tolerates a rejected diagnostic read and rejects every invalid number", async () => {
@@ -600,7 +757,7 @@ test("Settings tolerates a rejected diagnostic read and rejects every invalid nu
   }
   const get = chrome.storage.session.get.bind(chrome.storage.session)
   chrome.storage.session.get = (async (key?: unknown) => {
-    if (key === UNLOCK_TIMING_KEY) throw new Error("storage unavailable")
+    if (Array.isArray(key) && key.includes(UNLOCK_TIMING_KEY)) throw new Error("storage unavailable")
     return get(key as string)
   }) as typeof chrome.storage.session.get
   const unavailable = document.createElement("div")
@@ -619,6 +776,13 @@ test("Settings tolerates a rejected diagnostic read and rejects every invalid nu
     const pane = document.createElement("div")
     await new Settings(pane).render()
     expect(pane.querySelector(".unlock-timing")).toBeNull()
+  }
+  for (const field of Object.keys(JOIN_TIMING)) {
+    fake.session[UNLOCK_TIMING_KEY] = { ...TIMING, totalMs: 621 }
+    fake.session[JOIN_TIMING_KEY] = { ...JOIN_TIMING, [field]: -1 }
+    const pane = document.createElement("div")
+    await new Settings(pane).render()
+    expect(pane.querySelector(".join-timing"), field).toBeNull()
   }
 })
 
@@ -640,7 +804,7 @@ describe("Waits", () => {
       }
       const last = waits.turn({ id: "w1", resume: true }, join)
       answer({ json: "{\"ok\":null}" })
-      expect(await last).toEqual({ json: "{\"ok\":null}" })
+      expect(await last).toEqual({ json: "{\"ok\":null}", waitTiming: { totalMs: 21 * WAIT_MS, turns: 22 } })
       expect(started).toEqual([join])
       // Answered: a fresh attempt starts a new wait.
       void waits.turn({ id: "w2", resume: false }, join)
@@ -665,7 +829,7 @@ describe("Waits", () => {
       const next = waits.turn({ id: "add-2", resume: false }, addWait)
       expect(answers).toHaveLength(2)
       answers[1]({ json: JSON.stringify({ ok: { id: "dev-2", name: "Studio" } }) })
-      expect(await next).toEqual({ json: JSON.stringify({ ok: { id: "dev-2", name: "Studio" } }) })
+      expect(await next).toEqual({ json: JSON.stringify({ ok: { id: "dev-2", name: "Studio" } }), waitTiming: { totalMs: 0, turns: 1 } })
     } finally {
       jest.useRealTimers()
     }

@@ -350,18 +350,28 @@ impl Device {
                     Ok(session) => session,
                     Err(error) => return Refusal::from(error).body(),
                 };
+                let before = session.write_watermark();
                 let answer = match request {
                     Request::PasskeyCreate(create) => session.passkey_create(create),
                     Request::PasskeyGet(get) => session.passkey_get(get),
                     request => session.browser(request),
                 };
-                session.durable().await;
+                let after = session.write_watermark();
+                if after > before {
+                    session.durable_through(after).await;
+                }
                 if session.is_closed() {
                     return Refusal::from(closed()).body();
                 }
                 answer.unwrap_or_else(Refusal::body)
             }
         }
+    }
+
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+    pub(crate) fn diagnostics(&self) -> Option<String> {
+        self.session()
+            .and_then(|session| serde_json::to_string(&session.diagnostics()).ok())
     }
 
     /// Answers one of the extension's own pages.
