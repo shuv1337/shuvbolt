@@ -29,9 +29,16 @@ pub struct HardeningOptions {
     /// Windows. Leave this off in debug builds, tests, and whenever someone
     /// may want to attach.
     pub deny_debugger: bool,
-    /// Windows: set for GUI processes that load GPU/COM/Win32 drivers, so
-    /// `ProcessDynamicCodePolicy` and `ProcessStrictHandleCheckPolicy` are
-    /// skipped. Ignored on Unix.
+    /// GUI process. On Linux, a successfully core-suppressed GUI stays
+    /// dumpable when Yama `ptrace_scope` is at least 1, so desktop portals can
+    /// identify it. Yama blocks attach-class access (`ptrace`,
+    /// `/proc/<pid>/mem`, `process_vm_readv`, `pidfd_getfd`) from unrelated
+    /// same-UID processes, but they can read `/proc/<pid>` metadata including
+    /// `environ`, `maps`, `auxv`, `fd` targets, `cwd` and `root`; an ancestor
+    /// can still attach. The UI can hold item values, a passphrase during
+    /// entry, generated passwords, OTPs and recovery material; that exposure
+    /// is accepted to keep portals working. On Windows, skips policies
+    /// incompatible with common GPU/COM/Win32 drivers.
     pub gui: bool,
 }
 
@@ -127,18 +134,27 @@ mod tests {
         assert!(status.success(), "{status}");
     }
 
+    #[test]
+    fn harden_process_gui_in_a_child() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "mem::tests::hardened_child", "--nocapture"])
+            .env(CHILD, "1")
+            .env(CHILD_GUI, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{status}");
+    }
+
     #[cfg(windows)]
     #[test]
-    fn harden_process_gui_and_deny_debugger_in_children() {
-        for flag in [CHILD_GUI, CHILD_DENY_DBG] {
-            let status = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "mem::tests::hardened_child", "--nocapture"])
-                .env(CHILD, "1")
-                .env(flag, "1")
-                .status()
-                .unwrap();
-            assert!(status.success(), "{flag}: {status}");
-        }
+    fn harden_process_deny_debugger_in_a_child() {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "mem::tests::hardened_child", "--nocapture"])
+            .env(CHILD, "1")
+            .env(CHILD_DENY_DBG, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{status}");
     }
 
     #[test]
@@ -157,8 +173,18 @@ mod tests {
             assert_eq!(report.debugger, Outcome::Disabled);
             #[cfg(target_os = "linux")]
             {
-                assert_eq!(report.dumpable, Outcome::Applied);
-                assert_eq!(unix::tests_get_dumpable(), 0);
+                let portal_compatible = gui
+                    && unix::tests_yama_ptrace_scope().is_some_and(|scope| scope >= 1)
+                    && unix::tests_core_dumps_suppressed(report.core_dumps);
+                assert_eq!(
+                    report.dumpable,
+                    if portal_compatible {
+                        Outcome::Disabled
+                    } else {
+                        Outcome::Applied
+                    }
+                );
+                assert_eq!(unix::tests_get_dumpable(), i32::from(portal_compatible));
             }
             #[cfg(not(target_os = "linux"))]
             assert_eq!(report.dumpable, Outcome::Unsupported);

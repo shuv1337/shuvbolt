@@ -26,20 +26,103 @@ fn outcome_of(status: libc::c_int) -> Outcome {
     }
 }
 
-/// Hardens this whole process: no core dumps, and on Linux no same-user
-/// `ptrace` or `/proc/<pid>/mem`; with [`HardeningOptions::deny_debugger`],
-/// no debugger on macOS. Call it first thing, before any key is in memory.
-/// Child processes inherit the core limit, and none of it can be undone.
+/// Hardens this whole process: no core dumps, and on Linux non-GUI processes
+/// refuse same-user attach-class access. A GUI under restrictive Yama may stay
+/// dumpable so portals work: unrelated same-UID processes still cannot attach,
+/// but can read its `/proc` metadata, and an ancestor can attach. The UI may
+/// hold item values, a passphrase during entry, generated passwords, OTPs and
+/// recovery material; that is the accepted cost. With
+/// [`HardeningOptions::deny_debugger`], no debugger on macOS. Call it first
+/// thing, before any key is in memory. Child processes inherit the core limit,
+/// and none of the protections applied can be undone.
 pub fn harden_process(options: HardeningOptions) -> HardeningReport {
+    let core_dumps = no_core_dumps();
     HardeningReport {
-        core_dumps: no_core_dumps(),
-        dumpable: not_dumpable(),
+        core_dumps,
+        dumpable: if should_make_non_dumpable(
+            yama_ptrace_scope(),
+            core_dumps_suppressed(core_dumps),
+            options.gui,
+        ) {
+            not_dumpable()
+        } else {
+            Outcome::Disabled
+        },
         debugger: if options.deny_debugger {
             deny_debugger()
         } else {
             Outcome::Disabled
         },
     }
+}
+
+#[cfg(target_os = "linux")]
+fn core_dumps_suppressed(core_dumps: Outcome) -> bool {
+    core_dumps == Outcome::Applied
+        && core_limit_suppresses_dumps(
+            std::fs::read_to_string("/proc/sys/kernel/core_pattern")
+                .ok()
+                .as_deref(),
+        )
+}
+
+#[cfg(not(target_os = "linux"))]
+fn core_dumps_suppressed(core_dumps: Outcome) -> bool {
+    core_dumps == Outcome::Applied
+}
+
+/// The kernel enforces `RLIMIT_CORE` for file patterns. Pipe handlers receive
+/// dumps regardless of the limit; systemd-coredump is the verified exception,
+/// checking the `%c` limit in its canonical argument position before it accepts
+/// any process memory. Future `@`/`@@` socket patterns fail closed until their
+/// limit handling is verified, which keeps the GUI non-dumpable and portals
+/// unavailable on those systems.
+#[cfg(target_os = "linux")]
+fn core_limit_suppresses_dumps(core_pattern: Option<&str>) -> bool {
+    let Some(pattern) = core_pattern else {
+        return false;
+    };
+    if pattern.starts_with('@') {
+        return false;
+    }
+    let Some(command) = pattern.strip_prefix('|') else {
+        return true;
+    };
+    let mut args = command.split_ascii_whitespace();
+    if !matches!(
+        args.next(),
+        Some("/usr/lib/systemd/systemd-coredump" | "/lib/systemd/systemd-coredump")
+    ) || !matches!(args.next(), Some("%P" | "%p"))
+    {
+        return false;
+    }
+    args.by_ref().take(5).eq(["%u", "%g", "%s", "%t", "%c"])
+}
+
+#[cfg(target_os = "linux")]
+fn yama_ptrace_scope() -> Option<u32> {
+    std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn yama_ptrace_scope() -> Option<u32> {
+    None
+}
+
+/// A non-dumpable Linux process makes `/proc/<pid>/root` inaccessible to the
+/// same-user desktop portal. Yama scope 1+ blocks attach-class access from
+/// unrelated same-UID processes, but not readable `/proc` metadata, and an
+/// ancestor can attach; keep non-dumpable everywhere else.
+fn should_make_non_dumpable(
+    yama_ptrace_scope: Option<u32>,
+    core_dumps_suppressed: bool,
+    gui: bool,
+) -> bool {
+    !gui || !core_dumps_suppressed || !yama_ptrace_scope.is_some_and(|scope| scope >= 1)
 }
 
 fn no_core_dumps() -> Outcome {
@@ -267,4 +350,71 @@ pub(super) fn tests_memlock_limit() -> libc::rlimit {
 pub(super) fn tests_get_dumpable() -> libc::c_int {
     // SAFETY: `PR_GET_DUMPABLE` takes no arguments and touches no memory of ours.
     unsafe { libc::prctl(libc::PR_GET_DUMPABLE) }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn tests_yama_ptrace_scope() -> Option<u32> {
+    yama_ptrace_scope()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) fn tests_core_dumps_suppressed(core_dumps: Outcome) -> bool {
+    core_dumps_suppressed(core_dumps)
+}
+
+#[cfg(test)]
+mod decision_tests {
+    use super::*;
+
+    #[test]
+    fn gui_uses_yama_only_after_core_dumps_are_suppressed() {
+        for scope in [Some(1), Some(2), Some(3)] {
+            assert!(!should_make_non_dumpable(scope, true, true));
+            assert!(should_make_non_dumpable(scope, false, true));
+        }
+        for scope in [None, Some(0)] {
+            assert!(should_make_non_dumpable(scope, true, true));
+        }
+    }
+
+    #[test]
+    fn non_gui_processes_stay_non_dumpable() {
+        for scope in [None, Some(0), Some(1), Some(3)] {
+            assert!(should_make_non_dumpable(scope, true, false));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn core_limit_is_trusted_only_for_files_and_systemd_coredump() {
+        assert!(core_limit_suppresses_dumps(Some("core.%p\n")));
+        assert!(core_limit_suppresses_dumps(Some(
+            "|/usr/lib/systemd/systemd-coredump %P %u %g %s %t %c %h %d %F %I"
+        )));
+        assert!(core_limit_suppresses_dumps(Some(
+            "|/lib/systemd/systemd-coredump %p %u %g %s %t %c %h"
+        )));
+        for rejected in [
+            "|/usr/lib/systemd/systemd-coredump %P %u %g %s %t",
+            "|/usr/lib/systemd/systemd-coredump %P %u %g %s %c %t",
+            "|/usr/lib/systemd/systemd-coredump %P %u %g %s %t 9223372036854775808",
+            "|/usr/lib/systemd/systemd-coredump %P %u %g %s %t 1073741824",
+            "|/usr/lib/systemd/systemd-coredump %P %u",
+            "|/usr/lib/systemd/systemd-coredump --pid=%P %u %g %s %t %c",
+            "|/usr/lib/systemd/systemd-coredump --backtrace %P %u %g %s %t %c",
+            "|systemd-coredump %P %u %g %s %t %c",
+            "|/tmp/systemd-coredump %P %u %g %s %t %c",
+            "|/usr/local/lib/systemd/systemd-coredump %P %u %g %s %t %c",
+            "|/usr/bin/custom-handler %P %u %g %s %t %c",
+        ] {
+            assert!(!core_limit_suppresses_dumps(Some(rejected)), "{rejected}");
+        }
+        assert!(!core_limit_suppresses_dumps(Some(
+            "@@/run/systemd/coredump"
+        )));
+        assert!(!core_limit_suppresses_dumps(Some(
+            "@/run/systemd/coredumpd/kernel"
+        )));
+        assert!(!core_limit_suppresses_dumps(None));
+    }
 }
