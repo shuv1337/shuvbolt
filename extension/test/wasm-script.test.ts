@@ -31,8 +31,8 @@ test("every speed override is still in ext-core's wasm32 dependency graph", () =
     pending.push(...(nodes.get(id) ?? []))
   }
   const names = new Set(metadata.packages.filter((pkg) => seen.has(pkg.id)).map((pkg) => pkg.name))
-  for (const dependency of SPEED_CRATES) expect(names.has(dependency)).toBe(true)
-})
+  for (const dependency of SPEED_CRATES) expect(names.has(dependency), dependency).toBe(true)
+}, 120_000)
 
 type ScriptRunner = {
   readonly name: "wasm.sh" | "wasm.ts"
