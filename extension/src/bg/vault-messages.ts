@@ -48,7 +48,7 @@ export interface VaultEventMessage {
 
 /** Numbers-only timings for one successful unlock. */
 export type UnlockTiming = Record<
-  "startupMs" | "wasmMs" | "idbMs" | "storeBytes" | "walBytes" | "packBytes" | "chunks" |
+  "coldStart" | "startupMs" | "wasmMs" | "idbMs" | "storeBytes" | "walBytes" | "packBytes" | "chunks" |
   "workerMs" | "kdfMs" | "localMs" | "engineMs" | "durableMs" | "publishMs", number
 > & { totalMs?: number }
 export const UNLOCK_TIMING_KEY = "deadbolt.lastUnlockTiming"

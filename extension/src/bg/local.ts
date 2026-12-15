@@ -110,14 +110,15 @@ export class LocalVault implements VaultBackend {
   private ready: Promise<void> | null = null
   private nextId = 1
   private checking = false
-  private workerUnlockTiming: UnlockTiming | null = null
   /** Hears each use, for the idle lock. */
   used: () => void = () => {}
 
   constructor(
     private offscreen: Offscreen = chromeOffscreen,
     private openUnlock: () => Promise<void> = openUnlockPage,
-  ) {}
+  ) {
+    void chrome.storage.session.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" }).catch(() => {})
+  }
 
   /** Follows the offscreen document's events. Call once, in the service worker. */
   listen() {
@@ -193,6 +194,7 @@ export class LocalVault implements VaultBackend {
   private async ask<T extends Reply | PageReply>(
     kind: "browser" | "page", body: Record<string, unknown>, timeout: number | null,
     decode: (json: string) => T, checks: boolean, signal?: AbortSignal, wait?: WaitTurn,
+    timing?: (value: UnlockTiming) => void,
   ): Promise<T | { pending: true } | { lost: true }> {
     if (signal?.aborted) throw cancelled()
     let timer: ReturnType<typeof setTimeout> | undefined
@@ -205,7 +207,7 @@ export class LocalVault implements VaultBackend {
         if (!wait) throw new HostError("failed", "The pairing wait was interrupted. Try again.")
         return response
       }
-      if ("unlockTiming" in response && response.unlockTiming) this.workerUnlockTiming = response.unlockTiming
+      if ("unlockTiming" in response && response.unlockTiming) timing?.(response.unlockTiming)
       return "pending" in response ? response : decode(response.json)
     }
     // Cancelling the prompt stops waiting, not the worker's KDF or its accounting.
@@ -283,13 +285,13 @@ export class LocalVault implements VaultBackend {
   /** One of the extension's own pages' requests (crates/ext-core's `Page`). */
   async page<T = unknown>(body: { type: string; [key: string]: unknown }, wait?: WaitTurn): Promise<PageReply<T>> {
     const started = performance.now()
-    if (body.type === "unlock") this.workerUnlockTiming = null
+    let workerTiming: UnlockTiming | undefined
     let reply: PageReply<T> | { lost: true }
     try {
       const isWait = WAITS.has(body.type)
       const timeout = isWait ? null : (PAGE_TIMEOUT_MS[body.type] ?? TIMEOUT_MS)
       const turn = isWait ? (wait ?? { id: crypto.randomUUID(), resume: false }) : undefined
-      reply = await this.ask("page", body, timeout, (json) => JSON.parse(json) as PageReply<T>, body.type === "unlock", undefined, turn)
+      reply = await this.ask("page", body, timeout, (json) => JSON.parse(json) as PageReply<T>, body.type === "unlock", undefined, turn, (value) => (workerTiming = value))
     } catch (err) {
       if (err instanceof HostError && err.code === "rate_limited") return { error: { code: err.code, message: err.message } }
       return { error: { code: null, message: (err as Error).message } }
@@ -298,13 +300,14 @@ export class LocalVault implements VaultBackend {
     if ("pending" in reply) return reply
     if (!("error" in reply) && body.type !== "clear-passkey-grace" && body.type !== "menu-links") this.used()
     if (["create", "unlock", "join-finish", "lock", "forget"].includes(body.type)) await this.hello()
-    if (body.type === "unlock" && "ok" in reply && reply.ok === true && this.workerUnlockTiming) {
+    if (body.type === "unlock" && "ok" in reply && reply.ok === true && workerTiming) {
       const timing: UnlockTiming = {
-        ...this.workerUnlockTiming,
+        ...workerTiming,
         totalMs: performance.now() - started,
       }
-      await chrome.storage.local.set({ [UNLOCK_TIMING_KEY]: timing })
+      void chrome.storage.session.set({ [UNLOCK_TIMING_KEY]: timing }).catch(() => {})
     }
+    if (body.type === "forget" && "ok" in reply) void chrome.storage.session.remove(UNLOCK_TIMING_KEY).catch(() => {})
     return reply
   }
 

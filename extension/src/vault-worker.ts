@@ -36,6 +36,19 @@ interface RunningCore {
   startup: Pick<UnlockTiming, "startupMs" | "wasmMs" | "idbMs" | "storeBytes" | "walBytes" | "packBytes" | "chunks">
 }
 
+function unlockTiming(request: WorkerRequest, json: string, running: RunningCore, coldStart: boolean): UnlockTiming | undefined {
+  try {
+    if (request.kind !== "page" || JSON.parse(request.json)?.type !== "unlock" || JSON.parse(json)?.ok !== true) return
+    const rust = running.device.lastUnlockTiming()
+    if (!rust) return
+    type RustTiming = Omit<UnlockTiming, "coldStart" | keyof RunningCore["startup"] | "totalMs" | "workerMs"> & { totalMs: number }
+    const { totalMs: workerMs, ...stages } = JSON.parse(rust) as RustTiming
+    return { ...running.startup, coldStart: Number(coldStart), ...stages, workerMs }
+  } catch {
+    return undefined
+  }
+}
+
 let core: Promise<RunningCore> | null = null
 /** Set once the engine trapped: its memory is unusable, so nothing more runs here. */
 let dead: string | null = null
@@ -100,6 +113,7 @@ self.addEventListener("error", (event: ErrorEvent) => {
 scope.onmessage = async (event) => {
   const request = event.data
   if (dead) return scope.postMessage({ id: request.id, error: dead, fatal: true })
+  const coldStart = core === null
   let running: RunningCore
   try {
     running = await start()
@@ -115,12 +129,8 @@ scope.onmessage = async (event) => {
       return scope.postMessage({ id: request.id, json: "null" })
     }
     const json = request.kind === "page" ? await device.page(request.json) : await device.browser(request.json)
-    const unlock = request.kind === "page" && JSON.parse(request.json)?.type === "unlock" && JSON.parse(json)?.ok === true
-    const rust = unlock ? device.lastUnlockTiming() : undefined
-    const stages = rust ? JSON.parse(rust) as Omit<UnlockTiming, keyof RunningCore["startup"] | "totalMs" | "workerMs"> & { totalMs: number } : undefined
-    const unlockTiming = stages ? { ...running.startup, ...stages, workerMs: stages.totalMs } : undefined
-    if (unlockTiming) delete (unlockTiming as { totalMs?: number }).totalMs
-    scope.postMessage({ id: request.id, json, ...(unlockTiming ? { unlockTiming } : {}) })
+    const timing = unlockTiming(request, json, running, coldStart)
+    scope.postMessage({ id: request.id, json, ...(timing ? { unlockTiming: timing } : {}) })
   } catch (err) {
     // A trap (a Rust panic is one) leaves the engine's memory half-changed.
     if (fatal(err, request.id)) return

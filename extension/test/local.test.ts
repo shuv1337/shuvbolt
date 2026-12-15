@@ -32,6 +32,11 @@ function offscreen(browser: (body: Record<string, unknown>) => unknown, page: (b
 }
 
 const hello = (status: string) => ({ type: "hello", protocol: PROTOCOL, version: "0.1.0", status, capabilities: ["list", "fill", "unlock-prompt"] })
+const TIMING = {
+  coldStart: 0, startupMs: 50, wasmMs: 20, idbMs: 15,
+  storeBytes: 7_340_032, walBytes: 7_200_000, packBytes: 0, chunks: 4_071,
+  workerMs: 570, kdfMs: 119, localMs: 1, engineMs: 437, durableMs: 1, publishMs: 1,
+}
 
 beforeEach(() => {
   fake = installChrome()
@@ -204,22 +209,39 @@ describe("LocalVault", () => {
   })
 
   test("a successful unlock keeps its numbers-only worker breakdown after the ready hello", async () => {
-    const timing = {
-      startupMs: 50, wasmMs: 20, idbMs: 15,
-      storeBytes: 7_340_032, walBytes: 7_200_000, packBytes: 0, chunks: 4_071,
-      workerMs: 570, kdfMs: 119, localMs: 1, engineMs: 437, durableMs: 1, publishMs: 1,
-    }
     const off: Offscreen = {
       async request(message) {
         if (message.kind === "browser") return { json: JSON.stringify(hello("ready")) }
-        return { json: JSON.stringify({ ok: true }), unlockTiming: timing }
+        return { json: JSON.stringify({ ok: true }), unlockTiming: TIMING }
       },
       async lock() {},
     }
     const vault = new LocalVault(off)
     expect(await vault.page({ type: "unlock", passphrase: "right" })).toEqual({ ok: true })
-    expect(fake.local[UNLOCK_TIMING_KEY]).toMatchObject({ ...timing, totalMs: expect.any(Number) })
-    expect(fake.local[UNLOCK_TIMING_KEY]).not.toHaveProperty("passphrase")
+    await settle()
+    expect(fake.sessionAccessLevels).toContain("TRUSTED_CONTEXTS" as chrome.storage.AccessLevel)
+    expect(fake.session[UNLOCK_TIMING_KEY]).toMatchObject({ ...TIMING, totalMs: expect.any(Number) })
+    expect(fake.session[UNLOCK_TIMING_KEY]).not.toHaveProperty("passphrase")
+    expect(fake.local[UNLOCK_TIMING_KEY]).toBeUndefined()
+    expect(await vault.page({ type: "forget", passphrase: "right" })).toEqual({ ok: true })
+    await settle()
+    expect(fake.session[UNLOCK_TIMING_KEY]).toBeUndefined()
+  })
+
+  test("a rejected diagnostic write cannot change a successful unlock", async () => {
+    const stored = chrome.storage.session.set.bind(chrome.storage.session)
+    chrome.storage.session.set = (async (items: Record<string, unknown>) => {
+      if (UNLOCK_TIMING_KEY in items) throw new Error("storage unavailable")
+      return stored(items)
+    }) as typeof chrome.storage.session.set
+    const off: Offscreen = {
+      request: async (message) => message.kind === "browser"
+        ? { json: JSON.stringify(hello("ready")) }
+        : { json: JSON.stringify({ ok: true }), unlockTiming: TIMING },
+      lock: async () => {},
+    }
+    expect(await new LocalVault(off).page({ type: "unlock", passphrase: "right" })).toEqual({ ok: true })
+    await settle()
   })
 
   test("the unlock event produces one status render, not a second hello and render", async () => {
@@ -449,12 +471,7 @@ test("Settings loads grace, disables it while saving, and restores the stored ch
 })
 
 test("Settings shows the last unlock as numbers only, including worker stages and store shape", async () => {
-  fake.local[UNLOCK_TIMING_KEY] = {
-    startupMs: 50, wasmMs: 20, idbMs: 15,
-    storeBytes: 7_340_032, walBytes: 7_200_000, packBytes: 0, chunks: 4_071,
-    workerMs: 570, kdfMs: 119, localMs: 1, engineMs: 437,
-    durableMs: 1, publishMs: 1, totalMs: 621,
-  }
+  fake.session[UNLOCK_TIMING_KEY] = { ...TIMING, totalMs: 621 }
   fake.runtimeAnswer = (message) => {
     const { type, request } = message as { type: string; request: { type: string } }
     if (type === "db:auto-lock") return DEFAULT_AUTO_LOCK
@@ -466,8 +483,40 @@ test("Settings shows the last unlock as numbers only, including worker stages an
   const text = pane.querySelector(".unlock-timing")?.textContent ?? ""
   expect(text).toContain("621 ms total · 7.0 MB store · 4071 chunks")
   expect(text).toContain("Argon2 119 ms · local 1 ms · engine 437 ms")
+  expect(text).toContain("Worker started earlier · 50 ms")
   expect(text).toContain("WAL 6.9 MB · pack 0 KB")
   expect(text).not.toMatch(/[a-f0-9]{32}/)
+})
+
+test("Settings tolerates a rejected diagnostic read and rejects every invalid number", async () => {
+  fake.runtimeAnswer = (message) => {
+    const { type, request } = message as { type: string; request: { type: string } }
+    if (type === "db:auto-lock") return DEFAULT_AUTO_LOCK
+    if (request.type === "passkey-grace") return { ok: { seconds: 0 } }
+    return { ok: null }
+  }
+  const get = chrome.storage.session.get.bind(chrome.storage.session)
+  chrome.storage.session.get = (async (key?: unknown) => {
+    if (key === UNLOCK_TIMING_KEY) throw new Error("storage unavailable")
+    return get(key as string)
+  }) as typeof chrome.storage.session.get
+  const unavailable = document.createElement("div")
+  await new Settings(unavailable).render()
+  expect(unavailable.querySelector(".unlock-timing")).toBeNull()
+  chrome.storage.session.get = get
+
+  for (const field of Object.keys({ ...TIMING, totalMs: 621 })) {
+    fake.session[UNLOCK_TIMING_KEY] = { ...TIMING, totalMs: 621, [field]: -1 }
+    const pane = document.createElement("div")
+    await new Settings(pane).render()
+    expect(pane.querySelector(".unlock-timing"), field).toBeNull()
+  }
+  for (const invalid of [Number.NaN, Number.POSITIVE_INFINITY]) {
+    fake.session[UNLOCK_TIMING_KEY] = { ...TIMING, totalMs: invalid }
+    const pane = document.createElement("div")
+    await new Settings(pane).render()
+    expect(pane.querySelector(".unlock-timing")).toBeNull()
+  }
 })
 
 describe("Waits", () => {

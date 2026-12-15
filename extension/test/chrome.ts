@@ -30,6 +30,7 @@ export interface FakeChrome {
   badges: Record<number, string>
   popups: number[]
   session: Record<string, unknown>
+  sessionAccessLevels: chrome.storage.AccessLevel[]
   local: Record<string, unknown>
   tabs: Record<number, { active: boolean; windowId: number; discarded?: boolean; status?: string; incognito?: boolean }>
   windows: Record<number, { state?: string; focused?: boolean }>
@@ -103,6 +104,7 @@ export function installChrome(): FakeChrome {
     badges: {},
     popups: [],
     session: {},
+    sessionAccessLevels: [],
     local: {},
     tabs: { 1: { active: true, windowId: 7 } },
     windows: { 7: { state: "normal", focused: true } },
@@ -205,6 +207,7 @@ export function installChrome(): FakeChrome {
           key === null ? { ...fake.session } : Object.fromEntries((Array.isArray(key) ? key : [key]).filter((k) => k in fake.session).map((k) => [k, fake.session[k]])),
         set: async (items: Record<string, unknown>) => void Object.assign(fake.session, items),
         remove: async (key: string | string[]) => void (Array.isArray(key) ? key : [key]).forEach((k) => delete fake.session[k]),
+        setAccessLevel: async ({ accessLevel }: { accessLevel: chrome.storage.AccessLevel }) => void fake.sessionAccessLevels.push(accessLevel),
       },
       local: {
         get: async (key: string | string[]) => Object.fromEntries((Array.isArray(key) ? key : [key]).filter((k) => k in fake.local).map((k) => [k, fake.local[k]])),
