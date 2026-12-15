@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, jest, spyOn, test } from "bun:test"
 import { AutoLocker, cleanAutoLock, DEFAULT_AUTO_LOCK, idleOver, LOCK_KEY } from "../src/bg/auto-lock"
 import { HostError } from "../src/bg/backend"
 import { backoff, LocalVault, type Offscreen } from "../src/bg/local"
-import { WAIT_MS, type VaultRequest, type VaultResponse } from "../src/bg/vault-messages"
+import { UNLOCK_TIMING_KEY, WAIT_MS, type VaultRequest, type VaultResponse } from "../src/bg/vault-messages"
 import { Waits } from "../src/bg/waits"
 import type { Status } from "../src/messages"
 import { PROTOCOL } from "../src/protocol"
@@ -32,6 +32,11 @@ function offscreen(browser: (body: Record<string, unknown>) => unknown, page: (b
 }
 
 const hello = (status: string) => ({ type: "hello", protocol: PROTOCOL, version: "0.1.0", status, capabilities: ["list", "fill", "unlock-prompt"] })
+const TIMING = {
+  coldStart: 0, startupMs: 50, wasmMs: 20, idbMs: 15,
+  storeBytes: 7_340_032, walBytes: 7_200_000, packBytes: 0, chunks: 4_071,
+  workerMs: 570, kdfMs: 119, localMs: 1, engineMs: 437, durableMs: 1, publishMs: 1,
+}
 
 beforeEach(() => {
   fake = installChrome()
@@ -201,6 +206,168 @@ describe("LocalVault", () => {
     await vault.connect()
     expect(await vault.unlockPrompt()).toEqual({ type: "unlock-prompt", app: true })
     expect(opened).toBe(1)
+  })
+
+  test("a successful unlock keeps its numbers-only worker breakdown after the ready hello", async () => {
+    const off: Offscreen = {
+      async request(message) {
+        if (message.kind === "browser") return { json: JSON.stringify(hello("ready")) }
+        return { json: JSON.stringify({ ok: true }), unlockTiming: TIMING }
+      },
+      async lock() {},
+    }
+    const vault = new LocalVault(off)
+    expect(await vault.page({ type: "unlock", passphrase: "right" })).toEqual({ ok: true })
+    await settle()
+    expect(fake.sessionAccessLevels).toContain("TRUSTED_CONTEXTS" as chrome.storage.AccessLevel)
+    expect(fake.session[UNLOCK_TIMING_KEY]).toMatchObject({ ...TIMING, totalMs: expect.any(Number) })
+    expect(fake.session[UNLOCK_TIMING_KEY]).not.toHaveProperty("passphrase")
+    expect(fake.local[UNLOCK_TIMING_KEY]).toBeUndefined()
+    expect(await vault.page({ type: "forget", passphrase: "right" })).toEqual({ ok: true })
+    await settle()
+    expect(fake.session[UNLOCK_TIMING_KEY]).toBeUndefined()
+  })
+
+  test("a rejected diagnostic write cannot change a successful unlock", async () => {
+    const stored = chrome.storage.session.set.bind(chrome.storage.session)
+    chrome.storage.session.set = (async (items: Record<string, unknown>) => {
+      if (UNLOCK_TIMING_KEY in items) throw new Error("storage unavailable")
+      return stored(items)
+    }) as typeof chrome.storage.session.set
+    const off: Offscreen = {
+      request: async (message) => message.kind === "browser"
+        ? { json: JSON.stringify(hello("ready")) }
+        : { json: JSON.stringify({ ok: true }), unlockTiming: TIMING },
+      lock: async () => {},
+    }
+    expect(await new LocalVault(off).page({ type: "unlock", passphrase: "right" })).toEqual({ ok: true })
+    await settle()
+  })
+
+  test("the unlock event produces one status render, not a second hello and render", async () => {
+    const unlock = Promise.withResolvers<{ ok: boolean }>()
+    const asked: VaultRequest[] = []
+    const off: Offscreen = {
+      async request(message) {
+        asked.push(message)
+        const answer = message.kind === "browser" ? hello("ready") : await unlock.promise
+        return { json: JSON.stringify(answer) }
+      },
+      async lock() {},
+    }
+    const vault = new LocalVault(off)
+    let renders = 0
+    vault.onChange(() => renders++)
+    const pending = vault.page({ type: "unlock", passphrase: "right" })
+    await settle(1)
+    vault.heard("unlocked")
+    unlock.resolve({ ok: true })
+    expect(await pending).toEqual({ ok: true })
+    expect(asked.map(({ json }) => JSON.parse(json).type)).toEqual(["unlock", "hello"])
+    expect(renders).toBe(1)
+  })
+
+  test("an unlock event after the page response reuses the page's in-flight hello", async () => {
+    const unlock = Promise.withResolvers<{ ok: boolean }>()
+    const helloReply = Promise.withResolvers<ReturnType<typeof hello>>()
+    const asked: VaultRequest[] = []
+    const vault = new LocalVault({
+      async request(message) {
+        asked.push(message)
+        return { json: JSON.stringify(message.kind === "browser" ? await helloReply.promise : await unlock.promise) }
+      },
+      lock: async () => {},
+    })
+    let renders = 0
+    vault.onChange(() => renders++)
+    const pending = vault.page({ type: "unlock", passphrase: "right" })
+    unlock.resolve({ ok: true })
+    await settle(1)
+    expect(asked.map(({ json }) => JSON.parse(json).type)).toEqual(["unlock", "hello"])
+    vault.heard("unlocked")
+    helloReply.resolve(hello("ready"))
+    expect(await pending).toEqual({ ok: true })
+    expect(asked.map(({ json }) => JSON.parse(json).type)).toEqual(["unlock", "hello"])
+    expect(renders).toBe(1)
+  })
+
+  test("a second unlock while the first's hello is in flight shares that hello", async () => {
+    const helloReply = Promise.withResolvers<ReturnType<typeof hello>>()
+    const asked: VaultRequest[] = []
+    const vault = new LocalVault({
+      async request(message) {
+        asked.push(message)
+        return { json: JSON.stringify(message.kind === "browser" ? await helloReply.promise : { ok: true }) }
+      },
+      lock: async () => {},
+    })
+    let renders = 0
+    vault.onChange(() => renders++)
+    const first = vault.page({ type: "unlock", passphrase: "right" })
+    await settle(1)
+    const second = vault.page({ type: "unlock", passphrase: "right" })
+    await settle(1)
+    vault.heard("unlocked")
+    helloReply.resolve(hello("ready"))
+    expect(await first).toEqual({ ok: true })
+    expect(await second).toEqual({ ok: true })
+    expect(asked.map(({ json }) => JSON.parse(json).type)).toEqual(["unlock", "hello", "unlock"])
+    expect(renders).toBe(1)
+  })
+
+  test("an unlock event after the page timeout still promotes the ready vault", async () => {
+    const asked: VaultRequest[] = []
+    const vault = new LocalVault({
+      request: async (message) => {
+        asked.push(message)
+        if (message.kind === "browser") return { json: JSON.stringify(hello("ready")) }
+        return new Promise(() => {})
+      },
+      lock: async () => {},
+    })
+    let renders = 0
+    vault.onChange(() => renders++)
+    jest.useFakeTimers()
+    try {
+      const pending = vault.page({ type: "unlock", passphrase: "right" })
+      jest.advanceTimersByTime(120_000)
+      expect(await pending).toEqual({ error: { code: null, message: "Shuvbolt didn't answer in time." } })
+    } finally {
+      jest.useRealTimers()
+    }
+    vault.heard("unlocked")
+    await settle()
+    expect(asked.map(({ json }) => JSON.parse(json).type)).toEqual(["unlock", "hello"])
+    expect(vault.status.state).toBe("ready")
+    expect(renders).toBe(1)
+  })
+
+  test("an unlock event survives a rejected passphrase-tries write", async () => {
+    const set = chrome.storage.session.set.bind(chrome.storage.session)
+    chrome.storage.session.set = (async (items: Record<string, unknown>) => {
+      if ("deadbolt.passphraseTries" in items) throw new Error("storage unavailable")
+      return set(items)
+    }) as typeof chrome.storage.session.set
+    const unlock = Promise.withResolvers<{ ok: boolean }>()
+    const asked: VaultRequest[] = []
+    const vault = new LocalVault({
+      request: async (message) => {
+        asked.push(message)
+        return { json: JSON.stringify(message.kind === "browser" ? hello("ready") : await unlock.promise) }
+      },
+      lock: async () => {},
+    })
+    let renders = 0
+    vault.onChange(() => renders++)
+    const pending = vault.page({ type: "unlock", passphrase: "right" })
+    await settle(1)
+    vault.heard("unlocked")
+    unlock.resolve({ ok: true })
+    expect(await pending).toEqual({ error: { code: null, message: "storage unavailable" } })
+    await settle()
+    expect(vault.status.state).toBe("ready")
+    expect(asked.map(({ json }) => JSON.parse(json).type)).toEqual(["unlock", "hello"])
+    expect(renders).toBe(1)
   })
 
   test("Record's logs never reach the vault", async () => {
@@ -404,6 +571,55 @@ test("Settings loads grace, disables it while saving, and restores the stored ch
   expect(seconds).toBe(300)
   expect(reads).toBe(2)
   expect(pane.querySelector(".note.danger:not([hidden])")?.textContent).toContain("Couldn’t save")
+})
+
+test("Settings shows the last unlock as numbers only, including worker stages and store shape", async () => {
+  fake.session[UNLOCK_TIMING_KEY] = { ...TIMING, totalMs: 621 }
+  fake.runtimeAnswer = (message) => {
+    const { type, request } = message as { type: string; request: { type: string } }
+    if (type === "db:auto-lock") return DEFAULT_AUTO_LOCK
+    if (request.type === "passkey-grace") return { ok: { seconds: 0 } }
+    return { ok: null }
+  }
+  const pane = document.createElement("div")
+  await new Settings(pane).render()
+  const text = pane.querySelector(".unlock-timing")?.textContent ?? ""
+  expect(text).toContain("621 ms total · 7.0 MB store · 4071 chunks")
+  expect(text).toContain("Argon2 119 ms · local 1 ms · engine 437 ms")
+  expect(text).toContain("Worker started earlier · 50 ms")
+  expect(text).toContain("WAL 6.9 MB · pack 0 KB")
+  expect(text).not.toMatch(/[a-f0-9]{32}/)
+})
+
+test("Settings tolerates a rejected diagnostic read and rejects every invalid number", async () => {
+  fake.runtimeAnswer = (message) => {
+    const { type, request } = message as { type: string; request: { type: string } }
+    if (type === "db:auto-lock") return DEFAULT_AUTO_LOCK
+    if (request.type === "passkey-grace") return { ok: { seconds: 0 } }
+    return { ok: null }
+  }
+  const get = chrome.storage.session.get.bind(chrome.storage.session)
+  chrome.storage.session.get = (async (key?: unknown) => {
+    if (key === UNLOCK_TIMING_KEY) throw new Error("storage unavailable")
+    return get(key as string)
+  }) as typeof chrome.storage.session.get
+  const unavailable = document.createElement("div")
+  await new Settings(unavailable).render()
+  expect(unavailable.querySelector(".unlock-timing")).toBeNull()
+  chrome.storage.session.get = get
+
+  for (const field of Object.keys({ ...TIMING, totalMs: 621 })) {
+    fake.session[UNLOCK_TIMING_KEY] = { ...TIMING, totalMs: 621, [field]: -1 }
+    const pane = document.createElement("div")
+    await new Settings(pane).render()
+    expect(pane.querySelector(".unlock-timing"), field).toBeNull()
+  }
+  for (const invalid of [Number.NaN, Number.POSITIVE_INFINITY]) {
+    fake.session[UNLOCK_TIMING_KEY] = { ...TIMING, totalMs: invalid }
+    const pane = document.createElement("div")
+    await new Settings(pane).render()
+    expect(pane.querySelector(".unlock-timing")).toBeNull()
+  }
 })
 
 describe("Waits", () => {

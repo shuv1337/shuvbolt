@@ -117,6 +117,20 @@ async fn lock_and_unlock_with_the_passphrase() {
     )
     .await;
     assert_eq!(f.device.status(), HostStatus::Ready);
+    let timing: Value = serde_json::from_str(&f.device.last_unlock_timing().unwrap()).unwrap();
+    for stage in [
+        "totalMs",
+        "kdfMs",
+        "localMs",
+        "engineMs",
+        "durableMs",
+        "publishMs",
+    ] {
+        assert!(
+            timing[stage].as_f64().is_some_and(|ms| ms >= 0.0),
+            "{stage}"
+        );
+    }
 }
 
 fn save(origin: &str, user: &str, password: &str) -> Request {

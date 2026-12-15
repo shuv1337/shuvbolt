@@ -454,4 +454,21 @@ describe("the extension's own vault", () => {
       flags.DEADBOLT_NATIVE = true
     }
   })
+
+  test("one successful unlock status paints the ready popup once", async () => {
+    try {
+      await paintStatus({ state: "locked", device: true })
+      answers["db:vault"] = { ok: true }
+      const before = paints
+      const input = root.querySelector<HTMLInputElement>("input[type=password]")!
+      input.value = "right"
+      root.querySelector("form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+      await settle()
+      expect(paints).toBe(before)
+      await paintStatus({ state: "ready", version: "0.4.0", device: true })
+      expect(paints).toBe(before + 1)
+    } finally {
+      flags.DEADBOLT_NATIVE = true
+    }
+  })
 })

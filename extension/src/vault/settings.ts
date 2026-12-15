@@ -2,12 +2,31 @@
 // now, and erasing this device.
 
 import { cleanAutoLock, IDLE_CHOICES } from "../bg/auto-lock"
+import { UNLOCK_TIMING_KEY, type UnlockTiming } from "../bg/vault-messages"
 import { h } from "../ui/dom"
 import { ask, autoLock, passkeyGrace } from "./request"
 import { button, field, heading, note, passphrasePair, secretInput } from "./ui"
 
 const idleWords = (minutes: number) => (minutes === 0 ? "Only when the browser quits" : minutes < 60 ? `After ${minutes} min unused` : `After ${minutes / 60} h unused`)
 const graceChoices = [[0, "Off"], [60, "1 min"], [300, "5 min"], [900, "15 min"], [3600, "1 h"]] as const
+const ms = (value: number | undefined) => `${Math.round(value ?? 0)} ms`
+const size = (bytes: number) => bytes < 1024 * 1024 ? `${Math.round(bytes / 1024)} KB` : `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+const TIMING_FIELDS = ["coldStart", "startupMs", "wasmMs", "idbMs", "storeBytes", "walBytes", "packBytes", "chunks", "workerMs", "kdfMs", "localMs", "engineMs", "durableMs", "publishMs", "totalMs"] as const
+
+function validTiming(value: unknown): value is UnlockTiming & { totalMs: number } {
+  if (!value || typeof value !== "object") return false
+  return TIMING_FIELDS.every((field) => typeof (value as Record<string, unknown>)[field] === "number" && Number.isFinite((value as Record<string, number>)[field]) && (value as Record<string, number>)[field] >= 0)
+}
+
+function unlockDiagnostic(timing: UnlockTiming & { totalMs: number }): HTMLElement {
+  return h("div", { class: "panel unlock-timing" },
+    heading("Last unlock", `${ms(timing.totalMs)} total · ${size(timing.storeBytes)} store · ${timing.chunks} chunks`),
+    h("p", { class: "muted" }, `Worker ${ms(timing.workerMs)}`),
+    h("p", { class: "muted" }, `Argon2 ${ms(timing.kdfMs)} · local ${ms(timing.localMs)} · engine ${ms(timing.engineMs)} · durable ${ms(timing.durableMs)} · publish ${ms(timing.publishMs)}`),
+    h("p", { class: "muted" }, `Worker started ${timing.coldStart ? "during this unlock" : "earlier"} · ${ms(timing.startupMs)} · Wasm ${ms(timing.wasmMs)} · IndexedDB ${ms(timing.idbMs)}`),
+    h("p", { class: "muted" }, `WAL ${size(timing.walBytes)} · pack ${size(timing.packBytes)}`),
+  )
+}
 
 export class Settings {
   private said: { text: string; danger: boolean } | null = null
@@ -15,7 +34,10 @@ export class Settings {
   constructor(private pane: HTMLElement) {}
 
   async render() {
-    const setting = cleanAutoLock(await autoLock())
+    const [settingValue, stored] = await Promise.all([autoLock(), chrome.storage.session.get(UNLOCK_TIMING_KEY).catch(() => ({}))])
+    const value = (stored as Record<string, unknown>)[UNLOCK_TIMING_KEY]
+    const timing = validTiming(value) ? value : undefined
+    const setting = cleanAutoLock(settingValue)
     const idle = h("select", { class: "choose", "aria-label": "Lock" }, ...IDLE_CHOICES.map((m) => h("option", { value: String(m), ...(m === setting.idleMinutes ? { selected: "" } : {}) }, idleWords(m))))
     const withSystem = h("input", { type: "checkbox", ...(setting.withSystem ? { checked: "" } : {}) })
     const save = () => void autoLock({ idleMinutes: Number(idle.value), withSystem: withSystem.checked })
@@ -75,6 +97,7 @@ export class Settings {
       field("Passkey verification grace", grace),
       h("p", { id: "passkey-grace-help", class: "muted" }, "Off by default. When enabled, unlocking Shuvbolt or verifying a passkey starts a timer in this browser only. Each passkey still needs a click, which doesn’t extend the timer. Locking Shuvbolt or your screen, or changing this setting or your passphrase, resets it."),
       graceError,
+      ...(timing ? [unlockDiagnostic(timing)] : []),
       this.changePassphrase(),
       this.erase(),
     )
