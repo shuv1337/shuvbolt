@@ -256,6 +256,8 @@ async fn a_new_device_joins_with_the_code_another_shows_and_items_replicate() {
     .await;
     assert_eq!(arrived["vault"], "personal");
     assert_eq!(arrived["inviter"], "Chrome on Linux");
+    assert!(arrived["joinBytes"].as_u64().unwrap() > 0);
+    assert!(arrived["joinGapMs"].as_f64().unwrap().is_finite());
     // The vault waits in memory: nothing is stored before the passphrase.
     assert!(b_files.paths().is_empty(), "{:?}", b_files.paths());
     let status = ok(&b.device, json!({"type": "status"})).await;
@@ -350,6 +352,7 @@ async fn browser_requests_wait_only_for_their_own_writes() {
         "the write was acknowledged before its flush"
     );
     assert!(matches!(write.await, Body::Save { .. }));
+    assert!(f.device.files().is_durable());
 }
 
 /// A device showing a code, and its wait for the device that uses it.

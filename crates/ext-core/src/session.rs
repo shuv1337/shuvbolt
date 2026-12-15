@@ -207,8 +207,13 @@ impl Session {
         let started = Instant::now();
         self.store.files().durable_through(target).await;
         let elapsed = started.elapsed().as_secs_f64() * 1_000.0;
-        let mut diagnostics = lock(&self.diagnostics);
-        diagnostics.durable_wait_ms = diagnostics.durable_wait_ms.max(elapsed);
+        if let Some(mut diagnostics) = self.diagnostic_window() {
+            diagnostics.durable_wait_ms = diagnostics.durable_wait_ms.max(elapsed);
+        }
+    }
+
+    fn diagnostic_window(&self) -> Option<MutexGuard<'_, Diagnostics>> {
+        (self.started.elapsed() < Duration::from_secs(60)).then(|| lock(&self.diagnostics))
     }
 
     #[cfg(all(target_family = "wasm", target_os = "unknown"))]
@@ -217,23 +222,29 @@ impl Session {
     }
 
     pub(crate) fn sync_tried(&self) {
-        lock(&self.diagnostics).sync_peers_tried += 1;
+        if let Some(mut diagnostics) = self.diagnostic_window() {
+            diagnostics.sync_peers_tried += 1;
+        }
     }
 
     pub(crate) fn sync_reached(&self) {
-        lock(&self.diagnostics).sync_peers_reached += 1;
+        if let Some(mut diagnostics) = self.diagnostic_window() {
+            diagnostics.sync_peers_reached += 1;
+        }
     }
 
     pub(crate) fn sync_in(&self, frames: usize, bytes: usize) {
-        let mut diagnostics = lock(&self.diagnostics);
-        diagnostics.sync_frames_in += frames as u64;
-        diagnostics.sync_bytes_in += bytes as u64;
+        if let Some(mut diagnostics) = self.diagnostic_window() {
+            diagnostics.sync_frames_in += frames as u64;
+            diagnostics.sync_bytes_in += bytes as u64;
+        }
     }
 
     pub(crate) fn sync_out(&self, bytes: usize) {
-        let mut diagnostics = lock(&self.diagnostics);
-        diagnostics.sync_frames_out += 1;
-        diagnostics.sync_bytes_out += bytes as u64;
+        if let Some(mut diagnostics) = self.diagnostic_window() {
+            diagnostics.sync_frames_out += 1;
+            diagnostics.sync_bytes_out += bytes as u64;
+        }
     }
 
     /// Time since unlock, for the passwords made for pages.

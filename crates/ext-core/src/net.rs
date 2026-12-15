@@ -372,7 +372,6 @@ async fn attempt(
     mut kept: Option<SyncConnection>,
     session: Weak<Session>,
 ) -> (DeviceId, Attempt, Option<SyncConnection>) {
-    let mut reached = false;
     loop {
         let (conn, reused) = match kept.take() {
             Some(conn) => (conn, true),
@@ -382,12 +381,14 @@ async fn attempt(
                 Err(_) => return (id, Attempt::Unreachable, None),
             },
         };
-        if !reached && let Some(session) = session.upgrade() {
+        if !reused && let Some(session) = session.upgrade() {
             session.sync_reached();
-            reached = true;
         }
         return match timeout(PEER_SYNC_TIMEOUT, conn.sync()).await {
             Ok(Ok(outcome)) => {
+                if reused && let Some(session) = session.upgrade() {
+                    session.sync_reached();
+                }
                 if outcome.sent + outcome.received > 0 {
                     debug!(peer = %id, sent = outcome.sent, received = outcome.received, "synced");
                 }

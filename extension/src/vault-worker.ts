@@ -6,6 +6,7 @@
 
 import type { UnlockTiming, WorkerDiagnostics, WorkerRequest, WorkerResponse } from "./bg/vault-messages"
 import { openStore, persist, readChunks } from "./vault/idb"
+import { WorkerDiagnosticWindow } from "./vault/worker-diagnostic"
 
 declare const DEADBOLT_E2E: boolean
 
@@ -53,28 +54,11 @@ function unlockTiming(request: WorkerRequest, json: string, running: RunningCore
 let core: Promise<RunningCore> | null = null
 /** Set once the engine trapped: its memory is unusable, so nothing more runs here. */
 let dead: string | null = null
-let workerStallMs = 0
-let monitorUntil = 0
-let monitorTimer: ReturnType<typeof setTimeout> | undefined
+const diagnosticWindow = new WorkerDiagnosticWindow()
 
-function monitorFirstMinute() {
-  monitorUntil = performance.now() + 60_000
-  workerStallMs = 0
-  let last = performance.now()
-  clearTimeout(monitorTimer)
-  const tick = () => {
-    const now = performance.now()
-    workerStallMs = Math.max(workerStallMs, now - last - 50)
-    last = now
-    if (now < monitorUntil) monitorTimer = setTimeout(tick, 50)
-  }
-  monitorTimer = setTimeout(tick, 50)
-}
-
-function diagnostics(running: RunningCore): WorkerDiagnostics | undefined {
+function diagnostics(running: RunningCore, started: number): WorkerDiagnostics | undefined {
   try {
-    const value = JSON.parse(running.device.diagnostics() ?? "null") as Omit<WorkerDiagnostics, "workerStallMs"> | null
-    return value ? { ...value, workerStallMs } : undefined
+    return diagnosticWindow.sample(started, () => JSON.parse(running.device.diagnostics() ?? "null") as Omit<WorkerDiagnostics, "workerStallMs">)
   } catch {
     return undefined
   }
@@ -139,6 +123,7 @@ self.addEventListener("error", (event: ErrorEvent) => {
 
 scope.onmessage = async (event) => {
   const request = event.data
+  const requestAt = performance.now()
   if (dead) return scope.postMessage({ id: request.id, error: dead, fatal: true })
   const coldStart = core === null
   let running: RunningCore
@@ -152,13 +137,16 @@ scope.onmessage = async (event) => {
   const { device } = running
   try {
     if (request.kind === "lock") {
+      diagnosticWindow.stop()
       device.lock()
       return scope.postMessage({ id: request.id, json: "null" })
     }
     const json = request.kind === "page" ? await device.page(request.json) : await device.browser(request.json)
     const timing = unlockTiming(request, json, running, coldStart)
-    if (timing) monitorFirstMinute()
-    const diagnostic = diagnostics(running)
+    const pageType = request.kind === "page" ? (JSON.parse(request.json) as { type?: string }).type : undefined
+    if (timing) diagnosticWindow.start()
+    if (pageType === "forget") diagnosticWindow.stop()
+    const diagnostic = diagnostics(running, timing ? performance.now() : requestAt)
     scope.postMessage({ id: request.id, json, ...(timing ? { unlockTiming: timing } : {}), ...(diagnostic ? { diagnostics: diagnostic } : {}) })
   } catch (err) {
     // A trap (a Rust panic is one) leaves the engine's memory half-changed.
