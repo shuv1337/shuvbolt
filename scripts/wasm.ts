@@ -202,8 +202,16 @@ if (!wasmBindgenBin) {
 
 // Browser downloads favour size; keep the native release profile unchanged.
 // Apply this to dependencies too, including the public-suffix lookup tables.
+const buildCommand = ["cargo", "build", "-p", pkgName, "--target", "wasm32-unknown-unknown", "--release", "--locked"]
+if (pkgName === "deadbolt-ext-core") {
+  // Unlock derives a key and verifies every stored frame. Keep only this
+  // extension build's crypto fast inside the otherwise size-first Wasm build.
+  for (const dependency of ["curve25519-dalek", "ed25519-dalek", "sha2", "argon2", "blake2"]) {
+    buildCommand.push("--config", `profile.release.package.${dependency}.opt-level=3`)
+  }
+}
 const build = Bun.spawnSync(
-  ["cargo", "build", "-p", pkgName, "--target", "wasm32-unknown-unknown", "--release", "--locked"],
+  buildCommand,
   {
     cwd: repoRoot,
     env: { ...env, CARGO_PROFILE_RELEASE_OPT_LEVEL: "z" },

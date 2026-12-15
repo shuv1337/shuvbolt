@@ -8,6 +8,31 @@ const WANT_VERSION = "0.2.129"
 const WRONG_VERSION = "0.2.130"
 const CRATE_DIR = "crates/fake-wasm"
 const OUT_DIR = "out-wasm"
+const SPEED_CRATES = ["curve25519-dalek", "ed25519-dalek", "sha2", "argon2", "blake2"]
+
+test("every speed override is still in ext-core's wasm32 dependency graph", () => {
+  const run = Bun.spawnSync(
+    ["cargo", "metadata", "--format-version", "1", "--filter-platform", "wasm32-unknown-unknown", "--locked"],
+    { cwd: REPO_ROOT, stdout: "pipe", stderr: "pipe" },
+  )
+  expect(run.exitCode).toBe(0)
+  const metadata = JSON.parse(new TextDecoder().decode(run.stdout)) as {
+    packages: Array<{ id: string; name: string }>
+    resolve: { nodes: Array<{ id: string; dependencies: string[] }> }
+  }
+  const root = metadata.packages.find((pkg) => pkg.name === "deadbolt-ext-core")!
+  const nodes = new Map(metadata.resolve.nodes.map((node) => [node.id, node.dependencies]))
+  const seen = new Set<string>()
+  const pending = [root.id]
+  while (pending.length) {
+    const id = pending.pop()!
+    if (seen.has(id)) continue
+    seen.add(id)
+    pending.push(...(nodes.get(id) ?? []))
+  }
+  const names = new Set(metadata.packages.filter((pkg) => seen.has(pkg.id)).map((pkg) => pkg.name))
+  for (const dependency of SPEED_CRATES) expect(names.has(dependency), dependency).toBe(true)
+}, 120_000)
 
 type ScriptRunner = {
   readonly name: "wasm.sh" | "wasm.ts"
@@ -71,12 +96,13 @@ function makeWasmBindgenStub(
   writeExecutable(filePath, script)
 }
 
-function makeCargoStub(filePath: string, targetDir: string): void {
+function makeCargoStub(filePath: string, targetDir: string, buildLog: string): void {
   const script = [
     "#!/bin/sh",
     "set -eu",
     'case "${1:-}" in',
     "  build)",
+    `    printf '%s\\n%s\\n' "$*" "\${CARGO_PROFILE_RELEASE_OPT_LEVEL:-}" > '${buildLog}'`,
     `    mkdir -p '${targetDir}/wasm32-unknown-unknown/release'`,
     `    : > '${targetDir}/wasm32-unknown-unknown/release/fake_wasm.wasm'`,
     "    exit 0",
@@ -120,11 +146,11 @@ type Fixture = {
     runner: ScriptRunner,
     extraEnv?: Record<string, string | undefined>,
     opts?: { readonly cwd?: string },
-  ) => { readonly exitCode: number; readonly stdout: string; readonly stderr: string; readonly selected: string | null }
+  ) => { readonly exitCode: number; readonly stdout: string; readonly stderr: string; readonly selected: string | null; readonly build: string }
   readonly cleanup: () => void
 }
 
-function createFixture(): Fixture {
+function createFixture(packageName = "fake-wasm"): Fixture {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "shuvbolt-wasm-test-"))
   try {
     const repoRoot = path.join(tmpRoot, "repo")
@@ -134,6 +160,7 @@ function createFixture(): Fixture {
     const fakeCargoHome = path.join(tmpRoot, "cargo-home")
     const fakeXdgCache = path.join(tmpRoot, "xdg-cache")
     const targetDir = path.join(tmpRoot, "target")
+    const buildLog = path.join(tmpRoot, "cargo-build.txt")
     const outDir = path.join(repoRoot, OUT_DIR)
 
     fs.mkdirSync(path.join(repoRoot, "scripts"), { recursive: true })
@@ -153,7 +180,7 @@ function createFixture(): Fixture {
       path.join(repoRoot, CRATE_DIR, "Cargo.toml"),
       [
         "[package]",
-        'name = "fake-wasm"',
+        `name = "${packageName}"`,
         'version = "0.1.0"',
         "",
         "[dependencies]",
@@ -162,7 +189,7 @@ function createFixture(): Fixture {
       ].join("\n"),
     )
 
-    makeCargoStub(path.join(fakeBin, "cargo"), targetDir)
+    makeCargoStub(path.join(fakeBin, "cargo"), targetDir, buildLog)
 
     const run: Fixture["run"] = (runner, extraEnv = {}, opts = {}) => {
       fs.rmSync(outDir, { recursive: true, force: true })
@@ -192,6 +219,7 @@ function createFixture(): Fixture {
         stdout: new TextDecoder().decode(res.stdout),
         stderr: new TextDecoder().decode(res.stderr),
         selected,
+        build: fs.existsSync(buildLog) ? fs.readFileSync(buildLog, "utf8") : "",
       }
     }
 
@@ -216,6 +244,25 @@ function createFixture(): Fixture {
 describe.skipIf(process.platform === "win32")("scripts/wasm.{sh,ts} pinned wasm-bindgen resolution", () => {
   for (const runner of RUNNERS) {
     describe(runner.name, () => {
+      test("speed overrides apply to ext-core's Wasm build only", () => {
+        for (const [packageName, optimized] of [["deadbolt-ext-core", true], ["deadbolt-send-web", false]] as const) {
+          const fx = createFixture(packageName)
+          try {
+            makeWasmBindgenStub(path.join(fx.fakeBin, "wasm-bindgen"), { id: "path", version: WANT_VERSION })
+            const res = fx.run(runner)
+            expect(res.exitCode).toBe(0)
+            expect(res.build).toContain("--release")
+            expect(res.build.split("\n")[1]).toBe("z")
+            for (const dependency of SPEED_CRATES) {
+              const config = `--config profile.release.package.${dependency}.opt-level=3`
+              expect(res.build.includes(config)).toBe(optimized)
+            }
+          } finally {
+            fx.cleanup()
+          }
+        }
+      })
+
       test("$WASM_BINDGEN matching want wins over wrong-version wasm-bindgen on PATH", () => {
         const fx = createFixture()
         try {
