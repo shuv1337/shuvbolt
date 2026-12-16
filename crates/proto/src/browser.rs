@@ -25,6 +25,7 @@ use ts_rs::TS;
 
 use crate::daemon::{self, Fill, FormKind, Secret, SignIn, SiteField, SiteStatus, SiteValues};
 
+pub mod diag;
 mod passkeys;
 #[cfg(test)]
 mod tests;
@@ -308,12 +309,15 @@ pub struct Entry {
     pub sign_in: Option<EntrySignIn>,
 }
 
-/// A save's provider link: the provider's id and the login (a ref) it signs
-/// in with.
+/// A save's provider link: the provider's id, and optionally the login (a
+/// ref) it signs in with. When `account` is absent, the login records the
+/// sign-in provider alone (`sign-in-with`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct EntrySignIn {
     pub provider: String,
-    pub account: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub account: Option<String>,
 }
 
 /// One message from the host: its `id` (none on a pushed change) and body.

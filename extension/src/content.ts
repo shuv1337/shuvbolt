@@ -1,21 +1,25 @@
+import type { DiagReason } from "./protocol"
+import { failure } from "./bg/diag"
+import { reportDiagnostic, watchErrors } from "./diagnostics"
 import { emailTileId, chooserHit } from "./content/chooser"
-import { isChooserPage, isSignInPage, providerForPage } from "./signin"
+import { isAccountPage, isChooserPage, isSignInPage, pageAccountOf, providerForPage } from "./signin"
 // Content script, in every frame of http(s) pages: finds login forms, opens
 // the inline menu on their fields, applies fills, and hands what the user
 // submitted to the background so it can offer to save it. Scheduling and
 // submit tracking are ported from Foyer (github.com/R44VC0RP/foyer,
 // src/content.ts, by Ryan Vogel), without its sign-in recording.
 
-import { asksNewPassword, isVisible, ownerOf, scanPage, type Field } from "./content/detect"
+import { asksNewPassword, controlText, isVisible, ownerOf, providerForControl, scanPage, type Field } from "./content/detect"
 import { SIGNIN_SETTING, signInOn } from "./auth-state"
 import { authReport, SIGN_OUT, signInSignal, takeSignInAction } from "./content/auth-state"
 import { initFrameChecks } from "./content/embed"
 import { scanForms, type FormField } from "./content/forms"
-import { scanGraph, type FormGraph } from "./content/graph"
+import { formRegion, scanGraph, type FormGraph } from "./content/graph"
 import { applySiteRecipes, buildSiteRecipe, RecipeAsks, recipeSubmit } from "./content/recipe"
 import { readSubmitted } from "./content/formfill"
 import { manualFields, withManual } from "./content/manual"
 import { fillable, ownValue, rendered, trackUserInput } from "./content/fill"
+import { alreadySaved, passwordStep } from "./content/password"
 import { generatedId } from "./content/generate"
 import { closeMenu, initMenu, markSubmitted, menuHost, noteSubmitGesture, ownPill, refreshMenu, send, stepped } from "./content/inline"
 import { matchesFilledForm } from "./content/inline/fill"
@@ -68,6 +72,7 @@ let lastUrl = location.href
 let quietTimer: number | undefined
 /** The URL (and step) the background was last told settled for, and the login form then, so it's told once a sign-in. */
 let settledFor: Settle | null = null
+let reportedChipAccount = ""
 let afterSubmitTimer: number | undefined
 let lastSubmitAt = 0
 /** This document's submits so far: a failure names the one it's about. */
@@ -223,6 +228,21 @@ function scan() {
   learnScanned()
   if (offerSignIn && isTop) askAboutSignIn()
 
+  // On a verified provider sign-in step (Google/Apple/Microsoft), report a
+  // visible account chip once per document so passkey/2FA/cookie flows can
+  // link the exact provider account without needing a password submit.
+  if (isAccountPage(location.href)) {
+    const p = providerForPage(location.href)
+    if (p && isSignInPage(p, location.href)) {
+      const chip = [...document.querySelectorAll("[data-profile-identifier]")].find((c) => c.getClientRects().length > 0)
+      const acct = pageAccountOf(chip?.textContent?.slice(0, 501))
+      if (acct && acct !== reportedChipAccount) {
+        reportedChipAccount = acct
+        void send({ type: "db:sso-account", account: acct, chooser: false })
+      }
+    }
+  }
+
   // Autofocused login fields get the menu once the form is recognised.
   const active = deepActiveElement()
   if (active instanceof HTMLInputElement && fields.some((f) => f.el === active)) refreshMenu(active)
@@ -296,6 +316,15 @@ async function report(always: boolean) {
 /** The background's messages to this frame's page scan (the menu, the frame checks and the rest hear their own). */
 const onMessage = (message: ToContent, _sender: chrome.runtime.MessageSender, respond: (reply?: unknown) => void): true | void => {
   if ((message?.type === "db:fill" && message.automatic) || message?.type === "db:provider-act") submittedForm = undefined
+  if (message?.type === "db:password") {
+    if (!isTop || !offerSignIn) return void respond("sign_in_off")
+    let reason: DiagReason = "page_changed"
+    void passwordStep(message, code => { reason = code }).then(
+      result => respond(result || reason),
+      err => respond(failure(err)),
+    )
+    return true
+  }
   if (message?.type === "db:auth-probe") {
     if (!isTop || !offerSignIn) return void respond(null)
     return void respond(authReport(state, message.fresh === true, message.agent === true))
@@ -343,6 +372,13 @@ const onMessage = (message: ToContent, _sender: chrome.runtime.MessageSender, re
     if (isTop || !formFields.length) return void respond(null)
     void readSubmitted(formFields, menuHost()).then(respond, () => respond(null))
     return true
+  }
+  if (message?.type === "db:sso-check") {
+    if (!isTop) return void respond(false)
+    settledFor = null
+    window.clearTimeout(quietTimer)
+    scheduleScan()
+    return void respond(true)
   }
   if (message?.type === "db:probe") {
     let sandboxed = self.origin === "null"
@@ -456,14 +492,14 @@ function watchShadowRoots(roots: Array<Document | ShadowRoot>) {
  * submits a login form. The background keeps it in memory for a few minutes
  * to offer a save once the sign-in goes through, and drops it after.
  */
-async function submitted() {
+function submitted() {
   const now = Date.now()
   if (now - lastSubmitAt < 800 || !fields.length) return
   lastSubmitAt = now
   const matches = (f: Field, role: Field["role"] | Field["role"][]) => (Array.isArray(role) ? role.includes(f.role) : f.role === role)
   // Usernames are often filled in by the site itself; passwords count only
   // if they're what was last typed or filled (see ownValue). Values are read
-  // now, at the submit, and compared after.
+  // and checked synchronously: a postback may destroy this document.
   const username = fields.find((f) => matches(f, IDENTIFIER_ROLES) && f.el.value)?.el.value
   const read = (role: Field["role"]) => {
     const f = fields.find((x) => matches(x, role) && x.el.value)
@@ -471,21 +507,25 @@ async function submitted() {
   }
   // Sign-up and change-password forms: the new password (first box; the
   // confirmation must match it or the site rejects the form anyway).
-  const [password, newPassword] = await Promise.all([read("password"), read("new-password")])
+  const password = read("password")
+  const newPassword = read("new-password")
+  if (newPassword && fields.some(f => f.role === "new-password" && f.el.value !== newPassword)) return
+  if (alreadySaved(newPassword ?? password)) return
   // A username alone still counts: email-first sign-ins submit it a step
   // before the password, and no check runs without one.
   if (!username && !password && !newPassword) return
   const roles = [...new Set(fields.map((f) => f.role))]
   // A generated password stays with the daemon: name it instead (including when filled into a lone password box).
   const generatedNew = generatedId(newPassword)
-  const generatedPw = !newPassword ? generatedId(password) : undefined
+  const generatedPw = generatedId(password)
   const generated = generatedNew ?? generatedPw
+  const sameAsNew = !!newPassword && password === newPassword
   const effectiveKind = kind ?? (manual.length ? "login" : null)
   const attempt = ++submission
   // This submit's sign-in is its own: whatever the page settles as next is
   // news, even on a URL a sign-in here settled for already.
   settledFor = null
-  send({ type: "db:capture", username, password: generatedPw ? undefined : password, newPassword: generatedNew ? undefined : newPassword, generated, title: document.title, kind: effectiveKind, roles, submission: attempt })
+  send({ type: "db:capture", username, password: generatedPw || sameAsNew ? undefined : password, newPassword: generatedNew ? undefined : newPassword, generated, title: document.title, kind: effectiveKind, roles, submission: attempt })
   watchForFailure(effectiveKind, roles, attempt)
 }
 
@@ -621,7 +661,7 @@ let submitGestureAt = -Infinity
 function captured() {
   noteSubmitShell()
   scheduleScan()
-  void submitted()
+  submitted()
   settleAfterSubmit()
 }
 
@@ -698,7 +738,19 @@ function gesture() {
   noteSubmitGesture()
 }
 
+// SPA buttons and WebForms link buttons often post without a submit
+// event. Only a trusted click in the password cluster counts.
+const SAVES_PASSWORD = /^(?:reset|set|change|update|save|create)(?: (?:my|your|new))? password\b|^save(?: changes)?$|^create account$|^sign up$/i
 const SUBMITS = 'button:not([type]), button[type="submit"], input[type="submit"], input[type="image"]'
+
+function passwordButton(node: Element) {
+  if (!node.matches("button, input[type=button], [role=button], a[href]") || !SAVES_PASSWORD.test(controlText(node))) return false
+  return fields.some(({ el, owner, role }) => {
+    if (role !== "new-password") return false
+    if (!owner.form) return el.closest("dialog, [role=dialog], main, section")?.contains(node)
+    return owner.form === node.closest("form") && formRegion(el, owner.form) === formRegion(node, owner.form)
+  })
+}
 
 function onClick(event: MouseEvent) {
   if (!event.isTrusted) return
@@ -713,8 +765,15 @@ function onClick(event: MouseEvent) {
     const click = formsSubmitClick(node)
     if (click) formsSubmitted(click.form, click.control)
   }
-  const control = node?.closest("a, button")
-  if (offerSignIn && isTop && control instanceof HTMLElement && isVisible(control) &&
+  const control = node?.closest("a, button, [role=button]")
+  if (isTop && control instanceof HTMLElement && isVisible(control) && !control.matches(":disabled, [aria-disabled=true]")) {
+    const label = controlText(control)
+    if (!SIGN_OUT.test((control.getAttribute("aria-label") || control.textContent || "").trim())) {
+      const chosen = providerForControl(control, label)
+      if (chosen) void send({ type: "db:sso-intent", provider: chosen })
+    }
+  }
+  if (offerSignIn && isTop && control instanceof HTMLElement && control.matches("a, button") && isVisible(control) &&
       !control.matches(":disabled, [aria-disabled=true]") && SIGN_OUT.test((control.getAttribute("aria-label") || control.textContent || "").trim())) {
     const box = control.getBoundingClientRect()
     const hit = event.detail === 0 ? deepActiveElement() === control :
@@ -730,16 +789,26 @@ function onClick(event: MouseEvent) {
       captured()
       return stepSubmitted()
     }
-    // Any submit button of the login form lets the submit event that follows count as the user's.
-    if (node.matches(SUBMITS) && fields.some((f) => (node as Element).closest("form")?.contains(f.el))) return gesture()
+    if (passwordButton(node)) return captured()
+    // A secondary submitter may post via form.submit(), with no submit
+    // event. Capture it too, but don't advance a session on this alone.
+    if ((node instanceof HTMLInputElement || node instanceof HTMLButtonElement) && node.matches(SUBMITS) &&
+        node.form && submitsFields(node.form, node)) {
+      gesture()
+      return captured()
+    }
   }
+}
+
+function submitsFields(form: HTMLFormElement, submitter: HTMLElement | null) {
+  return fields.some(f => f.owner.form === form && (!submitter || formRegion(f.el, form) === formRegion(submitter, form)))
 }
 
 function onSubmit(event: Event) {
   if (!event.isTrusted) return
   const form = realTarget(event)
   if (form instanceof HTMLFormElement) formsSubmitted(form, (event as SubmitEvent).submitter)
-  if (!(form instanceof HTMLFormElement) || !fields.some((f) => form.contains(f.el))) return
+  if (!(form instanceof HTMLFormElement) || !submitsFields(form, (event as SubmitEvent).submitter)) return
   submittedForm = form
   captured()
   if (performance.now() - submitGestureAt <= GESTURE_WINDOW_MS) stepSubmitted()
@@ -795,6 +864,7 @@ const state = { targets: () => fields, form: () => formId, kind: () => kind, res
 // does nothing; an orphan of an earlier build has retired by now, or does
 // the moment it's told (content/lifetime.ts).
 if (arrive()) {
+  watchErrors("content.js", (reason, line) => reportDiagnostic({ type: "db:diag", event: "content_error", reason, line }), scoped())
   // First, while it's still document_start: the hook is waiting for its
   // port. Never for a script injected after the page's own ran: the page
   // could take the port (content/passkeys.ts), so its passkeys stay the

@@ -1060,7 +1060,7 @@ describe("passphrase user verification (no Touch ID)", () => {
     void call("get", pageSender(), 5, get({ mediation: "conditional", userVerification: "required" })).then((r) => (seen.reply = r))
     for (let i = 0; i < 20 && !passkeys.menuPasskeys(target, "username").length; i++) await tick()
     expect(passkeys.menuPasskeys(target, "username")).toEqual([{ ref: REF, vault: "Personal", username: "alex" }])
-    expect(await passkeys.menuPick(target, REF)).toEqual({ ok: true })
+    expect(await passkeys.menuPick(target, REF)).toEqual({ ok: true, continues: true })
     const prompt = await prompted()
     expect(prompt).toMatchObject({ kind: "get", passphrase: true, passkeys: [{ ref: REF, username: "alex" }] })
     expect(await passkeys.choose(1, prompt.id, { action: "use", ref: REF, passphrase: PASSPHRASE })).toEqual({ ok: true })
@@ -1116,7 +1116,7 @@ describe("recent passkey verification", () => {
     const reply = call("get", pageSender(), 1, get({ userVerification: "required", mediation: "conditional" }))
     for (let i = 0; i < 20 && !passkeys.menuPasskeys(target, "username").length; i++) await tick()
     h.answers.verified = active
-    expect(await passkeys.menuPick(target, REF)).toEqual({ ok: true })
+    expect(await passkeys.menuPick(target, REF)).toEqual(active ? { ok: true } : { ok: true, continues: true })
     if (active) {
       expect(passkeys.prompt(1)).toBeUndefined()
       expect(h.requests.at(-1)).not.toHaveProperty("passphrase")

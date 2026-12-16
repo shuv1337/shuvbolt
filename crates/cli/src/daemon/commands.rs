@@ -639,7 +639,7 @@ impl Daemon {
                             title: &title,
                             url: &url,
                             provider: &provider,
-                            account: &account,
+                            account: account.as_ref(),
                             test_hosts: crate::config::test_env("DEADBOLT_TEST_PROVIDER_HOSTS")
                                 .as_deref()
                                 == Some("1"),
@@ -701,6 +701,26 @@ impl Daemon {
             Command::BrowserProfile => self.browser_profile(ctx.caller, ctx.profile),
             Command::BrowserProfiles => self.browser_profiles(),
             Command::BrowserForget { id } => self.browser_forget(&id),
+            Command::BrowserSetPassword {
+                origin,
+                vault,
+                item,
+                title,
+                username,
+                purpose,
+            } => {
+                self.browser_set_password(
+                    ctx.caller,
+                    ctx.conv,
+                    &origin,
+                    vault.as_deref(),
+                    item.as_deref(),
+                    title.as_deref(),
+                    username.as_deref(),
+                    &purpose,
+                )
+                .await
+            }
             Command::BrowserFill {
                 origin,
                 vault,

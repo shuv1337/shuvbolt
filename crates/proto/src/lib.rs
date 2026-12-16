@@ -24,11 +24,11 @@ pub mod typescript;
 /// one; `deadbolt_client::ensure_running` replaces an older daemon and
 /// refuses a newer one. Bump it on any change to [`daemon`]'s messages.
 /// Shuvbolt reserves versions from 1,000,000 for its distinct schemas.
-pub const DAEMON_PROTOCOL_VERSION: u32 = 1_000_048;
+pub const DAEMON_PROTOCOL_VERSION: u32 = 1_000_049;
 
 /// The browser native messaging protocol's version, sent as `protocol` in
 /// the host's `hello` reply and checked by the extension (`PROTOCOL` in
 /// `extension/src/gen/proto.ts`). Bump it on a change to [`browser`]'s
 /// messages that an extension of the old version would misread.
 /// Uses the same reserved Shuvbolt range as the daemon protocol.
-pub const BROWSER_PROTOCOL_VERSION: u32 = 1_000_007;
+pub const BROWSER_PROTOCOL_VERSION: u32 = 1_000_008;

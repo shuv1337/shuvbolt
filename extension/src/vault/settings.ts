@@ -1,6 +1,7 @@
 // Settings: when the vault locks by itself, the passphrase, Lock and Sync
 // now, and erasing this device.
 
+import { confirmAction } from "../ui/destructive"
 import { cleanAutoLock, IDLE_CHOICES } from "../bg/auto-lock"
 import { JOIN_TIMING_KEY, UNLOCK_TIMING_KEY, type JoinTiming, type UnlockTiming } from "../bg/vault-messages"
 import { h } from "../ui/dom"
@@ -146,8 +147,7 @@ export class Settings {
   private erase(): HTMLElement {
     const passphrase = secretInput("Passphrase", "current-password")
     const erase = h("button", { class: "btn danger", type: "button" }, "Erase this device")
-    erase.addEventListener("click", async () => {
-      if (!confirm("Erase everything Shuvbolt holds in this browser? Your other devices keep the vault; remove this one from them too.")) return
+    confirmAction(erase, "Erase this browser’s copy? Your other devices keep the vault. Remove this device from them too.", "Erase this device", async () => {
       try {
         await ask("forget", { passphrase: passphrase.input.value })
         location.reload()

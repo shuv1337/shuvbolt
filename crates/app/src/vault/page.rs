@@ -4,7 +4,7 @@
 //! The import view, the form and the notices take the same place.
 
 use deadbolt_proto::daemon::{FieldInfo, ItemInfo};
-use rune::{Anim, Color, Edge, El, TextStyle, Transition, col, el, row, text};
+use rune::{Anim, Color, Cursor, Edge, El, TextStyle, Transition, col, el, row, text};
 use rune_kit::{IconButton, IconButtonVariant, Kit, RollingText, ToastRegion};
 
 use crate::model::{
@@ -12,7 +12,8 @@ use crate::model::{
 };
 use crate::view::theme::{PAGE_W, TITLE};
 use crate::view::{
-    copy_line, item_fields, masked_secret, replace, reveal_button, scroll_col, status_pill, tnum,
+    copy_line, display_field_value, item_fields, masked_secret, replace, reveal_button, scroll_col,
+    status_pill, tnum,
 };
 
 /// A field: its label over one line of value.
@@ -323,31 +324,71 @@ fn is_copied(s: &App, item: &str, field: &str) -> bool {
         .is_some_and(|c| c.item == item && c.field == field && c.cleared_at.is_none())
 }
 
-/// A field's copy button; its glyph becomes a check while the field is on
-/// the clipboard.
-fn copy_button(k: &Kit, item: &str, name: &str, title: &str, noun: &str, copied: bool) -> El {
+struct CopyControls {
+    target: El,
+    button: El,
+}
+
+/// The field surface and its button share one action. Keep them siblings so
+/// the eye and other controls never dispatch a second press to the field.
+fn copy_controls(
+    k: &Kit,
+    item: &str,
+    name: &str,
+    title: &str,
+    noun: &str,
+    copied: bool,
+) -> CopyControls {
+    const COPY_HELP_DELAY: f64 = 0.6;
+
+    let (id, n) = (item.to_owned(), name.to_owned());
+    let copy = move |s: &mut App, tx: &mut rune::Tx| {
+        // A page held over a new selection (`App::page_view`) acts on nothing.
+        if s.selected.as_deref() == Some(id.as_str()) {
+            s.copy_field(&n, tx);
+        }
+    };
+    let group = format!("copy-{item}-{name}");
+    let target = el()
+        .key("copy-target")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .hover_group_shared(group.clone())
+        .hover_group_pointer()
+        .focusable(false)
+        .preserve_focus_on_press(true)
+        .a11y_hidden()
+        .cursor(Cursor::Pointer)
+        .help("Click to copy")
+        .help_delay(COPY_HELP_DELAY)
+        .on_press_tx(copy.clone());
     let glyph = if copied {
         k.glyph.check_small
     } else {
         k.glyph.copy
     };
-    let (id, n) = (item.to_owned(), name.to_owned());
-    IconButton::new(glyph)
-        .variant(IconButtonVariant::GhostMuted)
+    let button = IconButton::new(glyph)
+        .variant(IconButtonVariant::Ghost)
         .label(if copied {
             format!("{title} copied")
         } else {
             format!("Copy {noun}")
         })
-        .on_press_tx(move |s: &mut App, tx| {
-            // A page held over a new selection (`App::page_view`) acts on nothing.
-            if s.selected.as_deref() == Some(id.as_str()) {
-                s.copy_field(&n, tx);
-            }
-        })
+        .help("Click to copy")
+        .on_press_tx(copy)
         .build(k)
+        .help_delay(COPY_HELP_DELAY)
+        .cursor(Cursor::Pointer)
         .key(if copied { "copied" } else { "copy" })
-        .transition(replace())
+        .group_opacity(0.5, 1.0)
+        .transition(replace());
+    CopyControls {
+        target,
+        button: row()
+            .key("copy-group")
+            .hover_group_shared(group)
+            .hover_group_pointer()
+            .child(button),
+    }
 }
 
 /// A field: its label over its value, with its buttons at the end, level
@@ -359,9 +400,17 @@ fn field_frame(
     label: String,
     value: El,
     actions: (El, usize),
+    copy: Option<CopyControls>,
     on: bool,
 ) -> El {
-    let (actions, buttons) = actions;
+    let (mut actions, mut buttons) = actions;
+    let target = if let Some(copy) = copy {
+        actions = actions.child(copy.button);
+        buttons += 1;
+        Some(copy.target)
+    } else {
+        None
+    };
     col()
         .key(format!("field-{name}"))
         // A field a background refresh adds or removes fades; a new selection
@@ -386,6 +435,7 @@ fn field_frame(
                 .color(k.c.text_faint),
         )
         .child(value.w_full().pr(buttons as f32 * BUTTON_W))
+        .children(target)
         .child(
             actions
                 .pin(None, Some(0.0), Some(BLEED - 6.0), None)
@@ -453,26 +503,24 @@ fn code_row(s: &App, item: &str, field: &FieldInfo, k: &Kit, on: bool) -> El {
         ),
     };
     let copyable = otp.is_some_and(|o| o.error.is_none());
-    let actions = row()
-        .key("actions")
-        .gap(2.0)
-        .center_y()
-        .children(copyable.then(|| {
-            copy_button(
-                k,
-                item,
-                &field.name,
-                "One-time code",
-                "one-time code",
-                is_copied(s, item, &field.name),
-            )
-        }));
+    let actions = row().key("actions").gap(2.0).center_y();
+    let copy = copyable.then(|| {
+        copy_controls(
+            k,
+            item,
+            &field.name,
+            "One-time code",
+            "one-time code",
+            is_copied(s, item, &field.name),
+        )
+    });
     field_frame(
         k,
         &field.name,
         "One-time code".into(),
         value,
-        (actions, usize::from(copyable)),
+        (actions, 0),
+        copy,
         on,
     )
 }
@@ -500,7 +548,7 @@ fn file_row(item: &str, field: &FieldInfo, k: &Kit, on: bool) -> El {
         .font(k.ty.ui.lh(VALUE_LINE))
         .color(k.c.text_base);
     let actions = row().key("actions").gap(2.0).center_y().child(save);
-    field_frame(k, name, title_case(name), value, (actions, 1), on)
+    field_frame(k, name, title_case(name), value, (actions, 1), None, on)
 }
 
 fn field_row(s: &App, item: &str, kind: &str, field: &FieldInfo, k: &Kit, on: bool) -> El {
@@ -513,8 +561,13 @@ fn field_row(s: &App, item: &str, kind: &str, field: &FieldInfo, k: &Kit, on: bo
     let held = field.kind != "otp";
     let revealed = held && s.revealed.iter().any(|f| f == &field.name);
     // A key file's final line break would draw an empty last line; Copy
-    // still copies it.
-    let raw = field.value.trim_end_matches(['\r', '\n']);
+    // still copies it. Sign-in provider and account links format cleanly.
+    let (shown, linked_id) = if secret {
+        (field.value.trim_end_matches(['\r', '\n']).to_owned(), None)
+    } else {
+        display_field_value(&s.items, kind, field)
+    };
+    let raw = shown.as_str();
     // Secrets and key material read in mono, where 0/O and l/1 differ.
     let style = if secret || matches!(field.name.as_str(), "public-key" | "fingerprint") {
         k.ty.mono.lh(VALUE_LINE)
@@ -540,18 +593,33 @@ fn field_row(s: &App, item: &str, kind: &str, field: &FieldInfo, k: &Kit, on: bo
                 .key("reveal"),
         );
     }
-    // A passkey's date is for reading; nothing pastes it anywhere.
-    if held && !(kind == "passkey" && name == "created") {
+    let is_sign_in_meta =
+        kind == "login" && matches!(name.as_str(), "sign-in-with" | "sign-in-account");
+    let copy = if let Some(target_id) = linked_id {
         buttons += 1;
-        actions = actions.child(copy_button(
+        actions = actions.child(
+            IconButton::new(k.glyph.caret_right)
+                .variant(IconButtonVariant::GhostMuted)
+                .label("Open linked login")
+                .help("Open linked login")
+                .on_press(move |s: &mut App| s.select(Some(target_id.clone())))
+                .build(k)
+                .key("open-linked"),
+        );
+        None
+    } else if held && !is_sign_in_meta && !(kind == "passkey" && name == "created") {
+        // A passkey's date and sign-in metadata are for reading; nothing pastes them.
+        Some(copy_controls(
             k,
             item,
             name,
             &named,
             &noun,
             is_copied(s, item, name),
-        ));
-    }
+        ))
+    } else {
+        None
+    };
     // Shown values wrap: notes, an address, a secure note's body or a
     // private key over their lines, and a long public key, URL or base64
     // run inside itself rather than being cut off. A masked value is one
@@ -568,7 +636,7 @@ fn field_row(s: &App, item: &str, kind: &str, field: &FieldInfo, k: &Kit, on: bo
         text(raw.to_owned()).wrap_anywhere().min_w(0.0)
     };
     let value = value.key("value").font(style).color(k.c.text_base);
-    field_frame(k, name, named, value, (actions, buttons), on)
+    field_frame(k, name, named, value, (actions, buttons), copy, on)
 }
 
 /// "Copied, clears in 0:28", with a bar that empties; then "Clipboard

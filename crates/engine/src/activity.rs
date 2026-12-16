@@ -116,7 +116,7 @@ pub fn tier(command: &Command) -> Tier {
             Purpose::Run | Purpose::Inject => Tier::Use,
             Purpose::Read => Tier::Read,
         },
-        C::Ask { .. } | C::BrowserFill { .. } => Tier::Use,
+        C::Ask { .. } | C::BrowserSetPassword { .. } | C::BrowserFill { .. } => Tier::Use,
     }
 }
 
@@ -346,7 +346,11 @@ pub fn draft(command: &Command, class: CallerClass) -> Option<Draft> {
         } => (
             titled(title)
                 .into_iter()
-                .chain(login(&account.vault, &account.item, provider))
+                .chain(
+                    account
+                        .iter()
+                        .flat_map(|a| login(&a.vault, &a.item, provider)),
+                )
                 .collect(),
             vec!["sign-in-with".into()],
         ),
@@ -453,6 +457,7 @@ pub fn draft(command: &Command, class: CallerClass) -> Option<Draft> {
         | Command::SiteGenerateKeep { origin, .. }
         | Command::SiteGenerateCheck { origin, .. }
         | Command::SiteGenerateDrop { origin, .. }
+        | Command::BrowserSetPassword { origin, .. }
         | Command::BrowserFill { origin, .. } => (titled(origin), vec!["password".into()]),
         _ => (Vec::new(), Vec::new()),
     };

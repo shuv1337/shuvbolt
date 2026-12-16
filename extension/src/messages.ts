@@ -159,6 +159,7 @@ export interface ProviderReport {
 }
 
 export type ToBackground =
+  | import("./diagnostics").DiagnosticMessage
   | { type: "db:provider-check" }
   // content script
   /**
@@ -186,6 +187,7 @@ export type ToBackground =
   | { type: "db:settled" }
   /** `kind` and `roles`: the submitted form's, to tell it if it shows again. */
   /** `generated`: the new password is the one generated under that id, so it isn't sent. `submission`: this document's count of submits. */
+  | { type: "db:generated-edited"; generated: string }
   | { type: "db:capture"; username?: string; password?: string; newPassword?: string; generated?: string; title: string; kind: SurfaceKind | null; roles: FieldRole[]; submission: number }
   /** The form submitted as `submission` still shows, five seconds on: the sign-in failed. */
   | { type: "db:failed"; submission: number }
@@ -234,7 +236,7 @@ export type ToBackground =
   // inline menu
   /** `parent`: the origin of the parent window that handed the menu its token. */
   | { type: "db:menu-load"; token: string; parent: string }
-  | { type: "db:menu-pick"; token: string; ref: string }
+  | { type: "db:menu-pick"; token: string; ref: string; submit?: boolean }
   | { type: "db:menu-generate"; token: string }
   /** The user picked "Unlock Shuvbolt" in the locked menu (see bg/unlock.ts). Answers with a PickReply. */
   | { type: "db:menu-unlock"; token: string }
@@ -242,9 +244,9 @@ export type ToBackground =
   | { type: "db:menu-signin"; token: string; ref: string }
   | { type: "db:menu-dismiss"; token: string }
   /** The size the surface needs; with `mode`, the mode it's folding into (only ever "pill"). */
-  | { type: "db:menu-resize"; token: string; height: number; width?: number; mode?: SurfaceMode }
+  | { type: "db:menu-resize"; token: string; height: number; width?: number; mode?: SurfaceMode; lift?: number }
   /** The save offer in the page was answered. "later" only puts the surface away: the toolbar keeps the offer. */
-  | { type: "db:surface-choose"; token: string; choice: OfferChoice }
+  | { type: "db:surface-choose"; token: string; choice: OfferChoice; accountRef?: string | null }
   /** `signal`: what of a sign-in the page shows (content.ts askAboutSignIn); `provider`: a provider button among it. */
   | { type: "db:signin-check"; signal?: string; provider?: boolean }
   | { type: "db:signin-signout" }
@@ -252,14 +254,16 @@ export type ToBackground =
   // popup
   | { type: "db:popup-load"; tabId: number }
   | { type: "db:popup-signin"; tabId: number; ref: string }
-  | { type: "db:sso-account"; account: string }
-  | { type: "db:popup-fill"; tabId: number; ref: string }
+  | { type: "db:sso-account"; account: string; chooser?: boolean }
+  /** A trusted click on a site's "Sign in with <provider>" control (provider id only, never page text). */
+  | { type: "db:sso-intent"; provider: string }
+  | { type: "db:popup-fill"; tabId: number; ref: string; expected?: { origin: string; documentId: string; submit: boolean } }
   /** Fill the tab's card or identity fields from the popup's row. Answers with a PickReply. */
   | { type: "db:popup-form-fill"; tabId: number; kind: FormKind; ref: string }
   /** Copy one field of a card from the popup's row. Answers with a CopyReply. */
   | { type: "db:popup-card-copy"; tabId: number; ref: string; field: CardCopyField }
   /** `id`: the offer the popup showed; any other gets nothing. */
-  | { type: "db:popup-offer"; tabId: number; id: string; choice: OfferChoice }
+  | { type: "db:popup-offer"; tabId: number; id: string; choice: OfferChoice; accountRef?: string | null }
   /** Turn saving back on for the tab's site after "Never for this site". */
   | { type: "db:popup-saving-on"; tabId: number }
   /** "Reset learned form": the tab's site forgets the form it was taught on this page. */
@@ -330,6 +334,8 @@ export type ToContent =
    * it, so a single-page app's signed-in shell may count (see pageFacts).
    */
   | { type: "db:probe"; username?: string; shell?: true; agent?: true }
+  /** An OAuth popup just closed: re-check whether the opener SPA settled into a signed-in state. */
+  | { type: "db:sso-check" }
   /**
    * Point at the site's own "Sign in with <provider>" button, if one shows;
    * answers whether it found one. The user clicks it, never Deadbolt.
@@ -340,7 +346,7 @@ export type ToContent =
   /** Report the login form now, or that there's none. Answers once the background has it. */
   | { type: "db:report" }
   | { type: "db:close-menu"; token: string }
-  | { type: "db:resize-menu"; token: string; height: number; width?: number; mode?: SurfaceMode }
+  | { type: "db:resize-menu"; token: string; height: number; width?: number; mode?: SurfaceMode; lift?: number }
   /**
    * The user asked for the account menu (the fill shortcut, or with
    * `context`, "Fill with Shuvbolt" in a field's context menu; see
@@ -384,6 +390,9 @@ export type ToContent =
   | { type: "db:signin-offer"; token: string }
   /** Multi-step automatic sign-in progress forwarded to the active corner pill (see bg/corner-pill.ts). */
   | { type: "db:menu-flow"; token: string; state: FlowState; message?: string }
+  | { type: "db:password"; request: string; step: "probe" }
+  | { type: "db:password"; request: string; step: "prepare"; username: string; create: boolean }
+  | { type: "db:password"; request: string; step: "fill"; password: string }
   | { type: "db:auth-probe"; fresh?: boolean; agent?: true }
   | { type: "db:signin-go"; action: string; account?: string }
   | { type: "db:signin-retry" }
@@ -562,7 +571,7 @@ export type MenuLoadReply =
    * number beyond its last four digits, or its code. `what`: a card or an
    * identity typed into a form, with `username` its label ("Visa •••• 4242").
    */
-  | { kind: "offer"; site: string; username: string; update: boolean; what?: SaveWhat; changes?: string; change?: string; saveNew?: boolean }
+  | { kind: "offer"; site: string; username: string; update: boolean; what?: SaveWhat; changes?: string; change?: string; saveNew?: boolean; candidates?: Array<{ ref: string; label: string }>; providerOnly?: string }
 
 /** The answer to "Unlock Shuvbolt": `app` when Shuvbolt's window came forward for the passphrase, rather than Touch ID. */
 export type UnlockReply = { ok: true; app: boolean } | { ok: false; message: string }
@@ -577,6 +586,9 @@ export type PickReply = { ok: true; submitted?: boolean; continues?: true; warni
 export type SignInReply = { ok: true; found: boolean; provider: string } | { ok: false; message: string }
 
 export interface PopupReply {
+  signsIn?: string[]
+  documentId?: string
+  origin?: string
   status: Status
   /** The tab's site, from the host; or why the tab gets no logins. */
   site?: string
@@ -654,6 +666,10 @@ export interface SaveOffer {
   change?: string
   /** An update that may be saved as a new item instead ("Save as new"). */
   saveNew?: boolean
+  /** Candidate provider accounts when saving an SSO sign-in with 2+ saved provider logins. */
+  candidates?: Array<{ ref: string; label: string }>
+  /** Label for the provider-only (unlinked) option alongside `accounts`, e.g. "Apple only". */
+  providerOnly?: string
 }
 
 /** `gone`: the offer answered isn't the one waiting anymore. */

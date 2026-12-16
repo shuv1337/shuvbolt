@@ -96,7 +96,7 @@ fn a_provider_link_is_a_login_that_signs_in_with_the_provider_login() {
             ("password", "hunter22"),
         ],
     );
-    fn link_to<'a>(account: &'a LoginRef, url: &'a str, provider: &'a str) -> Link<'a> {
+    fn link_to<'a>(account: Option<&'a LoginRef>, url: &'a str, provider: &'a str) -> Link<'a> {
         Link {
             origin: "https://shop.com",
             title: "shop.com",
@@ -106,7 +106,7 @@ fn a_provider_link_is_a_login_that_signs_in_with_the_provider_login() {
             test_hosts: false,
         }
     }
-    let (saved, made) = link(&mut s, link_to(&google, "https://shop.com", "Google")).unwrap();
+    let (saved, made) = link(&mut s, link_to(Some(&google), "https://shop.com", "Google")).unwrap();
     assert!(made);
     assert_eq!(
         saved.vault, google.vault,
@@ -123,22 +123,66 @@ fn a_provider_link_is_a_login_that_signs_in_with_the_provider_login() {
     );
     // Linked again: the same login, nothing new.
     assert_eq!(
-        link(&mut s, link_to(&google, "https://shop.com", "google")).unwrap(),
-        (saved, false)
+        link(&mut s, link_to(Some(&google), "https://shop.com", "google")).unwrap(),
+        (saved.clone(), false)
     );
-    // Not off the page's site, not a provider without sign-in hosts or
+    // Provider-only link for a provider already linked on the site deduplicates to the existing link.
+    assert_eq!(
+        link(&mut s, link_to(None, "https://shop.com", "google")).unwrap(),
+        (saved.clone(), false)
+    );
+    // Provider-only link for a different provider (e.g. Apple with no saved Apple password) creates a clean unlinked entry in the default vault.
+    let (apple_only, apple_made) =
+        link(&mut s, link_to(None, "https://shop.com", "Apple")).unwrap();
+    assert!(apple_made);
+    assert_eq!(
+        link(&mut s, link_to(None, "https://shop.com", "apple")).unwrap(),
+        (apple_only.clone(), false)
+    );
+    let apple_item = list(&s, "https://shop.com")
+        .unwrap()
+        .1
+        .into_iter()
+        .find(|l| l.login == apple_only)
+        .unwrap();
+    assert!(!apple_item.has_password && apple_item.username.is_none());
+    let apple_si = apple_item.sign_in.as_ref().unwrap();
+    assert_eq!(
+        (apple_si.provider.as_str(), apple_si.account.as_deref()),
+        ("apple", None)
+    );
+    // Not off the page's site, not a provider without sign-in hosts when linking an account or
     // one Deadbolt doesn't know, not a login saved elsewhere than the
     // provider's host, and not a login that isn't here.
-    assert!(link(&mut s, link_to(&google, "https://elsewhere.com", "google")).is_err());
-    assert!(link(&mut s, link_to(&google, "https://shop.com", "okta")).is_err());
-    assert!(link(&mut s, link_to(&google, "https://shop.com", "My SSO")).is_err());
-    assert!(link(&mut s, link_to(&elsewhere, "https://shop.com", "google")).is_err());
+    assert!(
+        link(
+            &mut s,
+            link_to(Some(&google), "https://elsewhere.com", "google")
+        )
+        .is_err()
+    );
+    assert!(link(&mut s, link_to(Some(&google), "https://shop.com", "okta")).is_err());
+    assert!(link(&mut s, link_to(Some(&google), "https://shop.com", "My SSO")).is_err());
+    assert!(link(&mut s, link_to(None, "https://shop.com", "My SSO")).is_err());
+    assert!(
+        link(
+            &mut s,
+            link_to(Some(&elsewhere), "https://shop.com", "google")
+        )
+        .is_err()
+    );
     let missing = LoginRef {
         item: "0".repeat(32),
         ..google.clone()
     };
-    assert!(link(&mut s, link_to(&missing, "https://shop.com", "google")).is_err());
-    assert_eq!(list(&s, "https://shop.com").unwrap().1.len(), 1);
+    assert!(
+        link(
+            &mut s,
+            link_to(Some(&missing), "https://shop.com", "google")
+        )
+        .is_err()
+    );
+    assert_eq!(list(&s, "https://shop.com").unwrap().1.len(), 2);
 }
 
 fn titles(s: &Engine, origin: &str) -> Vec<String> {
@@ -764,7 +808,7 @@ mod shared_sites {
                 title: "",
                 url,
                 provider: "google",
-                account,
+                account: Some(account),
                 test_hosts: false,
             }
         }
@@ -995,4 +1039,51 @@ fn legacy_timestamps_decode_and_note_used_updates_frecency_order() {
     assert_eq!(s.usage()[&a.to_string()], before);
     assert!(s.bump_filled(&a, before.last_at + 120).unwrap());
     assert!(s.usage()[&a.to_string()].score > before.score);
+}
+
+#[test]
+fn password_plan_commits_once_and_keeps_history_in_secret_fields() {
+    let mut s = loaded();
+    let origin = "https://example.com";
+    let field = Default::default();
+    let plan = PasswordPlan::create(&s, origin, None, "Example", "alex").unwrap();
+    assert!(list(&s, origin).unwrap().1.is_empty());
+    let first = plan.commit(&mut s, &field).unwrap();
+    let login = &list(&s, origin).unwrap().1[0].login;
+    assert!(PasswordPlan::update(&s, "https://other.example", login).is_err());
+    let stale = PasswordPlan::update(&s, origin, login).unwrap();
+    let second = PasswordPlan::update(&s, origin, login)
+        .unwrap()
+        .commit(&mut s, &field)
+        .unwrap();
+    assert_ne!(first, second);
+    assert!(stale.commit(&mut s, &field).is_err());
+    let (_, item) = find_owned(&s, login, &site(origin).unwrap()).unwrap();
+    assert!(value(&item, "password") == Some(second.expose()));
+    assert_eq!(value(&item, "username"), Some("alex"));
+    assert!(item.password_changed.is_some());
+    assert!(
+        item.fields
+            .iter()
+            .any(|(name, f)| name.starts_with("password-history-")
+                && f.kind == FieldType::Secret
+                && f.value.as_str() == first.expose())
+    );
+    let weak = deadbolt_proto::daemon::SiteField {
+        max_length: Some(4),
+        ..Default::default()
+    };
+    assert!(
+        PasswordPlan::update(&s, origin, login)
+            .unwrap()
+            .commit(&mut s, &weak)
+            .is_err()
+    );
+    assert_eq!(
+        find_owned(&s, login, &site(origin).unwrap())
+            .unwrap()
+            .1
+            .password_entry,
+        item.password_entry
+    );
 }
