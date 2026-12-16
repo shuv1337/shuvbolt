@@ -1,6 +1,8 @@
 //! Stamps a build id into the binary so the CLI can tell when a running
 //! daemon comes from a different build, even if the crate version is the same,
 //! and stamps the release channel it was built for (`DEADBOLT_BUILD_CHANNEL`).
+//! Both show in `--version` (`DEADBOLT_LONG_VERSION`); `-V` stays the bare
+//! crate version.
 //! The Touch ID helper and its pin come from `crates/enclave`.
 
 use std::process::Command;
@@ -26,10 +28,13 @@ fn main() {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    println!("cargo:rustc-env=DEADBOLT_BUILD={commit}.{built}");
+    let build = format!("{commit}.{built}");
+    println!("cargo:rustc-env=DEADBOLT_BUILD={build}");
 
     // The release channel this build is published on (docs/releasing.md);
-    // empty for local builds.
+    // empty for local builds. `--version` says the version, then the channel
+    // and build in parentheses, so its second word stays the version that
+    // `shuvbolt update` and the release checks compare.
     let channel = std::env::var("DEADBOLT_BUILD_CHANNEL").unwrap_or_default();
     assert!(
         matches!(channel.as_str(), "" | "dev" | "beta" | "stable"),
@@ -37,9 +42,9 @@ fn main() {
     );
     let version = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
     let long_version = if channel.is_empty() {
-        version
+        format!("{version} ({build})")
     } else {
-        format!("{version} ({channel})")
+        format!("{version} ({channel}, {build})")
     };
     println!("cargo:rustc-env=DEADBOLT_BUILD_CHANNEL={channel}");
     println!("cargo:rustc-env=DEADBOLT_LONG_VERSION={long_version}");

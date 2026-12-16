@@ -24,7 +24,9 @@ pending run), so a busy `dev` still publishes, about once per release run.
 are display text: each channel has one current release, and installs follow it.
 Release builds stamp the version into `Cargo.toml` (`scripts/set-crate-version.sh`,
 never committed) and the channel into the binary (`DEADBOLT_BUILD_CHANNEL`,
-shown by `deadbolt --version`, e.g. `deadbolt 0.0.0-dev-42 (dev)`), which
+shown by `deadbolt --version` with the build's commit and time, e.g.
+`deadbolt 0.0.0-dev-42 (dev, 0123456789ab.1765843200)`; `-V` is just the
+version), which
 `deadbolt update` follows ([Updater](#updater)).
 
 ## The pipeline
