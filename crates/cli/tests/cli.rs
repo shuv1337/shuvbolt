@@ -4304,3 +4304,34 @@ fn browser_install_with_extension_dir_leaves_config_alone() {
     run();
     assert_eq!(std::fs::read(&config).unwrap(), original);
 }
+
+/// `--version` names the build (commit and time) after the version, and the
+/// channel first when there is one; the second word stays the bare version
+/// that `update` and the release checks compare. `-V` is only the version.
+#[test]
+fn version_names_the_build() {
+    let d = Device::new();
+    let run = |flag: &str| {
+        let out = d.output(&mut d.cmd(&[flag]));
+        assert!(out.status.success(), "{out:?}");
+        assert!(out.stderr.is_empty(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let version = env!("CARGO_PKG_VERSION");
+    let build = env!("DEADBOLT_BUILD");
+    let (commit, built) = build.split_once('.').unwrap();
+    assert!(
+        !commit.is_empty() && !commit.contains(char::is_whitespace),
+        "{build}"
+    );
+    assert!(built.parse::<u64>().is_ok(), "{build}");
+    let long = match env!("DEADBOLT_BUILD_CHANNEL") {
+        "" => format!("shuvbolt {version} ({build})\n"),
+        channel => format!("shuvbolt {version} ({channel}, {build})\n"),
+    };
+    let said = run("--version");
+    assert_eq!(said, long);
+    assert_eq!(said.split_whitespace().nth(1), Some(version));
+    assert_eq!(run("-V"), format!("shuvbolt {version}\n"));
+    assert!(!d.path("home").exists());
+}
