@@ -8,12 +8,14 @@
 // PageFacts (`db:probe`, booleans only) and judges them (see judge). A failed
 // sign-in, a code step or a captcha offers nothing; a page that shows the
 // account or a Sign out control confirms it; a page with neither, a moment
-// later, is only likely, and gets a badge but never opens the popup. Two
+// later, is only likely. Only a generated password can then show a card. Two
 // signs from the form itself end it with no offer at all: the form that was
 // submitted still showing about five seconds later in the same document
 // (`db:failed`, 1Password's check), or posted back to the same page as a new
 // document. Going elsewhere by hand (a typed address or a bookmark) abandons
-// it, on the same site too.
+// it, on the same site too. For a generated password, the host's kept id
+// can stand in for a missed submit on a browser-confirmed form post. A
+// redirect to a clean login form (db:page) then confirms the reset only.
 //
 // Where the offer shows: the toolbar button always gets a badge, and the
 // popup shows the offer when opened. After a confirmed sign-in that took the
@@ -24,8 +26,8 @@
 // finishes uses up the site's turn, whatever it said, and the surface (or,
 // where it can't open, the popup) shows for at most one check per site every
 // ten minutes, across tabs. Every other offer only badges. Only a confirmed
-// sign-in may show it, and only its check uses the turn: a likely one never
-// shows anything a page can see, so its check tells the page nothing. The
+// sign-in, reset or generated password may show it. A likely ordinary
+// sign-in never shows anything the page can see or spends a turn. The
 // surface gets the site and username to show, never the password, and
 // answers through the same offer id the popup does.
 //
@@ -38,14 +40,19 @@
 
 import type { ChooseReply, FieldRole, MenuLoadReply, OfferChoice, PageFacts, SaveOffer, SaveWhat, SurfaceKind } from "../messages"
 import type { CardField, CheckReply, FormCard, FormKind, IdentityField, PasswordValue } from "../protocol"
-import { savedAtProvider, type Provider } from "../signin"
+import type { Provider } from "../signin"
+import { buildSsoOffer } from "./sso-offer"
+import { cleanFacts, judge, type Outcome } from "./outcome"
 import type { Account } from "../protocol"
 import { IDENTITY_FIELDS } from "../protocol"
 import { cardBrand } from "../payments"
+import { resetOffer } from "./password-offer"
 import { resizeMessage } from "./autofill"
 import { formsTargetFor, type FormsReport } from "./forms"
 import { menuFrameOf, newToken, sendToFrame, targetFor, topTarget, type FrameTarget } from "./frames"
 import { saltedKey } from "./salted-key"
+import { diag, failure } from "./diag"
+import type { DiagReason } from "../protocol"
 import { HostError, type VaultBackend } from "./backend"
 import { fillableOrigin, loginFrame, saveTitle, saveUrl, senderOrigin, siteOf, siteOfUrl } from "./site"
 
@@ -104,6 +111,8 @@ interface Capture {
   newPassword?: string
   /** Instead of `newPassword`: the id of the generated password the daemon holds. */
   generated?: string
+  /** Kept by the host but no submit message yet. */
+  provisional?: boolean
   /** What a new login is named and where it's saved: the title and URL of the page the passwords were submitted on. */
   title: string
   url: string
@@ -141,7 +150,7 @@ interface Offer {
   /** A login offer keeps its credential origin to recheck the top-page relationship before saving. */
   origin?: string
   ticket: Ticket
-  save: () => Promise<{ created: boolean }>
+  save: (accountRef?: string | null) => Promise<{ created: boolean }>
   /** An update's other choice: the same as a new item ("Save as new"), and what's offered if the vault says it's another card. */
   fallback?: Pending
   /** Ends a save waiting on the passphrase (Strict) when the offer goes, so nothing it holds outlives it. */
@@ -163,7 +172,7 @@ function onSavePage(site: string, url: string | undefined, origin?: string): boo
 }
 
 /** What a check found to offer; `asked` says whether the host was asked at all. */
-type Decision = { asked: boolean; pending?: Pending }
+type Decision = { asked: boolean; pending?: Pending; reason?: DiagReason }
 
 /** The save offer shown in a page: the document it's for, and the offer it answers. */
 interface Surface {
@@ -175,44 +184,6 @@ interface Surface {
   answering: boolean
   /** Answered: it may still resize as it folds away, but answers nothing more. */
   answered?: boolean
-}
-
-/**
- * What a settled page says about the sign-in:
- * - failed: an error without the account or Sign out showing, or the form
- *   back (with an error, or its password emptied). No offer, and from then on
- *   only a confirmed sign-in offers this capture.
- * - pending: a code step or a captcha. No offer yet; the capture is held.
- * - undecided: nothing either way yet. Looked at again, then no offer.
- * - confirmed: no form, error or challenge, and the account or Sign out shows. Offer; the popup may open.
- * - likely: no form, error or challenge and nothing more, on the second look. Badge only.
- */
-export type Outcome = "failed" | "pending" | "undecided" | "confirmed" | "likely"
-
-/**
- * `second`: the page was looked at once already. `created`: a sign-up or
- * new password, whose next page is often "verify your email" on a sign-in
- * looking URL.
- */
-export function judge(f: PageFacts, second: boolean, created: boolean): Outcome {
-  // An error on a page that signed in (a stale banner, a widget's notice) doesn't undo it.
-  if (f.error && (f.loginForm || !(f.account || f.signOut))) return "failed"
-  if (f.mfa || f.challenge) return "pending"
-  if (f.loginForm) return f.passwordEmpty ? "failed" : "undecided"
-  if (f.account || f.signOut) return "confirmed"
-  // A sign-in URL without evidence (/login?error=1, /session) isn't enough.
-  if (f.loginish && !created) return "undecided"
-  return second ? "likely" : "undecided"
-}
-
-const FACTS: Array<keyof PageFacts> = ["loginForm", "passwordEmpty", "mfa", "error", "challenge", "account", "signOut", "loginish"]
-
-/** A content script's PageFacts, if it answered with exactly those booleans. */
-export function cleanFacts(reply: unknown): PageFacts | null {
-  if (!reply || typeof reply !== "object") return null
-  const r = reply as Record<string, unknown>
-  if (!FACTS.every((k) => typeof r[k] === "boolean")) return null
-  return Object.fromEntries(FACTS.map((k) => [k, r[k]])) as unknown as PageFacts
 }
 
 /** The session's salt, so a stored hash can't be checked against a guessed username without it. */
@@ -528,6 +499,30 @@ export class Saver {
     })
   }
 
+  // A native port keeps MV3 alive. LocalVault's offscreen worker owns
+  // the generated id but not the capture, the offer's one-shot callbacks
+  // or the surface token. Keep this finite operation alive across the 30s
+  // idle timeout instead of persisting any of them (even in session storage).
+  private wake?: ReturnType<typeof setTimeout>
+  private keepAwake() {
+    if (this.wake || !chrome.runtime.getPlatformInfo) return
+    this.wake = setTimeout(() => {
+      this.wake = undefined
+      if (!this.busy()) return
+      void chrome.runtime.getPlatformInfo().catch(() => {})
+      this.keepAwake()
+    }, 20_000)
+  }
+
+  /** Reserve the corner across the async probe and vault check, too. */
+  occupiesCorner(tabId: number) {
+    const c = this.captures.get(tabId)
+    return this.offers.has(tabId) || !!(c?.generated && !c.failed && !c.provisional) ||
+      [...this.pendingOrigins].some(g => g.tabId === tabId)
+  }
+
+  dismissSignIn?: (tabId: number) => Promise<void>
+
   private ticket(tabId: number): Ticket {
     return { tab: this.generations.get(tabId) ?? 0, epoch: this.epoch }
   }
@@ -558,6 +553,40 @@ export class Saver {
     return onSavePage(site, frame?.url, origin) && this.fresh(tabId, t)
   }
 
+  /** A kept id is already recoverable when a postback skips submit events.
+   * Seed from the verified top frame that opened the generator, never the
+   * menu frame. No secret, username, or previous password is inferred. */
+  async noteGenerated(target: FrameTarget, page: { url: string; title: string; kind: SurfaceKind }, generated: string) {
+    const { tabId, documentId, origin } = target
+    const site = siteOfUrl(origin)
+    if (target.frameId !== 0 || !site || !documentId || !clip(generated, 64)) return diag("save_dropped", "save", "forbidden", origin)
+    const ticket = this.ticket(tabId)
+    const previous = this.captures.get(tabId)
+    const [never, top] = await Promise.all([neverSites(), topTarget(tabId)])
+    if (!this.fresh(tabId, ticket) || top.target?.documentId !== documentId || top.target.origin !== origin ||
+        !top.url || saveUrl(top.url) !== page.url || never.includes(site) || previous !== this.captures.get(tabId))
+      return diag("save_dropped", "save", never.includes(site) ? "blocked_site" : previous !== this.captures.get(tabId) ? "superseded" : "page_changed", origin)
+    const now = this.now()
+    // A submit arriving during generate-keep is already a stronger capture.
+    if (previous?.document === documentId && previous.generated === generated) return
+    const step = previous?.usernameStep && previous.usernameOrigin === origin && !previous.password && !newSecret(previous) && previous.site === site && previous.until > now ? previous : undefined
+    this.sites.set(tabId, site)
+    this.keep(tabId, {
+      site, tabSite: site, origin, generated, provisional: true, document: documentId, form: page.url, ...page,
+      username: step?.username, usernameOrigin: step?.usernameOrigin, usernameStep: step?.usernameStep,
+      secrets: ["new-password"], since: now, until: now + this.ttl.held, failed: false,
+    })
+  }
+
+  /** Editing a generated field abandons only this document's unsubmitted fallback. */
+  edited(sender: chrome.runtime.MessageSender, generated: string) {
+    const tab = sender.tab?.id
+    if (tab === undefined || sender.frameId !== 0) return
+    const c = this.captures.get(tab)
+    if (c?.provisional && c.document === sender.documentId && c.origin === senderOrigin(sender)?.origin && c.generated === generated)
+      this.dropCapture(tab, "edited")
+  }
+
   async capture(
     sender: chrome.runtime.MessageSender,
     raw: { username?: unknown; password?: unknown; newPassword?: unknown; generated?: unknown; title?: unknown; kind?: unknown; roles?: unknown; submission?: unknown },
@@ -573,15 +602,18 @@ export class Saver {
     const ticket = this.ticket(tabId)
     return this.guardSave(tabId, page.origin, async () => {
       const [target, never] = await Promise.all([targetFor(sender), neverSites()])
-      if (!target || !this.fresh(tabId, ticket)) return
+      if (!target || !this.fresh(tabId, ticket)) return diag("save_dropped", "save", "page_changed", page.href)
       const site = siteOfUrl(target.origin)
       const { target: top, url: topUrl } = await topTarget(tabId)
       const tabSite = topUrl ? siteOf(topUrl.hostname) : null
-      if (!site || !top || !tabSite || !onSavePage(tabSite, topUrl?.href, target.origin) || !this.fresh(tabId, ticket)) return
+      if (!site || !top || !tabSite || !onSavePage(tabSite, topUrl?.href, target.origin) || !this.fresh(tabId, ticket)) return diag("save_dropped", "save", "page_changed", page.href)
       // A worker woken by the widget seeds the tab from the verified top page,
       // not from the credential site; iCloud's pushState must not end Apple's capture.
       if (!this.sites.has(tabId)) this.sites.set(tabId, tabSite)
-      if (never.includes(site) || never.includes(tabSite)) return this.dropCapture(tabId)
+      if (never.includes(site) || never.includes(tabSite)) {
+        diag("save_dropped", "save", "blocked_site", page.href)
+        return this.dropCapture(tabId)
+      }
       const username = typeof raw.username === "string" && raw.username.length <= MAX_USERNAME ? raw.username.trim() || undefined : undefined
       const password = clip(raw.password, MAX_PASSWORD)
       const generated = clip(raw.generated, 64)
@@ -610,6 +642,7 @@ export class Saver {
         // would have): once a username is paired with a password nothing
         // replaces it, and another host's username never joins.
         if (held) {
+          if (held.provisional && (sender.frameId !== 0 || held.document !== sender.documentId)) return
           if (held.username || held.origin !== target.origin) return
           this.captures.set(tabId, { ...held, username, ...usernameFrom })
           return
@@ -624,7 +657,7 @@ export class Saver {
       // and this is the top page. Nor do passwords carry to another username.
       // A new password is a new attempt: nothing said about an earlier one holds.
       const sameUser = (a?: string, b?: string) => !a || !b || a.toLowerCase() === b.toLowerCase()
-      const kept = held && held.origin === target.origin && sameUser(username, held.username) ? held : undefined
+      const kept = held && (!held.generated || held.generated === generated) && held.origin === target.origin && sameUser(username, held.username) ? held : undefined
       const step = !held && same?.username && (same.usernameOrigin === target.origin || (same.usernameStep && sender.frameId === 0)) ? same : undefined
       const from = username ? { username, ...usernameFrom } : (kept ?? step)
       this.keep(tabId, {
@@ -643,8 +676,10 @@ export class Saver {
   private keep(tabId: number, c: Omit<Capture, "timer">) {
     this.dropCapture(tabId)
     this.failedNames.delete(tabId)
-    const timer = setTimeout(() => this.dropCapture(tabId), Math.max(0, c.until - this.now()))
+    const timer = setTimeout(() => this.dropCapture(tabId, "timeout"), Math.max(0, c.until - this.now()))
+    diag("save_captured", "save", c.provisional ? "provisional" : c.generated ? "generated" : c.password || c.newPassword ? "submitted" : "username_step", c.url, { kind: c.kind, roles: c.secrets })
     this.captures.set(tabId, { ...c, timer })
+    this.keepAwake()
   }
 
   /**
@@ -657,7 +692,7 @@ export class Saver {
     const page = senderOrigin(sender)
     const c = tabId === undefined ? undefined : this.captures.get(tabId)
     if (tabId === undefined || !c || !page || saveUrl(page) !== c.form || !sender.documentId || sender.documentId !== c.document) return
-    if (Number.isSafeInteger(submission) && submission === c.submission) this.dropFailed(tabId, c)
+    if (Number.isSafeInteger(submission) && submission === c.submission) this.dropFailed(tabId, c, "form_still_visible")
   }
 
   /** A page reported its form. The one just submitted, posted back to the same page as a new document, means the sign-in failed. */
@@ -665,13 +700,22 @@ export class Saver {
     const tabId = sender.tab?.id
     const page = senderOrigin(sender)
     const c = tabId === undefined ? undefined : this.captures.get(tabId)
-    if (tabId === undefined || !c || !page || !kind || kind !== c.kind || sender.documentId === c.document || saveUrl(page) !== c.form) return
-    if (c.secrets.some((r) => roles.includes(r))) this.dropFailed(tabId, c)
+    if (tabId === undefined || !c || !page || !kind || !sender.documentId) return
+    diag("save_page", "save", sender.documentId === c.document ? "pending" : "navigated", page.href, { kind, roles })
+    if (saveUrl(page) === c.form) {
+      if (sender.documentId === c.document) return
+      if (kind === c.kind && c.secrets.some(r => roles.includes(r))) this.dropFailed(tabId, c, "postback")
+      return
+    }
+    // A redirect back to sign-in reports a form, never a quiet db:settled.
+    // Probe the new document through the same failure/challenge and turn gates.
+    if (sender.frameId === 0 && page.origin === c.origin && kind === "login" && !roles.includes("new-password") && newSecret(c))
+      return this.settled(sender)
   }
 
   /** The sign-in `c` failed: nothing of it is offered; only its username is kept, for the menu. */
-  private dropFailed(tabId: number, c: Capture) {
-    this.dropCapture(tabId)
+  private dropFailed(tabId: number, c: Capture, reason: DiagReason) {
+    this.dropCapture(tabId, reason)
     if (c.username) this.failedNames.set(tabId, { site: c.site, tabSite: c.tabSite, origin: c.origin, username: c.username, until: c.until })
   }
 
@@ -682,7 +726,7 @@ export class Saver {
     if (until <= c.until) return
     clearTimeout(c.timer)
     c.until = until
-    c.timer = setTimeout(() => this.dropCapture(tabId), Math.max(0, until - now))
+    c.timer = setTimeout(() => this.dropCapture(tabId, "timeout"), Math.max(0, until - now))
   }
 
   /**
@@ -697,9 +741,10 @@ export class Saver {
     return f && f.site === site && f.until > this.now() ? f.username : undefined
   }
 
-  private dropCapture(tabId: number) {
+  private dropCapture(tabId: number, reason?: DiagReason) {
     const c = this.captures.get(tabId)
     if (!c) return
+    if (reason) diag("save_dropped", "save", reason, c.url, { kind: c.kind, roles: c.secrets })
     clearTimeout(c.timer)
     this.captures.delete(tabId)
   }
@@ -725,38 +770,48 @@ export class Saver {
     this.rounds.set(tabId, round)
     const target = await targetFor(sender)
     const c = this.captures.get(tabId)
-    if (!target || !c || !this.fresh(tabId, ticket) || !onSavePage(c.tabSite, target.origin, c.origin)) return
+    if (c) diag("save_settled", "save", c.provisional ? "provisional" : target ? "ok" : "page_changed", c.url, { kind: c.kind })
+    if (!target || !c || c.provisional || !this.fresh(tabId, ticket) || !onSavePage(c.tabSite, target.origin, c.origin)) return
     return this.guardSave(tabId, c.origin, async () => {
       const never = await neverSites()
       if (this.captures.get(tabId) !== c || !this.fresh(tabId, ticket)) return
-      if (never.includes(c.site) || never.includes(c.tabSite)) return this.dropCapture(tabId)
+      if (never.includes(c.site) || never.includes(c.tabSite)) return this.dropCapture(tabId, "blocked_site")
       // A username on its own is the first step of a sign-in, not its end:
       // nothing to judge (and no "failed" to keep) until a password comes.
       if (!c.password && !newSecret(c)) return
       const current = () => this.captures.get(tabId) === c && this.rounds.get(tabId) === round && this.fresh(tabId, ticket)
       const created = !!newSecret(c)
       const outcome = await this.look(target, c, created, current)
+      diag("save_judged", "save", current() ? outcome : "superseded", c.url, { kind: c.kind })
       if (!current()) return
       if (outcome === "pending") this.hold(tabId, c)
       if (outcome === "failed") c.failed = true
       // Failed or not sure: keep it. A retry replaces it; a later page may settle it,
       // but after a failure only by showing the account or Sign out.
-      if (outcome !== "confirmed" && (outcome !== "likely" || c.failed)) return
-      // It worked: the site's sign-in shape is worth remembering (bg/autofill.ts Flow).
-      this.signedIn?.(tabId, c.site)
+      const confirmed = outcome === "confirmed" || (outcome === "reset" && !!c.generated)
+      if (!confirmed && ((outcome !== "likely" && outcome !== "reset") || c.failed)) return
+      // A password reset ending at sign-in did not sign the user in.
+      if (outcome !== "reset" && !(created && outcome === "likely")) this.signedIn?.(tabId, c.site)
       this.dropCapture(tabId)
-      if (c.until <= this.now()) return
+      const dropped = (reason: DiagReason) => diag("save_dropped", "save", reason, c.url, { kind: c.kind })
+      if (c.until <= this.now()) return dropped("timeout")
       const neverNow = await neverSites()
-      if (neverNow.includes(c.site) || neverNow.includes(c.tabSite)) return
-      if (c.username && !newSecret(c) && (await this.heldBack(c.tabSite, c.username))) return
-      const decided = await this.decide(c).catch((): Decision => ({ asked: true }))
+      if (neverNow.includes(c.site) || neverNow.includes(c.tabSite)) return dropped("blocked_site")
+      if (c.username && !newSecret(c) && (await this.heldBack(c.tabSite, c.username))) return dropped("held_back")
+      const decided = await this.decide(c).catch((err): Decision => ({
+        reason: failure(err),
+        asked: true,
+        // A transient listing failure mustn't discard the only route to a
+        // kept reset. Never infer an update target from a failed lookup.
+        pending: c.generated && !c.username ? resetOffer(this.host, c, { generated: c.generated }, []) : undefined,
+      }))
       // The page may be watching for the popup: a finished check uses up the
       // site's turn whether or not there's anything to offer. Only a confirmed
-      // sign-in may open the popup, so only its check takes the turn.
-      const turn = decided.asked && outcome === "confirmed" ? await this.openTurn(c.tabSite).catch(() => false) : false
-      if (!decided.pending) return
-      if (await this.heldBack(c.tabSite, decided.pending.offer.username)) return
-      if (!(await this.still(tabId, ticket, c.tabSite, c.origin))) return
+      // sign-in or generated reset may open the popup and take the turn.
+      const turn = decided.asked && (confirmed || (!!c.generated && outcome === "likely")) ? await this.openTurn(c.tabSite).catch(() => false) : false
+      if (!decided.pending) return dropped(decided.reason ?? (decided.asked ? "already_saved" : "no_username"))
+      if (await this.heldBack(c.tabSite, decided.pending.offer.username)) return dropped("held_back")
+      if (!(await this.still(tabId, ticket, c.tabSite, c.origin)) || this.captures.has(tabId) || this.rounds.get(tabId) !== round) return dropped("superseded")
       await this.publish(tabId, ticket, decided.pending, turn, target)
     })
   }
@@ -769,15 +824,27 @@ export class Saver {
   }
 
   /** How the sign-in went, from what the page shows: looked at again when it shows nothing either way. */
-  private async look(target: FrameTarget, c: Capture, created: boolean, current: () => boolean): Promise<Outcome> {
+  private async look(target: FrameTarget, c: Capture, created: boolean, current: () => boolean): Promise<Outcome | "reset"> {
+    const moved = created && target.origin === c.origin && !c.failed && !!c.document && (target.documentId !== c.document || !!c.generated)
+    const redirectedFromForm = async (): Promise<boolean> => {
+      if (!moved) return false
+      const frame = await chrome.webNavigation.getFrame({ tabId: target.tabId, frameId: 0 }).catch(() => null)
+      try { return frame?.documentId === target.documentId && !!frame.url && saveUrl(new URL(frame.url)) !== c.form } catch { return false }
+    }
+    const judgeMoved = async (facts: PageFacts, second: boolean): Promise<Outcome | "reset"> => {
+      if (moved && facts.loginForm && !facts.error && !facts.mfa && !facts.challenge && await redirectedFromForm()) {
+        return c.generated || second ? "reset" : "undecided"
+      }
+      return judge(facts, second, created)
+    }
     const first = await this.probe(target, c)
     if (!first) return "undecided"
-    const outcome = judge(first, false, created)
+    const outcome = await judgeMoved(first, false)
     if (outcome !== "undecided") return outcome
     await new Promise((resolve) => setTimeout(resolve, this.ttl.reprobe))
     if (!current()) return "undecided"
     const second = await this.probe(target, c)
-    return second ? judge(second, true, created) : "undecided"
+    return second ? await judgeMoved(second, true) : "undecided"
   }
 
   /** What Not now holds, by the salted hash of site and login: until when. */
@@ -805,7 +872,11 @@ export class Saver {
    */
   private async decide(c: Capture): Promise<Decision> {
     const next = newSecret(c)
-    if (next && c.password) return { asked: true, pending: await this.passwordChange(c, next, c.password) }
+    if (next && c.password) return { asked: true, pending: await this.passwordChange(c, next, c.password), reason: !c.username && next.password !== c.password ? "no_match" : "already_saved" }
+    if (next && !c.username) {
+      const { accounts } = await this.host.send({ type: "list", origin: c.origin })
+      return { asked: true, pending: resetOffer(this.host, c, next, accounts), reason: "no_match" }
+    }
     const secret = next ?? (c.password ? { password: c.password } : undefined)
     if (!secret || !c.username) return { asked: false }
     return { asked: true, pending: await this.saveOrUpdate(c, c.username, secret) }
@@ -1025,10 +1096,8 @@ export class Saver {
       // a site sharing its credentials is listed here, but never updated
       // (the host never names one as a match either).
       const check = await this.host.send({ type: "check", origin: c.origin, password: current })
-      const saved = (await this.host.send({ type: "list", origin: c.origin })).accounts.filter((a) => a.hasPassword)
-      const own = saved.filter((a) => a.urls.some((u) => siteOfUrl(u.includes("://") ? u : `https://${u}`) === c.site))
-      const match = check.status === "same" && check.matches.length === 1 ? saved.find((a) => a.ref === check.matches[0]) : own.length === 1 ? own[0] : undefined
-      if (match) target = { ref: match.ref, username: match.username ?? "" }
+      const { accounts } = await this.host.send({ type: "list", origin: c.origin })
+      return resetOffer(this.host, c, next, accounts, check.status === "same" ? check.matches : [])
     }
     if (!target) return undefined
     const { ref, username } = target
@@ -1045,10 +1114,14 @@ export class Saver {
     if (!this.fresh(tabId, ticket)) return
     this.dropOffer(tabId)
     const id = newToken()
-    const timer = setTimeout(() => this.dropOffer(tabId, id), this.ttl.offer)
+    const timer = setTimeout(() => this.dropOffer(tabId, id, "timeout"), this.ttl.offer)
+    diag("save_offered", "save", "ok", pending.origin)
     this.offers.set(tabId, { offer: { ...pending.offer, id }, origin: pending.origin, ticket, save: pending.save, fallback: pending.fallback, abort: pending.abort, timer, saving: false })
     this.badge(tabId, "1")
+    this.keepAwake()
     if (!turn) return
+    await this.dismissSignIn?.(tabId)
+    if (this.offers.get(tabId)?.offer.id !== id) return
     const current = () => this.offers.get(tabId)?.offer.id === id
     if (target && target.frameId === 0 && (await this.showInPage(target, id))) return
     await openPopupFor(tabId, current)
@@ -1092,8 +1165,8 @@ export class Saver {
     const s = await this.surface(token, sender, parent)
     const o = s && this.offers.get(s.target.tabId)
     if (!s || !o || o.offer.id !== s.offer || this.host.status.state !== "ready") return null
-    const { site, username, update, what, changes, change, saveNew } = o.offer
-    return { kind: "offer", site, username, update, ...(what ? { what } : {}), ...(changes ? { changes } : {}), ...(change ? { change } : {}), ...(saveNew ? { saveNew } : {}) }
+    const { site, username, update, what, changes, change, saveNew, candidates, providerOnly } = o.offer
+    return { kind: "offer", site, username, update, ...(what ? { what } : {}), ...(changes ? { changes } : {}), ...(change ? { change } : {}), ...(saveNew ? { saveNew } : {}), ...(candidates ? { candidates } : {}), ...(providerOnly ? { providerOnly } : {}) }
   }
 
   /**
@@ -1102,7 +1175,7 @@ export class Saver {
    * Each token answers once, except a save the host turned down for now
    * (locked, busy), which may be tried again.
    */
-  async surfaceChoose(token: string, sender: chrome.runtime.MessageSender, choice: OfferChoice): Promise<ChooseReply> {
+  async surfaceChoose(token: string, sender: chrome.runtime.MessageSender, choice: OfferChoice, accountRef?: string | null): Promise<ChooseReply> {
     const s = await this.surface(token, sender)
     if (!s) return expired()
     if (choice === "later") {
@@ -1112,15 +1185,15 @@ export class Saver {
     if (s.answered) return expired()
     if (s.answering) return { ok: false, message: "Saving…" }
     s.answering = true
-    const reply = await this.choose(s.target.tabId, s.offer, choice)
+    const reply = await this.choose(s.target.tabId, s.offer, choice, accountRef)
     if (reply.ok || ("gone" in reply && reply.gone)) s.answered = true
     else s.answering = false
     return reply
   }
 
-  async surfaceResize(token: string, sender: chrome.runtime.MessageSender, height: number, width?: unknown, mode?: unknown) {
+  async surfaceResize(token: string, sender: chrome.runtime.MessageSender, height: number, width?: unknown, mode?: unknown, lift?: unknown) {
     const s = await this.surface(token, sender)
-    if (s) await sendToFrame(s.target, resizeMessage(token, height, width, mode))
+    if (s) await sendToFrame(s.target, resizeMessage(token, height, width, mode, lift))
   }
 
   /** Escape in the surface: put it away, as Not now does. */
@@ -1177,9 +1250,10 @@ export class Saver {
   }
 
   /** Drops the tab's offer; with `id`, only if that's still the one waiting. */
-  private dropOffer(tabId: number, id?: string) {
+  private dropOffer(tabId: number, id?: string, reason?: DiagReason) {
     const o = this.offers.get(tabId)
     if (!o || (id !== undefined && o.offer.id !== id)) return
+    if (reason) diag("save_dropped", "save", reason, o.origin)
     clearTimeout(o.timer)
     this.offers.delete(tabId)
     // A save still waiting on the passphrase ends with the offer: what it holds goes too.
@@ -1207,30 +1281,62 @@ export class Saver {
     }
   }
 
-  /** Manual SSO shares password saves' confirmed-only, ten-minute surface budget. */
-  async offerSignInLink(target: FrameTarget, provider: Provider, match: Account | undefined, current: () => boolean, url = target.origin): Promise<boolean> {
+  /** Manual SSO shares password saves' outcome probing and ten-minute surface budget. */
+  async offerSignInLink(
+    target: FrameTarget,
+    provider: Provider,
+    candidates: readonly Account[],
+    current: () => boolean,
+    url = target.origin,
+    observedAccount?: string,
+  ): Promise<boolean> {
     return this.duringSettle(async () => {
       const { tabId, origin } = target
       const site = siteOfUrl(origin)
       if (site && !this.sites.has(tabId)) this.sites.set(tabId, site)
       const ticket = this.ticket(tabId)
-      const capture = this.captures.get(tabId)
-      if (!site || target.frameId !== 0 || this.pending(tabId) || (capture?.tabSite === site || capture?.site === site) || !current() || !this.fresh(tabId, ticket)) return false
+      // A reset can replace an email-only step during either the probe or the vault lookup.
+      const available = () => {
+        const c = this.captures.get(tabId)
+        const hasSecret = c && (c.tabSite === site || c.site === site) && (c.password || newSecret(c))
+        return !hasSecret && !this.occupiesCorner(tabId) && current() && this.fresh(tabId, ticket)
+      }
+      if (!site || target.frameId !== 0 || !available()) return false
       if ((await neverSites()).includes(site)) return true
-      const facts = cleanFacts(await sendToFrame(target, { type: "db:probe" }))
-      if (!facts || judge(facts, false, false) !== "confirmed") return false
-      // Spend the turn even if no unique account exists, it is already linked,
-      // or Not now suppresses the offer: none may become a vault oracle.
-      const turn = await this.openTurn(site).catch(() => false)
-      if (!match?.username || !match.urls.some((u) => savedAtProvider(provider, u))) return true
+      // Pass only a provider-observed account (never vault data) and allow SPA shell detection.
+      const probeMsg = { type: "db:probe" as const, shell: true as const, ...(observedAccount ? { username: observedAccount } : {}) }
+      const first = cleanFacts(await sendToFrame(target, probeMsg))
+      if (!first) return false
+      let outcome = judge(first, false, false)
+      if (outcome === "undecided") {
+        await new Promise((resolve) => setTimeout(resolve, this.ttl.reprobe))
+        if (!available()) return false
+        const second = cleanFacts(await sendToFrame(target, probeMsg))
+        outcome = second ? judge(second, true, false) : "undecided"
+      }
+      if ((outcome !== "confirmed" && outcome !== "likely") || !available()) return false
+      const capture = this.captures.get(tabId)
+      if (capture?.tabSite === site || capture?.site === site) this.dropCapture(tabId)
+      this.signedIn?.(tabId, site)
+      // Only a confirmed sign-in may open the page-observable surface (spending the turn
+      // before checking vault deduplication so suppression never becomes a vault oracle);
+      // a "likely" sign-in only badges the toolbar button.
+      const turn = outcome === "confirmed" ? await this.openTurn(site).catch(() => false) : false
       const listed = await this.host.send({ type: "list", origin }).catch(() => null)
       if (!listed) return false
-      const own = listed.accounts
-      if (own.some((a) => a.urls.some((u) => siteOfUrl(u.includes("://") ? u : `https://${u}`) === site) && a.signIn?.provider === provider.id && a.signIn.account?.trim().toLowerCase() === match.username!.trim().toLowerCase())) return true
-      const offer = { site, username: `${provider.name} · ${match.username}`, update: false, what: "signin" as const }
-      if (await this.heldBack(site, heldKey(offer)) || !current() || !await this.still(tabId, ticket, site)) return true
-      const entry = { title: site, url: saveUrl(new URL(url)), signIn: { provider: provider.id, account: match.ref } }
-      await this.publish(tabId, ticket, { offer, save: () => this.host.send({ type: "save", origin, entry }) }, turn, target)
+      const plan = buildSsoOffer({ site, url, provider, candidates, own: listed.accounts })
+      if (!plan) return true
+      if (await this.heldBack(site, heldKey(plan.offer)) || !(await this.still(tabId, ticket, site)) || !available()) return true
+      await this.publish(
+        tabId,
+        ticket,
+        {
+          offer: plan.offer,
+          save: (accountRef?: string | null) => this.host.send({ type: "save", origin, entry: plan.entryFor(accountRef) }),
+        },
+        turn,
+        target,
+      )
       return true
     })
   }
@@ -1242,13 +1348,13 @@ export class Saver {
   }
 
   /** The user answered the offer with this id, the one the popup showed. Any other offer is untouched. */
-  async choose(tabId: number, id: string, choice: OfferChoice): Promise<ChooseReply> {
+  async choose(tabId: number, id: string, choice: OfferChoice, accountRef?: string | null): Promise<ChooseReply> {
     const o = this.offers.get(tabId)
     if (!o || o.offer.id !== id) return expired()
     if (o.saving) return { ok: false, message: "Saving…" }
     if (choice === "later" || choice === "never") {
       this.moveOn(tabId)
-      this.dropOffer(tabId, id)
+      this.dropOffer(tabId, id, choice)
       if (choice === "never") {
         this.dropCapture(tabId)
         this.dropFormCapture(tabId)
@@ -1261,14 +1367,16 @@ export class Saver {
     if (asNew && !o.fallback) return expired()
     o.saving = true
     if (!(await this.still(tabId, o.ticket, o.offer.site, o.origin)) || this.offers.get(tabId) !== o) {
-      this.dropOffer(tabId, id)
+      this.dropOffer(tabId, id, "page_changed")
       return expired()
     }
     try {
-      const reply = await (asNew ? o.fallback!.save() : o.save())
+      const reply = await (asNew ? o.fallback!.save() : o.save(accountRef))
+      diag("save_ok", "save", "ok", o.origin)
       this.dropOffer(tabId, id)
       return { ok: true, message: reply.created ? "Saved to Shuvbolt" : o.offer.what ? UPDATED[o.offer.what] : "Password updated" }
     } catch (err) {
+      diag("save_failed", "save", failure(err), o.origin)
       o.saving = false
       const said = err instanceof HostError ? SAVE_FAILED.get(err.code) : undefined
       if (said) return { ok: false, message: said }
@@ -1321,11 +1429,17 @@ export class Saver {
     const origins = [capture?.origin, offer?.origin, ...[...this.pendingOrigins].filter((g) => g.tabId === tabId).map((g) => g.origin)]
     if (this.sites.get(tabId) !== site || byHand || origins.some((origin) => origin && (!site || !onSavePage(site, url, origin)))) this.moveOn(tabId)
     this.sites.set(tabId, site)
-    if (capture && (byHand || !onSavePage(capture.tabSite, url, capture.origin))) this.dropCapture(tabId)
+    if (capture && (byHand || !onSavePage(capture.tabSite, url, capture.origin))) this.dropCapture(tabId, "navigated")
+    else if (capture?.provisional && transition) {
+      // form.submit() skips DOM submit events, but Chromium still records
+      // form_submit through a server redirect. Following a link isn't a submit.
+      if (transition === "form_submit" && new URL(url).origin === capture.origin) capture.provisional = false
+      else this.dropCapture(tabId, "navigated")
+    }
     if (this.formCaptures.get(tabId)?.site !== site || byHand) this.dropFormCapture(tabId)
     const failed = this.failedNames.get(tabId)
     if (failed && (byHand || !onSavePage(failed.tabSite, url, failed.origin))) this.failedNames.delete(tabId)
-    if (offer && (byHand || !onSavePage(offer.offer.site, url, offer.origin))) this.dropOffer(tabId)
+    if (offer && (byHand || !onSavePage(offer.offer.site, url, offer.origin))) this.dropOffer(tabId, undefined, "navigated")
   }
 
   forgetTab(tabId: number) {

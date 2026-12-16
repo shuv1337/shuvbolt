@@ -206,10 +206,9 @@ async fn locked_browser_fill_prompts_unlock_then_proceeds_with_zero_leak() {
 /// Denying a locked `browser_fill` card returns `denied` and cools the origin
 /// down for 60 seconds (both while still locked and after unlocking); dismissing
 /// (`Cancel`) returns `locked` with no cooldown; `screen_locked == true` or
-/// headless fails fast with `locked`; and if preflight after unlock finds no
-/// saved login, the open card is dismissed cleanly (`AskGone`).
+/// headless fails fast with `locked`.
 #[tokio::test]
-async fn locked_browser_fill_enforces_cooldown_screen_lock_and_preflight_dismiss() {
+async fn locked_browser_fill_enforces_cooldown_and_screen_lock() {
     let f = unlocked().await;
     let d = f.daemon.clone();
     save_login(&f, "Ops").await;
@@ -381,9 +380,7 @@ async fn locked_browser_fill_enforces_cooldown_screen_lock_and_preflight_dismiss
         assert_eq!(cooled_locked.reason, Some(FillReason::Denied));
     }
 
-    // Unlocking during cooldown still refuses that origin until the 60s window expires,
-    // while another origin works normally; locking again for a site with no saved login
-    // dismisses the card (`AskGone`) and returns `no_login` once unlocked.
+    // Unlocking during cooldown still refuses that origin until the 60s window expires.
     unlock_daemon(&d).await;
     {
         let (conv, _closed) = conversation();
@@ -405,7 +402,12 @@ async fn locked_browser_fill_enforces_cooldown_screen_lock_and_preflight_dismiss
         assert_eq!(cooled_unlocked.reason, Some(FillReason::Denied));
     }
 
-    lock_daemon(&d).await;
+    // The cooldown is specific to the denied origin.
+    missing_login_after_unlock(&d, &app).await;
+}
+
+async fn missing_login_after_unlock(d: &Arc<Daemon>, app: &Subscription<'_>) {
+    lock_daemon(d).await;
     let missing_site = "https://nosavedlogin.test";
     let no_login_fill = tokio::spawn({
         let d = d.clone();
@@ -426,20 +428,25 @@ async fn locked_browser_fill_enforces_cooldown_screen_lock_and_preflight_dismiss
             .map(fill_status)
         }
     });
-    let card_missing = next_card(&app).await;
+    let card_missing = next_card(app).await;
     assert_eq!(
         card_missing.confirm.as_ref().unwrap().title,
         "Unlock to sign in to nosavedlogin.test"
     );
-    unlock_daemon(&d).await;
-    let gone_id = next_ask_gone(&app).await;
+    unlock_daemon(d).await;
+    let gone_id = next_ask_gone(app).await;
     assert_eq!(gone_id, card_missing.id);
     assert_eq!(
         no_login_fill.await.unwrap().unwrap().reason,
         Some(FillReason::NoLogin)
     );
+}
 
-    // 5. OS screen locking while `ask-locked` is already open retires the card and settles `locked`.
+#[tokio::test]
+async fn screen_lock_retires_an_open_unlock_card() {
+    let f = unlocked().await;
+    let d = f.daemon.clone();
+    let app = d.watchers.subscribe(true);
     lock_daemon(&d).await;
     let screen_lock_site = "https://screenlock.test";
     let screen_lock_fill = tokio::spawn({
@@ -470,13 +477,15 @@ async fn locked_browser_fill_enforces_cooldown_screen_lock_and_preflight_dismiss
         screen_lock_fill.await.unwrap().unwrap().reason,
         Some(FillReason::Locked)
     );
-    d.screen_locked
-        .store(false, std::sync::atomic::Ordering::Release);
+}
 
-    // 6. Pressing Deny during post-unlock `Checking…` browser preflight aborts preflight
-    //    at once and records the 60s denial cooldown.
+/// Deny during post-unlock `Checking…` aborts preflight and starts the cooldown.
+#[tokio::test]
+async fn denying_after_unlock_aborts_preflight_and_cools_down_the_origin() {
+    let f = unlocked().await;
+    let d = f.daemon.clone();
+    let app = d.watchers.subscribe(true);
     let preflight_deny_site = "https://preflight-deny.test";
-    unlock_daemon(&d).await;
     {
         let (conv, _closed) = conversation();
         let caller = CallerInfo::unverified("zsh › deadbolt");

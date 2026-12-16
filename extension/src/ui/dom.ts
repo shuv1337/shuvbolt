@@ -2,6 +2,7 @@
 // Foyer (github.com/R44VC0RP/foyer, src/ui.ts, by Ryan Vogel).
 
 import type { ToBackground } from "../messages"
+import { keyhole } from "./keyhole"
 
 type Child = Node | string | null | undefined | false
 
@@ -36,9 +37,6 @@ export function svg(markup: string): Element {
 }
 
 export const ICONS = {
-  /** The app icon: the site's keyhole, red on black (crates/app/scripts/icon.swift). */
-  deadbolt: `<svg viewBox="0 0 1024 1024" aria-hidden="true"><rect x="60" y="60" width="904" height="904" rx="200" fill="#090909"/><circle cx="512" cy="382" r="160" fill="#f02e29"/><path d="M451 490h122l59 290H392Z" fill="#f02e29"/></svg>`,
-  keyhole: `<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8.6" r="4.1" fill="currentColor"/><path d="M10.4 11.4h3.2l1.5 7.5H8.9Z" fill="currentColor"/></svg>`,
   lock: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><rect x="5" y="10.5" width="14" height="9.5" rx="2.2"/><path d="M8.2 10.5V8a3.8 3.8 0 0 1 7.6 0v2.5"/></svg>`,
   plug: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3v4M15 3v4M6.5 7h11v3.5a5.5 5.5 0 0 1-11 0Z"/><path d="M12 16v5"/></svg>`,
   copy: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="11" height="11" rx="2.2"/><path d="M15.5 8.5V6.7a2.2 2.2 0 0 0-2.2-2.2H6.7a2.2 2.2 0 0 0-2.2 2.2v6.6a2.2 2.2 0 0 0 2.2 2.2h1.8"/></svg>`,
@@ -53,23 +51,13 @@ export const ICONS = {
   gear: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M4.5 8h6M15.5 8h4M4.5 16h4M13.5 16h6"/><circle cx="13" cy="8" r="2.4"/><circle cx="11" cy="16" r="2.4"/></svg>`,
 } as const
 
-export const icon = (name: keyof typeof ICONS) => svg(ICONS[name])
+export const icon = (name: keyof typeof ICONS | "keyhole") => name === "keyhole" ? keyhole() : svg(ICONS[name])
 
-/** A hue for `text`, the same every time, so a login keeps its colour. */
-export function hueOf(text: string): number {
-  let hash = 0
-  for (const c of text.toLowerCase()) hash = (hash * 31 + c.codePointAt(0)!) >>> 0
-  return hash % 360
-}
-
-/**
- * A login's avatar: the first letter of its title on a soft tint of its own
- * hue. With `glyph` (a passkey, a lock), the glyph on a neutral tint.
- */
+/** A login's initial or a glyph on the same neutral tile. */
 export function avatar(title: string, glyph?: Element): HTMLElement {
   if (glyph) return h("span", { class: "avatar neutral", "aria-hidden": "true" }, glyph)
   const letter = [...(title.trim() || "?")][0].toUpperCase()
-  return h("span", { class: "avatar", style: `--hue:${hueOf(title.trim() || "?")}`, "aria-hidden": "true" }, letter)
+  return h("span", { class: "avatar", "aria-hidden": "true" }, letter)
 }
 
 /** The letter avatar for a login (see avatar). */
@@ -87,12 +75,13 @@ export class Dwell {
   private movedAt = -Infinity
   private changes = 0
 
-  constructor(readonly ms = 500) {}
+  constructor(readonly ms = 500, private onChange?: (readyAt: number | null) => void) {}
 
   /** An observer reading taken at `at` (a performance.now() time). */
   seen(visible: boolean, at: number) {
     this.since = visible ? Math.max(at, this.movedAt) : null
     this.changes++
+    this.onChange?.(this.since === null ? null : this.since + this.ms)
   }
 
   /** The menu's frame moved or changed size at `at`. */
@@ -100,6 +89,7 @@ export class Dwell {
     this.movedAt = Math.max(this.movedAt, at)
     if (this.since !== null) this.since = Math.max(this.since, at)
     this.changes++
+    this.onChange?.(this.since === null ? null : this.since + this.ms)
   }
 
   get visible(): boolean {
@@ -227,7 +217,7 @@ const partlyVisible = (e: IntersectionObserverEntry) => (e as IntersectionObserv
  * closed: no v2 visibility, an error or no answer means no. Adapted from
  * Foyer's menu and dialog.
  */
-export function visibleNow(timeoutMs = 1000, target: Element = document.body, partly = false): Promise<boolean> {
+export function visibleNow(timeoutMs = 1000, target: Element = document.body, partly = false, decorated?: () => boolean): Promise<boolean> {
   return new Promise((resolve) => {
     let observer: IntersectionObserver | undefined
     const finish = (visible: boolean) => {
@@ -239,7 +229,16 @@ export function visibleNow(timeoutMs = 1000, target: Element = document.body, pa
     try {
       observer = new IntersectionObserver(
         (entries) => {
-          finish((partly ? partlyVisible : fullyVisible)(entries[entries.length - 1]))
+          const e = entries.at(-1) as (IntersectionObserverEntry & { isVisible?: boolean }) | undefined
+          if (!e) return finish(false)
+          // Only an actual v2 occlusion on a wholly intersecting field may
+          // use a stricter local paint audit. Missing v2 or timeout fails.
+          try {
+            finish((partly ? partlyVisible : fullyVisible)(e) ||
+              (!!decorated && e.isVisible === false && e.intersectionRatio >= 0.99 && decorated()))
+          } catch {
+            finish(false)
+          }
         },
         { threshold: [0, 0.5, 0.9, 1], trackVisibility: true, delay: 100 } as IntersectionObserverInit,
       )

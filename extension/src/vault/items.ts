@@ -2,6 +2,7 @@
 // copyable), and adding, editing and deleting one. A password made here is
 // the vault's generator's.
 
+import { confirmAction } from "../ui/destructive"
 import { h, svg } from "../ui/dom"
 import { ask, type AccountList, type Field, type Item, type ItemPage, type KindSchema } from "./request"
 import { announce, button, field, GLYPHS, heading, note, secretInput, textInput } from "./ui"
@@ -60,18 +61,21 @@ export class Items {
       const login = (await kinds()).find((k) => k.kind === "login")
       if (login) this.go({ kind: "edit", schema: login })
     })
-    const list = h("div", { class: "list" })
+    const list = h("ul", { class: "list" })
+    let revision = 0
     const fill = async () => {
+      const current = ++revision
       let groups: AccountList
       try {
         groups = await ask<AccountList>("items", { query: this.query })
       } catch (err) {
-        list.replaceChildren(h("p", { class: "empty" }, (err as Error).message))
+        if (current === revision) list.replaceChildren(h("li", { class: "empty" }, (err as Error).message))
         return
       }
+      if (revision !== current || !list.isConnected) return
       const { items, vault, counts } = groups
       if (!items.length) {
-        list.replaceChildren(h("p", { class: "empty" }, this.query ? "Nothing matches." : "Nothing here yet. Logins you save in the browser land here, and so does everything your other devices hold."))
+        list.replaceChildren(h("li", { class: "empty" }, this.query ? "No matching items." : "Nothing here yet. Logins you save in the browser land here, and so does everything your other devices hold."))
         return
       }
       list.replaceChildren(
@@ -79,12 +83,13 @@ export class Items {
           const row = itemRow(item.label, item.detail ?? item.kind, () => this.go({ kind: "item", vault, id: item.id }))
           const count = counts[item.id]
           if (count) row.append(h("span", { class: "passkey-count" }, countLabel(count)))
-          return row
+          return h("li", {}, row)
         }),
       )
     }
     let timer: ReturnType<typeof setTimeout> | undefined
     input.addEventListener("input", () => {
+      revision++
       this.query = input.value
       clearTimeout(timer)
       timer = setTimeout(() => void fill(), 120)
@@ -109,7 +114,11 @@ export class Items {
       if (schema) this.go({ kind: "edit", schema, item })
     })
     const remove = h("button", { id: "delete-item", class: "btn danger", type: "button" }, "Delete")
-    remove.addEventListener("click", () => this.askDelete(page))
+    if (passkeys.length) remove.addEventListener("click", () => this.askDelete(page))
+    else confirmAction(remove, `Delete ${item.label}? It moves to Recently Deleted on every device.`, `Delete ${item.kind}`, async () => {
+      await ask("item-remove", { vault, id: item.id, delete_linked_passkeys: [] })
+      this.go({ kind: "list" })
+    })
     const fields = item.fields.filter((f) => f.value !== "").map((f) => fieldRow(f))
     const links = passkeys.map((key) => {
       const row = itemRow(key.rp_id || key.item.label,
@@ -119,10 +128,11 @@ export class Items {
       return row
     })
     this.pane.replaceChildren(
-      h("div", { class: "toolbar" }, back, h("span", { class: "spacer" }), edit, remove),
+      h("div", { class: "toolbar" }, back, h("span", { class: "spacer" }), edit),
       heading(item.label, item.kind),
       ...(links.length ? [h("h2", {}, "Passkeys"), h("div", { class: "list passkeys" }, ...links)] : []),
       h("div", { class: "detail-fields" }, ...(fields.length ? fields : [h("p", { class: "muted" }, "No fields.")])),
+      h("div", { class: "row-actions" }, remove),
     )
   }
 
@@ -136,10 +146,6 @@ export class Items {
         await this.render()
         this.pane.prepend(note((err as Error).message, true))
       }
-    }
-    if (!ids.length) {
-      if (confirm(`Delete ${item.label}? It moves to Recently Deleted on every device.`)) void remove([])
-      return
     }
     const keep = button("Delete login only", true)
     const both = button(`Delete login and ${countLabel(ids.length)}`)

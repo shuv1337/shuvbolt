@@ -1181,6 +1181,28 @@ pub fn check_bitlocker_for_vault_and_os(vault_dir: &Path) -> BitLockerVerdict {
 mod tests {
     use super::*;
 
+    fn is_missing_tpm_error(err: &std::io::Error) -> bool {
+        let expected = hr_err("NCryptOpenStorageProvider", 0x80090030_u32 as i32);
+        err.kind() == expected.kind() && err.to_string() == expected.to_string()
+    }
+
+    #[test]
+    fn only_exact_provider_device_not_ready_error_is_missing_tpm() {
+        let expected = hr_err("NCryptOpenStorageProvider", 0x80090030_u32 as i32);
+        assert!(is_missing_tpm_error(&expected));
+
+        let other_status = hr_err("NCryptOpenStorageProvider", NTE_BAD_KEYSET);
+        assert!(!is_missing_tpm_error(&other_status));
+        let other_context = hr_err("NCryptGetProperty(PCP_TPM_VERSION)", 0x80090030_u32 as i32);
+        assert!(!is_missing_tpm_error(&other_context));
+        let different_kind =
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, expected.to_string());
+        assert!(!is_missing_tpm_error(&different_kind));
+        let different_message =
+            std::io::Error::new(expected.kind(), "NCryptOpenStorageProvider: other failure");
+        assert!(!is_missing_tpm_error(&different_message));
+    }
+
     #[test]
     fn bcrypt_rsa_public_blob_matching_enforces_exact_exponent_and_modulus() {
         let make_blob = |bits: u32, exp: &[u8], modulus: &[u8]| -> Vec<u8> {
@@ -1257,19 +1279,12 @@ mod tests {
         assert!(bl <= 8, "unexpected BitLocker status {bl}");
 
         let tpm = match probe_tpm2_hardware() {
-            Ok(status) => status,
-            Err(err) => {
-                // The platform provider reports DEVICE_NOT_READY on hosted
-                // runners without an initialized TPM. The BitLocker query
-                // above still runs; exercise seals only on a ready device.
-                let unavailable = hr_err(
-                    "NCryptOpenStorageProvider",
-                    windows_sys::Win32::Foundation::NTE_DEVICE_NOT_READY,
-                );
-                assert_eq!(err.to_string(), unavailable.to_string());
-                eprintln!("skipping TPM roundtrip: {err}");
+            Ok(tpm) => tpm,
+            Err(err) if is_missing_tpm_error(&err) => {
+                eprintln!("skipping TPM OpaqueKeyBlob test: no TPM ready on this host");
                 return;
             }
+            Err(err) => panic!("TPM probe failed: {err}"),
         };
         if tpm.is_hardware_tpm2() {
             let TpmSealResult {

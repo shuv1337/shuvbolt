@@ -3,7 +3,7 @@
 // own popup, never beside a page's fields, or say why it couldn't start.
 
 import type { Status } from "../messages"
-import { h, send } from "./dom"
+import { h, icon, send } from "./dom"
 
 type PageReply = { ok: unknown } | { error: { code: string | null; message: string } }
 
@@ -13,13 +13,13 @@ function openVault(hash = "") {
 }
 
 function screen(title: string, ...body: Array<Node | null>): HTMLElement {
-  return h("section", { class: "state" }, h("h2", {}, title), ...body.filter((b): b is Node => b !== null))
+  return h("section", { class: "state tray" }, h("h2", {}, title), ...body.filter((b): b is Node => b !== null))
 }
 
 const line = (text: string) => h("p", { class: "muted" }, text)
 
-/** The unlock form: the passphrase, and Unlock. `unlocked` repaints. */
-export function unlockForm(unlocked: () => void): HTMLElement {
+/** The vault's status push repaints the popup after a successful unlock. */
+export function unlockForm(): HTMLElement {
   const input = h("input", { type: "password", class: "passphrase", placeholder: "Passphrase", "aria-label": "Passphrase", autocomplete: "current-password", "data-focus": "passphrase" })
   const button = h("button", { class: "btn primary", type: "submit" }, "Unlock")
   const error = h("p", { class: "unlock-error", role: "status", "aria-live": "polite" })
@@ -32,7 +32,7 @@ export function unlockForm(unlocked: () => void): HTMLElement {
     button.textContent = "Unlocking…"
     error.textContent = ""
     void send<PageReply>({ type: "db:vault", request: { type: "unlock", passphrase } }).then((reply) => {
-      if (reply && "ok" in reply) return unlocked()
+      if (reply && "ok" in reply) return
       button.removeAttribute("disabled")
       button.textContent = "Unlock"
       input.select()
@@ -44,7 +44,7 @@ export function unlockForm(unlocked: () => void): HTMLElement {
 }
 
 /** The body for a status of this device, or undefined when the popup's own applies (ready). */
-export function deviceBody(status: Status, unlocked: () => void): HTMLElement | undefined {
+export function deviceBody(status: Status): HTMLElement | undefined {
   switch (status.state) {
     case "not-set-up": {
       const go = h("button", { class: "btn primary", type: "button" }, "Set up Shuvbolt")
@@ -52,7 +52,7 @@ export function deviceBody(status: Status, unlocked: () => void): HTMLElement | 
       return screen("Set up Shuvbolt", line("Create a vault here, or join the one on your other devices."), go)
     }
     case "locked":
-      return screen("Shuvbolt is locked", unlockForm(unlocked))
+      return screen("Shuvbolt is locked", unlockForm())
     case "unavailable": {
       const reload = h("button", { class: "btn", type: "button" }, "Reload Shuvbolt")
       reload.addEventListener("click", () => chrome.runtime.reload())
@@ -65,7 +65,7 @@ export function deviceBody(status: Status, unlocked: () => void): HTMLElement | 
 
 /** The ready popup's footer: the vault page and Lock. */
 export function deviceFooter(locked: () => void): HTMLElement {
-  const open = h("button", { class: "link", type: "button" }, "Open vault")
+  const open = h("button", { class: "link", type: "button" }, "Open Shuvbolt", icon("arrow"))
   open.addEventListener("click", () => openVault())
   const lock = h("button", { class: "link", type: "button", "data-focus": "lock" }, "Lock")
   lock.addEventListener("click", () => void send({ type: "db:vault", request: { type: "lock" } }).then(locked))

@@ -416,6 +416,7 @@ export class UniversalSignIn {
       if (!accounts.length) return none()
       if (this.open(target.tabId) || this.offered.get(target.tabId) === key) return
       if (!await this.enabled() || this.host.status.state !== "ready" || this.quiet(await this.memory(target.origin))) return
+      if (this.occupied(target.tabId)) return "retry"
       const token = crypto.randomUUID()
       // Listed and remembered before it's sent, so a lock, a move or a closed tab meanwhile finds it.
       this.offers.set(token, { ...target, page, at: Date.now(), accounts, providers, ...(frame ? { frame } : {}) })
@@ -672,18 +673,18 @@ export class UniversalSignIn {
     const fillsOnly = !!o.frame && !signsInRefs?.length
     return { kind: "accounts", site: new URL((o.frame ?? o).origin).hostname, accounts: o.accounts, focused: "username", universal: true, ...(fillsOnly ? { fillsOnly: true } : signsInRefs && signsInRefs.length < o.accounts.length ? { signsIn: signsInRefs } : {}), ...(icons ? { icons } : {}) }
   }
-  async pick(token: string, ref: string, sender: chrome.runtime.MessageSender, provider = false): Promise<PickReply> {
-    return this.duringPick(() => this.pickOffered(token, ref, sender, provider))
+  async pick(token: string, ref: string, sender: chrome.runtime.MessageSender, provider = false, submit?: boolean): Promise<PickReply> {
+    return this.duringPick(() => this.pickOffered(token, ref, sender, provider, submit))
   }
 
-  private async pickOffered(token: string, ref: string, sender: chrome.runtime.MessageSender, provider = false): Promise<PickReply> {
+  private async pickOffered(token: string, ref: string, sender: chrome.runtime.MessageSender, provider = false, submit?: boolean): Promise<PickReply> {
     const o = await this.token(token, sender)
     // Gone (see token): the surface is on its way out, and says nothing.
     if (!o || o.picked || !await this.enabled() || this.host.status.state !== "ready") return { ok: false, message: "" }
     // Consume before awaiting a probe; keep dismissal authority while the
     // frame says "Continuing sign-in", so Escape there still cancels.
     o.picked = true
-    if (o.frame) return this.pickFramed(o, token, ref)
+    if (o.frame) return this.pickFramed(o, token, ref, submit)
     const own = await this.accounts(o.origin, true)
     const fresh = [...own, ...(await this.providerAccounts(o.providers, own, o.origin, true))]
     const account = fresh.find((a) => a.ref === ref && o.accounts.some((saved) => saved.ref === ref))
@@ -728,14 +729,14 @@ export class UniversalSignIn {
    * login is still one it listed. It fills that frame as a menu pick would,
    * never submitting (see Autofill.fillFramed).
    */
-  private async pickFramed(o: Offer, token: string, ref: string): Promise<PickReply> {
+  private async pickFramed(o: Offer, token: string, ref: string, submit?: boolean): Promise<PickReply> {
     const changed = { ok: false, message: "The page changed. Nothing was filled." }
     const framed = await this.autofill.framedLogin(o)
     const facts = await this.probe(o, true)
     const memory = await this.memory(o.origin)
     if (o.cancelled || !framed || framed.frame.documentId !== o.frame?.documentId || !facts || !framedSignedOut(facts, framed) || Date.now() - (memory.signedIn ?? 0) < SIGNED_IN_MS) return changed
     if (!o.accounts.some((a) => a.ref === ref) || !framed.accounts.some((a) => a.ref === ref)) return changed
-    const reply = await this.autofill.fillFramed(o, framed.frame, ref, token, () => !!o.cancelled)
+    const reply = await this.autofill.fillFramed(o, framed.frame, ref, token, () => !!o.cancelled, submit)
     if (o.cancelled) await this.autofill.stopAutomatic(o.tabId)
     return reply
   }
@@ -746,9 +747,9 @@ export class UniversalSignIn {
     const reply = await this.pick(token, ref, sender, true)
     return reply.ok ? { ok: true, found: true, provider: name } : reply
   }
-  async resize(token: string, sender: chrome.runtime.MessageSender, height: number, width?: unknown, mode?: unknown) {
+  async resize(token: string, sender: chrome.runtime.MessageSender, height: number, width?: unknown, mode?: unknown, lift?: unknown) {
     const o = await this.token(token, sender)
-    if (o) await sendToFrame(o, resizeMessage(token, height, width, mode))
+    if (o) await sendToFrame(o, resizeMessage(token, height, width, mode, lift))
   }
   async dismiss(token: string, sender: chrome.runtime.MessageSender) {
     const o = await this.token(token, sender)

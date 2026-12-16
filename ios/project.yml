@@ -225,6 +225,9 @@ targets:
       - path: Generated/SafariExtension/theme.css
         buildPhase: resources
         optional: true
+      - path: Generated/SafariExtension/theme.generated.css
+        buildPhase: resources
+        optional: true
       - path: Generated/SafariExtension/icons
         type: folder
         buildPhase: resources

@@ -5,8 +5,8 @@ security fixes). Keep `dev` an exact mirror of `upstream/dev`; never develop on
 it. The fork base was `anomalyco/deadbolt` at `9e76cf2`; preserve `74b0257` in
 fork ancestry even if upstream later takes an equivalent fix.
 
-Latest synced upstream `dev`: `d337f66cd5df674649696e03019c81b0c0a4b5c4`
-(#428–#475).
+Latest synced upstream `dev`: `4c88017d55bea0b71c202245afad26b166c97d40`
+(#452, #453, #483, #484, #486, #487, #488, #492–#496, #498).
 
 Shuvbolt's daemon and browser schemas reserve protocol versions starting at
 1,000,000. Continue bumping them independently when their respective schemas
@@ -14,8 +14,11 @@ change. The first reserved versions are 1,000,047 and 1,000,007, based on
 upstream 46 and 6 plus the fork's schema changes. Use matching fork clients
 and daemon when switching, per the fork contract.
 Daemon 1,000,048 adds `AccountList`/`Accounts`, `AutoLinkPasskeys`/`PasskeyLinks`
-and the optional `ItemRemove.delete_linked_passkeys` list. Browser stays at
-1,000,007. Run `python3 scripts/test-proto-drift.py` when changing the allowlist.
+and the optional `ItemRemove.delete_linked_passkeys` list.
+Daemon 1,000,049 adds `BrowserSetPassword`, its probe/prepare/fill exchange,
+and support for `SiteLink` without a provider account. Browser 1,000,008
+adds diagnostic notices, the password exchange and an optional `EntrySignIn`
+account. Run `python3 scripts/test-proto-drift.py` when changing the allowlist.
 
 Start with the pre-flight, which fetches, checks the `dev` mirror can
 fast-forward (`--push-mirror` pushes it), forecasts conflicts with
@@ -77,7 +80,13 @@ membership rule or wire change; keep these unless upstream does the same.
 `scripts/wasm.{sh,ts}` resolve the pinned `wasm-bindgen` in order: `$WASM_BINDGEN` (hard-fail on mismatch), `.tools/wasm-bindgen-<ver>/bin`, `${XDG_CACHE_HOME:-$HOME/.cache}/shuvbolt/wasm-bindgen-<ver>/bin`, `wasm-bindgen-<ver>` on `PATH`, then `wasm-bindgen` on `PATH` (#46).
 The `deadbolt-ext-core` Wasm build alone keeps Argon2 and the frame-signature crypto crates at `opt-level = 3`; other release builds retain their own profiles.
 The standalone extension keeps validated, numbers-only last-unlock and last-join breakdowns in trusted-context session storage for Settings; their coalesced best-effort writes never change unlock or join and erase serializes their removal. The post-unlock minute adds popup/request/worker/durability maxima and aggregate sync counts without identities; join adds total time, received bytes, wait turns and the longest gap without bytes. A page unlock owns its one post-unlock hello so the popup does not load and render twice. Browser requests wait only for writes they made, while every acknowledged save, passkey mutation and other write remains durable through its own watermark (#54).
-Upstream #488 (`65d57e5f`, "fix(extension): stop the standalone popup reloading itself") was cherry-picked early to stop unchanged status replies feeding the popup back into another load. Reconcile its `background.ts`, `bg/autofill.ts`, `bg/host.ts`, `bg/local.ts`, `popup.ts` and `test/local.test.ts` changes instead of replaying it at the next upstream sync.
+Upstream #488 (`65d57e5f`) is now merged. Keep unchanged status replies from
+triggering another popup load, alongside the fork's timing and durability rules.
+Keep the fork's disabled updater and loopback fixtures: #493's mixed macOS
+app/CLI replacement path requires upstream distribution and signing. #496's
+moved-app recovery uses Shuvbolt's bundle, helper and signing identifiers.
+The fork uses GitHub-hosted `macos-latest` for CI; #498's Blacksmith runners
+are unavailable here.
 Linux GUI hardening diverges in `deadbolt-os`: after suppressing core dumps with a kernel-enforced file pattern or the verified canonical `systemd-coredump` handler, a GUI under Yama `ptrace_scope >= 1` stays dumpable so XDG desktop portals can identify it through `/proc/<pid>/root`. Yama still blocks unrelated same-UID attach-class access, but readable `/proc` metadata is exposed and an ancestor can attach; non-GUI processes, unknown pipe/socket handlers and systems without restrictive Yama remain non-dumpable.
 
 ```sh

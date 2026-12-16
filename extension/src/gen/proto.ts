@@ -7,7 +7,7 @@
 // adds the TypeScript-only helpers and the checks on what the host sends.
 
 export const NATIVE_HOST = "anomaly.deadbolt.browser"
-export const PROTOCOL = 1000007
+export const PROTOCOL = 1000008
 
 /** What a host can say it does, in `hello`. A feature is offered only when the host names it. */
 export const CAPABILITIES = ["list", "fill", "check", "save", "generate", "passkeys", "learn", "learn-files", "forms", "save-form", "unlock-prompt", "open-app", "site-recipe", "card-copy", "agent-login"] as const
@@ -20,6 +20,134 @@ export const CARD_FIELDS = ["cardholder", "number", "expiry", "cvv", "brand"] as
 export type IdentityField = (typeof IDENTITY_FIELDS)[number]
 export type CardField = (typeof CARD_FIELDS)[number]
 export type FormField = IdentityField | CardField
+
+export const DIAG_EVENTS = ["fill_refused", "fill_failed", "fill_ok", "set_password_refused", "set_password_ok", "pick_refused", "generate_failed", "generate_keep_failed", "generate_kept", "save_captured", "save_page", "save_settled", "save_judged", "save_offered", "save_dropped", "save_ok", "save_failed", "menu_failed", "host_disconnected", "content_error", "bg_error"] as const
+
+export type DiagEvent =
+  | "fill_refused"
+  | "fill_failed"
+  | "fill_ok"
+  | "set_password_refused"
+  | "set_password_ok"
+  | "pick_refused"
+  | "generate_failed"
+  | "generate_keep_failed"
+  | "generate_kept"
+  | "save_captured"
+  | "save_page"
+  | "save_settled"
+  | "save_judged"
+  | "save_offered"
+  | "save_dropped"
+  | "save_ok"
+  | "save_failed"
+  | "menu_failed"
+  | "host_disconnected"
+  | "content_error"
+  | "bg_error"
+
+export const DIAG_SURFACES = ["inline", "popup", "corner", "agent", "save", "content", "bg"] as const
+
+export type DiagSurface = "inline" | "popup" | "corner" | "agent" | "save" | "content" | "bg"
+
+export const DIAG_REASONS = ["ok", "no_form", "no_matching_tab", "tab_not_visible", "ambiguous_form", "busy", "page_changed", "empty_fill", "no_fields", "too_long", "obscured", "settling", "pattern_mismatch", "provider_only", "new_password_required", "postback", "form_still_visible", "timeout", "disconnected", "already_saved", "no_username", "no_match", "blocked_site", "held_back", "edited", "provisional", "generated", "submitted", "username_step", "superseded", "navigated", "pending", "undecided", "confirmed", "likely", "reset", "later", "never", "worker_error", "type_error", "range_error", "syntax_error", "reference_error", "rejection", "forbidden", "locked", "not_found", "domain_mismatch", "bad_request", "rate_limited", "exists", "cancelled", "weak", "wrong_passphrase", "not_enrolled", "failed", "delivered_code", "app_push", "passkey", "denied", "expired", "no_tab", "tab_hidden", "ambiguous_tab", "already_signed_in", "extension_asleep_reload_tab", "origin_mismatch", "not_sign_in", "no_login", "ambiguous_login", "sign_in_off"] as const
+
+export type DiagReason =
+  | "ok"
+  | "no_form"
+  | "no_matching_tab"
+  | "tab_not_visible"
+  | "ambiguous_form"
+  | "busy"
+  | "page_changed"
+  | "empty_fill"
+  | "no_fields"
+  | "too_long"
+  | "obscured"
+  | "settling"
+  | "pattern_mismatch"
+  | "provider_only"
+  | "new_password_required"
+  | "postback"
+  | "form_still_visible"
+  | "timeout"
+  | "disconnected"
+  | "already_saved"
+  | "no_username"
+  | "no_match"
+  | "blocked_site"
+  | "held_back"
+  | "edited"
+  | "provisional"
+  | "generated"
+  | "submitted"
+  | "username_step"
+  | "superseded"
+  | "navigated"
+  | "pending"
+  | "undecided"
+  | "confirmed"
+  | "likely"
+  | "reset"
+  | "later"
+  | "never"
+  | "worker_error"
+  | "type_error"
+  | "range_error"
+  | "syntax_error"
+  | "reference_error"
+  | "rejection"
+  | "forbidden"
+  | "locked"
+  | "not_found"
+  | "domain_mismatch"
+  | "bad_request"
+  | "rate_limited"
+  | "exists"
+  | "cancelled"
+  | "weak"
+  | "wrong_passphrase"
+  | "not_enrolled"
+  | "failed"
+  | "delivered_code"
+  | "app_push"
+  | "passkey"
+  | "denied"
+  | "expired"
+  | "no_tab"
+  | "tab_hidden"
+  | "ambiguous_tab"
+  | "already_signed_in"
+  | "extension_asleep_reload_tab"
+  | "origin_mismatch"
+  | "not_sign_in"
+  | "no_login"
+  | "ambiguous_login"
+  | "sign_in_off"
+
+export const DIAG_KINDS = ["login", "signup", "change-password", "reset", "mfa", "none"] as const
+
+export type DiagKind = "login" | "signup" | "change-password" | "reset" | "mfa" | "none"
+
+export const DIAG_ROLES = ["username", "email", "phone", "password", "new-password", "otp", "captcha"] as const
+
+export type DiagRole = "username" | "email" | "phone" | "password" | "new-password" | "otp" | "captcha"
+
+export type Diagnostic = {
+  event: DiagEvent
+  surface: DiagSurface
+  reason: DiagReason
+  origin?: string
+  path_hint?: string
+  kind?: DiagKind
+  roles: DiagRole[]
+  line?: number
+}
+
+export type Notice = {
+  type: "diag"
+  data: Diagnostic
+}
 
 /**
  * A secret on the wire: wiped on drop; Debug leaves it out. A newtype, so
@@ -87,12 +215,13 @@ export type FieldRules = {
 }
 
 /**
- * A save's provider link: the provider's id and the login (a ref) it signs
- * in with.
+ * A save's provider link: the provider's id, and optionally the login (a
+ * ref) it signs in with. When `account` is absent, the login records the
+ * sign-in provider alone (`sign-in-with`).
  */
 export type EntrySignIn = {
   provider: string
-  account: string
+  account?: string
 }
 
 /**
@@ -189,7 +318,16 @@ export type CredentialSignal =
     }
 
 /** Where a browser sign-in stands, as its caller hears it. */
-export type FillState = "pending" | "filled" | "submitted" | "signed_in" | "needs_2fa" | "captcha" | "refused"
+export type FillState =
+  | "pending"
+  | "filled"
+  | "saved"
+  | "filled_and_saved"
+  | "submitted"
+  | "signed_in"
+  | "needs_2fa"
+  | "captcha"
+  | "refused"
 
 /** Why a sign-in needs more, or was refused. */
 export type FillReason =
@@ -198,6 +336,7 @@ export type FillReason =
   | "passkey"
   | "denied"
   | "expired"
+  | "no_form"
   | "no_tab"
   | "tab_hidden"
   | "ambiguous_tab"
@@ -231,6 +370,10 @@ export type LoginReport =
       truncated?: boolean
     }
   | {
+      kind: "password-ready"
+      field: FieldRules | null
+    }
+  | {
       kind: "status"
       state: FillState
       reason?: FillReason | null
@@ -246,6 +389,29 @@ export type BrowserLogin =
       request: string
       origin: string
       conn: number
+    }
+  | {
+      step: "password-probe"
+      request: string
+      origin: string
+      conn: number
+    }
+  | {
+      step: "password-prepare"
+      request: string
+      origin: string
+      tab: number
+      document: string
+      username: string
+      create: boolean
+    }
+  | {
+      step: "password-fill"
+      request: string
+      origin: string
+      tab: number
+      document: string
+      password: Secret
     }
   | {
       step: "focus"
