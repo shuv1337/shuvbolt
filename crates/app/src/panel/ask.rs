@@ -121,6 +121,12 @@ impl Ask {
                 (!title.is_empty() && !field.is_empty()).then_some(AskPromptItem { title, field })
             })
             .collect();
+        let passkey = prompt.confirm.is_some()
+            && items.first().map(|item| item.field.as_str()).or_else(|| {
+                candidates
+                    .first()
+                    .map(|candidate| candidate.target.field.as_str())
+            }) == Some("browser-passkey");
         Ask {
             id: Some(prompt.id),
             origin_device: prompt
@@ -137,7 +143,10 @@ impl Ask {
             service,
             items,
             vault: sanitize_untrusted_text(&prompt.vault, 80),
-            destination: sanitize_untrusted_text(&prompt.destination, 160),
+            destination: sanitize_untrusted_text(
+                &prompt.destination,
+                if passkey { 268 } else { 160 },
+            ),
             carried: sanitize_untrusted_text(&prompt.carried, 64),
             command: sanitize_untrusted_text(&prompt.command, 160),
             confirm: prompt.confirm.map(|c| {
@@ -150,7 +159,7 @@ impl Ask {
                     note: sanitize_untrusted_text(&c.note, 180),
                     allow: sanitize_untrusted_text(&c.allow, 24),
                     username: opt(c.username, 96),
-                    saved_host: opt(c.saved_host, 80),
+                    saved_host: opt(c.saved_host, if passkey { 253 } else { 80 }),
                     open_tab: opt(c.open_tab, 64),
                 }
             }),
@@ -1151,6 +1160,43 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::{Ask, AskKind};
+
+    #[test]
+    fn passkey_prompt_keeps_the_registrable_domain_and_port_on_long_hosts() {
+        use deadbolt_proto::daemon::AskPrompt;
+
+        let rp = format!("{}.{}.example.com", "c".repeat(63), "d".repeat(49));
+        let host = format!("{}.{}.{rp}", "a".repeat(63), "b".repeat(63));
+        assert_eq!(host.len(), 253);
+        let origin = format!("https://{host}:8443");
+        let card = Ask::fixture_browser_passkey(false);
+        let mut prompt = AskPrompt {
+            id: "approval".into(),
+            origin_device: None,
+            remote: false,
+            locked: false,
+            candidates: card.candidates,
+            caller: card.caller,
+            purpose: card.purpose,
+            service: card.service,
+            items: card.items,
+            vault: card.vault,
+            destination: origin.clone(),
+            carried: card.carried,
+            command: card.command,
+            expires_secs: 30,
+            confirm: card.confirm,
+        };
+        prompt.confirm.as_mut().unwrap().saved_host = Some(rp.clone());
+
+        let ask = Ask::from_prompt(prompt, 0.0);
+        assert_eq!(ask.kind(), AskKind::BrowserPasskey);
+        assert_eq!(ask.destination, origin);
+        assert_eq!(
+            ask.confirm.unwrap().saved_host.as_deref(),
+            Some(rp.as_str())
+        );
+    }
 
     #[test]
     fn password_cards_always_show_the_full_origin_and_offer_a_single_confirmation() {

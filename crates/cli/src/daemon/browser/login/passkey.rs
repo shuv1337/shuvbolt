@@ -693,45 +693,51 @@ impl Daemon {
         let (signed, verified, changed) = self.with(|s| {
             let mut state = lock(&flight.state);
             let grant = state.grant.take().ok_or_else(refused)?;
-            let browser = state.winner.ok_or_else(refused)?;
-            let from = profile
-                .map(ProfileId::of)
-                .transpose()?
-                .ok_or_else(refused)?;
-            if !grant.matches(request, Instant::now())
-                || from.0 != browser.profile
-                || !self.watchers.browsers().contains(&browser)
-                || !is_enrolled(&load(s)?, from)
-                || flight.epoch != s.epoch
-                || self.is_screen_locked()
-                || *conv.closed.borrow()
-                || *flight.caller_closed.borrow()
-                || flight.cancelled.borrow().is_some()
-                || *self.stopping.borrow()
-            {
-                return Err(refused());
+            let result = (|| {
+                let browser = state.winner.ok_or_else(refused)?;
+                let from = profile
+                    .map(ProfileId::of)
+                    .transpose()?
+                    .ok_or_else(refused)?;
+                if !grant.matches(request, Instant::now())
+                    || from.0 != browser.profile
+                    || !self.watchers.browsers().contains(&browser)
+                    || !is_enrolled(&load(s)?, from)
+                    || flight.epoch != s.epoch
+                    || self.is_screen_locked()
+                    || *conv.closed.borrow()
+                    || *flight.caller_closed.borrow()
+                    || flight.cancelled.borrow().is_some()
+                    || *self.stopping.borrow()
+                {
+                    return Err(refused());
+                }
+                let pin = &request.pin;
+                let (_, keys) = passkeys::list(s, &pin.origin, Some(&pin.rp_id))?;
+                let selected = keys
+                    .into_iter()
+                    .find(|key| {
+                        key.passkey.to_string() == request.selected
+                            && key.credential_id == grant.credential_id
+                    })
+                    .ok_or_else(refused)?;
+                let passkey: LoginRef = selected.passkey;
+                let signed = passkeys::sign(
+                    s,
+                    &pin.origin,
+                    &pin.rp_id,
+                    &passkey,
+                    request.options.challenge.expose(),
+                    grant.verified,
+                )?;
+                let changed = passkeys::confirm(s, &passkey, &pin.rp_id, signed.next_sign_count)?;
+                Ok((signed, grant.verified, changed))
+            })();
+            state.signed = result.is_ok();
+            if !state.signed {
+                flight.cancel_with(&mut state, Refusal::Cancelled);
             }
-            let pin = &request.pin;
-            let (_, keys) = passkeys::list(s, &pin.origin, Some(&pin.rp_id))?;
-            let selected = keys
-                .into_iter()
-                .find(|key| {
-                    key.passkey.to_string() == request.selected
-                        && key.credential_id == grant.credential_id
-                })
-                .ok_or_else(refused)?;
-            let passkey: LoginRef = selected.passkey;
-            let signed = passkeys::sign(
-                s,
-                &pin.origin,
-                &pin.rp_id,
-                &passkey,
-                request.options.challenge.expose(),
-                grant.verified,
-            )?;
-            let changed = passkeys::confirm(s, &passkey, &pin.rp_id, signed.next_sign_count)?;
-            state.signed = true;
-            Ok((signed, grant.verified, changed))
+            result
         })?;
         if changed {
             self.push_changes();

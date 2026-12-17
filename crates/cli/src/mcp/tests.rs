@@ -47,16 +47,19 @@ async fn exchange(paths: &Paths, lines: &[Value]) -> Vec<Value> {
         client_write.write_all(&bytes).await.unwrap();
     }
     client_write.write_all(b"not json\n").await.unwrap();
-    client_write.shutdown().await.unwrap();
-    serving.await.unwrap().unwrap();
     let mut replies: Vec<Value> = Vec::new();
     let mut reader = BufReader::new(client_read).lines();
-    while let Some(line) = reader.next_line().await.unwrap() {
-        replies.push(serde_json::from_str(&line).unwrap());
+    loop {
+        let line = reader.next_line().await.unwrap().unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        // The trailing parse error marks the end.
+        if reply["error"]["code"] == PARSE_ERROR {
+            break;
+        }
+        replies.push(reply);
     }
-    // The trailing parse error marks the end.
-    let last = replies.pop().unwrap();
-    assert_eq!(last["error"]["code"], PARSE_ERROR, "{last}");
+    client_write.shutdown().await.unwrap();
+    serving.await.unwrap().unwrap();
     replies
 }
 

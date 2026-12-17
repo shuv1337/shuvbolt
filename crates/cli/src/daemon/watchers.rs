@@ -297,6 +297,7 @@ impl Watchers {
                             l,
                             BrowserLogin::Preflight { .. }
                                 | BrowserLogin::PasswordProbe { .. }
+                                | BrowserLogin::PasskeyProbe { .. }
                                 | BrowserLogin::Focus { .. }
                         )
                     })

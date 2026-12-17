@@ -281,7 +281,7 @@ if (proto && !proto[marker]) {
     return (async () => {
       for (;;) {
         const r = await ask(kind, payload, options.signal)
-        if (r?.acknowledge) {
+        if (r && Object.hasOwn(r, "acknowledge")) {
           const assertion = credential(kind, r.credential, extensions.results)
           setTimeout(r.acknowledge, 0)
           return assertion

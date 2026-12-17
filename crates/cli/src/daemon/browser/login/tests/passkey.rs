@@ -374,15 +374,18 @@ async fn browser_passkey_mismatches_burn_the_grant_before_signing() {
             "{field} must burn the grant"
         );
         assert_eq!(counter(d, &made.passkey), "41");
-        drop(d.browser_login_report(
-            Some(&profile),
-            &exact.request,
-            LoginReport::PasskeyResult {
-                watcher,
-                state: PasskeyState::Refused,
-            },
-        ));
-        assert_eq!(run.await.unwrap().state, PasskeyState::Refused);
+        let status = tokio::time::timeout(Duration::from_secs(1), run)
+            .await
+            .expect("burning a grant must end the flight before its TTL")
+            .unwrap();
+        assert_eq!(
+            status.reason,
+            Some(if field == "lock" {
+                Refusal::Locked
+            } else {
+                Refusal::Cancelled
+            })
+        );
         assert!(matches!(
             next_login(&browser).await,
             BrowserLogin::Cancel { .. }
@@ -494,4 +497,98 @@ async fn browser_passkey_discovery_requires_one_answer_across_all_profiles() {
     .unwrap();
     assert_eq!(run.await.unwrap().reason, Some(Refusal::Cancelled));
     assert_eq!(counter(d, &made.passkey), "41");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn mcp_passkey_cancel_and_stdin_eof_withdraw_pending_approval() {
+    use crate::protocol::Change;
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    let fixture = unlocked().await;
+    let d = &fixture.daemon;
+    let made = create(d);
+    let profile = enrolled(&fixture, 32).await;
+    let browser = d
+        .watchers
+        .subscribe_browser(ProfileId::of(&profile).unwrap().0);
+    let app = d.watchers.subscribe(true);
+    let listener = UnixListener::bind(&d.paths.socket).unwrap();
+    let step = Duration::from_secs(3);
+    for disconnect in [false, true] {
+        let (client, server) = tokio::io::duplex(8192);
+        let (r, mut w) = tokio::io::split(client);
+        let (input, output) = tokio::io::split(server);
+        let paths = d.paths.clone();
+        let mcp = tokio::spawn(async move {
+            crate::mcp::serve(&paths, BufReader::new(input), output)
+                .await
+                .unwrap();
+        });
+        let request = json!({
+            "jsonrpc": "2.0", "method": "tools/call", "id": 7,
+            "params": {"name":"deadbolt_browser_passkey", "arguments":{"origin":PAGE, "purpose":PURPOSE}}
+        });
+        w.write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let (server, _) = tokio::time::timeout(step, listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let handled = tokio::spawn(d.clone().handle(server, crate::protocol::MAX_LINE));
+        offer(
+            d,
+            &browser,
+            &profile,
+            &candidate(made.credential_id.clone(), Verify::Preferred),
+        )
+        .await;
+        let prompt = next_card(&app).await;
+        if disconnect {
+            w.shutdown().await.unwrap();
+        } else {
+            w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n")
+                .await
+                .unwrap();
+            for id in [8, 7] {
+                let cancel = json!({
+                    "jsonrpc": "2.0", "method":"notifications/cancelled", "params":{"requestId":id}
+                });
+                w.write_all(format!("{cancel}\n").as_bytes()).await.unwrap();
+                if id == 8 {
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(100), app.next())
+                            .await
+                            .is_err()
+                    );
+                }
+            }
+        }
+        let changes = tokio::time::timeout(step, app.next()).await.unwrap();
+        assert!(
+            changes
+                .iter()
+                .any(|c| matches!(c, Change::AskGone { id } if id == &prompt.id))
+        );
+        assert!(matches!(
+            next_login(&browser).await,
+            BrowserLogin::Cancel { .. }
+        ));
+        drop(tokio::time::timeout(step, handled).await.unwrap().unwrap());
+        if !disconnect {
+            let mut lines = BufReader::new(r).lines();
+            let reply = tokio::time::timeout(step, lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&reply).unwrap()["id"], 9);
+            w.shutdown().await.unwrap();
+        }
+        tokio::time::timeout(step, mcp).await.unwrap().unwrap();
+        assert_eq!(counter(d, &made.passkey), "41");
+    }
 }

@@ -1749,12 +1749,13 @@ describe("native agent passkeys", () => {
     expect(h.requests.at(-1)).toMatchObject({ type: "login-report", report: { kind: "passkey-result", state: "refused" } })
   })
 
-  test.each(["abort", "navigate", "cancel"] as const)("a reserved ceremony cannot be replaced or redeemed after %s", async (event) => {
+  test.each(["abort", "navigate", "cancel", "screen lock"] as const)("a reserved ceremony cannot be replaced or redeemed after %s", async (event) => {
     const page = modal(43)
     await tick()
     const go = await reserve()
     if (event === "abort") passkeys.cancelFrom(pageSender(), 43)
     if (event === "navigate") passkeys.agentNavigation(1, 0)
+    if (event === "screen lock") passkeys.cancelAgentPasskeys()
     if (event === "cancel") {
       await passkeys.agentStep({ step: "cancel", request: go.request })
       expect(passkeys.prompt(1)?.kind).toBe("get")

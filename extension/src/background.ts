@@ -155,6 +155,9 @@ agentLogins = new AgentLogins(host, autofill, {
   onIdle: () => void reloader.idle(),
 })
 if (DEADBOLT_NATIVE) {
+  chrome.idle.onStateChanged.addListener((state) => {
+    if (state === "locked") passkeys.cancelAgentPasskeys()
+  })
   const native = host as Host
   native.onLogin((login) => {
     void passkeys.agentStep(login)

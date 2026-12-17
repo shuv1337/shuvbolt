@@ -24,6 +24,8 @@ mod tools;
 #[cfg(test)]
 mod tests;
 
+use std::collections::VecDeque;
+
 use anyhow::Result;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -103,35 +105,96 @@ pub async fn serve(
             .and_then(crate::binary::Install::replacement)
     };
     let mut lines = reader.lines();
-    while let Some(line) = lines.next_line().await? {
+    let mut queued = VecDeque::<String>::new();
+    loop {
+        let line = match queued.pop_front() {
+            Some(line) => line,
+            None => match lines.next_line().await? {
+                Some(line) => line,
+                None => return Ok(()),
+            },
+        };
         if line.trim().is_empty() {
             continue;
         }
-        // Keep ownership of the pooled pipes and any read-ahead. A stateless
-        // worker per frame after an update avoids nested, permanently stale
-        // proxies. No request bytes in argv, environment or temporary files.
-        let mut next = replacement();
-        let mut reply = None;
-        if next.is_none() {
-            reply = answer(paths, &line).await;
-            // An update may have landed during dispatch. Only the daemon's
-            // *pre-dispatch* version refusal makes replay safe.
-            if reply.as_ref().is_some_and(version_refused) {
-                next = replacement();
+        let response = reply_frame(paths, &line, &replacement);
+        let output = if let Some(id) = passkey_call_id(&line) {
+            // Keep reading while the daemon holds the approval. Dropping
+            // this future closes its socket (or stops its replacement worker).
+            tokio::pin!(response);
+            loop {
+                tokio::select! {
+                    biased;
+                    frame = lines.next_line() => {
+                        let Some(frame) = frame? else { return Ok(()) };
+                        match serde_json::from_str::<Value>(&frame) {
+                            Ok(message) if is_cancellation(&message) => {
+                                if let Some(target) = message["params"].get("requestId") {
+                                    if target == &id {
+                                        break Vec::new();
+                                    }
+                                    queued.retain(|line| passkey_call_id(line).as_ref() != Some(target));
+                                }
+                            }
+                            _ => {
+                                anyhow::ensure!(queued.len() < 64, "too many MCP frames queued during approval");
+                                queued.push_back(frame);
+                            }
+                        }
+                    }
+                    output = &mut response => break output?,
+                }
             }
-        }
-        if let Some(path) = next {
-            let output = forwarded(path, &line).await?;
+        } else {
+            response.await?
+        };
+        if !output.is_empty() {
             writer.write_all(&output).await?;
-            writer.flush().await?;
-        } else if let Some(reply) = reply {
-            let mut out = serde_json::to_vec(&reply)?;
-            out.push(b'\n');
-            writer.write_all(&out).await?;
             writer.flush().await?;
         }
     }
-    Ok(())
+}
+
+fn passkey_call_id(line: &str) -> Option<Value> {
+    let message: Value = serde_json::from_str(line).ok()?;
+    if message["jsonrpc"] == "2.0"
+        && message["method"] == "tools/call"
+        && message["params"]["name"] == "deadbolt_browser_passkey"
+    {
+        message.get("id").cloned()
+    } else {
+        None
+    }
+}
+
+fn is_cancellation(message: &Value) -> bool {
+    message["jsonrpc"] == "2.0"
+        && message["method"] == "notifications/cancelled"
+        && message.get("id").is_none()
+}
+
+async fn reply_frame(
+    paths: &Paths,
+    line: &str,
+    replacement: &impl Fn() -> Option<std::path::PathBuf>,
+) -> Result<Vec<u8>> {
+    // Keep the pooled pipes and their read-ahead. A worker per frame after
+    // an update avoids nested proxies. No request bytes in argv or on disk.
+    if let Some(path) = replacement() {
+        return forwarded(path, line).await;
+    }
+    let Some(reply) = answer(paths, line).await else {
+        return Ok(Vec::new());
+    };
+    // Only the daemon's pre-dispatch version refusal makes replay safe.
+    if version_refused(&reply)
+        && let Some(path) = replacement()
+    {
+        return forwarded(path, line).await;
+    }
+    let mut out = serde_json::to_vec(&reply)?;
+    out.push(b'\n');
+    Ok(out)
 }
 
 fn version_refused(reply: &Value) -> bool {
@@ -174,6 +237,19 @@ async fn forward(path: std::path::PathBuf, line: &str) -> Result<Vec<u8>> {
         .ok_or_else(|| anyhow::anyhow!("no stdin"))?;
     input.write_all(line.as_bytes()).await?;
     input.write_all(b"\n").await?;
+    if passkey_call_id(line).is_some() {
+        // EOF is cancellation for this tool. Keep the worker's input open
+        // until its one reply or until the parent drops the worker.
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("no stdout"))?;
+        let mut reply = Vec::new();
+        BufReader::new(stdout).read_until(b'\n', &mut reply).await?;
+        drop(input);
+        anyhow::ensure!(child.wait().await?.success(), "{UPDATED_FAILED}");
+        return Ok(reply);
+    }
     drop(input);
     let output = child.wait_with_output().await?;
     anyhow::ensure!(output.status.success(), "{UPDATED_FAILED}");

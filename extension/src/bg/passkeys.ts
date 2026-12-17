@@ -302,11 +302,13 @@ export class Passkeys {
     chrome.tabs.onRemoved.addListener((tabId) => this.forgetTab(tabId))
     this.host.onChange((status) => {
       if (status.state === "ready") void this.unlocked()
-      else {
-        for (const p of this.pending.values()) if (p.reservation) this.finish(p, fail("NotAllowedError"))
-        for (const delivery of this.deliveries.values()) delivery.settle(false)
-      }
+      else this.cancelAgentPasskeys()
     })
+  }
+
+  cancelAgentPasskeys() {
+    for (const p of this.pending.values()) if (p.reservation) this.finish(p, fail("NotAllowedError"))
+    for (const delivery of this.deliveries.values()) delivery.settle(false)
   }
 
   private laterQueue: Promise<unknown> = Promise.resolve()

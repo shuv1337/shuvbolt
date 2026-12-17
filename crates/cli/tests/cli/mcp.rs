@@ -14,9 +14,27 @@ const API_KEY: &str = "sk-live-API-KEY-NEVER-LEAK-4242";
 /// raw stdout and stderr and the replies.
 fn mcp(device: &Device, requests: &[Value]) -> (String, String, Vec<Value>) {
     let input: String = requests.iter().map(|r| format!("{r}\n")).collect();
-    let out = device.with_stdin(device.cmd(&["mcp"]), &input);
+    let mut child = device
+        .cmd(&["mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    stdin.write_all(input.as_bytes()).unwrap();
+    let mut stdout = String::new();
+    for _ in requests.iter().filter(|r| r.get("id").is_some()) {
+        assert_ne!(
+            reader.read_line(&mut stdout).unwrap(),
+            0,
+            "missing MCP reply"
+        );
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "shuvbolt mcp failed");
-    let stdout = String::from_utf8(out.stdout).unwrap();
     let stderr = String::from_utf8(out.stderr).unwrap();
     let replies = stdout
         .lines()
