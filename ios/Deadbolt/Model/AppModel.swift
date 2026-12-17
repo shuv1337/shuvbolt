@@ -138,6 +138,8 @@ final class AppModel {
     private var autoSheetCheck: Task<Void, Never>?
     /// A request MainTabs asked to open (new, picked from the banner, or a
     /// Shortcut's Review), until its sheet is up.
+    @ObservationIgnored private var zeroizeTask: Task<Void, Never>?
+    @ObservationIgnored private var isUnlocking = false
     private var approvalRequest: String?
     /// Sheets MainTabs asked for, in order, until each is up.
     private var mainSheetRequests: [MainSheet] = []
@@ -464,49 +466,36 @@ final class AppModel {
         Task.detached(priority: .userInitiated) { pending.cancel() }
     }
 
-    /// `offerFaceID` is the unlock screen's "Turn on Face ID" box, or nil
-    /// when it wasn't shown. Unchecking it opts out of the offer.
+    /// `offerFaceID` is the unlock screen's "Turn on Face ID" box, or nil when not shown.
     func unlock(passphrase: String, offerFaceID: Bool? = nil) async -> Bool {
-        guard !migrationPending || ensureSplitMigrated() else { return false }
-        let dir = dataPath
-        let shared = sharedPath
-        let epoch = lockEpoch
+        guard (!migrationPending || ensureSplitMigrated()), !isUnlocking, session == nil else { return false }
+        isUnlocking = true; defer { isUnlocking = false }
+        await zeroizeTask?.value
+        guard session == nil else { return false }
+        let (dir, shared, epoch) = (dataPath, sharedPath, lockEpoch)
         do {
             let session = try await Self.background {
-                try MobileSession.unlockPassphraseSplit(
-                    privateDir: dir, sharedDir: shared, passphrase: passphrase
-                )
+                try MobileSession.unlockPassphraseSplit(privateDir: dir, sharedDir: shared, passphrase: passphrase)
             }
             if offerFaceID == false { preferences.faceIDOptedOut = true }
             return await didUnlock(session, epoch: epoch, enrollFaceID: offerFaceID == true)
-        } catch {
-            report(error)
-            return false
-        }
+        } catch { report(error); return false }
     }
 
     func unlockWithFaceID() async {
-        guard !migrationPending || ensureSplitMigrated() else { return }
-        guard biometricEnrolled else { return }
-        let dir = dataPath
-        let shared = sharedPath
-        let epoch = lockEpoch
-        let changed = String(
-            localized: "\(Biometrics.label) changed on this \(ThisDevice.kind). Unlock with your passphrase to turn \(Biometrics.label) back on."
-        )
+        guard (!migrationPending || ensureSplitMigrated()), biometricEnrolled, !isUnlocking, session == nil else { return }
+        isUnlocking = true; defer { isUnlocking = false }
+        let (dir, shared, epoch) = (dataPath, sharedPath, lockEpoch)
+        let changed = String(localized: "\(Biometrics.label) changed on this \(ThisDevice.kind). Unlock with your passphrase to turn \(Biometrics.label) back on.")
         do {
             let context = try await Biometrics.verify(reason: String(localized: "Unlock your vaults"))
-            guard let keyBox = try biometricKeys.read(context) else {
-                throw MobileError.InvalidBiometric
-            }
+            guard let keyBox = try biometricKeys.read(context) else { throw MobileError.InvalidBiometric }
             defer { keyBox.scrub() }
+            await zeroizeTask?.value
+            guard session == nil, epoch == lockEpoch else { return }
             let session = try await Self.background {
                 defer { keyBox.scrub() }
-                return try keyBox.withData { keyData in
-                    try MobileSession.unlockBiometricSplit(
-                        privateDir: dir, sharedDir: shared, wrappingKey: keyData
-                    )
-                }
+                return try keyBox.withData { try MobileSession.unlockBiometricSplit(privateDir: dir, sharedDir: shared, wrappingKey: $0) }
             }
             await didUnlock(session, epoch: epoch)
         } catch Biometrics.Failure.cancelled, Biometrics.Failure.interrupted, Biometrics.Failure.notInteractive {
@@ -606,7 +595,7 @@ final class AppModel {
     private func didUnlock(_ session: MobileSession, epoch: UInt64, enrollFaceID: Bool = false) async -> Bool {
         let app = UIApplication.shared
         guard self.session == nil, epoch == lockEpoch, app.applicationState != .background, app.isProtectedDataAvailable else {
-            Self.zeroize(session)
+            zeroize(session)
             return false
         }
         self.session = session
@@ -642,10 +631,14 @@ final class AppModel {
 
     /// Zeroizes `session`'s keys off the main actor inside a UIKit
     /// background task, so the wipe finishes even if iOS suspends the app.
-    private static func zeroize(_ session: MobileSession) {
+    /// Chained on `zeroizeTask` so an immediate unlock waits for `device.redb`
+    /// to close instead of failing with "device store is already open".
+    private func zeroize(_ session: MobileSession) {
+        let previous = zeroizeTask
         let task = BackgroundTask(name: "Lock Shuvbolt")
-        Task {
+        zeroizeTask = Task {
             defer { task.end() }
+            await previous?.value
             await Task.detached(priority: .high) { session.lock() }.value
         }
     }
@@ -705,7 +698,7 @@ final class AppModel {
         activeSyncTask = nil
         pendingVaults = []
         pendingRemote = false
-        Self.zeroize(session)
+        zeroize(session)
     }
 
     // MARK: - Scene phase and auto-lock

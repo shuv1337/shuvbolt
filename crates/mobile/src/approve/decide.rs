@@ -2,7 +2,8 @@
 //! delivery. Validation, snapshot stability, sealing and single-consumption
 //! invalidation are shared by the networked and local-only paths.
 
-use std::time::Instant;
+use std::future::Future;
+use std::time::{Duration, Instant};
 
 use deadbolt_core::approve::{DecisionPayload, SignedResponse, mailbox_epoch_key};
 use deadbolt_core::v2::EpochKey;
@@ -17,6 +18,59 @@ use super::{
 use crate::remote::{RemoteBackend, load_saved, remote_err};
 use crate::session::{DECIDE_PASS_BUDGET, MobileSession, SessionState, resolve_now};
 use crate::types::{MobileApprovalChoice, MobileError, Result};
+
+/// After the mailbox PUT succeeds, wait at most this long for a parallel P2P
+/// send to finish so a stalled P2P dial never delays or starves delivery.
+const P2P_GRACE_AFTER_MAILBOX: Duration = Duration::from_millis(500);
+/// After P2P delivery succeeds, wait at most this long for the parallel mailbox
+/// PUT before returning success.
+const MAILBOX_GRACE_AFTER_P2P: Duration = Duration::from_millis(1500);
+
+async fn deliver_decision<FP, FM>(
+    p2p: Option<FP>,
+    mailbox: Option<FM>,
+    p2p_grace: Duration,
+    mailbox_grace: Duration,
+) -> Result<()>
+where
+    FP: Future<Output = Result<()>>,
+    FM: Future<Output = Result<()>>,
+{
+    match (p2p, mailbox) {
+        (Some(p2p), Some(mailbox)) => {
+            tokio::pin!(p2p);
+            tokio::pin!(mailbox);
+            tokio::select! {
+                res = &mut mailbox => match res {
+                    Ok(()) => {
+                        drop(tokio::time::timeout(p2p_grace, &mut p2p).await);
+                        Ok(())
+                    }
+                    Err(error @ MobileError::Locked) => Err(error),
+                    Err(mailbox_err) => match p2p.await {
+                        Ok(()) => Ok(()),
+                        Err(error @ MobileError::Locked) => Err(error),
+                        Err(_) => Err(mailbox_err),
+                    },
+                },
+                res = &mut p2p => match res {
+                    Ok(()) => {
+                        drop(tokio::time::timeout(mailbox_grace, &mut mailbox).await);
+                        Ok(())
+                    }
+                    Err(error @ MobileError::Locked) => Err(error),
+                    Err(error) => {
+                        tracing::debug!(%error, "p2p approval response not delivered; waiting on mailbox");
+                        mailbox.await
+                    }
+                },
+            }
+        }
+        (Some(p2p), None) => p2p.await,
+        (None, Some(mailbox)) => mailbox.await,
+        (None, None) => Ok(()),
+    }
+}
 
 /// Where the decision must be delivered.
 struct Target {
@@ -377,37 +431,36 @@ impl MobileSession {
         };
 
         let (response, approved, target) = approved;
-        if let Some(origin_net) = target.origin_net {
-            let state = self.state.clone();
-            let peer = approved.request.origin_device;
-            let send =
-                crate::net::approve::send_response(&state, peer, origin_net, response.clone());
-            match self.run_net_until(generation, deadline, send) {
-                Ok(()) => {}
-                Err(error @ MobileError::Locked) => return Err(error),
-                Err(error) => {
-                    if target.mailbox.is_none() {
-                        return Err(error);
-                    }
-                    tracing::debug!(%error, "p2p approval response not delivered; using mailbox");
-                }
-            }
-        }
-        if let Some((remote, vault, _epoch)) = target.mailbox {
-            self.run_net_until(generation, deadline, async move {
-                mailbox::put_response(&remote, vault, &approved.request, &response, now)
-                    .await
-                    .map_err(|error| match error {
-                        mailbox::MailboxError::Exists => MobileError::Conflict {
-                            message: "approval decision was already submitted".into(),
-                        },
-                        mailbox::MailboxError::Remote(remote) => remote_err(remote),
-                        other => MobileError::InvalidInput {
-                            message: other.to_string(),
-                        },
-                    })
-            })?;
-        }
+        let state = self.state.clone();
+        let peer = approved.request.origin_device;
+        let p2p_response = response.clone();
+        let p2p = target.origin_net.map(|origin_net| async move {
+            crate::net::approve::send_response(&state, peer, origin_net, p2p_response).await
+        });
+        let request = approved.request;
+        let mailbox = target.mailbox.map(|(remote, vault, _epoch)| async move {
+            mailbox::put_response(&remote, vault, &request, &response, now)
+                .await
+                .map_err(|error| match error {
+                    mailbox::MailboxError::Exists => MobileError::Conflict {
+                        message: "approval decision was already submitted".into(),
+                    },
+                    mailbox::MailboxError::Remote(remote) => remote_err(remote),
+                    other => MobileError::InvalidInput {
+                        message: other.to_string(),
+                    },
+                })
+        });
+        self.run_net_until(
+            generation,
+            deadline,
+            deliver_decision(
+                p2p,
+                mailbox,
+                P2P_GRACE_AFTER_MAILBOX,
+                MAILBOX_GRACE_AFTER_P2P,
+            ),
+        )?;
         self.commit_gen(generation)?
             .approvals
             .mark_invalidated(approved.cache_key, approved.expires_unix);
@@ -474,4 +527,82 @@ pub(crate) fn decide_local(
     s.approvals
         .mark_invalidated(approved.cache_key, approved.expires_unix);
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn stalled_p2p_never_starves_mailbox_delivery() {
+        let started = Instant::now();
+        let res = deliver_decision(
+            Some(std::future::pending::<Result<()>>()),
+            Some(async { Ok(()) }),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+        )
+        .await;
+        assert!(res.is_ok(), "expected mailbox success, got {res:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "stalled P2P delayed mailbox delivery"
+        );
+    }
+
+    #[tokio::test]
+    async fn fast_p2p_succeeds_without_waiting_on_stalled_mailbox() {
+        let started = Instant::now();
+        let res = deliver_decision(
+            Some(async { Ok(()) }),
+            Some(std::future::pending::<Result<()>>()),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+        )
+        .await;
+        assert!(res.is_ok(), "expected p2p success, got {res:?}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn failed_p2p_falls_back_to_mailbox_and_both_failing_surfaces_mailbox_error() {
+        let ok = deliver_decision(
+            Some(async {
+                Err(MobileError::Network {
+                    message: "p2p dial failed".into(),
+                })
+            }),
+            Some(async { Ok(()) }),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+        )
+        .await;
+        assert!(ok.is_ok());
+
+        let err = deliver_decision(
+            Some(async {
+                Err(MobileError::Network {
+                    message: "p2p dial failed".into(),
+                })
+            }),
+            Some(async {
+                Err(MobileError::Conflict {
+                    message: "already submitted".into(),
+                })
+            }),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+        )
+        .await;
+        assert!(matches!(err, Err(MobileError::Conflict { .. })));
+
+        let locked = deliver_decision(
+            Some(async { Err(MobileError::Locked) }),
+            Some(std::future::pending::<Result<()>>()),
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+        )
+        .await;
+        assert!(matches!(locked, Err(MobileError::Locked)));
+    }
 }
