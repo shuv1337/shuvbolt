@@ -89,18 +89,20 @@ final class AutoFillModel {
 
     // MARK: - Unlock
 
-    func unlock() async {
+    func unlock(automatic: Bool = false) async {
         guard phase == .locked, !isCompleting else { return }
         phase = .unlocking
         let opened: OpenedAutoFillVaults
         do {
-            opened = try await AutoFillVaultLoader.unlock(reason: reason)
+            opened = try await AutoFillVaultLoader.unlock(reason: reason, automatic: automatic)
         } catch {
-            switch error {
-            case .cancelled:
+            switch error.failureAction {
+            case .dismissCancelled:
                 phase = .locked
                 finish(.cancel(.userCanceled))
-            case .unavailable(let message):
+            case .stayLocked:
+                phase = .locked
+            case .showUnavailable(let message):
                 clearSensitiveState()
                 phase = .unavailable(message)
             }

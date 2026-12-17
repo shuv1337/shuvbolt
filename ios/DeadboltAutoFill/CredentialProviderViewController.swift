@@ -8,6 +8,23 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     private var hosted: UIViewController?
     private var requestToken: UInt64 = 0
     private var completedToken: UInt64 = 0
+    private var presentationGate = AutoFillPresentationGate()
+    private var autoUnlockAction: (token: UInt64, run: @MainActor () async -> Void)?
+    private var autoUnlockTask: Task<Void, Never>?
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        if let token = presentationGate.didAppear() {
+            runAutoUnlock(for: token)
+        }
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        presentationGate.didDisappear()
+        autoUnlockTask?.cancel()
+        autoUnlockTask = nil
+    }
 
     // MARK: - Lists
 
@@ -44,7 +61,9 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                 self?.cancel(code, token: token)
             }
         )
-        present(TextInsertView(model: model))
+        present(TextInsertView(model: model), token: token) {
+            await model.unlock(automatic: true)
+        }
     }
 
     // MARK: - QuickType picks
@@ -124,7 +143,9 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
                     self?.cancel(code, token: token)
                 }
             )
-            self.present(SavePasswordView(model: model))
+            self.present(SavePasswordView(model: model), token: token) {
+                await model.unlock(automatic: true)
+            }
         }
     }
 
@@ -179,6 +200,10 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     /// Starts a fresh request, allowing a reused view controller to complete
     /// subsequent requests while dropping stale callbacks from earlier ones.
     private func beginRequest() -> UInt64 {
+        autoUnlockTask?.cancel()
+        autoUnlockTask = nil
+        autoUnlockAction = nil
+        presentationGate.beginRequest()
         requestToken &+= 1
         if requestToken == 0 { requestToken = 1 }
         return requestToken
@@ -186,10 +211,16 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
 
     private func show(_ request: AutoFillRequest, token: UInt64) {
         let model = AutoFillModel(request: request) { [weak self] result in self?.finish(result, token: token) }
-        present(AutoFillPickerView(model: model))
+        present(AutoFillPickerView(model: model), token: token) {
+            await model.unlock(automatic: true)
+        }
     }
 
-    private func present<Content: View>(_ rootView: Content) {
+    private func present<Content: View>(
+        _ rootView: Content,
+        token: UInt64,
+        autoUnlock: @escaping @MainActor () async -> Void
+    ) {
         let host = UIHostingController(rootView: rootView)
         hosted?.willMove(toParent: nil)
         hosted?.view.removeFromSuperview()
@@ -200,6 +231,20 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
         view.addSubview(host.view)
         host.didMove(toParent: self)
         hosted = host
+        autoUnlockAction = (token, autoUnlock)
+        if presentationGate.arm(token: token) {
+            runAutoUnlock(for: token)
+        }
+    }
+
+    private func runAutoUnlock(for token: UInt64) {
+        guard isCurrentRequest(token), let action = autoUnlockAction, action.token == token else { return }
+        autoUnlockAction = nil
+        autoUnlockTask?.cancel()
+        autoUnlockTask = Task { @MainActor [weak self] in
+            guard let self, self.isCurrentRequest(token), self.presentationGate.isVisible else { return }
+            await action.run()
+        }
     }
 
     private func finish(_ result: AutoFillResult, token: UInt64) {

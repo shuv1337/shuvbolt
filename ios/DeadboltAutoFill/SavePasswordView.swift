@@ -366,7 +366,7 @@ final class SavePasswordModel {
         self.username = request.credential.user
     }
 
-    func unlock() async {
+    func unlock(automatic: Bool = false) async {
         guard phase == .locked, !isCompleting else { return }
         guard let request,
               !request.credential.password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -380,7 +380,10 @@ final class SavePasswordModel {
         guard !isCompleting else { return }
         do {
             let reasonTitle = target.defaultTitle.isEmpty ? String(localized: "this account") : target.defaultTitle
-            let opened = try await AutoFillVaultLoader.unlock(reason: String(localized: "Save password for \(reasonTitle)"))
+            let opened = try await AutoFillVaultLoader.unlock(
+                reason: String(localized: "Save password for \(reasonTitle)"),
+                automatic: automatic
+            )
             guard !isCompleting else { return }
             vaults = opened.vaults
             handles = opened.handles
@@ -435,11 +438,13 @@ final class SavePasswordModel {
                 save()
             }
         } catch {
-            switch error {
-            case .cancelled:
+            switch error.failureAction {
+            case .dismissCancelled:
                 phase = .locked
                 finishCancelled(.userCanceled)
-            case .unavailable(let message):
+            case .stayLocked:
+                phase = .locked
+            case .showUnavailable(let message):
                 clearSensitiveState()
                 phase = .unavailable(message)
             }
@@ -661,7 +666,6 @@ struct SavePasswordView: View {
                 }
             }
         }
-        .task { await model.unlock() }
     }
 
     private var locked: some View {

@@ -442,6 +442,8 @@ enum Biometrics {
         case cancelled
         /// iOS or the app cancelled it (a call, the app leaving): not a choice.
         case interrupted
+        /// iOS rejected evaluation because the extension UI is not yet interactive (`LAError.notInteractive`).
+        case notInteractive
         case failed(String)
 
         var description: String {
@@ -449,6 +451,7 @@ enum Biometrics {
             case .unavailable(let message), .failed(let message): message
             case .cancelled: "Cancelled."
             case .interrupted: "Interrupted."
+            case .notInteractive: "User interaction required."
             }
         }
 
@@ -471,11 +474,13 @@ enum Biometrics {
     static var label: String { isTouchID ? "Touch ID" : "Face ID" }
     static var symbol: String { isTouchID ? "touchid" : "faceid" }
 
-    /// How a failed evaluation reads: the user's cancel, an interruption, or an error.
+    /// How a failed evaluation reads: the user's cancel, an interruption,
+    /// non-interactive extension presentation, or an error.
     static func failure(code: LAError.Code?, message: String?) -> Failure {
         switch code {
         case .userCancel: .cancelled
         case .appCancel, .systemCancel: .interrupted
+        case .notInteractive: .notInteractive
         default: .failed(message ?? "\(label) failed.")
         }
     }

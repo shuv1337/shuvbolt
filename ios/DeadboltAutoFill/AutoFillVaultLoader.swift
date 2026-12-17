@@ -17,11 +17,6 @@ struct OpenedAutoFillVaults: Sendable {
     }
 }
 
-enum AutoFillVaultLoadError: Error {
-    case cancelled
-    case unavailable(String)
-}
-
 @MainActor
 enum AutoFillVaultLoader {
     nonisolated static var nowMs: UInt64 { UInt64(Date().timeIntervalSince1970 * 1000) }
@@ -34,14 +29,12 @@ enum AutoFillVaultLoader {
     }
 
     /// Face ID on the main actor, then everything else off it.
-    static func unlock(reason: String) async throws(AutoFillVaultLoadError) -> OpenedAutoFillVaults {
-        let context: LAContext
-        do {
-            context = try await Biometrics.verify(reason: reason)
-        } catch Biometrics.Failure.cancelled, Biometrics.Failure.interrupted {
-            throw .cancelled
-        } catch {
-            throw .unavailable(AutoFillModel.describe(error))
+    static func unlock(reason: String, automatic: Bool = false) async throws(AutoFillVaultLoadError) -> OpenedAutoFillVaults {
+        let context = try await AutoFillUnlockPolicy.verify(
+            automatic: automatic,
+            describe: AutoFillModel.describe
+        ) {
+            try await Biometrics.verify(reason: reason)
         }
         let evaluated = EvaluatedContext(context)
         let result = await Task.detached(priority: .userInitiated) { open(with: evaluated) }.value
