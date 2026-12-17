@@ -47,7 +47,7 @@ window.addEventListener(
         const id = m.data.id
         return w.resolve(typeof token === "string" ? {
           credential: m.data.result,
-          acknowledge: () => port?.postMessage({ id, op: "delivered", payload: token }),
+          acknowledge: () => ask("delivered", token, undefined, id),
         } : m.data.result)
       }
       const name = m.data.error?.name && ERRORS.has(m.data.error.name) ? m.data.error.name : "NotAllowedError"
@@ -59,8 +59,7 @@ window.addEventListener(
   true,
 )
 
-function ask(op: "get" | "create" | "capabilities" | "signal", payload: unknown, signal?: AbortSignal): Promise<any> {
-  const id = ++seq
+function ask(op: "get" | "create" | "capabilities" | "signal" | "delivered", payload: unknown, signal?: AbortSignal, id = ++seq): Promise<any> {
   return new Promise((resolve, reject) => {
     // The page's signal is heard only while the call runs: a listener left on
     // it after the answer would pile up on a page that reuses one signal.
@@ -283,7 +282,9 @@ if (proto && !proto[marker]) {
         const r = await ask(kind, payload, options.signal)
         if (r && Object.hasOwn(r, "acknowledge")) {
           const assertion = credential(kind, r.credential, extensions.results)
-          setTimeout(r.acknowledge, 0)
+          // A site can navigate as soon as its promise resolves. Give the
+          // worker time to accept this hook's receipt before releasing it.
+          await r.acknowledge()
           return assertion
         }
         if (!r?.fallback) return credential(kind, r, extensions.results)

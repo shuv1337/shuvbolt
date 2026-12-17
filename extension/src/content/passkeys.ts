@@ -52,8 +52,12 @@ export function initPasskeyChannel(send: <T>(message: ToBackground) => Promise<T
     if (message.op === "ack") return void (acked = true)
     if (!acked || typeof message.id !== "number" || !Number.isSafeInteger(message.id)) return
     const id = message.id
-    if (message.op === "delivered" && typeof message.payload === "string")
-      return void send({ type: "pk:delivered", request: id, token: message.payload })
+    if (message.op === "delivered" && typeof message.payload === "string") {
+      void send<boolean>({ type: "pk:delivered", request: id, token: message.payload }).then((confirmed) => {
+        port.postMessage({ id, ok: confirmed === true })
+      })
+      return
+    }
     if (message.op === "cancel") return void (open.delete(id), send({ type: "pk:cancel", request: id }))
     if (message.op === "capabilities" || message.op === "signal") {
       void send<any>(message.op === "capabilities" ? { type: "pk:capabilities" } : { type: "pk:signal", options: message.payload }).then((reply) => {

@@ -384,6 +384,8 @@ export class Passkeys {
         const frame = this.frameOf(sender)
         const delivery = this.deliveries.get(`${sender.documentId}:${message.request}`)
         if (!("tabId" in frame) || !delivery || !samePin(frame, delivery.target) || message.token !== delivery.token) return false
+        // The hook has built the assertion and waits for this reply before
+        // resolving the site's promise. Navigation can no longer revoke it.
         delivery.settle(true)
         return true
       }
