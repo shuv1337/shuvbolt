@@ -195,7 +195,19 @@ of the pointer's display.
   fades out and wipes every query and item value from memory.
 - **Programmatic approvals (`panel/ask.rs`):** Also renders `shuvbolt ask`
   confirmation cards (such as brokered command requests, above an inline unlock
-  prompt when locked).
+  prompt when locked). On Linux/Wayland, pending approval cards also request
+  window attention and emit a value-free `org.freedesktop.Notifications` alert
+  (closing it automatically once answered, cancelled, or expired) so requests
+  are visible across tiling workspaces. On Hyprland, you can additionally pin
+  or auto-focus `shuvbolt-ui` alerts with window rules such as:
+
+  ```conf
+  windowrule = float on, match:class ^(dev\.shuv\.shuvbolt)$
+  windowrule = focus_on_activate on, match:class ^(dev\.shuv\.shuvbolt)$
+  ```
+
+  (or `windowrulev2 = focusonactivate 1, class:^(dev\.shuv\.shuvbolt)$` on
+  older Hyprland releases).
 - **`--panel` flag:** Starts hidden without a Dock icon for background shortcut
   use and headless panel tests; opening the main window restores the Dock icon
   and macOS app menu. Off macOS, where native menus are `Unsupported`, the main

@@ -125,6 +125,8 @@ pub struct App {
     pub panel: Option<crate::panel::Panel>,
     /// An agent's request waiting on an answer, in the quick panel's card.
     pub ask: Option<crate::panel::ask::Ask>,
+    /// Linux desktop notifier for pending approval cards (no-op off Linux and headless).
+    pub(crate) ask_notifier: crate::panel::ask::notify::AskNotifier,
     /// Most recently decided or dismissed Ask id so an in-flight unlock update
     /// from the daemon cannot reopen a card the person already closed.
     pub(crate) closed_ask_id: Option<String>,
@@ -196,6 +198,7 @@ impl App {
             reduced_motion: false,
             panel: None,
             ask: None,
+            ask_notifier: crate::panel::ask::notify::AskNotifier::disabled(),
             closed_ask_id: None,
             windows: None,
             clock: 0.0,
@@ -646,6 +649,7 @@ impl App {
         self.unlocking = false;
         self.touch_id_unlocking = false;
         self.ask = None;
+        self.ask_notifier.close_all();
         self.forget_vault(tx);
         self.forget_onboarding();
         self.show(screen);

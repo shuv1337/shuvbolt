@@ -8,6 +8,7 @@
 //! selection for fuzzy `--match` asks, and keep the card actionable across
 //! Touch ID retries and window focus changes.
 
+pub(crate) mod notify;
 mod view;
 
 use std::time::Duration;
@@ -802,6 +803,27 @@ impl App {
         tx.instant();
     }
 
+    fn notify_active_ask(&mut self) {
+        let locked = self.screen == Screen::Locked;
+        if let Some(ask) = &self.ask
+            && let Some(notification) = notify::format_ask_notification(ask, locked)
+        {
+            self.ask_notifier.show(notification);
+        }
+    }
+
+    /// Focuses the panel window when the user clicks the Linux desktop
+    /// notification for an approval card that is still pending.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    pub(crate) fn activate_ask_from_notification(&mut self, id: &str, token: Option<String>) {
+        if self.ask.as_ref().and_then(|a| a.id.as_deref()) == Some(id)
+            && !self.panel_inert()
+            && let Some(windows) = &self.windows
+        {
+            windows.activate_panel(token);
+        }
+    }
+
     /// Opens or updates the Quick Panel for an incoming live `Ask` prompt.
     pub fn summon_ask(&mut self, prompt: AskPrompt, tx: &mut Tx) {
         if self.closed_ask_id.as_deref() == Some(prompt.id.as_str()) {
@@ -840,13 +862,18 @@ impl App {
             if !current.candidates.is_empty() {
                 current.selected = prev_selected.min(current.candidates.len() - 1);
             }
-            if self.panel_phase() != Some(Phase::Open) {
+            let reopened = self.panel_phase() != Some(Phase::Open);
+            if reopened {
                 self.summon(tx);
                 self.arm_ask(tx);
+                self.notify_active_ask();
                 if let Some(windows) = &self.windows {
-                    windows.present_panel();
+                    windows.present_ask_panel();
                 }
             } else {
+                if target_changed {
+                    self.notify_active_ask();
+                }
                 tx.resize_window_instant((super::window::ASK_WINDOW_W, super::SIZE.1));
                 tx.instant();
             }
@@ -858,8 +885,9 @@ impl App {
         tx.scroll_to_instant("ask-body-scroll", 0.0, 0.0);
         tx.wake_after(Duration::from_secs_f64(ARM_DELAY + 1e-3));
         self.summon(tx);
+        self.notify_active_ask();
         if let Some(windows) = &self.windows {
-            windows.present_panel();
+            windows.present_ask_panel();
         }
     }
 
@@ -872,6 +900,7 @@ impl App {
             self.closed_ask_id = Some(id.to_owned());
             ask.deciding = None;
             ask.id = None;
+            self.ask_notifier.close(id);
             self.dismiss(tx);
         }
     }
@@ -895,6 +924,7 @@ impl App {
                 ask.deciding = None;
             }
             self.closed_ask_id = Some(id.clone());
+            self.ask_notifier.close(&id);
             self.daemon.send(Job::AskDecide {
                 id,
                 decision: AskDecision::Cancel,
@@ -906,6 +936,7 @@ impl App {
     pub(crate) fn cancel_pending_ask(&mut self) {
         self.cancel_ask_id();
         self.ask = None;
+        self.ask_notifier.close_all();
     }
 
     /// Brings a pending `browser-fill` prompt's candidate browser tab forward
@@ -1000,6 +1031,7 @@ impl App {
             a.id.take()
         }) {
             self.closed_ask_id = Some(id.clone());
+            self.ask_notifier.close(&id);
             self.daemon.send(Job::AskDecide {
                 id,
                 decision,
@@ -1031,6 +1063,7 @@ impl App {
                     ask.error = None;
                     ask.id = None;
                 }
+                self.ask_notifier.close(&id);
                 self.closed_ask_id = Some(id);
                 self.dismiss(tx);
             }
@@ -1040,6 +1073,7 @@ impl App {
                         ask.deciding = None;
                         ask.id = None;
                     }
+                    self.ask_notifier.close(&id);
                     self.closed_ask_id = Some(id);
                     self.dismiss(tx);
                 } else if let Some(ask) = &mut self.ask {

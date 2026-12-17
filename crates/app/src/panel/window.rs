@@ -134,6 +134,29 @@ impl Windows {
         self.panel.open();
     }
 
+    /// Places the panel in front for a pending approval card. On Linux/Wayland,
+    /// also requests focus/attention after mapping so tiling compositors such as
+    /// Hyprland mark the window urgent across workspaces even when freshly mapped.
+    pub fn present_ask_panel(&self) {
+        self.present_panel();
+        #[cfg(target_os = "linux")]
+        self.panel.focus();
+    }
+
+    /// Brings the panel forward when a user clicks an approval notification,
+    /// forwarding any `xdg_activation_v1` token so a Wayland compositor can
+    /// focus the window across workspaces.
+    pub fn activate_panel(&self, token: Option<String>) {
+        match token.filter(|t| !t.is_empty()) {
+            Some(token) => self.panel.activate(token),
+            None => {
+                self.panel.open();
+                #[cfg(target_os = "linux")]
+                self.panel.focus();
+            }
+        }
+    }
+
     /// Gives key focus back to the open panel after the system Touch ID sheet closes.
     pub fn focus_panel(&self) {
         self.panel.open();
