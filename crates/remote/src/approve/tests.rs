@@ -277,3 +277,37 @@ async fn one_listing_splits_pending_requests_from_expired_objects() {
     );
     assert_eq!(store.len(), 1);
 }
+
+#[tokio::test]
+async fn passkey_mailbox_fits_a_full_candidate_list_with_credential_digests() {
+    let (signed, _) = request(1000);
+    let mut req = signed.request;
+    let vault = req.vault_hint.unwrap();
+    req.specs = vec![AskTargetSpec::Passkey {
+        origin: req.destination.clone(),
+        rp_id: "example.com".into(),
+        context: PasskeyContext::SignIn,
+        browser_label: "Browser".into(),
+        uv_required: true,
+        candidates: (0..MAX_PASSKEY_CANDIDATES)
+            .map(|i| PasskeyCandidate {
+                vault,
+                item: deadbolt_core::ItemId::from_bytes([i as u8; 16]),
+                credential_id_digest: passkey_credential_id_digest(&i.to_string()),
+                label: "\"".repeat(MAX_PASSKEY_LABEL_BYTES),
+            })
+            .collect(),
+    }];
+    let signed = req.sign(&DeviceSecret::from_bytes(&[1; 32])).unwrap();
+    assert!(signed.request.canonical_bytes().len() > MAX_REQUEST_BYTES);
+    let epoch = v2::EpochKey::generate().unwrap();
+    let store = MemObjStore::new();
+    let id = signed.request.req_id;
+    put_request(&store, vault, &epoch, &signed, 1001)
+        .await
+        .unwrap();
+    assert_eq!(
+        get_request(&store, vault, &epoch, id, 1001).await.unwrap(),
+        Some(signed)
+    );
+}

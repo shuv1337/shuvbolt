@@ -642,6 +642,7 @@ async fn headless_required_uv_uses_the_remote_desktop_and_remote_deny_cools_down
     crate::config::set_touch_id(&d.paths.config, false, false).unwrap();
     assert!(!d.can_verify());
     let touches = ask::enable_mock_touch_id_with_key(&remote).0;
+    let local_app = d.watchers.subscribe(true);
     let app = remote.watchers.subscribe(true);
     let browser = d
         .watchers
@@ -654,6 +655,11 @@ async fn headless_required_uv_uses_the_remote_desktop_and_remote_deny_cools_down
     let run = start(d);
     let watcher = offer(d, &browser, &profile, &pending).await;
     let prompt = next_card(&app).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), next_card(&local_app))
+            .await
+            .is_err()
+    );
     assert!(prompt.remote);
     assert!(prompt.expires_secs > 60 && prompt.expires_secs <= 149);
     assert_eq!(prompt.destination, PAGE);

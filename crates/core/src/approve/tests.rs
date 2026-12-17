@@ -329,6 +329,7 @@ fn passkey_request() -> (
     let candidate = PasskeyCandidate {
         vault: req.vault_hint.unwrap(),
         item: ItemId::from_bytes([5; 16]),
+        credential_id_digest: passkey_credential_id_digest("Y3JlZA"),
         label: "Alex · work".into(),
     };
     req.destination.clone_from(&origin);

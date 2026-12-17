@@ -760,7 +760,7 @@ export class Passkeys {
 
   private async agentProbe(login: Extract<BrowserLogin, { step: "passkey-probe" }>) {
     const pending = [...this.pending.values()].filter((p) => p.frameId === 0 && p.origin === login.origin
-      && p.prompt?.kind === "get" && p.modal && !p.attempting && !p.automaticUsed
+      && p.prompt?.kind === "get" && p.modal && p.modal.deadline > this.now() && !p.attempting && !p.automaticUsed
       && (!login.rp_id || p.rpId === login.rp_id))
     const [p] = pending
     let candidate: PasskeyCandidate = { state: pending.length > 1 ? "ambiguous" : "none" }
@@ -768,7 +768,7 @@ export class Passkeys {
       const modal = p.modal
       const reservation: Reservation = {
         request: login.request, watcher: login.watcher, redeeming: false,
-        timer: setTimeout(() => this.finish(p, fail("NotAllowedError")), 60_000),
+        timer: setTimeout(() => this.finish(p, fail("NotAllowedError")), Math.max(0, modal.deadline - this.now())),
       }
       // No await before claiming the prompt. A click that already started
       // signing cannot be claimed, and an old popup token can no longer pick.

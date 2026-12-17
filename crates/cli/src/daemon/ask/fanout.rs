@@ -11,7 +11,7 @@ use deadbolt_core::{
 use deadbolt_net::approve::{ApprovalMessage, IncomingApproval};
 use subtle::ConstantTimeEq;
 
-use super::remote_box::Planes;
+use super::remote_box::{Planes, shares_passkey_vaults};
 use super::*;
 use crate::daemon::short_id;
 use crate::protocol::Secret;
@@ -53,12 +53,6 @@ impl Daemon {
                 }
                 _ => HashSet::new(),
             };
-            let can_see_all = |device: &DeviceId| {
-                passkey_vaults.iter().all(|vid| {
-                    s.held(vid)
-                        .is_some_and(|v| v.is_member(&s.id) && v.is_member(device))
-                })
-            };
             let mut member_ids = HashSet::new();
             let mut wakes = BTreeSet::new();
             for vault in s
@@ -66,7 +60,10 @@ impl Daemon {
                 .values()
                 .filter(|v| v.is_member(&s.id) && vault_hint.is_none_or(|id| v.id() == id))
             {
-                for device in vault.members().filter(|d| *d != s.id && can_see_all(d)) {
+                for device in vault
+                    .members()
+                    .filter(|d| *d != s.id && shares_passkey_vaults(s, &passkey_vaults, d))
+                {
                     member_ids.insert(device);
                     if let Some(origin) = &relay
                         && let Some(reg) = vault.push_registration(&device)
@@ -79,13 +76,7 @@ impl Daemon {
             let peers = member_ids.iter().filter_map(|id| s.addr_of(id)).collect();
             let mut planes = Planes::in_session(s, peers, vault_hint);
             if !passkey_vaults.is_empty() {
-                planes.retain_mailboxes(|vid| {
-                    passkey_vaults.contains(&vid)
-                        && s.held(&vid).is_some_and(|v| {
-                            v.members().all(|member| can_see_all(&member))
-                                && v.members().any(|member| member != s.id)
-                        })
-                });
+                planes.retain_passkey_mailboxes(s, &passkey_vaults);
             }
             let kem_sk = v2::KemSecret::generate()?;
             let now_ms = s.wall_clock().as_millis() as u64;
@@ -281,23 +272,26 @@ impl Daemon {
                                 item,
                                 uv_verified,
                             } => {
+                                let Some(AskTargetSpec::Passkey {
+                                    rp_id, candidates, ..
+                                }) = req.passkey()
+                                else {
+                                    bail!("passkey decision on a broker request");
+                                };
+                                let candidate = candidates
+                                    .iter()
+                                    .find(|c| c.vault == vault && c.item == item)
+                                    .ok_or_else(|| {
+                                        anyhow!("approved credential was not offered")
+                                    })?;
                                 let approved = RemotePasskey {
                                     vault,
                                     item,
                                     approver,
                                     uv_verified,
+                                    credential_id_digest: candidate.credential_id_digest,
                                 };
-                                approved.check_member(s)?;
-                                let Some(AskTargetSpec::Passkey { rp_id, .. }) = req.passkey()
-                                else {
-                                    bail!("passkey decision on a broker request");
-                                };
-                                if s.held_vault(&vault)?
-                                    .passkey_account(&item, rp_id)
-                                    .is_none()
-                                {
-                                    bail!("approved passkey is no longer available");
-                                }
+                                approved.check_current(s, rp_id)?;
                                 let activity = passkey_remote_activity(
                                     &approver_name,
                                     now,

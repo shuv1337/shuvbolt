@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, test } from "bun:test"
+import { mock } from "node:test"
 import { Autofill } from "../src/bg/autofill"
 import { HostError } from "../src/bg/backend"
 import { Host } from "../src/bg/host"
@@ -1894,6 +1895,29 @@ describe("native agent passkeys", () => {
     expect(await passkeys.handle({ type: "pk:delivered", request: 41, token: answer.delivery }, pageSender())).toBe(true)
     await first
     expect(h.requests.at(-1)).toMatchObject({ type: "login-report", report: { kind: "passkey-result", state: "asserted" } })
+  })
+
+  test("a remote approval can redeem after 60 seconds within the ceremony deadline", async () => {
+    let now = 0
+    passkeys = new Passkeys(h.host, { openPopup: async () => {}, now: () => now })
+    mock.timers.enable({ apis: ["setTimeout"] })
+    try {
+      const page = call("get", pageSender(), 49, get({ rpId: "example.com", allow: ["Y3JlZA"], timeout: 150_000 }))
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      const go = await reserve()
+
+      now = 61_000
+      mock.timers.tick(now)
+      const redeem = passkeys.agentStep(go)
+      const answer = await page
+      if (!("credential" in answer) || !answer.delivery) throw new Error("expected a delivered assertion after 60 seconds")
+      expect(await passkeys.handle({ type: "pk:delivered", request: 49, token: answer.delivery }, pageSender())).toBe(true)
+      await redeem
+      expect(report()).toMatchObject({ report: { state: "asserted" } })
+    } finally {
+      passkeys.cancelFrom(pageSender(), 49)
+      mock.timers.reset()
+    }
   })
 
   test("a signed assertion for a different challenge is refused", async () => {

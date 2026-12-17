@@ -119,13 +119,27 @@ pub(in crate::daemon) struct RemotePasskey {
     pub item: ItemId,
     pub approver: DeviceId,
     pub uv_verified: bool,
+    pub credential_id_digest: [u8; 32],
 }
 
 impl RemotePasskey {
-    pub(in crate::daemon) fn check_member(&self, s: &super::session::Session) -> Result<()> {
+    pub(in crate::daemon) fn check_current(
+        &self,
+        s: &super::session::Session,
+        rp_id: &str,
+    ) -> Result<()> {
         let vault = s.held_vault(&self.vault)?;
         if !vault.is_member(&s.id) || !vault.is_member(&self.approver) {
             bail!("passkey approver is no longer an active vault member");
+        }
+        if !vault
+            .passkey_account(&self.item, rp_id)
+            .is_some_and(|(_, credential_id)| {
+                deadbolt_core::approve::passkey_credential_id_digest(credential_id)
+                    == self.credential_id_digest
+            })
+        {
+            bail!("approved passkey credential has changed");
         }
         Ok(())
     }

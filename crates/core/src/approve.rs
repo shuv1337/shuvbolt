@@ -26,6 +26,8 @@ pub const MAX_TTL_SECS: u64 = 300;
 pub const MAX_CLOCK_SKEW_SECS: u64 = 30;
 pub const MAX_SPECS: usize = 32;
 pub const MAX_REQUEST_BYTES: usize = 16 * 1024;
+pub const MAX_PASSKEY_REQUEST_BYTES: usize = 32 * 1024;
+pub const MAX_SIGNED_REQUEST_BYTES: usize = MAX_PASSKEY_REQUEST_BYTES + 512;
 /// Every decision, including denial, occupies this same plaintext bucket.
 pub const DECISION_JSON_BYTES: usize = 64 * 1024;
 pub const SEALED_DECISION_BYTES: usize = 80 + 24 + 64 * 1024 + 16;
@@ -111,7 +113,20 @@ pub struct PasskeyCandidate {
     pub vault: VaultId,
     #[serde(with = "wire::item")]
     pub item: ItemId,
+    #[serde(with = "wire::bytes32")]
+    pub credential_id_digest: [u8; 32],
     pub label: String,
+}
+
+impl PasskeyCandidate {
+    pub fn matches_credential_id(&self, credential_id: &str) -> bool {
+        self.credential_id_digest == passkey_credential_id_digest(credential_id)
+    }
+}
+
+/// Bind the stored WebAuthn credential ID without sending the ID itself.
+pub fn passkey_credential_id_digest(credential_id: &str) -> [u8; 32] {
+    *blake3::hash(credential_id.as_bytes()).as_bytes()
 }
 
 impl AskTargetSpec {
@@ -230,7 +245,12 @@ impl ApprovalRequest {
         } else {
             self.validate_secret_destination()?;
         }
-        if self.canonical_bytes().len() > MAX_REQUEST_BYTES {
+        let size_limit = if self.passkey().is_some() {
+            MAX_PASSKEY_REQUEST_BYTES
+        } else {
+            MAX_REQUEST_BYTES
+        };
+        if self.canonical_bytes().len() > size_limit {
             return Err(ApprovalError::TooLarge);
         }
         Ok(())
@@ -316,11 +336,11 @@ impl SignedRequest {
 
     pub fn encode(&self) -> Result<Vec<u8>, ApprovalError> {
         self.request.validate()?;
-        bounded_encode(self, MAX_REQUEST_BYTES + 512)
+        bounded_encode(self, MAX_SIGNED_REQUEST_BYTES)
     }
 
     pub fn decode(bytes: &[u8], now_unix: u64) -> Result<Self, ApprovalError> {
-        let value: Self = bounded_decode(bytes, MAX_REQUEST_BYTES + 512)?;
+        let value: Self = bounded_decode(bytes, MAX_SIGNED_REQUEST_BYTES)?;
         value.verify(now_unix)?;
         Ok(value)
     }

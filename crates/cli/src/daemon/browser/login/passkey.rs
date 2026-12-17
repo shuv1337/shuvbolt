@@ -526,6 +526,7 @@ impl Daemon {
                         candidates,
                     },
                     ask::PasskeyPrompt {
+                        keys: &keys,
                         deadline,
                         context: match context {
                             PasskeyContext::SignIn => {
@@ -582,7 +583,7 @@ impl Daemon {
         self.with(|s| {
             s.check_passkey_epoch(flight.epoch)?;
             if let Some(remote) = remote {
-                remote.check_member(s)?;
+                remote.check_current(s, &pin.rp_id)?;
             }
             let mut state = lock(&flight.state);
             if self.is_screen_locked()
@@ -745,7 +746,9 @@ impl Daemon {
                     return Err(refused());
                 }
                 if let Some(remote) = grant.remote {
-                    remote.check_member(s).map_err(|_| refused())?;
+                    remote
+                        .check_current(s, &request.pin.rp_id)
+                        .map_err(|_| refused())?;
                 }
                 let pin = &request.pin;
                 let (_, keys) = passkeys::list(s, &pin.origin, Some(&pin.rp_id))?;

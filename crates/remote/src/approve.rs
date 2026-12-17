@@ -5,7 +5,8 @@ use zeroize::Zeroizing;
 
 use crate::{Area, ByteRange, ObjStore, PutOutcome, RemoteError, RemotePath, path::area_prefix};
 
-pub const MAX_REQUEST_OBJECT: usize = 20 * 1024;
+// Padmé's 4-byte length and at most 12% padding, plus nonce and AEAD tag.
+pub const MAX_REQUEST_OBJECT: usize = MAX_SIGNED_REQUEST_BYTES + MAX_SIGNED_REQUEST_BYTES / 8 + 44;
 pub const MAX_TTL_MS: u64 = MAX_TTL_SECS * 1000;
 /// Clock-skew grace margin added on top of `MAX_TTL_MS` before mailbox GC may
 /// delete an object, preventing a fast collector from deleting a live request.

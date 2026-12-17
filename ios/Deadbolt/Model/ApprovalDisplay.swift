@@ -30,7 +30,10 @@ struct ApprovalDisplay: Equatable {
             subheadline = "Requested by \(device)"
             rpID = approval.rpId.map { Self.clean($0, limit: 253) }
             browser = approval.browserLabel.map { Self.clean($0, limit: 80) }
-            verificationReason = String(localized: "Approve one passkey sign-in from \(device)")
+            let rp = rpID ?? ""
+            verificationReason = sensitiveAction
+                ? String(localized: "Approve a potentially sensitive action on \(rp) from \(device)")
+                : String(localized: "Approve one passkey sign-in to \(rp) from \(device)")
         } else {
             headline = "\(device) is asking for a secret"
             let vault = line(approval.vaultName)

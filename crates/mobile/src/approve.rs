@@ -289,6 +289,9 @@ fn passkey_snapshot(
         let vault = engine.held(&candidate.vault)?;
         let (title, credential_id) =
             deadbolt_engine::passkeys::approval_candidate(vault, candidate.item, rp_id)?;
+        if !candidate.matches_credential_id(&credential_id) {
+            return None;
+        }
         pairs.push((candidate.vault, candidate.item, credential_id));
         shown.push(MobileApprovalCandidate {
             vault_id: candidate.vault.to_string(),
@@ -589,6 +592,14 @@ impl MobileSession {
     }
 }
 
+const MAX_POLLED_APPROVALS: usize = 16;
+
+struct MailboxPoll {
+    vault: VaultId,
+    requests: Vec<([u8; 16], SignedRequest, bool)>,
+    complete_listing: Option<HashSet<[u8; 16]>>,
+}
+
 impl MobileSession {
     pub(crate) fn poll_pending_approvals_with_timeout(
         &self,
@@ -596,7 +607,7 @@ impl MobileSession {
         per_vault_budget: Duration,
     ) -> Result<Vec<MobilePendingApproval>> {
         let now = resolve_now(now_unix);
-        let (g, me, targets) = {
+        let (g, me, targets, cached_mailbox) = {
             let (mut s, g) = self.lock_gen()?;
             s.approvals.prune(now);
             let me = s.engine.id;
@@ -622,7 +633,14 @@ impl MobileSession {
                     (vid, epoch_key, remote, due_gc, inv)
                 })
                 .collect();
-            (g, me, targets)
+            let cached_mailbox: HashSet<_> = s
+                .approvals
+                .snapshots
+                .iter()
+                .filter(|(_, entry)| entry.source == ApprovalSource::Mailbox)
+                .map(|(key, _)| *key)
+                .collect();
+            (g, me, targets, cached_mailbox)
         };
 
         let target_count = targets.len();
@@ -631,7 +649,7 @@ impl MobileSession {
             let mut set = JoinSet::new();
             for (vid, epoch_key, remote, due_gc, inv) in targets {
                 set.spawn(async move {
-                    let res: std::result::Result<(VaultId, Vec<_>), String> =
+                    let res: std::result::Result<MailboxPoll, String> =
                         match tokio::time::timeout(per_vault_budget, async move {
                             // 1 full-prefix LIST on `<vault>/a/` per vault (plus `<req_id>.r.`
                             // response LISTs only when live pending requests exist).
@@ -641,25 +659,43 @@ impl MobileSession {
                             if due_gc && !listing.expired.is_empty() {
                                 drop(mailbox::delete_expired(&remote, listing.expired).await);
                             }
-                            let mut reqs = Vec::new();
-                            for req_id in listing.pending.into_iter().take(16) {
+                            let mut complete_listing = (listing.pending.len()
+                                <= MAX_POLLED_APPROVALS)
+                                .then(|| listing.pending.iter().copied().collect());
+                            let mut requests = Vec::new();
+                            for req_id in listing.pending.into_iter().take(MAX_POLLED_APPROVALS) {
                                 if inv.contains(&req_id) {
                                     continue;
                                 }
-                                let Ok(Some(signed)) =
-                                    mailbox::get_request(&remote, vid, &epoch_key, req_id, now)
-                                        .await
-                                else {
-                                    continue;
+                                let signed = match mailbox::get_request(
+                                    &remote, vid, &epoch_key, req_id, now,
+                                )
+                                .await
+                                {
+                                    Ok(Some(signed)) => signed,
+                                    Ok(None) => continue,
+                                    Err(_) => {
+                                        complete_listing = None;
+                                        continue;
+                                    }
                                 };
                                 if signed.verify(now).is_ok_and(|r| r.origin_device != me) {
-                                    let responded = mailbox::list_responses(&remote, vid, req_id)
-                                        .await
-                                        .is_ok_and(|r| r.contains(&me));
-                                    reqs.push((req_id, signed, responded));
+                                    let responded =
+                                        match mailbox::list_responses(&remote, vid, req_id).await {
+                                            Ok(responders) => responders.contains(&me),
+                                            Err(_) => {
+                                                complete_listing = None;
+                                                false
+                                            }
+                                        };
+                                    requests.push((req_id, signed, responded));
                                 }
                             }
-                            Ok((vid, reqs))
+                            Ok(MailboxPoll {
+                                vault: vid,
+                                requests,
+                                complete_listing,
+                            })
                         })
                         .await
                         {
@@ -689,7 +725,7 @@ impl MobileSession {
                     .unwrap_or_else(|| "approval mailbox poll failed".into());
                 return Err(MobileError::Network { message });
             }
-            out.sort_by_key(|(vid, _)| *vid);
+            out.sort_by_key(|poll| poll.vault);
             Ok(out)
         })?;
 
@@ -698,11 +734,30 @@ impl MobileSession {
         s.approvals.prune(now);
         let mut pending = Vec::new();
         let mut seen = HashSet::new();
-        for (vid, reqs) in fetched {
-            let Some(vault) = s.engine.held(&vid).filter(|v| v.is_member(&me)) else {
+        for poll in fetched {
+            let Some(vault) = s.engine.held(&poll.vault).filter(|v| v.is_member(&me)) else {
                 continue;
             };
-            for (req_id, signed, responded) in reqs {
+            if let Some(listed) = poll.complete_listing {
+                // Use the entry's delivery vault: a passkey's cache key can
+                // name another vault in the signed candidate set.
+                let withdrawn: Vec<_> = s
+                    .approvals
+                    .snapshots
+                    .iter()
+                    .filter(|(key, entry)| {
+                        entry.vault == poll.vault
+                            && entry.source == ApprovalSource::Mailbox
+                            && cached_mailbox.contains(key)
+                            && !listed.contains(&key.1)
+                    })
+                    .map(|(key, entry)| (*key, entry.signed.request.expires_unix))
+                    .collect();
+                for (key, expires) in withdrawn {
+                    s.approvals.mark_invalidated(key, expires);
+                }
+            }
+            for (req_id, signed, responded) in poll.requests {
                 if let Some(item) = ingest_polled_request(
                     &s.engine,
                     &mut s.approvals,

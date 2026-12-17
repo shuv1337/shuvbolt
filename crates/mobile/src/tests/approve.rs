@@ -919,7 +919,7 @@ fn passkey_mailbox_approval_requires_uv_and_a_current_one_time_choice() {
     let epoch = mailbox_epoch_key(&vault).unwrap();
     let kem = KemSecret::from_bytes(&[0x74; 32]);
     let origin = "https://example.com:8443";
-    let publish = |offered, issued| {
+    let publish = |offered, credential_id: &str, issued| {
         let request = ApprovalRequest {
             version: VERSION,
             req_id: new_request_id(issued * 1000).unwrap(),
@@ -933,6 +933,9 @@ fn passkey_mailbox_approval_requires_uv_and_a_current_one_time_choice() {
                 candidates: vec![PasskeyCandidate {
                     vault: vault_id,
                     item: offered,
+                    credential_id_digest: deadbolt_core::approve::passkey_credential_id_digest(
+                        credential_id,
+                    ),
                     label: "Alex".into(),
                 }],
             }],
@@ -956,10 +959,15 @@ fn passkey_mailbox_approval_requires_uv_and_a_current_one_time_choice() {
         .unwrap();
         request
     };
-    publish(deadbolt_core::ItemId::from_bytes([0xff; 16]), NOW + 10);
+    publish(
+        deadbolt_core::ItemId::from_bytes([0xff; 16]),
+        &made.credential_id,
+        NOW + 10,
+    );
+    publish(item, "ZGlmZmVyZW50", NOW + 10);
     assert!(phone.poll_pending_approvals(NOW + 11).unwrap().is_empty());
 
-    let request = publish(item, NOW + 12);
+    let request = publish(item, &made.credential_id, NOW + 12);
     let inbox = phone.poll_pending_approvals(NOW + 13).unwrap();
     let [shown] = inbox.as_slice() else {
         panic!("expected one passkey request")
@@ -1023,8 +1031,24 @@ fn passkey_mailbox_approval_requires_uv_and_a_current_one_time_choice() {
         DecisionPayload::AllowPasskey { vault, item: chosen, uv_verified: true } if vault == vault_id && chosen == item
     ));
 
-    let drift = publish(item, NOW + 17);
+    let withdrawn = publish(item, &made.credential_id, NOW + 17);
     assert_eq!(phone.poll_pending_approvals(NOW + 18).unwrap().len(), 1);
+    crate::remote::run_async(async {
+        assert!(
+            mailbox::cleanup_request(&store, vault_id, withdrawn.req_id)
+                .await
+                .unwrap()
+                .failed
+                .is_empty()
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert!(phone.poll_pending_approvals(NOW + 19).unwrap().is_empty());
+    assert!(phone.pending_approvals(NOW + 19).unwrap().is_empty());
+
+    let drift = publish(item, &made.credential_id, NOW + 20);
+    assert_eq!(phone.poll_pending_approvals(NOW + 21).unwrap().len(), 1);
     phone
         .update_item(
             Some(vault_id.to_string()),
@@ -1044,7 +1068,7 @@ fn passkey_mailbox_approval_requires_uv_and_a_current_one_time_choice() {
             false,
             choice,
             true,
-            NOW + 19
+            NOW + 22
         ),
         Err(MobileError::Conflict { .. }),
     ));

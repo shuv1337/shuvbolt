@@ -4,7 +4,9 @@
 //! takes the one prompt slot an `ask` would, so it never stacks on top of
 //! one, and an explicit `Deny` cools it down for a minute as an `ask`'s does.
 
-use deadbolt_core::approve::{MAX_PASSKEY_LABEL_BYTES, PasskeyCandidate, PasskeyContext};
+use deadbolt_core::approve::{
+    MAX_PASSKEY_LABEL_BYTES, PasskeyCandidate, PasskeyContext, passkey_credential_id_digest,
+};
 
 use super::*;
 use crate::protocol::{AskConfirm, FillReason};
@@ -43,7 +45,8 @@ pub(in crate::daemon) struct Confirm<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(in crate::daemon) struct PasskeyPrompt {
+pub(in crate::daemon) struct PasskeyPrompt<'a> {
+    pub keys: &'a [crate::protocol::SitePasskey],
     pub deadline: Instant,
     pub context: PasskeyContext,
     pub uv_required: bool,
@@ -255,7 +258,7 @@ impl Daemon {
         self: &Arc<Self>,
         conv: &Conversation,
         card: Confirm<'_>,
-        passkey: PasskeyPrompt,
+        passkey: PasskeyPrompt<'_>,
     ) -> Result<(Option<ChosenTarget>, Option<RemotePasskey>)> {
         self.confirm_card(conv, None, card, Some(passkey)).await
     }
@@ -265,7 +268,7 @@ impl Daemon {
         conv: &Conversation,
         slot: Option<ConfirmSlot<'a>>,
         card: Confirm<'_>,
-        passkey: Option<PasskeyPrompt>,
+        passkey: Option<PasskeyPrompt<'_>>,
     ) -> Result<(Option<ChosenTarget>, Option<RemotePasskey>)> {
         let has_candidates = !card.candidates.is_empty();
         let mut slot = match slot {
@@ -324,11 +327,22 @@ impl Daemon {
                         .candidates
                         .iter()
                         .map(|c| {
+                            let key = passkey
+                                .keys
+                                .iter()
+                                .find(|key| {
+                                    key.passkey.vault == c.target.vault
+                                        && key.passkey.item == c.target.item_id
+                                })
+                                .ok_or_else(|| anyhow!("missing passkey credential binding"))?;
                             Ok(PasskeyCandidate {
                                 vault: VaultId::from_hex(&c.target.vault)
                                     .ok_or_else(|| anyhow!("invalid passkey vault"))?,
                                 item: ItemId::from_hex(&c.target.item_id)
                                     .ok_or_else(|| anyhow!("invalid passkey item"))?,
+                                credential_id_digest: passkey_credential_id_digest(
+                                    &key.credential_id,
+                                ),
                                 label: wire_text(&c.title, MAX_PASSKEY_LABEL_BYTES, "Passkey"),
                             })
                         })
@@ -366,9 +380,13 @@ impl Daemon {
                 .transpose()?;
             let title = clean_text(card.service, 80, "browser");
             let (items, candidates) = if has_candidates {
-                if passkey.is_some() {
-                    self.ask
-                        .offer_passkey_candidates(&slot.id, card.candidates.clone());
+                if let Some(passkey) = passkey {
+                    let local = if passkey.uv_required && !passkey.can_verify {
+                        Vec::new()
+                    } else {
+                        card.candidates.clone()
+                    };
+                    self.ask.offer_passkey_candidates(&slot.id, local);
                 } else {
                     self.ask.offer_candidates(&slot.id, card.candidates.clone());
                 }
@@ -416,6 +434,9 @@ impl Daemon {
                     // Stop waiting for the app to launch as soon as either side settles.
                     tokio::join!(
                         async {
+                            if passkey.uv_required && !passkey.can_verify {
+                                return false;
+                            }
                             tokio::select! {
                                 biased;
                                 _ = slot.rx.wait_for(Option::is_some) => false,

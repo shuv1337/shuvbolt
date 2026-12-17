@@ -126,8 +126,16 @@ impl AskHub {
                 "unlock Shuvbolt before approving this request",
             ));
         }
-        if decision == AskDecision::AllowSession && a.passkey {
-            return Err(fail(ErrorCode::Denied, "passkey approval is one-time only"));
+        if a.passkey {
+            if decision == AskDecision::AllowSession {
+                return Err(fail(ErrorCode::Denied, "passkey approval is one-time only"));
+            }
+            if a.candidates.is_empty() {
+                return Err(fail(
+                    ErrorCode::Forbidden,
+                    "passkey requires approval on another device",
+                ));
+            }
         }
         check_choice(&a.candidates, &chosen)?;
         let mut a = state.take_local(id).ok_or_else(withdrawn)?;
@@ -595,6 +603,9 @@ impl Daemon {
             self.watchers.clear_ask(id.to_owned());
             if let Some(meta) = meta {
                 let reason = match outcome {
+                    Outcome::Cancelled if Instant::now() >= meta.expires_at => {
+                        WithdrawReason::Expired
+                    }
                     Outcome::Cancelled | Outcome::Decided(AskDecision::Cancel) => {
                         WithdrawReason::Cancelled
                     }

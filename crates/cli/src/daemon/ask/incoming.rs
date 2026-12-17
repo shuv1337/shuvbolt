@@ -109,6 +109,9 @@ impl Daemon {
                             rp_id,
                         )
                         .ok_or_else(|| anyhow!("offered passkey is unavailable for this RP ID"))?;
+                        if !candidate.matches_credential_id(&credential_id) {
+                            bail!("offered passkey credential differs from this device's copy");
+                        }
                         let target = passkey_choice(candidate.vault, candidate.item);
                         passkey_accounts.push((target.clone(), title.clone(), credential_id));
                         Ok(AskCandidate {
@@ -432,8 +435,11 @@ impl Daemon {
                 req.vault_hint
             };
             let mut planes = Planes::in_session(s, peers, mailbox);
-            if let Some(AskTargetSpec::Passkey { candidates, .. }) = req.passkey() {
-                planes.retain_mailboxes(|vid| candidates.iter().any(|c| c.vault == vid));
+            if remote.source_mailbox.is_none()
+                && let Some(AskTargetSpec::Passkey { candidates, .. }) = req.passkey()
+            {
+                let vaults = candidates.iter().map(|candidate| candidate.vault).collect();
+                planes.retain_passkey_mailboxes(s, &vaults);
             }
             let verb = if decision == AskDecision::Deny {
                 "denied"

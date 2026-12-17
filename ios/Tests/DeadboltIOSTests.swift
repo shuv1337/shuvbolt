@@ -210,6 +210,8 @@ final class DeadboltIOSTests: XCTestCase {
             XCTAssertEqual(display.browser, "Test Browser")
             XCTAssertEqual(display.subheadline, "Requested by Workstation")
             XCTAssertEqual(display.sensitiveAction, context != "sign_in")
+            XCTAssertTrue(display.verificationReason.contains(rp))
+            XCTAssertEqual(display.verificationReason.contains("sensitive action"), context != "sign_in")
             XCTAssertEqual(display.headline, context == "sign_in" ? "Sign in with a passkey" : "Re-authenticate with a passkey")
         }
     }
