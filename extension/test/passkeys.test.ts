@@ -1719,7 +1719,7 @@ describe("native agent passkeys", () => {
   const modal = (id: number) => call("get", pageSender(), id, get({ rpId: "example.com", allow: ["Y3JlZA"] }))
 
   let hookCopies = 0
-  async function agentPage(action: (message: ToBackground) => Promise<unknown>, hidden = false) {
+  async function agentPage(action: (message: ToBackground) => Promise<unknown>, hidden = false, signal?: AbortSignal) {
     class CredentialsContainer {
       async get(_options: CredentialRequestOptions): Promise<Credential | null> {
         throw new Error("unexpected native WebAuthn fallback")
@@ -1738,6 +1738,7 @@ describe("native agent passkeys", () => {
     const originals = overrides.map(([object, key]) => Object.getOwnPropertyDescriptor(object, key))
     for (const [object, key, value] of overrides) Object.defineProperty(object, key, { configurable: true, value })
     let port: MessagePort | undefined
+    const replies: unknown[] = []
     const close = () => {
       port?.close()
       overrides.forEach(([object, key], index) => {
@@ -1748,6 +1749,7 @@ describe("native agent passkeys", () => {
     }
     window.postMessage = ((data: unknown, _origin: string, transfer?: Transferable[]) => {
       port = transfer![0] as MessagePort
+      port.addEventListener("message", (event) => replies.push(event.data))
       const event = new MessageEvent("message", { data, source: window, ports: [port] })
       Object.defineProperty(event, "isTrusted", { value: true })
       window.dispatchEvent(event)
@@ -1760,8 +1762,9 @@ describe("native agent passkeys", () => {
       const result = new CredentialsContainer().get({
         publicKey: { challenge: Uint8Array.from(atob(CHALLENGE + "=="), (c) => c.charCodeAt(0)), rpId: "example.com",
           allowCredentials: [{ type: "public-key", id: new TextEncoder().encode("cred") }] },
+        signal,
       })
-      return { result, close }
+      return { result, replies, close }
     } catch (error) {
       close()
       throw error
@@ -1797,6 +1800,7 @@ describe("native agent passkeys", () => {
       expect(await result).toMatchObject({ id: "Y3JlZA", type: "public-key" })
       await redeem
       expect(report()).toMatchObject({ report: { state: "asserted" } })
+      expect(page.replies).toEqual([{ id: 1, ok: true, result: expect.objectContaining({ credentialId: "Y3JlZA" }) }])
       expect(fake.updatedTabs).toEqual([])
       expect(fake.updatedWindows).toEqual([])
     } finally {
@@ -1804,26 +1808,64 @@ describe("native agent passkeys", () => {
     }
   })
 
-  test.each(["before navigate", "commit", "tab close", "wrong token"] as const)("refuses an unconfirmed handoff on %s", async (event) => {
+  test.each(["before navigate", "commit", "tab close", "wrong token", "null confirmation", "rejected confirmation", "dropped receipt", "lost reply"] as const)("withholds the assertion on %s", async (event) => {
     const page = await agentPage(async (message) => {
       if (message.type !== "pk:delivered") return passkeys.handle(message, pageSender())
       if (event === "before navigate") passkeys.agentNavigation(1, 0)
       if (event === "commit") commit()
       if (event === "tab close") passkeys.forgetTab(1)
-      return passkeys.handle(event === "wrong token" ? { ...message, token: "wrong" } : message, pageSender())
+      if (event === "null confirmation") return null
+      if (event === "rejected confirmation") throw new Error("worker disconnected")
+      if (event === "dropped receipt") return new Promise(() => {})
+      const confirmed = await passkeys.handle(event === "wrong token" ? { ...message, token: "wrong" } : message, pageSender())
+      if (event === "lost reply") return new Promise(() => {})
+      return confirmed
     })
     const result = page.result.catch((error: unknown) => error)
     try {
       await prompted()
       await passkeys.agentStep(await reserve())
       expect(await result).toMatchObject({ name: "NotAllowedError" })
-      expect(report()).toMatchObject({ report: { state: "refused" } })
+      expect(page.replies).toEqual([{ id: 1, ok: false, error: { name: "NotAllowedError", message: expect.any(String) } }])
+      expect(report()).toMatchObject({ report: { state: event === "lost reply" ? "asserted" : "refused" } })
     } finally {
       page.close()
     }
   })
 
-  test("sending an assertion without a hook receipt times out refused", async () => {
+  test("an abort while confirmation is in flight discards the assertion", async () => {
+    const abort = new AbortController()
+    const receipt = Promise.withResolvers<void>()
+    const confirmation = Promise.withResolvers<void>()
+    const cancelled = Promise.withResolvers<void>()
+    const page = await agentPage(async (message) => {
+      const reply = await passkeys.handle(message, pageSender())
+      if (message.type === "pk:cancel") cancelled.resolve()
+      if (message.type === "pk:delivered") {
+        receipt.resolve()
+        await confirmation.promise
+      }
+      return reply
+    }, false, abort.signal)
+    const result = page.result.catch((error: unknown) => error)
+    try {
+      await prompted()
+      const redeem = passkeys.agentStep(await reserve())
+      await receipt.promise
+      abort.abort()
+      await cancelled.promise
+      confirmation.resolve()
+      expect(await result).toMatchObject({ name: "AbortError" })
+      await redeem
+      await tick()
+      expect(page.replies).toEqual([])
+    } finally {
+      confirmation.resolve()
+      page.close()
+    }
+  })
+
+  test("sending an assertion without an isolated receipt times out refused", async () => {
     const page = modal(48)
     await prompted()
     const redeem = passkeys.agentStep(await reserve())
@@ -1833,7 +1875,7 @@ describe("native agent passkeys", () => {
     expect(report()).toMatchObject({ report: { state: "refused" } })
   })
 
-  test("reserves a live modal, blocks stale popup clicks, and reports only after page acknowledgement", async () => {
+  test("reserves a live modal, blocks stale popup clicks, and reports only after the pinned receipt", async () => {
     const page = modal(41)
     await tick()
     const prompt = passkeys.prompt(1)!
