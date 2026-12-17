@@ -47,6 +47,10 @@ tokio = { workspace = true, features = ["rt", "net", "io-util", "macros", "sync"
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, features = ["system", "fs", "std"] }
 
+# Cross-workspace approval notifications (`org.freedesktop.Notifications`, same zbus Rune links).
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5.19", default-features = false, features = ["async-io"] }
+
 # The quick panel's WindowServer probe (`panel/probe.rs`), in debug builds only.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

@@ -127,6 +127,7 @@ pub fn run(argv: Vec<String>) {
         let windows = panel::window::Windows::new(main.handle(), quick.handle());
         let main_windows = windows.clone();
         let quick_handle = quick.handle();
+        let quick_notify_handle = quick.handle();
         main = main
             .init(move || {
                 let mut app = if live {
@@ -184,11 +185,13 @@ pub fn run(argv: Vec<String>) {
         let mut quick = quick
             .init(move || {
                 let mut app = if live {
-                    App::panel(Daemon::spawn(
+                    let mut app = App::panel(Daemon::spawn(
                         Paths::get(),
                         daemon::launch(),
                         daemon::Window::Panel,
-                    ))
+                    ));
+                    app.ask_notifier = panel::ask::notify::AskNotifier::live(quick_notify_handle);
+                    app
                 } else {
                     App::panel(Daemon::offline())
                 };
