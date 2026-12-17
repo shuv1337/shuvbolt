@@ -5,16 +5,16 @@
 //! switching to it. This module posts a strictly value-free desktop
 //! notification naming only the request kind and sanitized host, tracks the
 //! active server notification id, closes it immediately once the card is
-//! answered, cancelled, dismissed, or expired, and forwards notification
-//! click activation tokens (`ActivationToken` + `ActionInvoked`) back to the
-//! panel window.
+//! answered, cancelled, dismissed, expired, or disconnected, and forwards
+//! notification click activation tokens (`ActivationToken` + `ActionInvoked`)
+//! back to the panel window.
 //!
 //! Formatting and lifecycle tracking compile on every platform so unit tests
 //! exercise them everywhere; the D-Bus worker compiles only on Linux and
 //! degrades silently to a no-op when no session bus or notification daemon is
 //! available.
 
-#[cfg(test)]
+#[cfg(any(target_os = "linux", test))]
 use std::sync::{Arc, Mutex};
 
 use deadbolt_proto::daemon::{display_destination_host, sanitize_untrusted_text};
@@ -24,13 +24,13 @@ use super::{Ask, AskKind};
 use crate::model::App;
 
 /// Desktop notification application name.
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg(target_os = "linux")]
 pub const APP_NAME: &str = "Shuvbolt";
 /// Maximum characters kept in a notification host label (head-eliding long left
 /// subdomains so the registrable domain and port stay visible).
 pub const MAX_HOST_CHARS: usize = 64;
 /// Freedesktop Notifications specification urgency level `2` (`critical`).
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg(target_os = "linux")]
 pub const URGENCY_CRITICAL: u8 = 2;
 
 /// Strictly value-free desktop notification payload for a pending `Ask`.
@@ -56,25 +56,146 @@ pub(crate) enum NotifyEvent {
     CloseAll,
 }
 
-/// Commands delivered from the UI thread to the background Linux D-Bus worker.
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+/// Coalesced pending update held in [`Mailbox`].
+#[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum NotifyCmd {
-    Show(AskNotification),
-    Close(String),
-    CloseAll,
-}
-
-/// Coalesced desired notification state after draining queued commands.
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum DesiredState {
+enum PendingUpdate {
     /// Show or update this approval notification.
     Show(AskNotification),
     /// Close the notification for this ask id if currently shown.
     Close(String),
     /// Close any currently shown notification.
     CloseAll,
+}
+
+/// Next reconciled action delivered from [`Mailbox`] to the Linux worker.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MailboxAction {
+    Update(PendingUpdate),
+    Shutdown,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+struct MailboxState {
+    pending: Option<PendingUpdate>,
+    shutdown: bool,
+}
+
+/// Lossless latest-state mailbox between the UI thread and the background D-Bus
+/// worker. Rapid updates coalesce into a single latest state so final `Close`,
+/// `CloseAll`, or `Shutdown` transitions can never be dropped by a full queue.
+#[cfg(any(target_os = "linux", test))]
+struct Mailbox {
+    state: Mutex<MailboxState>,
+    wake: tokio::sync::Notify,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl Mailbox {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(MailboxState::default()),
+            wake: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, MailboxState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn push_show(&self, notif: AskNotification) {
+        {
+            let mut state = self.lock_state();
+            if state.shutdown {
+                return;
+            }
+            state.pending = Some(PendingUpdate::Show(notif));
+        }
+        self.wake.notify_one();
+    }
+
+    fn push_close(&self, id: String) {
+        {
+            let mut state = self.lock_state();
+            if state.shutdown {
+                return;
+            }
+            state.pending = match &state.pending {
+                None => Some(PendingUpdate::Close(id)),
+                // Cancelling a queued `Show` must also close any older server
+                // notification that the `Show` would have replaced.
+                Some(PendingUpdate::Show(cur)) if cur.id == id => Some(PendingUpdate::CloseAll),
+                Some(PendingUpdate::Show(_)) => state.pending.clone(),
+                Some(PendingUpdate::Close(prev)) if prev != &id => Some(PendingUpdate::CloseAll),
+                Some(PendingUpdate::Close(_) | PendingUpdate::CloseAll) => state.pending.clone(),
+            };
+        }
+        self.wake.notify_one();
+    }
+
+    fn push_close_all(&self) {
+        {
+            let mut state = self.lock_state();
+            if state.shutdown {
+                return;
+            }
+            state.pending = Some(PendingUpdate::CloseAll);
+        }
+        self.wake.notify_one();
+    }
+
+    fn request_shutdown(&self) {
+        {
+            let mut state = self.lock_state();
+            state.shutdown = true;
+            state.pending = Some(PendingUpdate::CloseAll);
+        }
+        self.wake.notify_one();
+    }
+
+    fn take_next(&self) -> Option<MailboxAction> {
+        let mut state = self.lock_state();
+        if state.shutdown {
+            state.pending = None;
+            return Some(MailboxAction::Shutdown);
+        }
+        state.pending.take().map(MailboxAction::Update)
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.lock_state().shutdown
+    }
+
+    /// Cancel-safe wait for the next coalesced update or shutdown signal.
+    async fn recv(&self) -> MailboxAction {
+        loop {
+            let notified = self.wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(action) = self.take_next() {
+                return action;
+            }
+            notified.await;
+        }
+    }
+
+    /// Waits until shutdown is requested (used to abort in-flight startup D-Bus
+    /// connects promptly on drop).
+    async fn wait_shutdown(&self) {
+        loop {
+            let notified = self.wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_shutdown() {
+                return;
+            }
+            notified.await;
+        }
+    }
 }
 
 /// Builds a strictly value-free desktop notification for a live pending `Ask`.
@@ -203,7 +324,7 @@ fn elide_host_head(host: &str, max_chars: usize) -> String {
 
 /// Escapes XML markup characters for `org.freedesktop.Notifications` servers
 /// advertising the `body-markup` capability.
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn escape_markup(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -215,33 +336,6 @@ pub(crate) fn escape_markup(text: &str) -> String {
         }
     }
     out
-}
-
-/// Coalesces a batch of pending commands into the final desired state so a
-/// `Show` immediately followed by a matching `Close` never flashes a stale
-/// notification over D-Bus.
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
-fn coalesce_commands(first: NotifyCmd, rest: impl IntoIterator<Item = NotifyCmd>) -> DesiredState {
-    let mut desired = match first {
-        NotifyCmd::Show(notif) => DesiredState::Show(notif),
-        NotifyCmd::Close(id) => DesiredState::Close(id),
-        NotifyCmd::CloseAll => DesiredState::CloseAll,
-    };
-    for cmd in rest {
-        match cmd {
-            NotifyCmd::Show(notif) => desired = DesiredState::Show(notif),
-            NotifyCmd::Close(id) => match &desired {
-                // Cancelling a queued `Show` must also close any older server
-                // notification that the `Show` would have replaced.
-                DesiredState::Show(cur) if cur.id == id => desired = DesiredState::CloseAll,
-                DesiredState::Show(_) => {}
-                DesiredState::Close(prev) if prev != &id => desired = DesiredState::CloseAll,
-                DesiredState::Close(_) | DesiredState::CloseAll => {}
-            },
-            NotifyCmd::CloseAll => desired = DesiredState::CloseAll,
-        }
-    }
-    desired
 }
 
 /// Owner of Linux desktop notifications for the quick panel's active `Ask`.
@@ -301,7 +395,7 @@ impl AskNotifier {
         match &mut self.backend {
             Backend::Disabled => {}
             #[cfg(target_os = "linux")]
-            Backend::Live(live) => live.send(NotifyCmd::Show(notification)),
+            Backend::Live(live) => live.show(notification),
             #[cfg(test)]
             Backend::Spy(log) => {
                 if let Ok(mut events) = log.lock() {
@@ -320,7 +414,7 @@ impl AskNotifier {
         match &mut self.backend {
             Backend::Disabled => {}
             #[cfg(target_os = "linux")]
-            Backend::Live(live) => live.send(NotifyCmd::Close(id.to_owned())),
+            Backend::Live(live) => live.close(id.to_owned()),
             #[cfg(test)]
             Backend::Spy(log) => {
                 if let Ok(mut events) = log.lock() {
@@ -338,7 +432,7 @@ impl AskNotifier {
         match &mut self.backend {
             Backend::Disabled => {}
             #[cfg(target_os = "linux")]
-            Backend::Live(live) => live.send(NotifyCmd::CloseAll),
+            Backend::Live(live) => live.close_all(),
             #[cfg(test)]
             Backend::Spy(log) => {
                 if let Ok(mut events) = log.lock() {
@@ -351,19 +445,20 @@ impl AskNotifier {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::HashMap;
     use std::future::poll_fn;
     use std::pin::Pin;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::thread::JoinHandle;
     use std::time::Duration;
 
-    use tokio::sync::mpsc;
     use zbus::export::futures_core::Stream;
-    use zbus::message::Type;
+    use zbus::proxy::SignalStream;
     use zbus::zvariant::Value;
-    use zbus::{Connection, MatchRule, MessageStream, Proxy};
+    use zbus::{Connection, Proxy};
 
     use super::{
-        APP_NAME, AskNotification, DesiredState, NotifyCmd, URGENCY_CRITICAL, coalesce_commands,
+        APP_NAME, AskNotification, Mailbox, MailboxAction, PendingUpdate, URGENCY_CRITICAL,
         escape_markup,
     };
     use crate::model::App;
@@ -371,7 +466,6 @@ mod linux {
     const FDO_NAME: &str = "org.freedesktop.Notifications";
     const FDO_PATH: &str = "/org/freedesktop/Notifications";
     const DEFAULT_ACTION: &str = "default";
-    const CHANNEL_CAP: usize = 32;
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
     const RPC_TIMEOUT: Duration = Duration::from_secs(2);
     const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
@@ -397,9 +491,24 @@ mod linux {
         token: Option<String>,
     }
 
+    struct DoneGuard(Arc<(Mutex<bool>, Condvar)>);
+
+    impl Drop for DoneGuard {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.0;
+            let mut finished = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *finished = true;
+            cvar.notify_all();
+        }
+    }
+
     pub(super) struct LiveBackend {
         panel: rune::AppHandle<App>,
-        tx: Option<mpsc::Sender<NotifyCmd>>,
+        mailbox: Option<Arc<Mailbox>>,
+        done: Option<Arc<(Mutex<bool>, Condvar)>>,
+        worker: Option<JoinHandle<()>>,
         started: bool,
     }
 
@@ -407,90 +516,131 @@ mod linux {
         pub(super) fn new(panel: rune::AppHandle<App>) -> Self {
             Self {
                 panel,
-                tx: None,
+                mailbox: None,
+                done: None,
+                worker: None,
                 started: false,
             }
         }
 
-        pub(super) fn send(&mut self, cmd: NotifyCmd) {
-            if !self.started {
-                if !matches!(cmd, NotifyCmd::Show(_)) {
-                    return;
-                }
-                self.started = true;
-                self.tx = spawn_worker(self.panel.clone());
+        fn ensure_started(&mut self) {
+            if self.started {
+                return;
             }
-            let Some(tx) = &self.tx else { return };
-            if let Err(mpsc::error::TrySendError::Closed(_)) = tx.try_send(cmd) {
-                self.tx = None;
+            self.started = true;
+            let mailbox = Mailbox::new();
+            let done = Arc::new((Mutex::new(false), Condvar::new()));
+            if let Some(handle) =
+                spawn_worker(Arc::clone(&mailbox), Arc::clone(&done), self.panel.clone())
+            {
+                self.mailbox = Some(mailbox);
+                self.done = Some(done);
+                self.worker = Some(handle);
+            }
+        }
+
+        pub(super) fn show(&mut self, notification: AskNotification) {
+            self.ensure_started();
+            if let Some(mailbox) = &self.mailbox {
+                mailbox.push_show(notification);
+            }
+        }
+
+        pub(super) fn close(&mut self, id: String) {
+            if let Some(mailbox) = &self.mailbox {
+                mailbox.push_close(id);
+            }
+        }
+
+        pub(super) fn close_all(&mut self) {
+            if let Some(mailbox) = &self.mailbox {
+                mailbox.push_close_all();
             }
         }
     }
 
-    fn spawn_worker(panel: rune::AppHandle<App>) -> Option<mpsc::Sender<NotifyCmd>> {
-        let (tx, rx) = mpsc::channel(CHANNEL_CAP);
-        let spawned = std::thread::Builder::new()
+    impl Drop for LiveBackend {
+        fn drop(&mut self) {
+            if let Some(mailbox) = &self.mailbox {
+                mailbox.request_shutdown();
+            }
+            if let (Some(done), Some(handle)) = (self.done.take(), self.worker.take()) {
+                let (lock, cvar) = &*done;
+                let guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let (finished, _) = cvar
+                    .wait_timeout_while(guard, SHUTDOWN_TIMEOUT, |done| !*done)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if *finished {
+                    drop(handle.join());
+                }
+            }
+        }
+    }
+
+    fn spawn_worker(
+        mailbox: Arc<Mailbox>,
+        done: Arc<(Mutex<bool>, Condvar)>,
+        panel: rune::AppHandle<App>,
+    ) -> Option<JoinHandle<()>> {
+        std::thread::Builder::new()
             .name("shuvbolt-ask-notify".into())
             .spawn(move || {
+                let _done = DoneGuard(done);
                 let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                 else {
                     return;
                 };
-                rt.block_on(run_worker(rx, panel, None));
-            });
-        spawned.ok().map(|_| tx)
+                rt.block_on(run_worker(mailbox, panel, None));
+            })
+            .ok()
     }
 
     async fn connect_fdo(
         address: Option<&str>,
-    ) -> zbus::Result<(Connection, Proxy<'static>, MessageStream, Caps)> {
+    ) -> zbus::Result<(Connection, Proxy<'static>, SignalStream<'static>, Caps)> {
         let conn = match address {
             Some(addr) => zbus::connection::Builder::address(addr)?.build().await?,
             None => Connection::session().await?,
         };
         let proxy = Proxy::new(&conn, FDO_NAME, FDO_PATH, FDO_NAME).await?;
-        // Single stream keeps `ActivationToken` ahead of its `ActionInvoked`,
-        // and `sender(FDO_NAME)` rejects spoofed signals from other peers.
-        let rule = MatchRule::builder()
-            .msg_type(Type::Signal)
-            .sender(FDO_NAME)?
-            .interface(FDO_NAME)?
-            .path(FDO_PATH)?
-            .build();
-        let signals = MessageStream::for_match_rule(rule, &conn, None).await?;
+        // `Proxy::receive_all_signals` tracks the current unique bus name owner
+        // of `org.freedesktop.Notifications` (via `NameOwnerChanged`) so spoofed
+        // direct signals from other peers are rejected, while keeping
+        // `ActivationToken` ahead of its `ActionInvoked` on one ordered stream.
+        let signals = proxy.receive_all_signals().await?;
         let caps: Vec<String> = proxy.call("GetCapabilities", &()).await?;
         Ok((conn, proxy, signals, Caps::from_list(&caps)))
     }
 
     pub(super) async fn run_worker(
-        mut rx: mpsc::Receiver<NotifyCmd>,
+        mailbox: Arc<Mailbox>,
         panel: rune::AppHandle<App>,
         address: Option<&str>,
     ) {
-        let Ok(Ok((_conn, proxy, mut signals, caps))) =
-            tokio::time::timeout(CONNECT_TIMEOUT, connect_fdo(address)).await
-        else {
+        let connected = tokio::select! {
+            res = tokio::time::timeout(CONNECT_TIMEOUT, connect_fdo(address)) => res,
+            () = mailbox.wait_shutdown() => return,
+        };
+        let Ok(Ok((_conn, proxy, mut signals, caps))) = connected else {
             return;
         };
 
         let mut shown: Option<Shown> = None;
         loop {
             tokio::select! {
-                cmd = rx.recv() => {
-                    let Some(first) = cmd else {
-                        if let Some(active) = shown.take() {
-                            close_notification(&proxy, active.server_id, SHUTDOWN_TIMEOUT).await;
+                action = mailbox.recv() => {
+                    match action {
+                        MailboxAction::Shutdown => {
+                            if let Some(active) = shown.take() {
+                                close_notification(&proxy, active.server_id, SHUTDOWN_TIMEOUT).await;
+                            }
+                            return;
                         }
-                        return;
-                    };
-                    let mut rest = VecDeque::new();
-                    while let Ok(next) = rx.try_recv() {
-                        rest.push_back(next);
-                    }
-                    match coalesce_commands(first, rest) {
-                        DesiredState::Show(notif) => {
+                        MailboxAction::Update(PendingUpdate::Show(notif)) => {
                             let replaces_id = match &shown {
                                 Some(active) if active.ask_id == notif.id => active.server_id,
                                 Some(_) => {
@@ -511,14 +661,14 @@ mod linux {
                                 });
                             }
                         }
-                        DesiredState::Close(id) => {
+                        MailboxAction::Update(PendingUpdate::Close(id)) => {
                             if shown.as_ref().is_some_and(|s| s.ask_id == id)
                                 && let Some(active) = shown.take()
                             {
                                 close_notification(&proxy, active.server_id, RPC_TIMEOUT).await;
                             }
                         }
-                        DesiredState::CloseAll => {
+                        MailboxAction::Update(PendingUpdate::CloseAll) => {
                             if let Some(active) = shown.take() {
                                 close_notification(&proxy, active.server_id, RPC_TIMEOUT).await;
                             }
@@ -526,11 +676,8 @@ mod linux {
                     }
                 }
                 signal = next_signal(&mut signals) => {
-                    let Some(result) = signal else {
+                    let Some(message) = signal else {
                         return;
-                    };
-                    let Ok(message) = result else {
-                        continue;
                     };
                     let header = message.header();
                     let body = message.body();
@@ -571,7 +718,7 @@ mod linux {
         }
     }
 
-    async fn next_signal(signals: &mut MessageStream) -> Option<zbus::Result<zbus::Message>> {
+    async fn next_signal(signals: &mut SignalStream<'static>) -> Option<zbus::Message> {
         poll_fn(|cx| Pin::new(&mut *signals).poll_next(cx)).await
     }
 
@@ -630,32 +777,63 @@ mod linux {
             .expect("current-thread tokio runtime");
         let app = rune::App::new(crate::panel::spec());
         let handle = app.handle();
-        let (tx, rx) = mpsc::channel(4);
-        let notif = AskNotification {
+        let mailbox = Mailbox::new();
+        mailbox.push_show(AskNotification {
             id: "ask-no-bus".into(),
             summary: "Approval requested".into(),
             body: "Open Shuvbolt to review this request.".into(),
             expire_ms: 30_000,
-        };
-        assert!(tx.try_send(NotifyCmd::Show(notif)).is_ok());
-        drop(tx);
+        });
         rt.block_on(run_worker(
-            rx,
+            mailbox,
             handle,
             Some("unix:path=/nonexistent/shuvbolt-test-dbus-socket"),
         ));
+    }
+
+    #[cfg(test)]
+    pub(super) fn probe_bounded_drop_shutdown() {
+        let app = rune::App::new(crate::panel::spec());
+        let mailbox = Mailbox::new();
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let done_worker = Arc::clone(&done);
+        let mailbox_worker = Arc::clone(&mailbox);
+        let handle = std::thread::Builder::new()
+            .name("shuvbolt-ask-notify-test".into())
+            .spawn(move || {
+                let _done = DoneGuard(done_worker);
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime");
+                rt.block_on(mailbox_worker.wait_shutdown());
+            })
+            .expect("spawn test worker");
+        let backend = LiveBackend {
+            panel: app.handle(),
+            mailbox: Some(mailbox),
+            done: Some(done),
+            worker: Some(handle),
+            started: true,
+        };
+        let started = std::time::Instant::now();
+        drop(backend);
+        assert!(
+            started.elapsed() < SHUTDOWN_TIMEOUT,
+            "drop should wake and join well within SHUTDOWN_TIMEOUT"
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use deadbolt_proto::daemon::{AskConfirm, AskDecision, AskPrompt, AskPromptItem};
+    use deadbolt_proto::daemon::{AskConfirm, AskDecision, AskPrompt, AskPromptItem, Change};
 
     use super::{
-        AskNotification, AskNotifier, DesiredState, NotifyCmd, NotifyEvent, coalesce_commands,
+        AskNotification, AskNotifier, Mailbox, MailboxAction, NotifyEvent, PendingUpdate,
         escape_markup, format_ask_notification, sanitized_notification_host,
     };
-    use crate::daemon::Daemon;
+    use crate::daemon::{Daemon, Done};
     use crate::model::{App, Screen};
     use crate::panel::ask::Ask;
 
@@ -677,6 +855,18 @@ mod tests {
             expires_secs: ask.total,
             confirm: ask.confirm,
         }
+    }
+
+    fn panel_runtime() -> rune::Runtime<App> {
+        rune::Runtime::new(
+            App::panel(Daemon::offline()),
+            crate::panel::view::panel,
+            crate::panel::SIZE,
+            rune::Env {
+                system_dark: true,
+                scale: 1.0,
+            },
+        )
     }
 
     #[test]
@@ -826,88 +1016,82 @@ mod tests {
     }
 
     #[test]
-    fn markup_escape_and_command_coalescing_prevent_stale_flashes() {
+    fn mailbox_preserves_final_close_and_shutdown_under_rapid_updates() {
         assert_eq!(escape_markup("a & <b>"), "a &amp; &lt;b&gt;");
 
-        let show_a = AskNotification {
-            id: "a".into(),
-            summary: "Approval requested".into(),
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+
+        let make = |id: &str| AskNotification {
+            id: id.into(),
+            summary: format!("Approval requested for {id}.example"),
             body: "Open Shuvbolt to review this request.".into(),
             expire_ms: 60_000,
         };
-        let show_b = AskNotification {
-            id: "b".into(),
-            summary: "Passkey request for github.com".into(),
-            body: "Open Shuvbolt to review this request.".into(),
-            expire_ms: 45_000,
-        };
 
-        // Show(a) immediately followed by Close(a) collapses to CloseAll (closes any prior or current notification without flashing).
+        // 1. Rapid burst of 100 replacements followed by Close of the last id
+        //    never drops the final close and collapses to CloseAll.
+        let mb = Mailbox::new();
+        for i in 0..100 {
+            mb.push_show(make(&format!("ask-{i}")));
+        }
+        mb.push_close("ask-99".into());
         assert_eq!(
-            coalesce_commands(
-                NotifyCmd::Show(show_a.clone()),
-                [NotifyCmd::Close("a".into())]
-            ),
-            DesiredState::CloseAll
+            rt.block_on(mb.recv()),
+            MailboxAction::Update(PendingUpdate::CloseAll)
         );
-        // Close(old) -> Show(a) -> Close(a) also closes old without flashing a.
+
+        // 2. Close(old) -> Show(a) -> Close(a) collapses to CloseAll so old is
+        //    still closed and a never flashes.
+        let mb = Mailbox::new();
+        mb.push_close("old".into());
+        mb.push_show(make("a"));
+        mb.push_close("a".into());
         assert_eq!(
-            coalesce_commands(
-                NotifyCmd::Close("old".into()),
-                [
-                    NotifyCmd::Show(show_a.clone()),
-                    NotifyCmd::Close("a".into())
-                ]
-            ),
-            DesiredState::CloseAll
+            rt.block_on(mb.recv()),
+            MailboxAction::Update(PendingUpdate::CloseAll)
         );
-        // Two distinct closes collapse to CloseAll so neither leaks.
+
+        // 3. Show(a) followed by stale Close(other) retains Show(a).
+        let mb = Mailbox::new();
+        let a = make("a");
+        mb.push_show(a.clone());
+        mb.push_close("other".into());
         assert_eq!(
-            coalesce_commands(
-                NotifyCmd::Close("old".into()),
-                [NotifyCmd::Close("other".into())]
-            ),
-            DesiredState::CloseAll
+            rt.block_on(mb.recv()),
+            MailboxAction::Update(PendingUpdate::Show(a))
         );
-        // Show(a) followed by Close(other) keeps Show(a).
+
+        // 4. Two distinct closes collapse to CloseAll so neither leaks.
+        let mb = Mailbox::new();
+        mb.push_close("old".into());
+        mb.push_close("other".into());
         assert_eq!(
-            coalesce_commands(
-                NotifyCmd::Show(show_a.clone()),
-                [NotifyCmd::Close("other".into())]
-            ),
-            DesiredState::Show(show_a.clone())
+            rt.block_on(mb.recv()),
+            MailboxAction::Update(PendingUpdate::CloseAll)
         );
-        // Show(a) followed by Show(b) keeps Show(b).
+
+        // 5. CloseAll and Shutdown always win over queued updates, and
+        //    wait_shutdown resolves immediately once requested.
+        let mb = Mailbox::new();
+        mb.push_show(make("a"));
+        mb.push_close_all();
         assert_eq!(
-            coalesce_commands(NotifyCmd::Show(show_a), [NotifyCmd::Show(show_b.clone())]),
-            DesiredState::Show(show_b)
+            rt.block_on(mb.recv()),
+            MailboxAction::Update(PendingUpdate::CloseAll)
         );
-        // Show(a) followed by CloseAll collapses to CloseAll.
-        assert_eq!(
-            coalesce_commands(
-                NotifyCmd::Show(AskNotification {
-                    id: "c".into(),
-                    summary: "Approval requested".into(),
-                    body: "Open Shuvbolt to review this request.".into(),
-                    expire_ms: 10_000,
-                }),
-                [NotifyCmd::CloseAll]
-            ),
-            DesiredState::CloseAll
-        );
+        mb.push_show(make("b"));
+        mb.request_shutdown();
+        mb.push_show(make("ignored-after-shutdown"));
+        assert_eq!(rt.block_on(mb.recv()), MailboxAction::Shutdown);
+        rt.block_on(mb.wait_shutdown());
     }
 
     #[test]
     fn app_notification_lifecycle_opens_updates_replaces_and_closes() {
-        let mut rt = rune::Runtime::new(
-            App::panel(Daemon::offline()),
-            crate::panel::view::panel,
-            crate::panel::SIZE,
-            rune::Env {
-                system_dark: true,
-                scale: 1.0,
-            },
-        );
+        let mut rt = panel_runtime();
         let (notifier, log) = AskNotifier::spy();
         rt.update(move |s, _| {
             s.screen = Screen::Vault;
@@ -1029,7 +1213,31 @@ mod tests {
     }
 
     #[test]
-    fn unavailable_dbus_session_degrades_gracefully_without_panicking() {
+    fn daemon_disconnect_and_stopping_close_active_notification() {
+        for (screen, event) in [
+            (Screen::Vault, Done::WatchLost),
+            (Screen::Locked, Done::WatchLost),
+            (Screen::Vault, Done::Changed(Change::Stopping)),
+            (Screen::Locked, Done::Changed(Change::Stopping)),
+        ] {
+            let mut rt = panel_runtime();
+            let (notifier, log) = AskNotifier::spy();
+            let prompt = prompt_from_ask("ask-disconnect", Ask::fixture_browser_passkey(false));
+            rt.update(move |s, tx| {
+                s.screen = screen;
+                s.ask_notifier = notifier;
+                s.summon_ask(prompt, tx);
+                s.apply(event, tx);
+            });
+            let events = log.lock().unwrap();
+            assert_eq!(events.len(), 2, "expected Show then CloseAll: {events:?}");
+            assert!(matches!(events[0], NotifyEvent::Show(_)));
+            assert_eq!(events[1], NotifyEvent::CloseAll);
+        }
+    }
+
+    #[test]
+    fn unavailable_dbus_session_and_drop_shutdown_degrade_gracefully() {
         // Offline / disabled notifier is always a silent no-op.
         let mut app = App::panel(Daemon::offline());
         app.ask_notifier.show(AskNotification {
@@ -1041,8 +1249,12 @@ mod tests {
         app.ask_notifier.close("ask-noop");
         app.ask_notifier.close_all();
 
-        // Real Linux D-Bus worker degrades cleanly when no session bus exists.
+        // Real Linux D-Bus worker degrades cleanly when no session bus exists
+        // and joins promptly on Drop within SHUTDOWN_TIMEOUT.
         #[cfg(target_os = "linux")]
-        super::linux::probe_unreachable_bus_gracefully();
+        {
+            super::linux::probe_unreachable_bus_gracefully();
+            super::linux::probe_bounded_drop_shutdown();
+        }
     }
 }

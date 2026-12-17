@@ -512,6 +512,7 @@ impl App {
     /// The daemon stopped, which locked the store. The watch thread finds the
     /// next daemon; unlocking starts one.
     fn on_daemon_gone(&mut self, tx: &mut Tx) {
+        self.clear_ask_notification();
         // Recovery words showing (or held for the save step) go with it too.
         let holding_words = matches!(
             self.onboarding.step,

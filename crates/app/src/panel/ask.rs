@@ -812,9 +812,14 @@ impl App {
         }
     }
 
+    /// Clears any active Linux desktop notification for a pending `Ask`.
+    pub(crate) fn clear_ask_notification(&mut self) {
+        self.ask_notifier.close_all();
+    }
+
     /// Focuses the panel window when the user clicks the Linux desktop
     /// notification for an approval card that is still pending.
-    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn activate_ask_from_notification(&mut self, id: &str, token: Option<String>) {
         if self.ask.as_ref().and_then(|a| a.id.as_deref()) == Some(id)
             && !self.panel_inert()
