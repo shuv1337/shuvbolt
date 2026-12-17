@@ -138,7 +138,12 @@ impl Daemon {
         if is_leader {
             let fanned_out = !locked_start
                 && self
-                    .fanout_ask(&id, initial.as_ref().and_then(|i| i.vault_hint), &fanout)
+                    .fanout_ask(
+                        &id,
+                        initial.as_ref().and_then(|i| i.vault_hint),
+                        &fanout,
+                        None,
+                    )
                     .await;
             let delivered = match &initial {
                 Some(info) => self.deliver_prompt_to_app(card.exact(info)).await,
@@ -176,7 +181,7 @@ impl Daemon {
             fanout: &fanout,
         };
         let settled = self
-            .wait_for_settlement(conv, &id, &mut rx, Some(relock))
+            .wait_for_settlement(conv, &id, &mut rx, Some(relock), None)
             .await?;
         if missing_here
             && matches!(
@@ -251,8 +256,9 @@ impl Daemon {
         id: &str,
         rx: &mut watch::Receiver<Option<Settled>>,
         mut relock: Option<Relock<'_>>,
+        expires_at: Option<Instant>,
     ) -> Result<Settled> {
-        let mut deadline = Instant::now() + ASK_TIMEOUT;
+        let mut deadline = expires_at.unwrap_or_else(|| Instant::now() + ASK_TIMEOUT);
         let mut stopping = self.stopping.subscribe();
         loop {
             if let Some(settled) = rx.borrow_and_update().clone() {
@@ -345,7 +351,7 @@ impl Daemon {
                     self.settle_ask(id, Outcome::Decided(AskDecision::AllowOnce));
                 } else {
                     self.watchers.send_ask(r.card.exact(&info));
-                    self.fanout_ask(id, info.vault_hint, r.fanout).await;
+                    self.fanout_ask(id, info.vault_hint, r.fanout, None).await;
                 }
                 Ok(true)
             }
@@ -377,7 +383,7 @@ impl Daemon {
                 if !self.ask.take_unlock_refresh(id, None) {
                     return Ok(false);
                 }
-                let fanned_out = self.fanout_ask(id, vault_hint, r.fanout).await;
+                let fanned_out = self.fanout_ask(id, vault_hint, r.fanout, None).await;
                 if local.is_empty() && !fanned_out {
                     self.settle_ask(id, Outcome::Cancelled);
                     return Err(fail(
@@ -418,6 +424,7 @@ impl Daemon {
             });
         }
         match settled.outcome {
+            Outcome::RemotePasskey(_) => bail!("passkey decision on a broker request"),
             Outcome::Decided(AskDecision::Deny) => {
                 self.ask.note_denied(scope, Instant::now());
                 return Err(fail(
@@ -519,16 +526,14 @@ impl Daemon {
             return Ok(reply);
         }
         if matches!(decision, AskDecision::AllowOnce | AskDecision::AllowSession) {
-            if self.ask.is_locked_start(id) {
-                return Err(fail(
-                    ErrorCode::Busy,
-                    "unlock Shuvbolt before approving this request",
-                ));
+            let meta = self.ask.decide_local_allow(id, decision, chosen)?;
+            self.watchers.clear_ask(id.to_owned());
+            if let Some(meta) = meta {
+                self.retire_flight(meta, WithdrawReason::Settled);
             }
-            self.ask.choose(id, &chosen)?;
+        } else {
+            self.settle_ask(id, Outcome::Decided(decision));
         }
-        let outcome = Outcome::Decided(decision);
-        self.settle_ask(id, outcome);
         Ok(Reply::Done)
     }
 }

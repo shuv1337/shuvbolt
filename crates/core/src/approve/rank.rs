@@ -54,6 +54,7 @@ pub fn rank_candidates(
 
 fn score(spec: &AskTargetSpec, c: &CandidateSummary) -> u32 {
     let (query, host, kind, field) = match spec {
+        AskTargetSpec::Passkey { .. } => return 0,
         AskTargetSpec::Exact { item, field, .. } => {
             let matches_item = item.eq_ignore_ascii_case(&c.title) || item == &c.item.to_string();
             return u32::from(matches_item && c.field_names.iter().any(|n| n == field));

@@ -1,10 +1,7 @@
 import SwiftUI
 
-/// A request from another device for a secret (M4). The headline is only
-/// what the vault verified; what the caller wrote is quoted under
-/// "Caller-supplied · not verified". Allow (once or for 15 minutes) needs a
-/// fresh Face ID check; Deny signs and sends at once. While either is in
-/// flight every action and dismissing the sheet are disabled.
+/// A request from another device to use a passkey or share a secret.
+/// Allow requires fresh biometric verification. Deny sends immediately.
 struct ApprovalSheetView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
@@ -19,17 +16,22 @@ struct ApprovalSheetView: View {
 
     init(approval: MobilePendingApproval) {
         _current = State(initialValue: approval)
+        _chosen = State(initialValue: Self.initialChoice(approval))
     }
 
     private var submitting: Bool { inFlight != nil }
     private var display: ApprovalDisplay { ApprovalDisplay(current) }
-    /// An exact request shares every listed item; a `--match` request shows
-    /// up to five ranked candidates and needs one picked.
+    private var needsChoice: Bool { current.isPasskey || current.isFuzzy }
     private var targets: [MobileApprovalCandidate] {
-        current.isFuzzy ? Array(current.candidates.prefix(5)) : current.exactItems
+        if current.isPasskey { return current.candidates }
+        return current.isFuzzy ? Array(current.candidates.prefix(5)) : current.exactItems
     }
-    /// Never while the screen is recorded or mirrored: what it shares is hidden then.
-    private var canAllow: Bool { !targets.isEmpty && (!current.isFuzzy || chosen != nil) && !SceneCapture.hides(isCaptured) }
+
+    private static func initialChoice(_ approval: MobilePendingApproval) -> MobileApprovalCandidate? {
+        approval.isPasskey && approval.candidates.count == 1 ? approval.candidates.first : nil
+    }
+
+    private var canAllow: Bool { !targets.isEmpty && (!needsChoice || chosen != nil) && !SceneCapture.hides(isCaptured) }
     /// At accessibility text sizes the three stacked actions would cover
     /// most of the screen: they scroll with the request as its last section,
     /// the way system sheets do. (Not while captured: the list is blanked
@@ -40,11 +42,28 @@ struct ApprovalSheetView: View {
         NavigationStack {
             List {
                 Section {
-                    LabeledContent("Destination") {
+                    if display.sensitiveAction {
+                        Label("This may authorize a sensitive action in an existing session.", systemImage: "exclamationmark.triangle.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.orange)
+                    }
+                    LabeledContent(current.isPasskey ? "Origin" : "Destination") {
                         Text(display.destination.map(Self.breakable) ?? "None")
                             .font(.code(.body, weight: .semibold))
                             .foregroundStyle(display.destination == nil ? .secondary : .primary)
                             .multilineTextAlignment(.trailing)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let rpID = display.rpID {
+                        LabeledContent("RP ID") {
+                            Text(Self.breakable(rpID))
+                                .font(.code(.body, weight: .semibold))
+                                .multilineTextAlignment(.trailing)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    if let browser = display.browser {
+                        LabeledContent("Browser", value: browser)
                     }
                 } header: {
                     header
@@ -164,13 +183,17 @@ struct ApprovalSheetView: View {
                     .foregroundStyle(.secondary)
             }
         } header: {
-            Text(current.isFuzzy ? "Choose what to share" : (targets.count > 1 ? "Shares all \(targets.count)" : "Shares"))
+            if current.isPasskey {
+                Text(targets.count > 1 ? "Choose an account" : "Account")
+            } else {
+                Text(current.isFuzzy ? "Choose what to share" : (targets.count > 1 ? "Shares all \(targets.count)" : "Shares"))
+            }
         }
     }
 
     /// A candidate to pick (`--match`), or one of the items an exact request shares.
     @ViewBuilder private func targetRow(_ target: MobileApprovalCandidate) -> some View {
-        if current.isFuzzy {
+        if needsChoice && (!current.isPasskey || targets.count > 1) {
             let selected = chosen == target
             Button {
                 chosen = target
@@ -189,16 +212,17 @@ struct ApprovalSheetView: View {
 
     private func targetLabel(_ target: MobileApprovalCandidate, selected: Bool) -> some View {
             HStack(spacing: 12) {
-                KindTile(kind: "login", title: target.title)
+                KindTile(kind: current.isPasskey ? "passkey" : "login", title: target.title)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(ApprovalDisplay.clean(target.title, limit: 120))
                         .foregroundStyle(.primary)
-                    Text("\(target.field.fieldTitle) · \(ApprovalDisplay.clean(target.vaultName, limit: 80))")
+                    let vault = ApprovalDisplay.clean(target.vaultName, limit: 80)
+                    Text(current.isPasskey ? vault : "\(target.field.fieldTitle) · \(vault)")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
-                if current.isFuzzy {
+                if needsChoice && (!current.isPasskey || targets.count > 1) {
                     Image(systemName: "checkmark")
                         .font(.body.weight(.semibold))
                         .foregroundStyle(.tint)
@@ -221,20 +245,22 @@ struct ApprovalSheetView: View {
                 decide(.allowOnce)
             } label: {
                 BusyLabel(busy: inFlight == .allowOnce, busyAccessibilityLabel: "Verifying") {
-                    Label("Allow once", systemImage: Biometrics.symbol)
+                    Label(current.isPasskey ? "Use passkey once" : "Allow once", systemImage: Biometrics.symbol)
                 }
             }
             .primaryAction()
             .disabled(!canAllow || submitting)
             // Side by side, or stacked when their words wouldn't fit.
             (dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 10)) : AnyLayout(HStackLayout(spacing: 10))) {
-                Button {
-                    decide(.allowSession)
-                } label: {
-                    BusyLabel("Allow 15 min", busy: inFlight == .allowSession, busyAccessibilityLabel: "Verifying")
+                if !current.isPasskey {
+                    Button {
+                        decide(.allowSession)
+                    } label: {
+                        BusyLabel("Allow 15 min", busy: inFlight == .allowSession, busyAccessibilityLabel: "Verifying")
+                    }
+                    .secondaryAction()
+                    .disabled(!canAllow || submitting)
                 }
-                .secondaryAction()
-                .disabled(!canAllow || submitting)
                 Button(role: .destructive) {
                     decide(.deny)
                 } label: {
@@ -250,7 +276,7 @@ struct ApprovalSheetView: View {
     private func decide(_ decision: Decision) {
         guard !submitting else { return }
         let allow = decision != .deny
-        let choice = allow && current.isFuzzy
+        let choice = allow && needsChoice
             ? chosen.map { [MobileApprovalChoice(vaultId: $0.vaultId, itemId: $0.itemId, field: $0.field)] } ?? []
             : []
         let approval = current
@@ -278,7 +304,7 @@ struct ApprovalSheetView: View {
             return dismiss()
         }
         current = fresh
-        chosen = nil
+        chosen = Self.initialChoice(fresh)
         error = "This request changed since it was shown. Review it again."
     }
 }

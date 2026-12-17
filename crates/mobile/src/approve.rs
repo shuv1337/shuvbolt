@@ -194,11 +194,11 @@ fn ingest_polled_request(
 ) -> Option<MobilePendingApproval> {
     let me = engine.id;
     let vid = vault.id();
-    let key = (vid, req_id);
-    if state.invalidated.contains_key(&key) {
+    let req = signed.verify(now).ok()?;
+    let key = approval_cache_key(req, vid);
+    if req_id != req.req_id || state.invalidated.contains_key(&key) {
         return None;
     }
-    let req = signed.verify(now).ok()?;
     if req.origin_device == me {
         return None;
     }
@@ -217,11 +217,12 @@ fn ingest_polled_request(
     let (live_exact, live_shown, live_cands) =
         resolve_live(engine, state, key, &shared, req, is_fuzzy)?;
 
+    let chooses_candidate = is_fuzzy || req.passkey().is_some();
     let drifted = state.snapshots.get(&key).is_some_and(|ex| {
         ex.signed != signed
             || ex.expected_exact != live_exact
-            || (!is_fuzzy && ex.exact_items != live_shown)
-            || (is_fuzzy && ex.offered_candidates != live_cands)
+            || (!chooses_candidate && ex.exact_items != live_shown)
+            || (chooses_candidate && ex.offered_candidates != live_cands)
             || ex.poisoned
     });
     if drifted {
@@ -235,6 +236,7 @@ fn ingest_polled_request(
         // The same signed request also arrived live: settle over both paths.
         if let ApprovalSource::P2p { origin_net } = ex.source {
             ex.source = ApprovalSource::Both { origin_net };
+            ex.vault = vid;
         }
     } else {
         cache_new(
@@ -253,6 +255,54 @@ fn ingest_polled_request(
     }
     let entry = state.snapshots.get(&key)?;
     pending_item(engine, vault, req, entry)
+}
+
+/// The same request can arrive through either plane. The cache key remains
+/// stable while the entry records which mailbox was actually used.
+fn approval_cache_key(req: &ApprovalRequest, fallback: VaultId) -> ApprovalCacheKey {
+    let vault = match req.passkey() {
+        Some(AskTargetSpec::Passkey { candidates, .. }) => {
+            candidates.iter().map(|c| c.vault).min().unwrap_or(fallback)
+        }
+        _ => fallback,
+    };
+    (vault, req.req_id)
+}
+
+fn passkey_snapshot(
+    engine: &Engine,
+    shared: &[VaultId],
+    spec: &AskTargetSpec,
+) -> Option<LiveResolution> {
+    let AskTargetSpec::Passkey {
+        rp_id, candidates, ..
+    } = spec
+    else {
+        return None;
+    };
+    let mut pairs = Vec::with_capacity(candidates.len());
+    let mut shown = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        if !shared.contains(&candidate.vault) {
+            return None;
+        }
+        let vault = engine.held(&candidate.vault)?;
+        let (title, credential_id) =
+            deadbolt_engine::passkeys::approval_candidate(vault, candidate.item, rp_id)?;
+        if !candidate.matches_credential_id(&credential_id) {
+            return None;
+        }
+        pairs.push((candidate.vault, candidate.item, credential_id));
+        shown.push(MobileApprovalCandidate {
+            vault_id: candidate.vault.to_string(),
+            vault_name: sanitize_untrusted_text(vault.name(), 80),
+            item_id: candidate.item.to_string(),
+            field: "browser-passkey".into(),
+            title,
+            query: String::new(),
+        });
+    }
+    Some((Some(pairs), Vec::new(), shown))
 }
 
 /// Resolves a request's live exact targets or fuzzy candidates. A failed or
@@ -276,7 +326,13 @@ fn resolve_live(
             st.mark_invalidated(key, ex.signed.request.expires_unix.max(req.expires_unix));
         }
     };
-    if is_fuzzy {
+    if let Some(spec) = req.passkey() {
+        let snapshot = passkey_snapshot(engine, shared, spec);
+        if snapshot.is_none() {
+            inv_existing(state);
+        }
+        snapshot
+    } else if is_fuzzy {
         if req.specs.len() != 1 {
             return None;
         }
@@ -323,12 +379,45 @@ fn pending_item(
     req: &ApprovalRequest,
     entry: &CachedApproval,
 ) -> Option<MobilePendingApproval> {
-    let dests = parse_destinations(&req.destination).ok()?;
-    let canonical_dest = dests
-        .iter()
-        .map(|d| d.canonical.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let (destination, rp_id, passkey_context, browser_label, uv_required) = match req.passkey() {
+        Some(AskTargetSpec::Passkey {
+            origin,
+            rp_id,
+            context,
+            browser_label,
+            uv_required,
+            ..
+        }) => {
+            use deadbolt_core::approve::PasskeyContext;
+            let context = match context {
+                PasskeyContext::SignIn => "sign_in",
+                PasskeyContext::Reauth => "reauth",
+                PasskeyContext::Uncertain => "uncertain",
+            };
+            (
+                origin.clone(),
+                Some(rp_id.clone()),
+                Some(context.into()),
+                Some(browser_label.clone()),
+                *uv_required,
+            )
+        }
+        _ => {
+            let canonical_dest = parse_destinations(&req.destination)
+                .ok()?
+                .into_iter()
+                .map(|d| d.canonical)
+                .collect::<Vec<_>>()
+                .join(", ");
+            (
+                sanitize_untrusted_text(&canonical_dest, 160),
+                None,
+                None,
+                None,
+                false,
+            )
+        }
+    };
     let is_fuzzy = req
         .specs
         .iter()
@@ -349,11 +438,16 @@ fn pending_item(
             origin_name
         },
         caller: sanitize_untrusted_text(&req.caller, 64),
-        destination: sanitize_untrusted_text(&canonical_dest, 160),
+        destination,
         carried: sanitize_untrusted_text(&req.carried, 64),
         command: sanitize_untrusted_text(&req.command, 160),
         purpose: sanitize_untrusted_text(&req.purpose, 240),
         is_fuzzy,
+        is_passkey: rp_id.is_some(),
+        rp_id,
+        passkey_context,
+        browser_label,
+        uv_required,
         candidates: entry.offered_candidates.clone(),
         exact_items: entry.exact_items.clone(),
         issued_unix: req.issued_unix,
@@ -383,6 +477,37 @@ fn build_allow_payload(
         }
         err
     };
+    if let Some(spec) = req.passkey() {
+        let [choice] = chosen else {
+            return Err(MobileError::InvalidInput {
+                message: "select one passkey".into(),
+            });
+        };
+        let Some(index) = entry.offered_candidates.iter().position(|c| {
+            c.vault_id == choice.vault_id && c.item_id == choice.item_id && c.field == choice.field
+        }) else {
+            return Err(MobileError::Forbidden {
+                message: "selected passkey was not offered".into(),
+            });
+        };
+        if let Some((pairs, _, offered)) = passkey_snapshot(engine, shared, spec)
+            && entry.expected_exact == pairs
+            && entry.offered_candidates == offered
+            && let Some((vault, item, _)) = pairs.as_ref().and_then(|p| p.get(index))
+        {
+            return Ok(DecisionPayload::AllowPasskey {
+                vault: *vault,
+                item: *item,
+                uv_verified: true,
+            });
+        }
+        return Err(inv_err(
+            state,
+            MobileError::Conflict {
+                message: "passkey changed while awaiting approval; ask again".into(),
+            },
+        ));
+    }
     if req
         .specs
         .iter()
@@ -467,6 +592,14 @@ impl MobileSession {
     }
 }
 
+const MAX_POLLED_APPROVALS: usize = 16;
+
+struct MailboxPoll {
+    vault: VaultId,
+    requests: Vec<([u8; 16], SignedRequest, bool)>,
+    complete_listing: Option<HashSet<[u8; 16]>>,
+}
+
 impl MobileSession {
     pub(crate) fn poll_pending_approvals_with_timeout(
         &self,
@@ -474,7 +607,7 @@ impl MobileSession {
         per_vault_budget: Duration,
     ) -> Result<Vec<MobilePendingApproval>> {
         let now = resolve_now(now_unix);
-        let (g, me, targets) = {
+        let (g, me, targets, cached_mailbox) = {
             let (mut s, g) = self.lock_gen()?;
             s.approvals.prune(now);
             let me = s.engine.id;
@@ -500,7 +633,14 @@ impl MobileSession {
                     (vid, epoch_key, remote, due_gc, inv)
                 })
                 .collect();
-            (g, me, targets)
+            let cached_mailbox: HashSet<_> = s
+                .approvals
+                .snapshots
+                .iter()
+                .filter(|(_, entry)| entry.source == ApprovalSource::Mailbox)
+                .map(|(key, _)| *key)
+                .collect();
+            (g, me, targets, cached_mailbox)
         };
 
         let target_count = targets.len();
@@ -509,7 +649,7 @@ impl MobileSession {
             let mut set = JoinSet::new();
             for (vid, epoch_key, remote, due_gc, inv) in targets {
                 set.spawn(async move {
-                    let res: std::result::Result<(VaultId, Vec<_>), String> =
+                    let res: std::result::Result<MailboxPoll, String> =
                         match tokio::time::timeout(per_vault_budget, async move {
                             // 1 full-prefix LIST on `<vault>/a/` per vault (plus `<req_id>.r.`
                             // response LISTs only when live pending requests exist).
@@ -519,25 +659,43 @@ impl MobileSession {
                             if due_gc && !listing.expired.is_empty() {
                                 drop(mailbox::delete_expired(&remote, listing.expired).await);
                             }
-                            let mut reqs = Vec::new();
-                            for req_id in listing.pending.into_iter().take(16) {
+                            let mut complete_listing = (listing.pending.len()
+                                <= MAX_POLLED_APPROVALS)
+                                .then(|| listing.pending.iter().copied().collect());
+                            let mut requests = Vec::new();
+                            for req_id in listing.pending.into_iter().take(MAX_POLLED_APPROVALS) {
                                 if inv.contains(&req_id) {
                                     continue;
                                 }
-                                let Ok(Some(signed)) =
-                                    mailbox::get_request(&remote, vid, &epoch_key, req_id, now)
-                                        .await
-                                else {
-                                    continue;
+                                let signed = match mailbox::get_request(
+                                    &remote, vid, &epoch_key, req_id, now,
+                                )
+                                .await
+                                {
+                                    Ok(Some(signed)) => signed,
+                                    Ok(None) => continue,
+                                    Err(_) => {
+                                        complete_listing = None;
+                                        continue;
+                                    }
                                 };
                                 if signed.verify(now).is_ok_and(|r| r.origin_device != me) {
-                                    let responded = mailbox::list_responses(&remote, vid, req_id)
-                                        .await
-                                        .is_ok_and(|r| r.contains(&me));
-                                    reqs.push((req_id, signed, responded));
+                                    let responded =
+                                        match mailbox::list_responses(&remote, vid, req_id).await {
+                                            Ok(responders) => responders.contains(&me),
+                                            Err(_) => {
+                                                complete_listing = None;
+                                                false
+                                            }
+                                        };
+                                    requests.push((req_id, signed, responded));
                                 }
                             }
-                            Ok((vid, reqs))
+                            Ok(MailboxPoll {
+                                vault: vid,
+                                requests,
+                                complete_listing,
+                            })
                         })
                         .await
                         {
@@ -567,7 +725,7 @@ impl MobileSession {
                     .unwrap_or_else(|| "approval mailbox poll failed".into());
                 return Err(MobileError::Network { message });
             }
-            out.sort_by_key(|(vid, _)| *vid);
+            out.sort_by_key(|poll| poll.vault);
             Ok(out)
         })?;
 
@@ -576,11 +734,30 @@ impl MobileSession {
         s.approvals.prune(now);
         let mut pending = Vec::new();
         let mut seen = HashSet::new();
-        for (vid, reqs) in fetched {
-            let Some(vault) = s.engine.held(&vid).filter(|v| v.is_member(&me)) else {
+        for poll in fetched {
+            let Some(vault) = s.engine.held(&poll.vault).filter(|v| v.is_member(&me)) else {
                 continue;
             };
-            for (req_id, signed, responded) in reqs {
+            if let Some(listed) = poll.complete_listing {
+                // Use the entry's delivery vault: a passkey's cache key can
+                // name another vault in the signed candidate set.
+                let withdrawn: Vec<_> = s
+                    .approvals
+                    .snapshots
+                    .iter()
+                    .filter(|(key, entry)| {
+                        entry.vault == poll.vault
+                            && entry.source == ApprovalSource::Mailbox
+                            && cached_mailbox.contains(key)
+                            && !listed.contains(&key.1)
+                    })
+                    .map(|(key, entry)| (*key, entry.signed.request.expires_unix))
+                    .collect();
+                for (key, expires) in withdrawn {
+                    s.approvals.mark_invalidated(key, expires);
+                }
+            }
+            for (req_id, signed, responded) in poll.requests {
                 if let Some(item) = ingest_polled_request(
                     &s.engine,
                     &mut s.approvals,

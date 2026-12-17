@@ -885,3 +885,191 @@ fn mobile_approval_refuses_otp_fields_exact_and_fuzzy() {
         "mobile approval must never offer OTP fields: {pending:?}"
     );
 }
+
+#[test]
+fn passkey_mailbox_approval_requires_uv_and_a_current_one_time_choice() {
+    use deadbolt_core::approve::{PasskeyCandidate, PasskeyContext};
+
+    let (store, cfg) = mem_remote("mobile-passkey-approvals");
+    let mac_keys = DeviceKeys::from_seed(&[0x72; 32]);
+    let mac = Author::new(DeviceKeys::from_seed(&[0x72; 32]), NOW * 1000);
+    let root = RecoverySecret::from_bytes([0x73; 32]);
+    let (mut vault, _) = Vault::create(&root, &mac, "work", "Work Mac").unwrap();
+    let new = deadbolt_core::passkeys::NewPasskey {
+        origin: "https://example.com:8443".into(),
+        rp_id: "example.com".into(),
+        challenge: deadbolt_core::webauthn::b64(&[2; 32]),
+        user_id: deadbolt_core::webauthn::b64(b"alex"),
+        user_name: "Alex".into(),
+        display_name: String::new(),
+        exclude: Vec::new(),
+    };
+    let made = deadbolt_core::passkeys::register(&new, true, "2027-01-15").unwrap();
+    let (items, _) = vault
+        .transact(
+            |w| w.create_items(&mac, vec![made.create]),
+            |_, _| Ok::<_, Error>(()),
+        )
+        .unwrap();
+    let item = items[0];
+    let dir = tempfile::tempdir().unwrap();
+    let phone = test_session(dir.path(), "Test iPhone");
+    pair_vault_over_remote(&store, &cfg, &mac, &mut vault, &phone, NOW + 2, true);
+    let vault_id = vault.id();
+    let epoch = mailbox_epoch_key(&vault).unwrap();
+    let kem = KemSecret::from_bytes(&[0x74; 32]);
+    let origin = "https://example.com:8443";
+    let publish = |offered, credential_id: &str, issued| {
+        let request = ApprovalRequest {
+            version: VERSION,
+            req_id: new_request_id(issued * 1000).unwrap(),
+            vault_hint: Some(vault_id),
+            specs: vec![AskTargetSpec::Passkey {
+                origin: origin.into(),
+                rp_id: "example.com".into(),
+                context: PasskeyContext::Reauth,
+                browser_label: "Test Browser".into(),
+                uv_required: true,
+                candidates: vec![PasskeyCandidate {
+                    vault: vault_id,
+                    item: offered,
+                    credential_id_digest: deadbolt_core::approve::passkey_credential_id_digest(
+                        credential_id,
+                    ),
+                    label: "Alex".into(),
+                }],
+            }],
+            destination: origin.into(),
+            carried: String::new(),
+            command: String::new(),
+            caller: "agent".into(),
+            purpose: String::new(),
+            origin_device: mac.id(),
+            req_kem_pk: *kem.public_key().as_bytes(),
+            issued_unix: issued,
+            expires_unix: issued + 150,
+        };
+        let signed = request.clone().sign(mac_keys.sign_key()).unwrap();
+        crate::remote::run_async(async {
+            mailbox::put_request(&store, vault_id, &epoch, &signed, issued)
+                .await
+                .unwrap();
+            Ok(())
+        })
+        .unwrap();
+        request
+    };
+    publish(
+        deadbolt_core::ItemId::from_bytes([0xff; 16]),
+        &made.credential_id,
+        NOW + 10,
+    );
+    publish(item, "ZGlmZmVyZW50", NOW + 10);
+    assert!(phone.poll_pending_approvals(NOW + 11).unwrap().is_empty());
+
+    let request = publish(item, &made.credential_id, NOW + 12);
+    let inbox = phone.poll_pending_approvals(NOW + 13).unwrap();
+    let [shown] = inbox.as_slice() else {
+        panic!("expected one passkey request")
+    };
+    assert!(shown.is_passkey && shown.uv_required);
+    assert_eq!(shown.destination, origin);
+    assert_eq!(shown.rp_id.as_deref(), Some("example.com"));
+    assert_eq!(shown.passkey_context.as_deref(), Some("reauth"));
+    assert_eq!(shown.browser_label.as_deref(), Some("Test Browser"));
+    let choice = vec![MobileApprovalChoice {
+        vault_id: vault_id.to_string(),
+        item_id: item.to_string(),
+        field: "browser-passkey".into(),
+    }];
+    assert_eq!(
+        phone
+            .decide_approval(
+                shown.req_id.clone(),
+                true,
+                false,
+                choice.clone(),
+                false,
+                NOW + 14
+            )
+            .unwrap_err(),
+        MobileError::VerificationRequired,
+    );
+    assert!(matches!(
+        phone.decide_approval(
+            shown.req_id.clone(),
+            true,
+            true,
+            choice.clone(),
+            true,
+            NOW + 14
+        ),
+        Err(MobileError::InvalidInput { .. }),
+    ));
+    phone
+        .decide_approval(
+            shown.req_id.clone(),
+            true,
+            false,
+            choice.clone(),
+            true,
+            NOW + 15,
+        )
+        .unwrap();
+    let device = deadbolt_core::DeviceId::from_hex(&phone.device_id().unwrap()).unwrap();
+    let response = crate::remote::run_async(async {
+        Ok(
+            mailbox::get_response(&store, vault_id, &request, device, NOW + 16)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+    })
+    .unwrap();
+    assert!(matches!(
+        response.open(&request, &kem, NOW + 16).unwrap(),
+        DecisionPayload::AllowPasskey { vault, item: chosen, uv_verified: true } if vault == vault_id && chosen == item
+    ));
+
+    let withdrawn = publish(item, &made.credential_id, NOW + 17);
+    assert_eq!(phone.poll_pending_approvals(NOW + 18).unwrap().len(), 1);
+    crate::remote::run_async(async {
+        assert!(
+            mailbox::cleanup_request(&store, vault_id, withdrawn.req_id)
+                .await
+                .unwrap()
+                .failed
+                .is_empty()
+        );
+        Ok(())
+    })
+    .unwrap();
+    assert!(phone.poll_pending_approvals(NOW + 19).unwrap().is_empty());
+    assert!(phone.pending_approvals(NOW + 19).unwrap().is_empty());
+
+    let drift = publish(item, &made.credential_id, NOW + 20);
+    assert_eq!(phone.poll_pending_approvals(NOW + 21).unwrap().len(), 1);
+    phone
+        .update_item(
+            Some(vault_id.to_string()),
+            item.to_string(),
+            None,
+            vec![field("username", "Different account")],
+            vec![],
+            None,
+            vec![],
+            vec![],
+        )
+        .unwrap();
+    assert!(matches!(
+        phone.decide_approval(
+            deadbolt_core::hex(&drift.req_id),
+            true,
+            false,
+            choice,
+            true,
+            NOW + 22
+        ),
+        Err(MobileError::Conflict { .. }),
+    ));
+}

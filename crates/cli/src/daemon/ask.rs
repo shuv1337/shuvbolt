@@ -27,6 +27,8 @@ mod remote_box;
 #[cfg(test)]
 #[cfg(unix)]
 mod tests;
+#[cfg(all(test, unix))]
+pub(in crate::daemon) use tests::cross_device::{admit_test_peer, enable_mock_touch_id_with_key};
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -35,7 +37,7 @@ use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use deadbolt_core::{
-    DeviceId, VaultId,
+    DeviceId, ItemId, VaultId,
     approve::{
         MAX_CARRIED_BYTES, MAX_COMMAND_BYTES, MAX_DESTINATION_BYTES, MAX_NAME_BYTES,
         MAX_PURPOSE_BYTES, MAX_SPECS, SignedRequest, WithdrawReason, is_unsafe_display_char,
@@ -59,7 +61,7 @@ use crate::protocol::{
     Reference, Reply, ResolvedSecret, Tier, Verify,
 };
 
-pub(in crate::daemon) use confirm::{Confirm, ConfirmSlot};
+pub(in crate::daemon) use confirm::{Confirm, ConfirmSlot, PasskeyPrompt};
 use hub::*;
 
 /// How long an `Ask` waits for the person to answer.
@@ -112,8 +114,53 @@ struct RemoteGranted {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::daemon) struct RemotePasskey {
+    pub vault: VaultId,
+    pub item: ItemId,
+    pub approver: DeviceId,
+    pub uv_verified: bool,
+    pub credential_id_digest: [u8; 32],
+}
+
+impl RemotePasskey {
+    pub(in crate::daemon) fn check_current(
+        &self,
+        s: &super::session::Session,
+        rp_id: &str,
+    ) -> Result<()> {
+        let vault = s.held_vault(&self.vault)?;
+        if !vault.is_member(&s.id) || !vault.is_member(&self.approver) {
+            bail!("passkey approver is no longer an active vault member");
+        }
+        if !vault
+            .passkey_account(&self.item, rp_id)
+            .is_some_and(|(_, credential_id)| {
+                deadbolt_core::approve::passkey_credential_id_digest(credential_id)
+                    == self.credential_id_digest
+            })
+        {
+            bail!("approved passkey credential has changed");
+        }
+        Ok(())
+    }
+
+    fn choice(self) -> ChosenTarget {
+        passkey_choice(self.vault, self.item)
+    }
+}
+
+fn passkey_choice(vault: VaultId, item: ItemId) -> ChosenTarget {
+    ChosenTarget {
+        vault: vault.to_string(),
+        item_id: item.to_string(),
+        field: "browser-passkey".into(),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Outcome {
     Decided(AskDecision),
+    RemotePasskey(RemotePasskey),
     AutoApproved,
     Cancelled,
 }
@@ -192,6 +239,7 @@ struct IncomingRemote {
     shared_vaults: Vec<VaultId>,
     source_mailbox: Option<VaultId>,
     expected_targets: Option<Vec<(Reference, ResolvedTarget)>>,
+    passkey_accounts: Vec<(ChosenTarget, String, String)>,
 }
 
 /// An ask a local agent or script is waiting on, possibly fanned out to peers.
@@ -204,6 +252,7 @@ struct LocalAsk {
     waiters: usize,
     candidates: Vec<AskCandidate>,
     chosen: Vec<ChosenTarget>,
+    passkey: bool,
     flight: Option<OutFlight>,
 }
 

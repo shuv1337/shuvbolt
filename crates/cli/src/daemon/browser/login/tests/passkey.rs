@@ -103,7 +103,7 @@ async fn offer(
     watcher
 }
 
-async fn decide(d: &Arc<Daemon>, prompt: &AskPrompt, decision: AskDecision) {
+async fn answer(d: &Arc<Daemon>, prompt: &AskPrompt, decision: AskDecision) -> Result<Reply> {
     let mut app = agent();
     app.class = crate::protocol::CallerClass::App;
     let (conv, _closed) = conversation();
@@ -115,7 +115,10 @@ async fn decide(d: &Arc<Daemon>, prompt: &AskPrompt, decision: AskDecision) {
         vec![prompt.candidates[0].target.clone()],
     )
     .await
-    .unwrap();
+}
+
+async fn decide(d: &Arc<Daemon>, prompt: &AskPrompt, decision: AskDecision) {
+    answer(d, prompt, decision).await.unwrap();
 }
 
 async fn grant(
@@ -421,22 +424,22 @@ async fn browser_passkey_refuses_session_leases_denial_cooldown_and_unavailable_
         next_login(&browser).await,
         BrowserLogin::Cancel { .. }
     ));
-    for decision in [AskDecision::AllowSession, AskDecision::Deny] {
-        let run = start(d);
-        offer(
-            d,
-            &browser,
-            &profile,
-            &candidate(made.credential_id.clone(), Verify::Preferred),
-        )
-        .await;
-        decide(d, &next_card(&app).await, decision).await;
-        assert_eq!(run.await.unwrap().reason, Some(Refusal::Denied));
-        assert!(matches!(
-            next_login(&browser).await,
-            BrowserLogin::Cancel { .. }
-        ));
-    }
+    let run = start(d);
+    offer(
+        d,
+        &browser,
+        &profile,
+        &candidate(made.credential_id.clone(), Verify::Preferred),
+    )
+    .await;
+    let prompt = next_card(&app).await;
+    assert!(answer(d, &prompt, AskDecision::AllowSession).await.is_err());
+    decide(d, &prompt, AskDecision::Deny).await;
+    assert_eq!(run.await.unwrap().reason, Some(Refusal::Denied));
+    assert!(matches!(
+        next_login(&browser).await,
+        BrowserLogin::Cancel { .. }
+    ));
     assert_eq!(start(d).await.unwrap().reason, Some(Refusal::Denied));
     assert_eq!(counter(d, &made.passkey), "41");
 }
@@ -591,4 +594,174 @@ async fn mcp_passkey_cancel_and_stdin_eof_withdraw_pending_approval() {
         tokio::time::timeout(step, mcp).await.unwrap().unwrap();
         assert_eq!(counter(d, &made.passkey), "41");
     }
+}
+
+#[cfg(unix)]
+async fn paired_passkey() -> (
+    crate::daemon::passkeys::tests::daemon::Fixture,
+    passkeys::Created,
+    Arc<Daemon>,
+    tempfile::TempDir,
+) {
+    let fixture = unlocked().await;
+    let d = &fixture.daemon;
+    // Use the production transport gate and the vault's D_net key for P2P.
+    d.lock().await;
+    d.unlock(zeroize::Zeroizing::new("test".into()), None)
+        .await
+        .unwrap();
+    let made = create(d);
+    let remote_dir = tempfile::tempdir().unwrap();
+    let remote = Daemon::new(
+        crate::daemon::tests::test_paths(remote_dir.path()),
+        true,
+        crate::disk::KdfParams {
+            m_cost_kib: 64,
+            t_cost: 1,
+            p_cost: 1,
+        },
+    );
+    remote
+        .setup(
+            zeroize::Zeroizing::new("remote password".into()),
+            "Test Mac".into(),
+        )
+        .await
+        .unwrap();
+    let vault = d.with(|s| s.resolve(None)).unwrap();
+    ask::admit_test_peer(d, &remote, vault);
+    (fixture, made, remote, remote_dir)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn headless_required_uv_uses_the_remote_desktop_and_remote_deny_cools_down() {
+    let (fixture, made, remote, _remote_dir) = paired_passkey().await;
+    let d = &fixture.daemon;
+    let profile = enrolled(&fixture, 19).await;
+    crate::config::set_touch_id(&d.paths.config, false, false).unwrap();
+    assert!(!d.can_verify());
+    let touches = ask::enable_mock_touch_id_with_key(&remote).0;
+    let local_app = d.watchers.subscribe(true);
+    let app = remote.watchers.subscribe(true);
+    let browser = d
+        .watchers
+        .subscribe_browser(ProfileId::of(&profile).unwrap().0);
+
+    let mut pending = candidate(made.credential_id.clone(), Verify::Required);
+    if let PasskeyCandidate::One { remaining_ms, .. } = &mut pending {
+        *remaining_ms = 149_000;
+    }
+    let run = start(d);
+    let watcher = offer(d, &browser, &profile, &pending).await;
+    let prompt = next_card(&app).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), next_card(&local_app))
+            .await
+            .is_err()
+    );
+    assert!(prompt.remote);
+    assert!(prompt.expires_secs > 60 && prompt.expires_secs <= 149);
+    assert_eq!(prompt.destination, PAGE);
+    assert_eq!(
+        prompt.confirm.as_ref().unwrap().saved_host.as_deref(),
+        Some(RP)
+    );
+    assert!(
+        answer(&remote, &prompt, AskDecision::AllowSession)
+            .await
+            .is_err()
+    );
+    let mut tampered = prompt.clone();
+    tampered.candidates[0].target.item_id = "00".repeat(16);
+    assert!(
+        answer(&remote, &tampered, AskDecision::AllowOnce)
+            .await
+            .is_err()
+    );
+    assert_eq!(touches.load(Ordering::SeqCst), 0);
+    decide(&remote, &prompt, AskDecision::AllowOnce).await;
+    assert_eq!(touches.load(Ordering::SeqCst), 1);
+
+    let redeem = grant(&browser, pending.clone(), watcher.clone()).await;
+    let (conv, _closed) = conversation();
+    let Reply::PasskeyAssertion {
+        verified,
+        authenticator_data,
+        ..
+    } = d
+        .browser_passkey_redeem(&conv, Some(&profile), &redeem)
+        .unwrap()
+    else {
+        panic!("expected a remotely verified assertion");
+    };
+    assert!(verified);
+    assert_ne!(unb64(&authenticator_data).unwrap()[32] & 4, 0);
+    assert!(
+        d.browser_passkey_redeem(&conv, Some(&profile), &redeem)
+            .is_err()
+    );
+    d.browser_login_report(
+        Some(&profile),
+        &redeem.request,
+        LoginReport::PasskeyResult {
+            watcher,
+            state: PasskeyState::Asserted,
+        },
+    )
+    .unwrap();
+    assert_eq!(run.await.unwrap().state, PasskeyState::Asserted);
+
+    // Drain the browser cleanup for the completed ceremony.
+    assert!(matches!(
+        next_login(&browser).await,
+        BrowserLogin::Cancel { .. }
+    ));
+    let run = start(d);
+    offer(d, &browser, &profile, &pending).await;
+    let prompt = next_card(&app).await;
+    decide(&remote, &prompt, AskDecision::Deny).await;
+    assert_eq!(run.await.unwrap().reason, Some(Refusal::Denied));
+    assert_eq!(start(d).await.unwrap().reason, Some(Refusal::Denied));
+    assert_eq!(touches.load(Ordering::SeqCst), 1);
+    assert_eq!(counter(d, &made.passkey), "42");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_answer_withdraws_the_desktop_passkey_card() {
+    let (fixture, made, remote, _remote_dir) = paired_passkey().await;
+    let d = &fixture.daemon;
+    let profile = enrolled(&fixture, 20).await;
+
+    let local_app = d.watchers.subscribe(true);
+    let remote_app = remote.watchers.subscribe(true);
+    let browser = d
+        .watchers
+        .subscribe_browser(ProfileId::of(&profile).unwrap().0);
+    let run = start(d);
+    offer(
+        d,
+        &browser,
+        &profile,
+        &candidate(made.credential_id, Verify::Required),
+    )
+    .await;
+    let local_card = next_card(&local_app).await;
+    let remote_card = next_card(&remote_app).await;
+    decide(d, &local_card, AskDecision::Deny).await;
+    assert_eq!(run.await.unwrap().reason, Some(Refusal::Denied));
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if remote_app.next().await.into_iter().any(|change| {
+                matches!(change, crate::protocol::Change::AskGone { id } if id == remote_card.id)
+            }) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(counter(d, &made.passkey), "41");
 }

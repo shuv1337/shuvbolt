@@ -322,7 +322,7 @@ impl Daemon {
                     return Err(fail(ErrorCode::Locked, "locked: run `shuvbolt unlock`"));
                 }
             } else {
-                let fanned_out = self.fanout_ask(&id, vault_hint, &fanout).await;
+                let fanned_out = self.fanout_ask(&id, vault_hint, &fanout, None).await;
                 let local = candidates.unwrap_or_default();
                 if local.is_empty() && !fanned_out {
                     return Err(fail(
@@ -353,7 +353,7 @@ impl Daemon {
             fanout: &fanout,
         };
         let settled = self
-            .wait_for_settlement(conv, &id, &mut rx, Some(relock))
+            .wait_for_settlement(conv, &id, &mut rx, Some(relock), None)
             .await?;
         self.finish_local(&settled, key, &scope, None, |s| {
             if s.chosen.len() != 1 {

@@ -278,8 +278,11 @@ fn confirm_facts(k: &Kit, ask: &Ask) -> Vec<Fact> {
             text(s.to_owned())
                 .font(k.ty.text_small_medium)
                 .color(k.c.text_strong)
-                .wrap()
+                .wrap_anywhere()
         };
+        if let Some(device) = ask.origin_device.as_deref().filter(|_| ask.remote) {
+            facts.push(Fact::hanging("Requested by", value(device)));
+        }
         facts.push(Fact::hanging("Browser", value(&ask.service)));
         if let Some(rp) = ask
             .confirm
@@ -370,24 +373,27 @@ fn confirm_facts(k: &Kit, ask: &Ask) -> Vec<Fact> {
     }
     if ask.needs_origin_row() {
         let insecure = ask.is_insecure_http();
-        let origin = if ask.kind() == AskKind::BrowserPasskey {
+        let passkey = ask.kind() == AskKind::BrowserPasskey;
+        let origin = if passkey {
             ask.destination.clone()
         } else {
             ask.display_origin()
         };
-        let origin_text = text(origin)
-            .font(k.ty.mono)
-            .color(if insecure {
-                k.c.warning.fg
-            } else {
-                k.c.text_strong
-            })
-            .wrap();
+        let origin_text = text(origin).font(k.ty.mono).color(if insecure {
+            k.c.warning.fg
+        } else {
+            k.c.text_strong
+        });
+        let origin_text = if passkey {
+            origin_text.wrap_anywhere()
+        } else {
+            origin_text.wrap()
+        };
         let val = if insecure {
             col()
                 .gap(4.0)
                 .items_start()
-                .child(origin_text)
+                .child(origin_text.w_full())
                 .child(warning_chip(k, "HTTP · not encrypted"))
         } else {
             origin_text
@@ -402,6 +408,23 @@ fn confirm_body(s: &App, k: &Kit, ask: &Ask) -> El {
     let facts = confirm_facts(k, ask);
     let label_w = label_column(k, &facts, &[]);
     let mut sections: Vec<El> = Vec::new();
+    if let Some(warning) = ask.passkey_warning() {
+        sections.push(
+            col()
+                .key("sensitive-passkey")
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .radius(5.0)
+                .fill(k.c.warning.bg)
+                .child(
+                    text(warning.to_owned())
+                        .font(k.ty.text_small_medium)
+                        .color(k.c.warning.fg)
+                        .wrap(),
+                ),
+        );
+    }
     if !ask.candidates.is_empty() {
         sections.push(candidate_picker(s, k, ask));
     }
@@ -413,6 +436,7 @@ fn confirm_body(s: &App, k: &Kit, ask: &Ask) -> El {
         sections.push(error_line(k, err));
     } else if let Some(confirm) = &ask.confirm
         && !confirm.note.is_empty()
+        && ask.passkey_warning().is_none()
     {
         sections.push(note_line(k, &confirm.note, true));
     }

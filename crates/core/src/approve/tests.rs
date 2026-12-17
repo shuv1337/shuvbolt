@@ -307,3 +307,138 @@ fn truncate_utf8_cuts_on_char_boundaries() {
     assert!(valid_text(cut, MAX_CALLER_BYTES, false));
     assert!(!valid_text(&crabs, MAX_CALLER_BYTES, false));
 }
+
+fn passkey_request() -> (
+    ApprovalRequest,
+    DeviceSecret,
+    v2::KemSecret,
+    PasskeyCandidate,
+) {
+    let (signed, signer, kem) = request();
+    let mut req = signed.request;
+    let rp_id = format!(
+        "{}.{}.{}.{}.com",
+        "a".repeat(63),
+        "b".repeat(63),
+        "c".repeat(63),
+        "d".repeat(57)
+    );
+    let origin = format!("https://{rp_id}.:65535");
+    assert_eq!(rp_id.len(), MAX_PASSKEY_RP_BYTES);
+    assert_eq!(origin.len(), MAX_PASSKEY_ORIGIN_BYTES);
+    let candidate = PasskeyCandidate {
+        vault: req.vault_hint.unwrap(),
+        item: ItemId::from_bytes([5; 16]),
+        credential_id_digest: passkey_credential_id_digest("Y3JlZA"),
+        label: "Alex · work".into(),
+    };
+    req.destination.clone_from(&origin);
+    req.specs = vec![AskTargetSpec::Passkey {
+        origin,
+        rp_id,
+        context: PasskeyContext::Uncertain,
+        browser_label: "Brave · work profile".into(),
+        uv_required: true,
+        candidates: vec![candidate.clone()],
+    }];
+    (req, signer, kem, candidate)
+}
+
+#[test]
+fn passkey_approval_round_trips_full_origin_and_uses_the_existing_decision_padding() {
+    let (req, signer, kem, candidate) = passkey_request();
+    let bytes = req.clone().sign(&signer).unwrap().encode().unwrap();
+    assert_eq!(SignedRequest::decode(&bytes, 1001).unwrap().request, req);
+    let approver = DeviceSecret::from_bytes(&[4; 32]);
+    let response = SignedResponse::seal(
+        &req,
+        &DecisionPayload::AllowPasskey {
+            vault: candidate.vault,
+            item: candidate.item,
+            uv_verified: true,
+        },
+        &approver,
+        1001,
+    )
+    .unwrap();
+    assert_eq!(
+        response.response.sealed_decision.len(),
+        SEALED_DECISION_BYTES
+    );
+    assert!(matches!(
+        response.open(&req, &kem, 1002).unwrap(),
+        DecisionPayload::AllowPasskey { vault, item, uv_verified: true }
+            if vault == candidate.vault && item == candidate.item
+    ));
+}
+
+#[test]
+fn passkey_and_secret_decisions_cannot_cross_request_types() {
+    let (req, _, _, c) = passkey_request();
+    let approver = DeviceSecret::from_bytes(&[4; 32]);
+    let secret = DecisionPayload::Allow {
+        lease: false,
+        grants: vec![ApprovedGrant {
+            vault: c.vault,
+            item: c.item,
+            field: "password".into(),
+            title: "Example".into(),
+            secret: Zeroizing::new("password".into()),
+        }],
+    };
+    assert!(SignedResponse::seal(&req, &secret, &approver, 1001).is_err());
+    let (secret_request, _, _) = request();
+    for (request, vault, item, uv_verified) in [
+        (&secret_request.request, c.vault, c.item, true),
+        (&req, c.vault, c.item, false),
+        (&req, c.vault, ItemId::from_bytes([6; 16]), true),
+        (&req, VaultId::from_bytes([4; 32]), c.item, true),
+    ] {
+        let decision = DecisionPayload::AllowPasskey {
+            vault,
+            item,
+            uv_verified,
+        };
+        assert!(SignedResponse::seal(request, &decision, &approver, 1001).is_err());
+    }
+    assert!(serde_json::from_str::<DecisionPayload>(&format!(
+        r#"{{"type":"allow_passkey","vault":"{}","item":"{}","uv_verified":true,"lease":true}}"#,
+        c.vault, c.item
+    )).is_err());
+}
+
+#[test]
+fn passkey_requests_fail_closed_on_mixed_specs_unsafe_text_and_invalid_origins() {
+    let (req, _, _, _) = passkey_request();
+    let mut bad = req.clone();
+    bad.specs.extend(request().0.request.specs);
+    assert!(bad.validate().is_err());
+    let mut bad = req.clone();
+    bad.destination = "https://example.com".into();
+    assert!(bad.validate().is_err());
+    for (field, value) in [
+        ("origin", "https://example.com/some-path"),
+        ("rp_id", "attacker.com"),
+        ("browser_label", "Browser\u{202e}"),
+    ] {
+        let mut bad = serde_json::to_value(&req).unwrap();
+        bad["specs"][0][field] = serde_json::json!(value);
+        if field == "origin" {
+            bad["destination"] = serde_json::json!(value);
+        }
+        assert!(
+            serde_json::from_value::<ApprovalRequest>(bad)
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+    }
+    let mut bad = serde_json::to_value(&req).unwrap();
+    bad["specs"][0]["candidates"] = serde_json::json!([]);
+    assert!(
+        serde_json::from_value::<ApprovalRequest>(bad)
+            .unwrap()
+            .validate()
+            .is_err()
+    );
+}

@@ -404,11 +404,22 @@ impl Ask {
         self.until = Some(now + f64::from(self.left));
     }
 
+    pub(super) fn passkey_warning(&self) -> Option<&str> {
+        let confirm = self.confirm.as_ref()?;
+        (self.kind() == AskKind::BrowserPasskey
+            && confirm.title == "Re-authenticate with a passkey")
+            .then_some(confirm.note.as_str())
+    }
+
     /// Trusted headline constructed strictly from verified device/vault metadata
     /// and local unlocked item titles (never untrusted caller strings).
     pub(super) fn title(&self, locked: bool) -> String {
         // Incoming requests only reach an unlocked device.
-        if let Some(device) = self.origin_device.as_deref().filter(|_| self.remote) {
+        if let Some(device) = self
+            .origin_device
+            .as_deref()
+            .filter(|_| self.remote && self.kind() != AskKind::BrowserPasskey)
+        {
             return format!("Approve from {device}");
         }
         if let Some(confirm) = &self.confirm {
@@ -1204,15 +1215,21 @@ mod tests {
     fn passkey_prompt_keeps_the_registrable_domain_and_port_on_long_hosts() {
         use deadbolt_proto::daemon::AskPrompt;
 
-        let rp = format!("{}.{}.example.com", "c".repeat(63), "d".repeat(49));
-        let host = format!("{}.{}.{rp}", "a".repeat(63), "b".repeat(63));
-        assert_eq!(host.len(), 253);
-        let origin = format!("https://{host}:8443");
-        let card = Ask::fixture_browser_passkey(false);
+        let rp = format!(
+            "{}.{}.{}.{}.com",
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(57)
+        );
+        let origin = format!("https://{rp}.:65535");
+        assert_eq!(rp.len(), 253);
+        assert_eq!(origin.len(), 268);
+        let card = Ask::fixture_browser_passkey(true);
         let mut prompt = AskPrompt {
             id: "approval".into(),
-            origin_device: None,
-            remote: false,
+            origin_device: Some("Workstation".into()),
+            remote: true,
             locked: false,
             candidates: card.candidates,
             caller: card.caller,
@@ -1227,10 +1244,16 @@ mod tests {
             confirm: card.confirm,
         };
         prompt.confirm.as_mut().unwrap().saved_host = Some(rp.clone());
+        prompt.confirm.as_mut().unwrap().open_tab = None;
 
         let ask = Ask::from_prompt(prompt, 0.0);
         assert_eq!(ask.kind(), AskKind::BrowserPasskey);
         assert_eq!(ask.destination, origin);
+        assert_eq!(ask.origin_device.as_deref(), Some("Workstation"));
+        assert_eq!(ask.title(false), "Re-authenticate with a passkey");
+        assert!(ask.passkey_warning().is_some());
+        assert!(!ask.has_open_tab());
+        assert_eq!(ask.confirm.as_ref().unwrap().allow, "Use passkey once");
         assert_eq!(
             ask.confirm.unwrap().saved_host.as_deref(),
             Some(rp.as_str())

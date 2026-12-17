@@ -17,7 +17,7 @@ use crate::protocol::{
 };
 use deadbolt_engine::{activity::PasskeyAudit, passkeys};
 
-const REQUEST_TTL: Duration = Duration::from_secs(60);
+const REQUEST_TTL: Duration = Duration::from_secs(150);
 const GRANT_TTL: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
@@ -64,6 +64,7 @@ struct Grant {
     until: Instant,
     credential_id: String,
     verified: bool,
+    remote: Option<ask::RemotePasskey>,
 }
 
 impl Grant {
@@ -471,7 +472,8 @@ impl Daemon {
             return Err(Refusal::Failed);
         }
         let can_verify = self.can_verify();
-        if options.user_verification == Verify::Required && !can_verify {
+        let uv_required = options.user_verification == Verify::Required;
+        if uv_required && !can_verify && !self.has_cross_device_peers() {
             return Err(Refusal::VerificationRequired);
         }
         let candidates = keys
@@ -504,7 +506,7 @@ impl Daemon {
         let who = ask::caller_display(caller);
         let browser_label = ask::clean_text(&profile.label, 80, "Browser");
         let approved = async {
-            let chosen = self
+            let (chosen, remote) = self
                 .confirm_passkey_on_card(
                     conv,
                     Confirm {
@@ -523,29 +525,56 @@ impl Daemon {
                         open_tab: Some(request),
                         candidates,
                     },
-                    deadline,
+                    ask::PasskeyPrompt {
+                        keys: &keys,
+                        deadline,
+                        context: match context {
+                            PasskeyContext::SignIn => {
+                                deadbolt_core::approve::PasskeyContext::SignIn
+                            }
+                            PasskeyContext::Reauth => {
+                                deadbolt_core::approve::PasskeyContext::Reauth
+                            }
+                            PasskeyContext::Uncertain => {
+                                deadbolt_core::approve::PasskeyContext::Uncertain
+                            }
+                        },
+                        uv_required,
+                        can_verify,
+                    },
                 )
                 .await
-                .map_err(|e| refusal(&e))?;
+                .map_err(|e| {
+                    if uv_required
+                        && !can_verify
+                        && crate::client::code(&e) == Some(ErrorCode::InteractionRequired)
+                    {
+                        Refusal::VerificationRequired
+                    } else {
+                        refusal(&e)
+                    }
+                })?;
             let chosen = chosen.ok_or(Refusal::Cancelled)?;
             let key = keys
                 .into_iter()
                 .find(|key| key.passkey.vault == chosen.vault && key.passkey.item == chosen.item_id)
                 .ok_or(Refusal::Cancelled)?;
             audit.selected = Some(key.passkey.clone());
-            let verified = if can_verify {
+            let verified = if let Some(remote) = remote {
+                remote.uv_verified
+            } else if can_verify {
                 self.verify_user(conv, Verify::Required, title, None)
                     .await
                     .map_err(|e| refusal(&e))?
             } else {
                 false
             };
-            if options.user_verification == Verify::Required && !verified {
+            if uv_required && !verified {
                 return Err(Refusal::VerificationRequired);
             }
-            Ok((key, verified))
+            Ok((key, verified, remote))
         };
-        let (key, verified) = tokio::time::timeout_at(deadline, approved)
+        let (key, verified, remote) = tokio::time::timeout_at(deadline, approved)
             .await
             .map_err(|_| Refusal::Expired)??;
         let selected = key.passkey.to_string();
@@ -553,6 +582,9 @@ impl Daemon {
         let until = deadline.min(Instant::now() + GRANT_TTL);
         self.with(|s| {
             s.check_passkey_epoch(flight.epoch)?;
+            if let Some(remote) = remote {
+                remote.check_current(s, &pin.rp_id)?;
+            }
             let mut state = lock(&flight.state);
             if self.is_screen_locked()
                 || flight.cancelled.borrow().is_some()
@@ -575,6 +607,7 @@ impl Daemon {
                 until,
                 credential_id: key.credential_id,
                 verified,
+                remote,
             });
             if self
                 .watchers
@@ -711,6 +744,11 @@ impl Daemon {
                     || *self.stopping.borrow()
                 {
                     return Err(refused());
+                }
+                if let Some(remote) = grant.remote {
+                    remote
+                        .check_current(s, &request.pin.rp_id)
+                        .map_err(|_| refused())?;
                 }
                 let pin = &request.pin;
                 let (_, keys) = passkeys::list(s, &pin.origin, Some(&pin.rp_id))?;

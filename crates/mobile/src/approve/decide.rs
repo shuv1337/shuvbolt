@@ -11,8 +11,8 @@ use deadbolt_remote::approve as mailbox;
 
 use super::candidates::shared_vaults_for;
 use super::{
-    ApprovalCacheKey, ApprovalSource, CachedApproval, build_allow_payload, open_vault_mailboxes,
-    verify_member_entry,
+    ApprovalCacheKey, ApprovalSource, CachedApproval, approval_cache_key, build_allow_payload,
+    open_vault_mailboxes, verify_member_entry,
 };
 use crate::remote::{RemoteBackend, load_saved, remote_err};
 use crate::session::{DECIDE_PASS_BUDGET, MobileSession, SessionState, resolve_now};
@@ -113,6 +113,11 @@ fn seal(
     now: u64,
 ) -> Result<(SignedResponse, ApprovedRequest)> {
     let (request, shared) = verify_member_entry(engine, approvals, cache_key, entry, now)?;
+    if request.passkey().is_some() && allow_session {
+        return Err(MobileError::InvalidInput {
+            message: "passkey approval is one-time only".into(),
+        });
+    }
     let payload = if !allow {
         DecisionPayload::Deny
     } else {
@@ -136,7 +141,7 @@ fn seal(
         response,
         ApprovedRequest {
             request: request.clone(),
-            vault: entry.vault,
+            cache_key: cache_key.unwrap_or_else(|| approval_cache_key(request, entry.vault)),
             expires_unix: entry.signed.request.expires_unix,
         },
     ))
@@ -144,7 +149,7 @@ fn seal(
 
 struct ApprovedRequest {
     request: approve::ApprovalRequest,
-    vault: VaultId,
+    cache_key: ApprovalCacheKey,
     expires_unix: u64,
 }
 
@@ -289,6 +294,7 @@ impl MobileSession {
                     // while the presence check ran; deliver on every live path.
                     if let Some(current) = s.approvals.snapshots.get(&prepared.key) {
                         entry.source = current.source.clone();
+                        entry.vault = current.vault;
                     }
                     match &entry.source {
                         ApprovalSource::P2p { .. } => target.mailbox = None,
@@ -404,7 +410,7 @@ impl MobileSession {
         }
         self.commit_gen(generation)?
             .approvals
-            .mark_invalidated((approved.vault, parsed_id), approved.expires_unix);
+            .mark_invalidated(approved.cache_key, approved.expires_unix);
         Ok(())
     }
 }
@@ -466,6 +472,6 @@ pub(crate) fn decide_local(
         now,
     )?;
     s.approvals
-        .mark_invalidated((approved.vault, parsed_id), approved.expires_unix);
+        .mark_invalidated(approved.cache_key, approved.expires_unix);
     Ok(response)
 }

@@ -141,6 +141,7 @@ struct SettingsView: View {
             originDeviceId: String(repeating: "cd", count: 32), originDeviceName: "build-server",
             caller: "shuvbolt run", destination: "", carried: "Environment variable CF_API_TOKEN",
             command: "npm run deploy", purpose: "", isFuzzy: true,
+            isPasskey: false, rpId: nil, passkeyContext: nil, browserLabel: nil, uvRequired: false,
             candidates: candidates, exactItems: [], issuedUnix: now, expiresUnix: now + 240, viaP2p: true
         )
     }

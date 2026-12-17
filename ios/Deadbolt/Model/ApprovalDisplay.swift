@@ -13,13 +13,36 @@ struct ApprovalDisplay: Equatable {
     let headline: String
     let subheadline: String
     let destination: String?
+    let rpID: String?
+    let browser: String?
+    let sensitiveAction: Bool
+    let verificationReason: String
     let callerSupplied: [Quote]
 
     init(_ approval: MobilePendingApproval) {
-        // The desktop's wording (#384), so a request reads the same everywhere.
-        headline = "\(Self.clean(approval.originDeviceName, limit: 80)) is asking for a secret"
-        subheadline = "\(Self.clean(approval.vaultName, limit: 80)) vault"
-        let host = Self.clean(approval.destination, limit: 253)
+        func line(_ value: String) -> String {
+            Self.clean(value, limit: 80).replacingOccurrences(of: "\n", with: " ")
+        }
+        let device = line(approval.originDeviceName)
+        sensitiveAction = approval.isPasskey && approval.passkeyContext != "sign_in"
+        if approval.isPasskey {
+            headline = sensitiveAction ? "Re-authenticate with a passkey" : "Sign in with a passkey"
+            subheadline = "Requested by \(device)"
+            rpID = approval.rpId.map { Self.clean($0, limit: 253) }
+            browser = approval.browserLabel.map { Self.clean($0, limit: 80) }
+            let rp = rpID ?? ""
+            verificationReason = sensitiveAction
+                ? String(localized: "Approve a potentially sensitive action on \(rp) from \(device)")
+                : String(localized: "Approve one passkey sign-in to \(rp) from \(device)")
+        } else {
+            headline = "\(device) is asking for a secret"
+            let vault = line(approval.vaultName)
+            subheadline = "\(vault) vault"
+            verificationReason = String(localized: "Allow \(device) to use \(vault)")
+            rpID = nil
+            browser = nil
+        }
+        let host = Self.clean(approval.destination, limit: approval.isPasskey ? 268 : 253)
         destination = host.isEmpty ? nil : host
         let queries = Array(Set((approval.candidates + approval.exactItems).map(\.query).filter { !$0.isEmpty })).sorted()
         callerSupplied = [

@@ -257,6 +257,16 @@ pub(super) fn shared_vaults_for(
     req: &ApprovalRequest,
     source_vault: VaultId,
 ) -> Vec<VaultId> {
+    if let Some(AskTargetSpec::Passkey { candidates, .. }) = req.passkey() {
+        let shared = shared_vaults_for_p2p(engine, req);
+        return if shared.contains(&source_vault)
+            && candidates.iter().any(|c| c.vault == source_vault)
+        {
+            shared
+        } else {
+            Vec::new()
+        };
+    }
     engine
         .vaults
         .values()
@@ -274,7 +284,7 @@ pub(super) fn shared_vaults_for(
 /// honouring an explicit `vault_hint`. Used for requests that arrive over the
 /// transport with no mailbox to name a single source vault.
 pub(super) fn shared_vaults_for_p2p(engine: &Engine, req: &ApprovalRequest) -> Vec<VaultId> {
-    engine
+    let shared: Vec<_> = engine
         .vaults
         .values()
         .filter(|v| {
@@ -283,5 +293,13 @@ pub(super) fn shared_vaults_for_p2p(engine: &Engine, req: &ApprovalRequest) -> V
                 && req.vault_hint.is_none_or(|vh| vh == v.id())
         })
         .map(Vault::id)
-        .collect()
+        .collect();
+    if let Some(AskTargetSpec::Passkey { candidates, .. }) = req.passkey()
+        && candidates
+            .iter()
+            .any(|candidate| !shared.contains(&candidate.vault))
+    {
+        return Vec::new();
+    }
+    shared
 }

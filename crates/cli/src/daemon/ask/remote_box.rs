@@ -33,6 +33,17 @@ pub(in crate::daemon::ask) struct Mailbox {
     pub key: EpochKey,
 }
 
+pub(super) fn shares_passkey_vaults(
+    s: &super::super::session::Session,
+    vaults: &HashSet<VaultId>,
+    device: &DeviceId,
+) -> bool {
+    vaults.iter().all(|vid| {
+        s.held(vid)
+            .is_some_and(|v| v.is_member(&s.id) && v.is_member(device))
+    })
+}
+
 /// Both delivery planes for one approval exchange.
 pub(super) struct Planes {
     node: deadbolt_net::Node,
@@ -52,6 +63,27 @@ impl Planes {
             peers,
             mailboxes: Daemon::approval_mailboxes_in(s, vault_hint).unwrap_or_default(),
         }
+    }
+
+    pub(super) fn retain_passkey_mailboxes(
+        &mut self,
+        s: &super::super::session::Session,
+        vaults: &HashSet<VaultId>,
+    ) {
+        self.mailboxes.retain(|m| {
+            vaults.contains(&m.vault)
+                && s.held(&m.vault).is_some_and(|vault| {
+                    vault
+                        .members()
+                        .all(|device| shares_passkey_vaults(s, vaults, &device))
+                        && vault.members().any(|device| device != s.id)
+                })
+        });
+        self.mailboxes.sort_by_key(|m| m.vault);
+        // One mailbox copy is enough: everyone with access to any eligible
+        // mailbox belongs to every offered vault. Polling several copies could
+        // present one signed request under several mailbox identities.
+        self.mailboxes.truncate(1);
     }
 
     pub(super) fn is_empty(&self) -> bool {
