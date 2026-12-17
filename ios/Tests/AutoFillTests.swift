@@ -224,9 +224,7 @@ final class AutoFillTests: XCTestCase {
         let unlocked = await model.unlock(passphrase: Self.passphrase)
         XCTAssertTrue(unlocked)
 
-        let enteredPeerSync = await Task.detached {
-            peerSyncStarted.wait(timeout: .now() + 10) == .success
-        }.value
+        let enteredPeerSync = await Self.waitForSemaphore(peerSyncStarted)
         XCTAssertTrue(enteredPeerSync, "unlock should enter peer sync after local publish")
 
         // While peer sync is still blocked, AutoFill already has vaults.json, a valid
@@ -288,9 +286,7 @@ final class AutoFillTests: XCTestCase {
         let unlocked = await model.unlock(passphrase: Self.passphrase)
         XCTAssertTrue(unlocked)
 
-        let finishedPeers = await Task.detached {
-            peerSyncDone.wait(timeout: .now() + 10) == .success
-        }.value
+        let finishedPeers = await Self.waitForSemaphore(peerSyncDone)
         XCTAssertTrue(finishedPeers)
         try await waitUntil { !model.isSyncing }
 
@@ -340,9 +336,7 @@ final class AutoFillTests: XCTestCase {
         let unlocked = await model.unlock(passphrase: Self.passphrase)
         XCTAssertTrue(unlocked)
 
-        let enteredFirstPhase = await Task.detached {
-            firstSaveStarted.wait(timeout: .now() + 10) == .success
-        }.value
+        let enteredFirstPhase = await Self.waitForSemaphore(firstSaveStarted)
         XCTAssertTrue(enteredFirstPhase, "unlock should enter the initial publish phase of the remote sync")
 
         // Scheduling a local-only edit refresh while Phase 1 is in flight must not
@@ -363,6 +357,17 @@ final class AutoFillTests: XCTestCase {
     }
 
     // MARK: Helpers
+
+    nonisolated private static func waitForSemaphore(
+        _ semaphore: DispatchSemaphore,
+        seconds: TimeInterval = 10
+    ) async -> Bool {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: semaphore.wait(timeout: .now() + seconds) == .success)
+            }
+        }
+    }
 
     private func seedVaultWithLogin() throws -> String {
         let session = try MobileSession.setupSplit(
