@@ -54,6 +54,15 @@ impl Planes {
         }
     }
 
+    pub(super) fn retain_mailboxes(&mut self, eligible: impl Fn(VaultId) -> bool) {
+        self.mailboxes.retain(|m| eligible(m.vault));
+        self.mailboxes.sort_by_key(|m| m.vault);
+        // One mailbox copy is enough: everyone with access to any eligible
+        // mailbox belongs to every offered vault. Polling several copies could
+        // present one signed request under several mailbox identities.
+        self.mailboxes.truncate(1);
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.peers.is_empty() && self.mailboxes.is_empty()
     }

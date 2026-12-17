@@ -81,6 +81,28 @@ fn value(reg: &Register<Option<FieldValue>>) -> Option<&FieldValue> {
 }
 
 impl super::Vault {
+    /// Returns the public account name and credential ID for a live passkey.
+    /// Approval never needs to materialize the private-key field.
+    pub fn passkey_account(&self, id: &ItemId, rp_id: &str) -> Option<(&str, &str)> {
+        let state = self.state.items.get(id)?;
+        if !self.known(id, state) || state.deleted() || kind(state) != "passkey" {
+            return None;
+        }
+        let text = |name| {
+            state
+                .fields
+                .get(name)
+                .and_then(value)
+                .filter(|field| field.kind == "text")
+                .map(|field| field.value.as_str())
+        };
+        if text("rp-id") != Some(rp_id) {
+            return None;
+        }
+        let credential_id = text("credential-id").filter(|id| !id.is_empty())?;
+        Some((text("username").unwrap_or_default(), credential_id))
+    }
+
     /// A known item kind on a credential ID, never a device's push record.
     pub(super) fn known(&self, id: &ItemId, state: &ItemState) -> bool {
         !self.push_records.contains(id)

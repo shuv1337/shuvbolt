@@ -105,12 +105,34 @@ impl AskHub {
         }
     }
 
-    pub(super) fn choose(&self, id: &str, chosen: &[ChosenTarget]) -> Result<()> {
+    pub(super) fn offer_passkey_candidates(&self, id: &str, candidates: Vec<AskCandidate>) {
+        if let Some(a) = lock(&self.state).local_mut(id) {
+            a.passkey = true;
+            a.candidates = candidates;
+        }
+    }
+
+    pub(super) fn decide_local_allow(
+        &self,
+        id: &str,
+        decision: AskDecision,
+        chosen: Vec<ChosenTarget>,
+    ) -> Result<Option<OutFlightMeta>> {
         let mut state = lock(&self.state);
         let a = state.local_mut(id).ok_or_else(withdrawn)?;
-        check_choice(&a.candidates, chosen)?;
-        a.chosen = chosen.to_vec();
-        Ok(())
+        if a.locked_start {
+            return Err(fail(
+                ErrorCode::Busy,
+                "unlock Shuvbolt before approving this request",
+            ));
+        }
+        if decision == AskDecision::AllowSession && a.passkey {
+            return Err(fail(ErrorCode::Denied, "passkey approval is one-time only"));
+        }
+        check_choice(&a.candidates, &chosen)?;
+        let mut a = state.take_local(id).ok_or_else(withdrawn)?;
+        a.chosen = chosen;
+        Ok(a.settle(Outcome::Decided(decision), None))
     }
 
     pub(super) fn attach_flight(&self, id: &str, flight: OutFlight) -> bool {
@@ -196,6 +218,9 @@ impl AskHub {
             return Ok(None);
         }
         let a = state.incoming_mut(id, None).ok_or_else(withdrawn)?;
+        if decision == AskDecision::AllowSession && a.remote.signed.request.passkey().is_some() {
+            return Err(fail(ErrorCode::Denied, "passkey approval is one-time only"));
+        }
         if a.deciding {
             return Err(fail(
                 ErrorCode::Busy,
@@ -252,7 +277,10 @@ impl AskHub {
             return None;
         };
         let flight = a.flight.as_ref()?;
-        if flight.origin_epoch != session_epoch || &flight.meta.req_hash != req_hash {
+        if flight.origin_epoch != session_epoch
+            || &flight.meta.req_hash != req_hash
+            || Instant::now() >= flight.meta.expires_at
+        {
             return None;
         }
         let (outcome, granted, extra) = match f(&flight.meta, &flight.kem_sk, a.expected.as_deref())
@@ -399,6 +427,7 @@ impl AskHub {
             waiters: 1,
             candidates: Vec::new(),
             chosen: Vec::new(),
+            passkey: false,
             flight: None,
         }));
         Ok((id, rx, true))
@@ -458,7 +487,12 @@ impl Drop for AskGuard<'_> {
         if cleared {
             self.daemon.watchers.clear_ask(self.id.clone());
             if let Some(meta) = meta {
-                self.daemon.retire_flight(meta, WithdrawReason::Cancelled);
+                let reason = if Instant::now() >= meta.expires_at {
+                    WithdrawReason::Expired
+                } else {
+                    WithdrawReason::Cancelled
+                };
+                self.daemon.retire_flight(meta, reason);
             }
         }
     }

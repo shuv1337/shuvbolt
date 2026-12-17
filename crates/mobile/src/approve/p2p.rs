@@ -13,8 +13,8 @@ use deadbolt_net::PeerId;
 
 use super::candidates::shared_vaults_for_p2p;
 use super::{
-    ApprovalCacheKey, ApprovalSource, ApprovalState, CachedApproval, cache_new, pending_item,
-    resolve_live, verify_member_entry,
+    ApprovalCacheKey, ApprovalSource, ApprovalState, CachedApproval, approval_cache_key, cache_new,
+    pending_item, resolve_live, verify_member_entry,
 };
 use crate::session::SessionState;
 use crate::types::{MobileError, MobilePendingApproval, Result};
@@ -88,7 +88,7 @@ pub(crate) fn ingest_request(
         .ok_or_else(|| MobileError::Conflict {
             message: "approval request has no shared vault".into(),
         })?;
-    let key = (primary, request.req_id);
+    let key = approval_cache_key(&request, primary);
     let poisoned = s
         .approvals
         .snapshots
@@ -232,7 +232,7 @@ pub(crate) fn collect_pending(
         let Some(entry) = approvals.snapshots.get(&key).cloned() else {
             continue;
         };
-        let Some(vault) = engine.held(&key.0) else {
+        let Some(vault) = engine.held(&entry.vault) else {
             approvals.mark_invalidated(key, entry.signed.request.expires_unix);
             continue;
         };

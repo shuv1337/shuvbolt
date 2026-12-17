@@ -1,17 +1,15 @@
 //! Incoming cross-device approval handling: active shared-vault authorization,
 //! daemon-owned expiry timers, mandatory Touch ID UV on `Allow`, and signed
 //! remote `Deny` responses.
-use deadbolt_core::{
-    ItemId,
-    approve::{
-        ApprovedGrant, DecisionPayload, MAX_TITLE_BYTES, SignedRequest, SignedResponse,
-        parse_destinations,
-    },
+use deadbolt_core::approve::{
+    ApprovedGrant, DecisionPayload, MAX_TITLE_BYTES, PasskeyContext, SignedRequest, SignedResponse,
+    parse_destinations,
 };
 
 use super::remote_box::Planes;
 use super::*;
 use crate::daemon::short_id;
+use crate::protocol::AskConfirm;
 
 impl Daemon {
     pub(super) async fn on_incoming_request(
@@ -29,8 +27,15 @@ impl Daemon {
             if req.origin_device == s.id {
                 bail!("self request");
             }
-            let dests = parse_destinations(&req.destination)?;
-            let canonical_dest: Vec<&str> = dests.iter().map(|d| d.canonical.as_str()).collect();
+            let canonical_dest = if req.passkey().is_some() {
+                req.destination.clone()
+            } else {
+                parse_destinations(&req.destination)?
+                    .into_iter()
+                    .map(|d| d.canonical)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
             let shared_vaults: Vec<VaultId> = s
                 .vaults
                 .values()
@@ -38,17 +43,20 @@ impl Daemon {
                     v.is_member(&s.id)
                         && v.is_member(&req.origin_device)
                         && req.vault_hint.is_none_or(|vh| vh == v.id())
-                        && source_mailbox.is_none_or(|mb| mb == v.id())
+                        && (req.passkey().is_some() || source_mailbox.is_none_or(|mb| mb == v.id()))
                 })
                 .map(|v| v.id())
                 .collect();
-            if shared_vaults.is_empty() {
+            if shared_vaults.is_empty()
+                || source_mailbox.is_some_and(|vid| !shared_vaults.contains(&vid))
+            {
                 bail!("origin is not an active member of any shared vault");
             }
-            let resolved = if req
-                .specs
-                .iter()
-                .all(|sp| matches!(sp, AskTargetSpec::Fuzzy { .. }))
+            let resolved = if req.passkey().is_some()
+                || req
+                    .specs
+                    .iter()
+                    .all(|sp| matches!(sp, AskTargetSpec::Fuzzy { .. }))
             {
                 None
             } else {
@@ -69,15 +77,78 @@ impl Daemon {
                 &deadbolt_core::hex(&req.req_id),
                 &clean_text(&req.caller, 64, "Remote agent"),
                 &req.purpose,
-                &canonical_dest.join(", "),
+                &canonical_dest,
                 &req.carried,
                 &req.command,
             );
             card.origin_device = Some(origin_name.clone());
-            card.expires_secs = req
-                .expires_unix
-                .saturating_sub(now)
-                .clamp(1, ASK_TIMEOUT.as_secs()) as u32;
+            let mut passkey_accounts = Vec::new();
+            let passkey = if let Some(AskTargetSpec::Passkey {
+                origin,
+                rp_id,
+                context,
+                browser_label,
+                candidates,
+                ..
+            }) = req.passkey()
+            {
+                if source_mailbox.is_some_and(|vid| !candidates.iter().any(|c| c.vault == vid)) {
+                    bail!("passkey request has no candidate in its mailbox vault");
+                }
+                card.destination.clone_from(origin);
+                let offered = candidates
+                    .iter()
+                    .map(|candidate| {
+                        if !shared_vaults.contains(&candidate.vault) {
+                            bail!("passkey vault is not shared with the requester");
+                        }
+                        let vault = s.held_vault(&candidate.vault)?;
+                        let (title, credential_id) = deadbolt_engine::passkeys::approval_candidate(
+                            vault,
+                            candidate.item,
+                            rp_id,
+                        )
+                        .ok_or_else(|| anyhow!("offered passkey is unavailable for this RP ID"))?;
+                        let target = passkey_choice(candidate.vault, candidate.item);
+                        passkey_accounts.push((target.clone(), title.clone(), credential_id));
+                        Ok(AskCandidate {
+                            target,
+                            title,
+                            vault_name: clean_text(vault.name(), 80, ""),
+                            detail: String::new(),
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                card.expires_secs = (req.expires_unix - now) as u32;
+                let mut prompt = card.prompt(
+                    browser_label.clone(),
+                    Vec::new(),
+                    String::new(),
+                    offered.clone(),
+                );
+                let (title, note) = match context {
+                    PasskeyContext::SignIn => (
+                        "Sign in with a passkey",
+                        "Approves one passkey assertion in the requesting browser.",
+                    ),
+                    PasskeyContext::Reauth | PasskeyContext::Uncertain => (
+                        "Re-authenticate with a passkey",
+                        "This may authorize a sensitive action in an existing session.",
+                    ),
+                };
+                prompt.confirm = Some(AskConfirm {
+                    title: title.into(),
+                    note: note.into(),
+                    allow: "Use passkey once".into(),
+                    username: None,
+                    saved_host: Some(rp_id.clone()),
+                    open_tab: None,
+                });
+                Some((offered, prompt))
+            } else {
+                card.expires_secs = (req.expires_unix - now).clamp(1, ASK_TIMEOUT.as_secs()) as u32;
+                None
+            };
             let remote = IncomingRemote {
                 signed: signed.clone(),
                 req_hash: req.request_hash(),
@@ -86,15 +157,17 @@ impl Daemon {
                 shared_vaults,
                 source_mailbox,
                 expected_targets: resolved.as_ref().map(|r| r.pairs.clone()),
+                passkey_accounts,
             };
-            Ok((remote, card, resolved))
+            Ok((remote, card, resolved, passkey))
         });
-        let Ok((remote, card, resolved)) = prepared else {
+        let Ok((remote, card, resolved, passkey)) = prepared else {
             return;
         };
-        let (candidates, prompt) = match &resolved {
-            Some(resolved) => (Vec::new(), card.exact(resolved)),
-            None => match self
+        let (candidates, prompt) = match (passkey, &resolved) {
+            (Some(passkey), _) => passkey,
+            (None, Some(resolved)) => (Vec::new(), card.exact(resolved)),
+            (None, None) => match self
                 .candidates_in(&remote.signed.request.specs, Some(&remote.shared_vaults))
             {
                 Ok(cands) if !cands.is_empty() => (cands.clone(), card.choose(cands)),
@@ -195,8 +268,13 @@ impl Daemon {
 
         if matches!(decision, AskDecision::AllowOnce | AskDecision::AllowSession) {
             // Mandatory Touch ID user verification before signing an Allow response!
+            let action = if remote.signed.request.passkey().is_some() {
+                "approve one passkey assertion"
+            } else {
+                "approve credential request"
+            };
             let reason = format!(
-                "approve credential request from {} for {}",
+                "{action} from {} for {}",
                 remote.origin_name, remote.signed.request.destination
             );
             let verified = self
@@ -263,6 +341,43 @@ impl Daemon {
             let dev_name = clean_text(&s.meta.device_name, 48, &short_id(s.id));
             let (payload, used, outcome) = if decision == AskDecision::Deny {
                 (DecisionPayload::Deny, Vec::new(), ActivityOutcome::Refused)
+            } else if let Some(AskTargetSpec::Passkey { rp_id, .. }) = req.passkey() {
+                let [choice] = chosen else {
+                    bail!("select one passkey");
+                };
+                let vault = VaultId::from_hex(&choice.vault)
+                    .ok_or_else(|| anyhow!("invalid passkey vault"))?;
+                let item = ItemId::from_hex(&choice.item_id)
+                    .ok_or_else(|| anyhow!("invalid passkey item"))?;
+                if decision != AskDecision::AllowOnce || !still_shared.contains(&vault) {
+                    bail!("selected passkey is no longer available for one-time approval");
+                }
+                let current = deadbolt_engine::passkeys::approval_candidate(
+                    s.held_vault(&vault)?,
+                    item,
+                    rp_id,
+                );
+                if !remote
+                    .passkey_accounts
+                    .iter()
+                    .any(|(target, label, credential_id)| {
+                        target == choice
+                            && current.as_ref().is_some_and(|(current_label, current_id)| {
+                                current_label == label && current_id == credential_id
+                            })
+                    })
+                {
+                    bail!("selected passkey has changed");
+                }
+                (
+                    DecisionPayload::AllowPasskey {
+                        vault,
+                        item,
+                        uv_verified: true,
+                    },
+                    Vec::new(),
+                    ActivityOutcome::Allowed,
+                )
             } else {
                 let resolved = if !chosen.is_empty() {
                     Self::resolve_chosen_in_session(s, &config, chosen, Some(&still_shared))?
@@ -311,14 +426,25 @@ impl Daemon {
                 return Err(withdrawn());
             }
             let peers = remote.origin_peer.iter().cloned().collect();
-            let planes = Planes::in_session(s, peers, req.vault_hint);
+            let mailbox = if req.passkey().is_some() {
+                remote.source_mailbox.or(req.vault_hint)
+            } else {
+                req.vault_hint
+            };
+            let mut planes = Planes::in_session(s, peers, mailbox);
+            if let Some(AskTargetSpec::Passkey { candidates, .. }) = req.passkey() {
+                planes.retain_mailboxes(|vid| candidates.iter().any(|c| c.vault == vid));
+            }
             let verb = if decision == AskDecision::Deny {
                 "denied"
             } else {
                 "approved"
             };
             let caller = format!("{verb} on {dev_name} for {}", remote.origin_name);
-            let entry = remote_activity(&caller, now, &req.destination, &used, outcome);
+            let mut entry = remote_activity(&caller, now, &req.destination, &used, outcome);
+            if req.passkey().is_some() {
+                entry.command = "browser-passkey".into();
+            }
             Ok((planes, response, entry))
         })
     }

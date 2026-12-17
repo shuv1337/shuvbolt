@@ -4,6 +4,8 @@
 //! takes the one prompt slot an `ask` would, so it never stacks on top of
 //! one, and an explicit `Deny` cools it down for a minute as an `ask`'s does.
 
+use deadbolt_core::approve::{MAX_PASSKEY_LABEL_BYTES, PasskeyCandidate, PasskeyContext};
+
 use super::*;
 use crate::protocol::{AskConfirm, FillReason};
 
@@ -38,6 +40,14 @@ pub(in crate::daemon) struct Confirm<'a> {
     /// Selectable candidates when the person picks among 2+ saved logins right
     /// on the approval card (empty for single-item confirmations).
     pub candidates: Vec<AskCandidate>,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::daemon) struct PasskeyPrompt {
+    pub deadline: Instant,
+    pub context: PasskeyContext,
+    pub uv_required: bool,
+    pub can_verify: bool,
 }
 
 /// Holds the single active prompt slot across a locked-start `ask-locked`
@@ -236,16 +246,18 @@ impl Daemon {
         slot: Option<ConfirmSlot<'a>>,
         card: Confirm<'_>,
     ) -> Result<Option<ChosenTarget>> {
-        self.confirm_card(conv, slot, card, None).await
+        self.confirm_card(conv, slot, card, None)
+            .await
+            .map(|(choice, _)| choice)
     }
 
     pub(in crate::daemon) async fn confirm_passkey_on_card(
         self: &Arc<Self>,
         conv: &Conversation,
         card: Confirm<'_>,
-        deadline: Instant,
-    ) -> Result<Option<ChosenTarget>> {
-        self.confirm_card(conv, None, card, Some(deadline)).await
+        passkey: PasskeyPrompt,
+    ) -> Result<(Option<ChosenTarget>, Option<RemotePasskey>)> {
+        self.confirm_card(conv, None, card, Some(passkey)).await
     }
 
     async fn confirm_card<'a>(
@@ -253,8 +265,8 @@ impl Daemon {
         conv: &Conversation,
         slot: Option<ConfirmSlot<'a>>,
         card: Confirm<'_>,
-        passkey_deadline: Option<Instant>,
-    ) -> Result<Option<ChosenTarget>> {
+        passkey: Option<PasskeyPrompt>,
+    ) -> Result<(Option<ChosenTarget>, Option<RemotePasskey>)> {
         let has_candidates = !card.candidates.is_empty();
         let mut slot = match slot {
             Some(mut existing) => {
@@ -306,9 +318,60 @@ impl Daemon {
             }
         };
         {
+            let fanout = passkey
+                .map(|passkey| -> Result<_> {
+                    let candidates = card
+                        .candidates
+                        .iter()
+                        .map(|c| {
+                            Ok(PasskeyCandidate {
+                                vault: VaultId::from_hex(&c.target.vault)
+                                    .ok_or_else(|| anyhow!("invalid passkey vault"))?,
+                                item: ItemId::from_hex(&c.target.item_id)
+                                    .ok_or_else(|| anyhow!("invalid passkey item"))?,
+                                label: wire_text(&c.title, MAX_PASSKEY_LABEL_BYTES, "Passkey"),
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let vault_hint = candidates
+                        .first()
+                        .map(|c| c.vault)
+                        .filter(|first| candidates.iter().all(|c| c.vault == *first));
+                    Ok((
+                        vault_hint,
+                        Fanout {
+                            specs: vec![AskTargetSpec::Passkey {
+                                origin: card.destination.into(),
+                                rp_id: card
+                                    .saved_host
+                                    .ok_or_else(|| anyhow!("missing passkey RP ID"))?
+                                    .into(),
+                                context: passkey.context,
+                                browser_label: wire_text(
+                                    card.service,
+                                    MAX_PASSKEY_LABEL_BYTES,
+                                    "Browser",
+                                ),
+                                uv_required: passkey.uv_required,
+                                candidates,
+                            }],
+                            destination: card.destination.into(),
+                            carried: String::new(),
+                            command: String::new(),
+                            caller: card.caller.into(),
+                            purpose: card.purpose.into(),
+                        },
+                    ))
+                })
+                .transpose()?;
             let title = clean_text(card.service, 80, "browser");
             let (items, candidates) = if has_candidates {
-                self.ask.offer_candidates(&slot.id, card.candidates.clone());
+                if passkey.is_some() {
+                    self.ask
+                        .offer_passkey_candidates(&slot.id, card.candidates.clone());
+                } else {
+                    self.ask.offer_candidates(&slot.id, card.candidates.clone());
+                }
                 (Vec::new(), card.candidates)
             } else {
                 (
@@ -332,25 +395,52 @@ impl Daemon {
                 raw.map(|s| clean_text(s, max, ""))
                     .filter(|s| !s.is_empty())
             };
-            if let Some(deadline) = passkey_deadline {
+            if let Some(passkey) = passkey {
                 shown.destination = card.destination.to_owned();
-                shown.expires_secs = shown.expires_secs.min(
-                    u32::try_from(deadline.saturating_duration_since(Instant::now()).as_secs())
-                        .unwrap_or(u32::MAX),
-                );
+                shown.expires_secs = passkey
+                    .deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_secs()
+                    .max(1) as u32;
             }
             shown.confirm = Some(AskConfirm {
                 title: clean_text(card.title, 80, "Approve"),
                 note: clean_text(card.note, 180, ""),
                 allow: clean_text(card.allow, 24, "Allow"),
                 username: opt_text(card.username, 96),
-                saved_host: opt_text(
-                    card.saved_host,
-                    if passkey_deadline.is_some() { 253 } else { 80 },
-                ),
+                saved_host: opt_text(card.saved_host, if passkey.is_some() { 253 } else { 80 }),
                 open_tab: opt_text(card.open_tab, 64),
             });
-            if !self.deliver_prompt_to_app(shown).await {
+            let (delivered, fanned_out) =
+                if let (Some(passkey), Some((vault_hint, fanout))) = (passkey, fanout) {
+                    // Stop waiting for the app to launch as soon as either side settles.
+                    tokio::join!(
+                        async {
+                            tokio::select! {
+                                biased;
+                                _ = slot.rx.wait_for(Option::is_some) => false,
+                                delivered = self.deliver_prompt_to_app(shown) => delivered,
+                            }
+                        },
+                        self.fanout_ask(&slot.id, vault_hint, &fanout, Some(passkey.deadline)),
+                    )
+                } else {
+                    (self.deliver_prompt_to_app(shown).await, false)
+                };
+            if delivered && passkey.is_some() && slot.rx.borrow().is_some() {
+                self.watchers.clear_ask(slot.id.clone());
+            }
+            if passkey.is_some_and(|p| p.uv_required && !p.can_verify)
+                && !fanned_out
+                && slot.rx.borrow().is_none()
+            {
+                self.settle_ask(&slot.id, Outcome::Cancelled);
+                return Err(fail(
+                    ErrorCode::InteractionRequired,
+                    "no remote device can verify this passkey request",
+                ));
+            }
+            if !delivered && !fanned_out && slot.rx.borrow().is_none() {
                 self.settle_ask(&slot.id, Outcome::Cancelled);
                 return Err(fail(
                     ErrorCode::InteractionRequired,
@@ -359,17 +449,24 @@ impl Daemon {
             }
         }
         let settled = self
-            .wait_for_settlement(conv, &slot.id, &mut slot.rx, None)
+            .wait_for_settlement(
+                conv,
+                &slot.id,
+                &mut slot.rx,
+                None,
+                passkey.map(|p| p.deadline),
+            )
             .await?;
         match settled.outcome {
-            Outcome::Decided(AskDecision::AllowSession) if passkey_deadline.is_some() => {
+            Outcome::RemotePasskey(approval) => Ok((Some(approval.choice()), Some(approval))),
+            Outcome::Decided(AskDecision::AllowSession) if passkey.is_some() => {
                 Err(fail(ErrorCode::Denied, "passkey approval is one-time only"))
             }
             Outcome::Decided(AskDecision::AllowOnce | AskDecision::AllowSession) => {
                 if has_candidates && settled.chosen.len() != 1 {
                     return Err(fail(ErrorCode::Cancelled, "no login selected"));
                 }
-                Ok(settled.chosen.into_iter().next())
+                Ok((settled.chosen.into_iter().next(), None))
             }
             Outcome::Decided(AskDecision::Deny) => {
                 self.ask.note_denied(&slot.scope, Instant::now());

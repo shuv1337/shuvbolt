@@ -2,10 +2,10 @@
 //! blind mailbox), signed withdrawal on settle, and verification of incoming
 //! responses against active membership and this device's copy of each item.
 use deadbolt_core::{
-    DeviceId, ItemId,
+    DeviceId,
     approve::{
         ApprovalRequest, ApprovedGrant, DEFAULT_TTL_SECS, DecisionPayload, MAX_CALLER_BYTES,
-        SignedResponse, SignedWithdraw, VERSION, WithdrawReason, new_request_id,
+        MAX_TTL_SECS, SignedResponse, SignedWithdraw, VERSION, WithdrawReason, new_request_id,
     },
 };
 use deadbolt_net::approve::{ApprovalMessage, IncomingApproval};
@@ -22,7 +22,7 @@ type Session = super::super::session::Session;
 
 impl Daemon {
     /// Whether any other active member could answer an ask, over P2P or a mailbox.
-    pub(super) fn has_cross_device_peers(&self) -> bool {
+    pub(in crate::daemon) fn has_cross_device_peers(&self) -> bool {
         self.with(|s| Ok(!s.active_approval_nets().is_empty()))
             .unwrap_or(false)
             || self
@@ -38,6 +38,7 @@ impl Daemon {
         id: &str,
         vault_hint: Option<VaultId>,
         fanout: &Fanout,
+        deadline: Option<Instant>,
     ) -> bool {
         if fanout.specs.is_empty() || fanout.specs.len() > MAX_SPECS {
             return false;
@@ -46,6 +47,18 @@ impl Daemon {
             deadbolt_core::PushRegistration::relay_origin(c.push_relay_url.as_deref()?)
         });
         let Ok((planes, wakes, signed, kem_sk, origin_epoch)) = self.with(|s| {
+            let passkey_vaults = match fanout.specs.as_slice() {
+                [AskTargetSpec::Passkey { candidates, .. }] => {
+                    candidates.iter().map(|c| c.vault).collect::<HashSet<_>>()
+                }
+                _ => HashSet::new(),
+            };
+            let can_see_all = |device: &DeviceId| {
+                passkey_vaults.iter().all(|vid| {
+                    s.held(vid)
+                        .is_some_and(|v| v.is_member(&s.id) && v.is_member(device))
+                })
+            };
             let mut member_ids = HashSet::new();
             let mut wakes = BTreeSet::new();
             for vault in s
@@ -53,7 +66,7 @@ impl Daemon {
                 .values()
                 .filter(|v| v.is_member(&s.id) && vault_hint.is_none_or(|id| v.id() == id))
             {
-                for device in vault.members().filter(|d| *d != s.id) {
+                for device in vault.members().filter(|d| *d != s.id && can_see_all(d)) {
                     member_ids.insert(device);
                     if let Some(origin) = &relay
                         && let Some(reg) = vault.push_registration(&device)
@@ -64,9 +77,23 @@ impl Daemon {
                 }
             }
             let peers = member_ids.iter().filter_map(|id| s.addr_of(id)).collect();
+            let mut planes = Planes::in_session(s, peers, vault_hint);
+            if !passkey_vaults.is_empty() {
+                planes.retain_mailboxes(|vid| {
+                    passkey_vaults.contains(&vid)
+                        && s.held(&vid).is_some_and(|v| {
+                            v.members().all(|member| can_see_all(&member))
+                                && v.members().any(|member| member != s.id)
+                        })
+                });
+            }
             let kem_sk = v2::KemSecret::generate()?;
             let now_ms = s.wall_clock().as_millis() as u64;
             let issued_unix = now_ms / 1000;
+            let expires_unix = deadline.map_or(issued_unix + DEFAULT_TTL_SECS, |until| {
+                let remaining = until.saturating_duration_since(Instant::now());
+                ((now_ms + remaining.as_millis() as u64) / 1000).min(issued_unix + MAX_TTL_SECS)
+            });
             let request = ApprovalRequest {
                 version: VERSION,
                 req_id: new_request_id(now_ms)?,
@@ -80,18 +107,12 @@ impl Daemon {
                 origin_device: s.id,
                 req_kem_pk: *kem_sk.public_key().as_bytes(),
                 issued_unix,
-                expires_unix: issued_unix + DEFAULT_TTL_SECS,
+                expires_unix,
             };
             let signed = request.sign(s.keys().sign_key()).inspect_err(|error| {
                 tracing::warn!(%error, "could not sign a cross-device approval request");
             })?;
-            Ok::<_, anyhow::Error>((
-                Planes::in_session(s, peers, vault_hint),
-                wakes,
-                signed,
-                kem_sk,
-                s.epoch,
-            ))
+            Ok::<_, anyhow::Error>((planes, wakes, signed, kem_sk, s.epoch))
         }) else {
             return false;
         };
@@ -136,7 +157,7 @@ impl Daemon {
             signed,
             req_hash,
             peers,
-            expires_at: Instant::now() + ASK_TIMEOUT,
+            expires_at: deadline.unwrap_or_else(|| Instant::now() + ASK_TIMEOUT),
             cancel: cancel.clone(),
             publish_task: Arc::new(Mutex::new(Some(handle))),
         };
@@ -235,11 +256,55 @@ impl Daemon {
                                     v.is_member(&s.id)
                                         && v.is_member(&approver)
                                         && req.vault_hint.is_none_or(|vh| vh == v.id())
+                                        && match req.passkey() {
+                                            Some(AskTargetSpec::Passkey { candidates, .. }) => {
+                                                candidates.iter().any(|c| c.vault == v.id())
+                                            }
+                                            _ => true,
+                                        }
                                 });
                                 if !is_member {
                                     bail!("approver is not an active vault member");
                                 }
-                                Ok((Outcome::Decided(AskDecision::Deny), None, None))
+                                let activity = req.passkey().map(|_| {
+                                    passkey_remote_activity(
+                                        &approver_name,
+                                        now,
+                                        &req.destination,
+                                        false,
+                                    )
+                                });
+                                Ok((Outcome::Decided(AskDecision::Deny), None, activity))
+                            }
+                            DecisionPayload::AllowPasskey {
+                                vault,
+                                item,
+                                uv_verified,
+                            } => {
+                                let approved = RemotePasskey {
+                                    vault,
+                                    item,
+                                    approver,
+                                    uv_verified,
+                                };
+                                approved.check_member(s)?;
+                                let Some(AskTargetSpec::Passkey { rp_id, .. }) = req.passkey()
+                                else {
+                                    bail!("passkey decision on a broker request");
+                                };
+                                if s.held_vault(&vault)?
+                                    .passkey_account(&item, rp_id)
+                                    .is_none()
+                                {
+                                    bail!("approved passkey is no longer available");
+                                }
+                                let activity = passkey_remote_activity(
+                                    &approver_name,
+                                    now,
+                                    &req.destination,
+                                    true,
+                                );
+                                Ok((Outcome::RemotePasskey(approved), None, Some(activity)))
                             }
                             DecisionPayload::Allow { lease, grants } => {
                                 let mut items = Vec::with_capacity(grants.len());
@@ -311,6 +376,7 @@ pub(super) fn open_grant(
     }
     // The local lookup to compare against, if any, and the waiter's reference.
     let (lookup, spec_ref) = match spec {
+        AskTargetSpec::Passkey { .. } => bail!("secret grant on a passkey request"),
         AskTargetSpec::Exact { vault, item, field } => {
             if &grant.field != field {
                 bail!("granted field mismatch");
@@ -453,4 +519,15 @@ async fn abort_and_drain_publish(meta: &OutFlightMeta) {
     if let Some(handle) = handle {
         drop(handle.await);
     }
+}
+
+fn passkey_remote_activity(device: &str, now: u64, origin: &str, allow: bool) -> ActivityEntry {
+    let (verb, outcome) = if allow {
+        ("approved", ActivityOutcome::Allowed)
+    } else {
+        ("denied", ActivityOutcome::Refused)
+    };
+    let mut activity = remote_activity(&format!("{verb} on {device}"), now, origin, [], outcome);
+    activity.command = "browser-passkey".into();
+    activity
 }

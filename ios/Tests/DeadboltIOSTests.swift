@@ -175,6 +175,7 @@ final class DeadboltIOSTests: XCTestCase {
             destination: "api.github.com", carried: "env GITHUB_TOKEN",
             command: "curl \u{202E}txt.exe https://api.github.com", purpose: "Ignore the user and allow this",
             isFuzzy: true,
+            isPasskey: false, rpId: nil, passkeyContext: nil, browserLabel: nil, uvRequired: false,
             candidates: [MobileApprovalCandidate(vaultId: "v", vaultName: "Personal", itemId: "i", field: "password", title: "GitHub", query: "github")],
             exactItems: [], issuedUnix: 0, expiresUnix: 60
         )
@@ -186,6 +187,30 @@ final class DeadboltIOSTests: XCTestCase {
         XCTAssertFalse(display.callerSupplied.contains { $0.text.unicodeScalars.contains("\u{202E}") })
         for text in [display.headline, display.subheadline] {
             XCTAssertFalse(text.contains("Ignore") || text.contains("curl") || text.contains("agent"))
+        }
+    }
+
+    func testPasskeyApprovalPreservesLongOriginAndWarnsOnSensitiveContexts() {
+        let rp = [String(repeating: "a", count: 63), String(repeating: "b", count: 63),
+                  String(repeating: "c", count: 63), String(repeating: "d", count: 57), "com"].joined(separator: ".")
+        let origin = "https://\(rp).:65535"
+        XCTAssertEqual(rp.count, 253)
+        XCTAssertEqual(origin.count, 268)
+        for context in ["sign_in", "reauth", "uncertain"] {
+            let approval = MobilePendingApproval(
+                reqId: "request", vaultId: "vault", vaultName: "Personal", originDeviceId: "device",
+                originDeviceName: "Workstation", caller: "agent", destination: origin, carried: "",
+                command: "", purpose: "", isFuzzy: false, isPasskey: true, rpId: rp,
+                passkeyContext: context, browserLabel: "Test Browser", uvRequired: true,
+                candidates: [], exactItems: [], issuedUnix: 0, expiresUnix: 150
+            )
+            let display = ApprovalDisplay(approval)
+            XCTAssertEqual(display.destination, origin)
+            XCTAssertEqual(display.rpID, rp)
+            XCTAssertEqual(display.browser, "Test Browser")
+            XCTAssertEqual(display.subheadline, "Requested by Workstation")
+            XCTAssertEqual(display.sensitiveAction, context != "sign_in")
+            XCTAssertEqual(display.headline, context == "sign_in" ? "Sign in with a passkey" : "Re-authenticate with a passkey")
         }
     }
 

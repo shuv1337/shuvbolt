@@ -572,6 +572,11 @@ pub struct MobilePendingApproval {
     /// Untrusted caller-supplied purpose string, stripped of control/bidi chars.
     pub purpose: String,
     pub is_fuzzy: bool,
+    pub is_passkey: bool,
+    pub rp_id: Option<String>,
+    pub passkey_context: Option<String>,
+    pub browser_label: Option<String>,
+    pub uv_required: bool,
     pub candidates: Vec<MobileApprovalCandidate>,
     pub exact_items: Vec<MobileApprovalCandidate>,
     pub issued_unix: u64,

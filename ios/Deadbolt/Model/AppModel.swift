@@ -1233,14 +1233,11 @@ final class AppModel {
     func decide(
         _ approval: MobilePendingApproval, allow: Bool, allowSession: Bool = false, chosen: [MobileApprovalChoice] = []
     ) async throws {
+        if approval.isPasskey && allowSession {
+            throw MobileError.InvalidInput(message: "Passkey approval is one-time only.")
+        }
         if allow {
-            // Names the asking device chose: one clean line in the system's prompt.
-            func line(_ text: String) -> String {
-                ApprovalDisplay.clean(text, limit: 80).replacingOccurrences(of: "\n", with: " ")
-            }
-            _ = try await Biometrics.verify(
-                reason: String(localized: "Allow \(line(approval.originDeviceName)) to use \(line(approval.vaultName))")
-            )
+            _ = try await Biometrics.verify(reason: ApprovalDisplay(approval).verificationReason)
         }
         let verified = allow
         try await run {

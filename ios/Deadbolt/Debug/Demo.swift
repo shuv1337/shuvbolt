@@ -156,6 +156,7 @@ enum Demo {
             originDeviceId: String(repeating: "ab", count: 32), originDeviceName: device,
             caller: "opencode", destination: "api.cloudflare.com", carried: "Authorization header",
             command: "wrangler deploy", purpose: "Deploy the site worker", isFuzzy: false,
+            isPasskey: false, rpId: nil, passkeyContext: nil, browserLabel: nil, uvRequired: false,
             candidates: [], exactItems: [candidate], issuedUnix: now, expiresUnix: now + 240
         )
     }

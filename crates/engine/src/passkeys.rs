@@ -5,7 +5,7 @@
 //! the daemon builds the client data from it (see docs/autofill.md).
 
 use anyhow::{Context, Result};
-use deadbolt_core::{Item, VaultId, passkeys as shared};
+use deadbolt_core::{Item, ItemId, Vault, VaultId, passkeys as shared};
 use deadbolt_proto::daemon::{ErrorCode, LoginRef, SitePasskey};
 
 use crate::autofill::{login_ref, resolve, value};
@@ -76,6 +76,15 @@ pub fn list(s: &Engine, origin: &str, rp: Option<&str>) -> Result<(String, Vec<S
         ))
     });
     Ok((rp, found.into_iter().map(|(_, p)| p).collect()))
+}
+
+/// Public metadata used to validate and display an offered remote passkey.
+pub fn approval_candidate(vault: &Vault, id: ItemId, rp_id: &str) -> Option<(String, String)> {
+    let (username, credential_id) = vault.passkey_account(&id, rp_id)?;
+    let name = deadbolt_core::approve::sanitize_untrusted_text(username, 68);
+    let name = if name.is_empty() { "Passkey" } else { &name };
+    let label = format!("{name} · {}", &id.to_string()[..6]);
+    Some((label, credential_id.to_owned()))
 }
 
 /// Refuses a registration when the site already has one of `exclude` here.

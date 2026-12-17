@@ -44,6 +44,10 @@ pub const MAX_QUERY_BYTES: usize = 512;
 pub const MAX_KIND_BYTES: usize = 64;
 /// Cap on an approved grant's display title.
 pub const MAX_TITLE_BYTES: usize = 256;
+pub const MAX_PASSKEY_ORIGIN_BYTES: usize = 268;
+pub const MAX_PASSKEY_RP_BYTES: usize = 253;
+pub const MAX_PASSKEY_LABEL_BYTES: usize = 80;
+pub const MAX_PASSKEY_CANDIDATES: usize = 64;
 
 pub const REQUEST_TAG: &[u8] = b"deadbolt/v2 approve request\0";
 pub const RESPONSE_TAG: &[u8] = b"deadbolt/v2 approve response\0";
@@ -82,6 +86,32 @@ pub enum AskTargetSpec {
         kind_hint: Option<String>,
         field_hint: Option<String>,
     },
+    Passkey {
+        origin: String,
+        rp_id: String,
+        context: PasskeyContext,
+        browser_label: String,
+        uv_required: bool,
+        candidates: Vec<PasskeyCandidate>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PasskeyContext {
+    SignIn,
+    Reauth,
+    Uncertain,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PasskeyCandidate {
+    #[serde(with = "wire::vault")]
+    pub vault: VaultId,
+    #[serde(with = "wire::item")]
+    pub item: ItemId,
+    pub label: String,
 }
 
 impl AskTargetSpec {
@@ -105,6 +135,31 @@ impl AskTargetSpec {
                     && valid_text(destination_host, 253, false)
                     && optional(kind_hint, MAX_KIND_BYTES)
                     && optional(field_hint, MAX_FIELD_BYTES)
+            }
+            Self::Passkey {
+                origin,
+                rp_id,
+                browser_label,
+                candidates,
+                ..
+            } => {
+                valid_text(origin, MAX_PASSKEY_ORIGIN_BYTES, false)
+                    && valid_text(rp_id, MAX_PASSKEY_RP_BYTES, false)
+                    && url::Url::parse(origin)
+                        .is_ok_and(|url| url.origin().ascii_serialization() == *origin)
+                    && crate::site::rp_id(origin, Some(rp_id)).as_ref() == Ok(rp_id)
+                    && valid_text(browser_label, MAX_PASSKEY_LABEL_BYTES, false)
+                    && !candidates.is_empty()
+                    && candidates.len() <= MAX_PASSKEY_CANDIDATES
+                    && candidates
+                        .iter()
+                        .all(|c| valid_text(&c.label, MAX_PASSKEY_LABEL_BYTES, false))
+                    && candidates
+                        .iter()
+                        .map(|c| (c.vault, c.item))
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len()
+                        == candidates.len()
             }
         };
         ok.then_some(()).ok_or(ApprovalError::Invalid)
@@ -134,6 +189,13 @@ pub struct ApprovalRequest {
 }
 
 impl ApprovalRequest {
+    pub fn passkey(&self) -> Option<&AskTargetSpec> {
+        match self.specs.as_slice() {
+            [spec @ AskTargetSpec::Passkey { .. }] => Some(spec),
+            _ => None,
+        }
+    }
+
     pub fn validate(&self) -> Result<(), ApprovalError> {
         if self.version != VERSION
             || self.specs.is_empty()
@@ -151,6 +213,30 @@ impl ApprovalRequest {
         {
             return Err(ApprovalError::Invalid);
         }
+        if self
+            .specs
+            .iter()
+            .any(|s| matches!(s, AskTargetSpec::Passkey { .. }))
+        {
+            match self.passkey() {
+                Some(AskTargetSpec::Passkey {
+                    origin, candidates, ..
+                }) if origin == &self.destination
+                    && candidates
+                        .iter()
+                        .all(|c| self.vault_hint.is_none_or(|v| v == c.vault)) => {}
+                _ => return Err(ApprovalError::Invalid),
+            }
+        } else {
+            self.validate_secret_destination()?;
+        }
+        if self.canonical_bytes().len() > MAX_REQUEST_BYTES {
+            return Err(ApprovalError::TooLarge);
+        }
+        Ok(())
+    }
+
+    fn validate_secret_destination(&self) -> Result<(), ApprovalError> {
         let dests = parse_destinations(&self.destination)?;
         let any_fuzzy = self
             .specs
@@ -167,9 +253,6 @@ impl ApprovalRequest {
             {
                 return Err(ApprovalError::Invalid);
             }
-        }
-        if self.canonical_bytes().len() > MAX_REQUEST_BYTES {
-            return Err(ApprovalError::TooLarge);
         }
         Ok(())
     }
@@ -275,11 +358,40 @@ pub enum DecisionPayload {
         lease: bool,
         grants: Vec<ApprovedGrant>,
     },
+    AllowPasskey {
+        #[serde(with = "wire::vault")]
+        vault: VaultId,
+        #[serde(with = "wire::item")]
+        item: ItemId,
+        uv_verified: bool,
+    },
     Deny,
 }
 
 impl DecisionPayload {
     fn validate(&self, request: &ApprovalRequest) -> Result<(), ApprovalError> {
+        if let Self::AllowPasskey {
+            vault,
+            item,
+            uv_verified,
+        } = self
+        {
+            return match request.passkey() {
+                Some(AskTargetSpec::Passkey {
+                    candidates,
+                    uv_required,
+                    ..
+                }) if (!uv_required || *uv_verified)
+                    && request.vault_hint.is_none_or(|hint| hint == *vault)
+                    && candidates
+                        .iter()
+                        .any(|c| c.vault == *vault && c.item == *item) =>
+                {
+                    Ok(())
+                }
+                _ => Err(ApprovalError::Invalid),
+            };
+        }
         if let Self::Allow { grants, .. } = self {
             if grants.len() != request.specs.len()
                 || grants.iter().any(|g| {
@@ -298,6 +410,7 @@ impl DecisionPayload {
                 let field = match spec {
                     AskTargetSpec::Exact { field, .. } => Some(field),
                     AskTargetSpec::Fuzzy { field_hint, .. } => field_hint.as_ref(),
+                    AskTargetSpec::Passkey { .. } => return Err(ApprovalError::Invalid),
                 };
                 if field.is_some_and(|f| f != &grant.field) {
                     return Err(ApprovalError::Invalid);

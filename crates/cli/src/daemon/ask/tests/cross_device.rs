@@ -65,6 +65,11 @@ pub(super) async fn pair_daemons(
     })
     .unwrap();
 
+    admit_test_peer(&a, &b, vault);
+    (a, b, vault, dir_a, dir_b)
+}
+
+pub(in crate::daemon) fn admit_test_peer(a: &Arc<Daemon>, b: &Arc<Daemon>, vault: VaultId) {
     let b_id = b.with(|s| Ok(s.id)).unwrap();
     let b_keys = b.with(|s| Ok(s.keys())).unwrap();
     let b_addr = b.with(|s| Ok(s.own_addr())).unwrap();
@@ -105,10 +110,11 @@ pub(super) async fn pair_daemons(
 
     a.start_approvals();
     b.start_approvals();
-    (a, b, vault, dir_a, dir_b)
 }
 
-pub(super) fn enable_mock_touch_id_with_key(daemon: &Arc<Daemon>) -> (Arc<AtomicUsize>, [u8; 32]) {
+pub(in crate::daemon) fn enable_mock_touch_id_with_key(
+    daemon: &Arc<Daemon>,
+) -> (Arc<AtomicUsize>, [u8; 32]) {
     let key = crate::disk::generate_biometric_key().unwrap();
     let mut token = Vec::from(crate::daemon::biometric::MAGIC.as_slice());
     token.extend_from_slice(&[1, 1]);

@@ -1005,7 +1005,7 @@ async fn multi_byte_caller_purpose_and_command_fit_wire_byte_caps() {
         caller: format!("{} · unverified", "🦀".repeat(64)),
         purpose: "字".repeat(400),
     };
-    assert!(origin.fanout_ask(&id, None, &fanout).await);
+    assert!(origin.fanout_ask(&id, None, &fanout, None).await);
     let meta = origin.ask.active_flight_meta().unwrap();
     let req = &meta.signed.request;
     assert_eq!(req.caller, "🦀".repeat(64));
@@ -1014,4 +1014,72 @@ async fn multi_byte_caller_purpose_and_command_fit_wire_byte_caps() {
     origin.retire_asks_for_shutdown().await;
     origin.lock().await;
     approver.lock().await;
+}
+
+#[tokio::test]
+async fn passkey_flight_rejects_a_signed_nonmember_and_the_desktop_hides_missing_candidates() {
+    use deadbolt_core::approve::{PasskeyCandidate, PasskeyContext};
+
+    let (origin, peer, vault, _da, _db) = pair_daemons("passkeys").await;
+    let destination = "https://example.com";
+    let missing = ItemId::from_bytes([0x71; 16]);
+    let fanout = Fanout {
+        specs: vec![AskTargetSpec::Passkey {
+            origin: destination.into(),
+            rp_id: "example.com".into(),
+            context: PasskeyContext::Uncertain,
+            browser_label: "Browser".into(),
+            uv_required: true,
+            candidates: vec![PasskeyCandidate {
+                vault,
+                item: missing,
+                label: "Untrusted label".into(),
+            }],
+        }],
+        destination: destination.into(),
+        carried: String::new(),
+        command: String::new(),
+        caller: "agent".into(),
+        purpose: String::new(),
+    };
+    let key = AskKey {
+        caller: "test".into(),
+        scope: "passkey".into(),
+    };
+    let (id, mut rx, _) = origin.ask.enter(key, false, None).unwrap();
+    assert!(origin.fanout_ask(&id, Some(vault), &fanout, None).await);
+    let meta = origin.ask.active_flight_meta().unwrap();
+    let now = origin.with(|s| Ok(s.now())).unwrap();
+    let outsider = deadbolt_core::DeviceSecret::from_bytes(&[0x72; 32]);
+    let denied =
+        SignedResponse::seal(&meta.signed.request, &DecisionPayload::Deny, &outsider, now).unwrap();
+    origin.on_approval_response(denied);
+    assert!(rx.borrow().is_none());
+    assert!(origin.ask.active_flight_meta().is_some());
+
+    let _app = peer.watchers.subscribe(true);
+    peer.on_incoming_request(meta.signed.clone(), None).await;
+    assert!(
+        !peer.ask.has_active(),
+        "missing candidate must never reach the card"
+    );
+
+    let denied = peer
+        .with(|s| {
+            Ok(SignedResponse::seal(
+                &meta.signed.request,
+                &DecisionPayload::Deny,
+                s.keys().sign_key(),
+                now,
+            )?)
+        })
+        .unwrap();
+    origin.on_approval_response(denied);
+    assert_eq!(
+        rx.borrow_and_update().as_ref().unwrap().outcome,
+        Outcome::Decided(AskDecision::Deny)
+    );
+    assert!(origin.ask.active_flight_meta().is_none());
+    origin.lock().await;
+    peer.lock().await;
 }

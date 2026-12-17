@@ -41,7 +41,7 @@ struct ApprovalBanner: View {
                         Text(device)
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
-                        Text("is asking for a secret")
+                        Text(approval.isPasskey ? "is requesting a passkey" : "is asking for a secret")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -74,7 +74,7 @@ struct ApprovalBanner: View {
                     open(request)
                 } label: {
                     Text(ApprovalDisplay.clean(request.originDeviceName, limit: 80))
-                    Text(ApprovalDisplay(request).subheadline)
+                    Text(request.isPasskey ? ApprovalDisplay(request).headline : ApprovalDisplay(request).subheadline)
                 }
             }
         } label: {
