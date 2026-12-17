@@ -743,6 +743,18 @@ impl Daemon {
                 )
                 .await
             }
+            Command::BrowserPasskey {
+                origin,
+                rp_id,
+                vault,
+                purpose,
+            } => {
+                self.browser_passkey(ctx.caller, ctx.conv, origin, rp_id, vault, purpose)
+                    .await
+            }
+            Command::BrowserPasskeyRedeem(redemption) => {
+                self.browser_passkey_redeem(ctx.conv, ctx.profile, &redemption)
+            }
             Command::BrowserFillStatus { request, wait } => {
                 self.browser_fill_status(ctx.conv, &request, wait).await
             }

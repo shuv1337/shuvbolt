@@ -78,7 +78,7 @@ export class Host implements VaultBackend {
     return () => this.hellos.delete(listener)
   }
 
-  /** Hears agent sign-in steps (`preflight`, `go`, `cancel`) pushed by `browser-host`. */
+  /** Hears agent sign-in and passkey steps pushed by `browser-host`. */
   onLogin(listener: (login: BrowserLogin) => void): () => void {
     this.logins.add(listener)
     return () => this.logins.delete(listener)
@@ -111,7 +111,7 @@ export class Host implements VaultBackend {
         return resolve()
       }
       this.port = port
-      port.onMessage.addListener((raw) => this.received(raw))
+      port.onMessage.addListener((raw) => { if (this.port === port) this.received(raw) })
       port.onDisconnect.addListener(() => {
         if (this.port !== port) return
         this.disconnected(chrome.runtime.lastError?.message ?? "Shuvbolt's browser helper stopped.")
@@ -229,6 +229,8 @@ export class Host implements VaultBackend {
     if (!message) return
     if (message.kind === "changed") return this.changed(message.change, message.touchIdReady === true)
     if (message.kind === "login") {
+      const step = message.login.step
+      if ((step === "passkey-probe" || step === "passkey-go") && !this.capabilities.includes("agent-passkey")) return
       for (const listener of this.logins) listener(message.login)
       return
     }

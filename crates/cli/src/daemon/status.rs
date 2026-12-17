@@ -96,6 +96,7 @@ impl Daemon {
             session.health_task.take();
             self.cancel_biometric_prompt();
             self.interrupt_op();
+            self.passkey_flights.on_lock();
             self.watchers.locked();
             // Keep the failed handle until explicit lock/unlock: recovery must
             // close the node/store and authenticate/replay, never reuse it.

@@ -28,3 +28,13 @@ assert check(command, "+AccountList {\n+    password: String,\n+},")
 assert check(command, field + "\n+unrelated: bool,")
 assert check("daemon/accounts.rs", "+pub password: String,")
 assert check("daemon/wire.rs", "+Accounts(super::accounts::Other),")
+
+passkey_cmd = (
+    "+BrowserPasskey {\n+ origin: String,\n+ rp_id: Option<String>,\n"
+    "+ vault: Option<String>,\n+ purpose: String,\n+},\n"
+    "+BrowserPasskeyRedeem(crate::daemon::PasskeyRedeem),"
+)
+assert not check(command, passkey_cmd)
+assert check(command, passkey_cmd + "\n+vault: Option<String>,")
+assert check("daemon/wire.rs", passkey_cmd)
+assert check(command, passkey_cmd.replace("purpose: String", "item: String"))

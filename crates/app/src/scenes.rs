@@ -897,6 +897,16 @@ pub(crate) const PANEL_SCENES: &[Scene] = &[
         s.search.focused = false;
         s.ask = Some(Ask::fixture_browser_fill_picker());
     }),
+    ("ask-browser-passkey", |s| {
+        panel_vault(s);
+        s.search.focused = false;
+        s.ask = Some(Ask::fixture_browser_passkey(false));
+    }),
+    ("ask-browser-passkey-reauth", |s| {
+        panel_vault(s);
+        s.search.focused = false;
+        s.ask = Some(Ask::fixture_browser_passkey(true));
+    }),
     // A browser profile asks to connect to Deadbolt for the first time.
     ("ask-browser-enroll", |s| {
         panel_vault(s);

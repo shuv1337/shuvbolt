@@ -10,10 +10,11 @@
 // can't reach: the toolbar popup for a modal call, the inline menu for an
 // autofill one.
 
+import { probePasskeyContext } from "./agent"
 import { CeremonySurface } from "./ceremony"
 import type { CredentialSignal, FieldRole, HookReply, MenuPasskey, PasskeyChoice, PasskeyPrompt, PasskeyReply, PickReply, ToBackground } from "../messages"
 import { IDENTIFIER_ROLES } from "../messages"
-import { isB64url, isRef, type Passkey, type PasskeysReply, type UserVerification, type ReplyFor, type RequestBody } from "../protocol"
+import { isB64url, isRef, type BrowserLogin, type LoginReport, type Passkey, type PasskeyCandidate, type PasskeyOptions as FrozenOptions, type PasskeyPin, type PasskeysReply, type UserVerification, type ReplyFor, type RequestBody } from "../protocol"
 import { frameChain, fromExtensionPage, loginFrameTop, newToken, sendToFrame, type FrameTarget } from "./frames"
 import { HostError, type VaultBackend } from "./backend"
 import { openPopupFor } from "./save"
@@ -74,7 +75,29 @@ interface CreateOptions extends CommonOptions {
 }
 
 /** A page's call, from the moment it arrives until it's answered. */
+interface Reservation {
+  request: string
+  watcher: string
+  redeeming: boolean
+  timer: ReturnType<typeof setTimeout>
+}
+
+interface Delivery {
+  request: string
+  target: FrameTarget
+  token: string
+  settle: (delivered: boolean) => void
+}
+
 interface Pending extends FrameTarget {
+  challenge?: string
+  modal?: {
+    nonce: string
+    options: FrozenOptions
+    deadline: number
+    keys: readonly Passkey[]
+  }
+  reservation?: Reservation
   key: string
   /** The relying party, once the daemon has said. */
   rpId: string
@@ -250,6 +273,7 @@ export class Passkeys {
   automaticSession?: (target: FrameTarget) => AbortSignal | undefined
   private pending = new Map<string, Pending>()
   private lists = new Map<string, Lister>()
+  private deliveries = new Map<string, Delivery>()
   private openPopup: NonNullable<PasskeyOptions["openPopup"]>
   private keepBadge: NonNullable<PasskeyOptions["keepBadge"]>
   private badge: NonNullable<PasskeyOptions["badge"]>
@@ -276,7 +300,15 @@ export class Passkeys {
     })
     chrome.webNavigation.onCommitted.addListener((d) => this.navigated(d))
     chrome.tabs.onRemoved.addListener((tabId) => this.forgetTab(tabId))
-    this.host.onChange((status) => void (status.state === "ready" && this.unlocked()))
+    this.host.onChange((status) => {
+      if (status.state === "ready") void this.unlocked()
+      else this.cancelAgentPasskeys()
+    })
+  }
+
+  cancelAgentPasskeys() {
+    for (const p of this.pending.values()) if (p.reservation) this.finish(p, fail("NotAllowedError"))
+    for (const delivery of this.deliveries.values()) delivery.settle(false)
   }
 
   private laterQueue: Promise<unknown> = Promise.resolve()
@@ -347,6 +379,14 @@ export class Passkeys {
       case "pk:get":
       case "pk:create":
         return this.request(message.type === "pk:get" ? "get" : "create", sender, message.request, message.options, message.allowed)
+      case "pk:delivered": {
+        if (!Number.isSafeInteger(message.request)) return false
+        const frame = this.frameOf(sender)
+        const delivery = this.deliveries.get(`${sender.documentId}:${message.request}`)
+        if (!("tabId" in frame) || !delivery || !samePin(frame, delivery.target) || message.token !== delivery.token) return false
+        delivery.settle(true)
+        return true
+      }
       case "pk:cancel":
         return this.cancelFrom(sender, message.request)
       case "pk:surface-choose":
@@ -407,6 +447,7 @@ export class Passkeys {
   private async start(p: Pending, kind: "get" | "create", raw: unknown): Promise<HookReply> {
     const options = parseOptions(kind, raw)
     if (!options) return FALLBACK
+    p.challenge = options.challenge
     // A call asking for client extension outputs Deadbolt doesn't make (`prf`,
     // a required `largeBlob`, enforced credProtect, ...) would get empty
     // results it can't use: the browser's own authenticator answers those. An
@@ -629,6 +670,12 @@ export class Passkeys {
       const passkey = passkeys.find((k) => k.ref === choice.ref)
       return passkey ? this.assert(p, passkey, o.challenge, o.rpId, o.userVerification, choice.passphrase) : Promise.resolve(fail("NotAllowedError"))
     }
+    p.modal = {
+      nonce: newToken(),
+      options: { challenge: o.challenge, allowCredentials: [...o.allow], userVerification: o.userVerification },
+      deadline: this.now() + o.timeout,
+      keys: passkeys.slice(),
+    }
     const choice = await this.ask(p, prompt, o.timeout, passphrase ? run : undefined)
     if (choice.action === "fallback") return FALLBACK
     const passkey = choice.action === "use" ? passkeys.find((k) => k.ref === choice.ref) : undefined
@@ -649,7 +696,7 @@ export class Passkeys {
   }
 
   /** The native daemon verifies there (Touch ID), not the extension. */
-  private ceremony<T extends "passkey-create" | "passkey-get">(p: Pending, body: Extract<RequestBody, { type: T }>): Promise<ReplyFor[T]> {
+  private ceremony<T extends "passkey-create" | "passkey-get" | "passkey-redeem">(p: Pending, body: Extract<RequestBody, { type: T }>): Promise<ReplyFor[T]> {
     let sentId: number | undefined
     return this.host
       .send(body, { timeout: CEREMONY_MS, onId: (id) => (p.hostId = sentId = id), signal: p.stop.signal })
@@ -685,8 +732,129 @@ export class Passkeys {
       if (run) p.attempt = (choice) => this.attempt(p, run, choice)
       p.timer = setTimeout(() => this.finish(p, fail("NotAllowedError")), ms)
       this.badge(p.tabId, "1")
-      void this.surface.open(p, prompt, () => { if (p.prompt?.id === prompt.id) void this.openPopup(p.tabId, () => p.prompt?.id === prompt.id) })
+      this.showPrompt(p, prompt)
     })
+  }
+
+  private showPrompt(p: Pending, prompt: PasskeyPrompt) {
+    const available = () => !p.reservation && p.prompt?.id === prompt.id
+    void this.surface.open(p, prompt, () => { if (available()) void this.openPopup(p.tabId, available) })
+  }
+
+  async agentStep(login: BrowserLogin): Promise<void> {
+    if (login.step === "cancel") {
+      for (const p of this.pending.values()) {
+        if (p.reservation?.request !== login.request) continue
+        if (p.reservation.redeeming) this.finish(p, fail("NotAllowedError"))
+        else this.release(p)
+      }
+      for (const delivery of this.deliveries.values()) if (delivery.request === login.request) delivery.settle(false)
+      return
+    }
+    if (!this.host.capabilities.includes("agent-passkey") || this.host.status.state !== "ready") return
+    if (login.step === "passkey-probe") return this.agentProbe(login)
+    if (login.step === "passkey-go") return this.agentRedeem(login)
+  }
+
+  private async agentProbe(login: Extract<BrowserLogin, { step: "passkey-probe" }>) {
+    const pending = [...this.pending.values()].filter((p) => p.frameId === 0 && p.origin === login.origin
+      && p.prompt?.kind === "get" && p.modal && !p.attempting && !p.automaticUsed
+      && (!login.rp_id || p.rpId === login.rp_id))
+    const [p] = pending
+    let candidate: PasskeyCandidate = { state: pending.length > 1 ? "ambiguous" : "none" }
+    if (pending.length === 1 && p?.prompt && p.modal && !p.reservation) {
+      const modal = p.modal
+      const reservation: Reservation = {
+        request: login.request, watcher: login.watcher, redeeming: false,
+        timer: setTimeout(() => this.finish(p, fail("NotAllowedError")), 60_000),
+      }
+      // No await before claiming the prompt. A click that already started
+      // signing cannot be claimed, and an old popup token can no longer pick.
+      p.reservation = reservation
+      this.surface.end(p.prompt.id)
+      this.promptChanged(p)
+      const context = await probePasskeyContext(p).catch(() => "uncertain" as const)
+      const same = p.reservation === reservation && await this.sameOrigin(p).catch(() => false)
+      if (!p.done && same && p.reservation === reservation && this.host.status.state === "ready") {
+        candidate = {
+          state: "one", pin: this.pin(p), nonce: modal.nonce, options: modal.options,
+          context, remaining_ms: Math.max(0, Math.floor(modal.deadline - this.now())),
+        }
+      } else if (p.reservation === reservation) {
+        this.finish(p, fail("NotAllowedError"))
+      }
+    }
+    const reported = await this.agentReport(login.request, { kind: "passkey-candidate", watcher: login.watcher, candidate })
+    // A lost acknowledgement does not tell us whether the daemon opened
+    // a card. End the call before any manual click could claim it again.
+    if (!reported && p?.reservation?.request === login.request) this.finish(p, fail("NotAllowedError"))
+  }
+
+  private pin(p: Pending): PasskeyPin {
+    const { tabId, frameId, documentId, origin, rpId } = p
+    return { tabId, frameId, documentId, origin, rpId }
+  }
+
+  private async agentRedeem(login: Extract<BrowserLogin, { step: "passkey-go" }>) {
+    const p = [...this.pending.values()].find((p) => p.reservation?.request === login.request)
+    const reserved = p?.reservation
+    const modal = p?.modal
+    if (!p || !modal || !reserved || reserved.redeeming) return
+    reserved.redeeming = true
+    try {
+      const key = modal.keys.find((key) => key.ref === login.ref)
+      if (!key || !samePin(p, login.pin) || p.rpId !== login.pin.rpId || modal.nonce !== login.nonce
+          || modal.deadline <= this.now()) throw GONE
+      await this.ready(p)
+      const signed = await this.ceremony(p, {
+        type: "passkey-redeem",
+        request: login.request, grant: login.grant, watcher: reserved.watcher,
+        pin: this.pin(p), nonce: modal.nonce, ref: key.ref, options: modal.options,
+      })
+      if (signed.credentialId !== key.credentialId || p.done) throw GONE
+      const { credentialId, clientDataJSON, authenticatorData, signature, userHandle } = signed
+      const token = newToken()
+      const received = new Promise<boolean>((resolve) => {
+        const timer = setTimeout(() => settle(false), 2_000)
+        const settle = (ok: boolean) => {
+          clearTimeout(timer)
+          this.deliveries.delete(p.key)
+          resolve(ok)
+        }
+        this.deliveries.set(p.key, { request: login.request, target: p, token, settle })
+      })
+      if (!await this.deliver(p, { credential: { credentialId, clientDataJSON, authenticatorData, signature, userHandle }, delivery: token })) {
+        this.deliveries.get(p.key)?.settle(false)
+        return
+      }
+      await this.agentReport(login.request, { kind: "passkey-result", watcher: reserved.watcher, state: await received ? "asserted" : "refused" })
+    } catch {
+      this.finish(p, fail("NotAllowedError"))
+    }
+  }
+
+  private agentReport(request: string, report: LoginReport): Promise<boolean> {
+    if (this.host.status.state !== "ready") return Promise.resolve(false)
+    return this.host.send({ type: "login-report", request, report }, { timeout: 3_000 }).then(() => true, () => false)
+  }
+
+  private promptChanged(p: Pending) {
+    void chrome.runtime.sendMessage({ type: "pk:changed", tabId: p.tabId }).catch(() => {})
+  }
+
+  private release(p: Pending) {
+    clearTimeout(p.reservation?.timer)
+    p.reservation = undefined
+    if (p.prompt && !p.done) {
+      this.promptChanged(p)
+      this.showPrompt(p, p.prompt)
+    }
+  }
+
+  agentNavigation(tabId: number, frameId: number) {
+    if (frameId !== 0) return
+    for (const p of this.pending.values()) if (p.tabId === tabId && p.reservation) this.finish(p, fail("NotAllowedError"))
+    for (const delivery of this.deliveries.values()) if (delivery.target.tabId === tabId) delivery.settle(false)
   }
 
   /**
@@ -727,7 +895,7 @@ export class Passkeys {
     }
     const kind = "attestationObject" in reply.credential ? "webauthn.create" : "webauthn.get"
     const data = clientData(reply.credential.clientDataJSON)
-    const fits = data?.type === kind && data.origin === p.origin && data.crossOrigin === false && !("topOrigin" in data)
+    const fits = data?.type === kind && data.challenge === p.challenge && data.origin === p.origin && data.crossOrigin === false && !("topOrigin" in data)
     if (!fits || !(await this.sameOrigin(p)) || p.done) {
       this.finish(p, fail("NotAllowedError"))
       return false
@@ -740,6 +908,11 @@ export class Passkeys {
   private finish(p: Pending, reply: HookReply) {
     if (p.done) return
     p.done = true
+    const reservation = p.reservation
+    this.release(p)
+    if (reservation && !("credential" in reply)) {
+      void this.agentReport(reservation.request, { kind: "passkey-result", watcher: reservation.watcher, state: "refused" })
+    }
     p.automaticCleanup?.()
     if (p.automaticSignal && !("credential" in reply)) {
       reply = fail("NotAllowedError")
@@ -757,7 +930,10 @@ export class Passkeys {
 
   /** The page aborted its call (AbortSignal). */
   cancelFrom(sender: chrome.runtime.MessageSender, request: unknown): boolean {
-    const p = this.pending.get(`${sender.documentId}:${request}`)
+    const key = `${sender.documentId}:${request}`
+    const delivery = this.deliveries.get(key)
+    if (delivery && sender.id === chrome.runtime.id && sender.tab?.id === delivery.target.tabId) delivery.settle(false)
+    const p = this.pending.get(key)
     if (!p || p.tabId !== sender.tab?.id) return false
     this.finish(p, fail("AbortError", "The operation was aborted."))
     return true
@@ -769,6 +945,7 @@ export class Passkeys {
    * frames inside it, so the tab's other calls are checked again.
    */
   navigated(d: { tabId: number; frameId: number; documentId?: string }) {
+    this.agentNavigation(d.tabId, d.frameId)
     for (const p of [...this.pending.values()]) {
       if (p.tabId !== d.tabId) continue
       if ((d.frameId === 0 || p.frameId === d.frameId) && p.documentId !== d.documentId) this.finish(p, fail("NotAllowedError"))
@@ -782,6 +959,7 @@ export class Passkeys {
   }
 
   forgetTab(tabId: number) {
+    this.agentNavigation(tabId, 0)
     for (const p of [...this.pending.values()]) if (p.tabId === tabId) this.finish(p, fail("NotAllowedError"))
   }
 
@@ -798,7 +976,7 @@ export class Passkeys {
 
   /** The passkey prompt waiting in this tab, for the popup. */
   prompt(tabId: number): PasskeyPrompt | undefined {
-    for (const p of this.pending.values()) if (p.tabId === tabId && p.prompt) return p.prompt
+    for (const p of this.pending.values()) if (p.tabId === tabId && p.prompt && !p.reservation) return p.prompt
     return undefined
   }
 
@@ -863,7 +1041,7 @@ export class Passkeys {
   async choose(tabId: number, id: string, choice: PasskeyChoice): Promise<PasskeyReply> {
     const p = [...this.pending.values()].find((p) => p.tabId === tabId && p.prompt?.id === id)
     const clean = cleanChoice(choice)
-    if (!p?.choose || !clean) return { ok: false }
+    if (!p?.choose || p.reservation || !clean) return { ok: false }
     const reusesVerification = clean.action === "use" && p.prompt?.kind === "get" &&
       p.prompt.passkeys.some((k) => k.ref === clean.ref && k.verified)
     if (p.attempt && clean.action !== "fallback" && clean.action !== "cancel") {
@@ -947,6 +1125,10 @@ export class Passkeys {
       return { ok: false, message: err instanceof HostError && err.code === "cancelled" ? "Cancelled." : "Couldn't sign in with that passkey." }
     }
   }
+}
+
+function samePin(a: FrameTarget, b: FrameTarget): boolean {
+  return a.tabId === b.tabId && a.frameId === b.frameId && a.documentId === b.documentId && a.origin === b.origin
 }
 
 /** Whether a ceremony must ask for the vault's passphrase: the site requires verification and only the passphrase can give it. */

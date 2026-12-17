@@ -12,7 +12,7 @@
 
 import { authState, signInEnabled, type AuthReport } from "../auth-state"
 import type { AgentFacts } from "../messages"
-import type { BrowserLogin, CandidateState, FieldRules, FillReason, FillState, LoginCandidate } from "../protocol"
+import type { BrowserLogin, CandidateState, FieldRules, FillReason, FillState, LoginCandidate, PasskeyContext } from "../protocol"
 import { diag } from "./diag"
 import type { DiagReason } from "../protocol"
 import type { Autofill } from "./autofill"
@@ -72,6 +72,21 @@ export function cleanAgentFacts(raw: unknown): AgentFacts | null {
     passkey: r.passkey === true,
     notSignIn: r.notSignIn === true,
   }
+}
+
+/** A top-frame auth probe identifies sensitive reauthentication before sign-in. */
+export function passkeyContext(facts: AgentFacts | null, auth: AuthReport | null): PasskeyContext {
+  if (facts?.notSignIn || facts?.signOut || auth?.signOut || (auth && authState(auth) === "signed-in")) return "reauth"
+  if (auth && authState(auth) === "signed-out" && (facts?.loginForm || auth.loginRoute)) return "sign_in"
+  return "uncertain"
+}
+
+export async function probePasskeyContext(target: FrameTarget): Promise<PasskeyContext> {
+  const [facts, auth] = await Promise.all([
+    probeTab(target, { shell: true, mode: { kind: "top" } }),
+    sendToFrame<AuthReport>(target, { type: "db:auth-probe", fresh: true, agent: true }),
+  ])
+  return passkeyContext(facts, auth)
 }
 
 export function mergeAgentFacts(top: AgentFacts, subs: readonly AgentFacts[]): AgentFacts {

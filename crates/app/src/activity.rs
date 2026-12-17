@@ -192,6 +192,7 @@ fn action(entry: &ActivityEntry) -> String {
         "item-remove" => "Deleted",
         "item-restore" => "Restored",
         "autofill" | "autofill-fill" | "browser-fill" | "site-fill" | "form-fill" => "Autofilled",
+        "browser-passkey" => "Used passkey",
         "autofill-passkey-get" | "passkey-get" => "Signed in",
         "autofill-passkey-create" | "passkey-create" => "Saved passkey",
         "site-save" => "Saved",

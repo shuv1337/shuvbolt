@@ -31,7 +31,7 @@ const VAULT: (&str, &str, &str) = (
 
 /// Every tool. None returns a secret value: the schema test in `tests.rs`
 /// holds each one to that.
-const TOOLS: [Spec; 8] = [
+const TOOLS: [Spec; 9] = [
     Spec {
         name: "deadbolt_status",
         title: "Shuvbolt status",
@@ -163,6 +163,23 @@ returns; never ask the person for the credential itself.",
         read_only: true,
     },
     Spec {
+        name: "deadbolt_browser_passkey",
+        title: "Approve one browser passkey assertion",
+        description: "Requests approval for a pending top-level passkey prompt in an enrolled native browser. The person picks the account on Shuvbolt's card. Returns only asserted or refused and the request ID.",
+        arguments: &[
+            ("origin", "string", "Page origin, with no path."),
+            ("rp_id", "string", "Optional relying party ID to match."),
+            VAULT,
+            (
+                "purpose",
+                "string",
+                "Reason shown on Shuvbolt's approval card as unverified text.",
+            ),
+        ],
+        required: &["origin", "purpose"],
+        read_only: false,
+    },
+    Spec {
         name: "deadbolt_browser_fill",
         title: "Sign in to browser tab",
         description: "Asks Shuvbolt to sign in to a site inside the person's visible, signed-out \
@@ -251,6 +268,7 @@ pub(super) fn value_free(command: &Command) -> bool {
             | Command::ItemList { deleted: false, .. }
             | Command::Health { online: false, .. }
             | Command::BrowserSetPassword { .. }
+            | Command::BrowserPasskey { .. }
             | Command::BrowserFill { .. }
             | Command::BrowserFillStatus { .. }
     )
@@ -319,6 +337,7 @@ pub(super) async fn call(paths: &Paths, name: &str, arguments: &Value) -> Result
         "deadbolt_health_summary" => health(paths, &args).await,
         "deadbolt_ask" => super::hint::broker_hint(paths, &args).await,
         "deadbolt_browser_set_password" => browser_set_password(paths, &args).await,
+        "deadbolt_browser_passkey" => browser_passkey(paths, &args).await,
         "deadbolt_browser_fill" => browser_fill(paths, &args).await,
         "deadbolt_browser_fill_status" => browser_fill_status(paths, &args).await,
         _ => unreachable!("every tool has a handler"),
@@ -686,6 +705,23 @@ async fn browser_set_password(paths: &Paths, args: &Args<'_>) -> Result<Value, F
         purpose: required("purpose")?,
     };
     let Reply::BrowserFill { status } = ask(paths, command).await? else {
+        return Err(unexpected());
+    };
+    serde_json::to_value(status).map_err(|_| unexpected())
+}
+
+async fn browser_passkey(paths: &Paths, args: &Args<'_>) -> Result<Value, Failure> {
+    let required = |name| {
+        args.string(name)
+            .ok_or_else(|| Failure::Params(format!("deadbolt_browser_passkey needs {name}")))
+    };
+    let command = Command::BrowserPasskey {
+        origin: required("origin")?,
+        rp_id: args.string("rp_id"),
+        vault: args.string("vault"),
+        purpose: required("purpose")?,
+    };
+    let Reply::BrowserPasskey { status } = ask(paths, command).await? else {
         return Err(unexpected());
     };
     serde_json::to_value(status).map_err(|_| unexpected())

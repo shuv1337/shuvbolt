@@ -38,6 +38,7 @@
 //! readable by older and newer ones.
 
 pub mod accounts;
+mod agent_passkey;
 mod ask;
 mod caller;
 mod command;
@@ -56,6 +57,7 @@ mod wire;
 #[cfg(test)]
 mod tests;
 
+pub use agent_passkey::*;
 pub use ask::{
     AskBroker, AskCandidate, AskConfirm, AskDecision, AskPrompt, AskPromptItem, AskTargetSpec,
     CanonicalDestination, ChosenTarget, display_destination_host, parse_destination,

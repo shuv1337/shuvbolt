@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { SIGNIN_SETTING, type AuthReport } from "../src/auth-state"
 import { authReport as probeDomAuth } from "../src/content/auth-state"
 import type { PageState } from "../src/content/inline"
-import { AgentLogins, mergeAgentFacts } from "../src/bg/agent"
+import { AgentLogins, mergeAgentFacts, passkeyContext } from "../src/bg/agent"
 import { Autofill } from "../src/bg/autofill"
 import { Passkeys } from "../src/bg/passkeys"
 import { ProviderChain } from "../src/bg/provider-chain"
@@ -1353,4 +1353,15 @@ describe("content agentFacts and H2/H4 fill guards", () => {
     expect(maskedAck.filled).toEqual([])
     expect(maskedInput.value).toBe("")
   })
+})
+test("passkey prompts on sudo and signed-in pages carry reauthentication context", () => {
+  const signedOut: AuthReport = {
+    loginForm: true, loginRoute: true, entry: false, signOut: false, accountMenu: false,
+    appShell: false, challenge: false, uncertain: false,
+  }
+  const facts: AgentFacts = { ...NO_FACTS, hidden: false, code: false, delivered: false, appPush: false, passkey: true, notSignIn: false, loginForm: true }
+  expect(passkeyContext(facts, signedOut)).toBe("sign_in")
+  expect(passkeyContext({ ...facts, notSignIn: true }, signedOut)).toBe("reauth")
+  expect(passkeyContext({ ...facts, signOut: true }, null)).toBe("reauth")
+  expect(passkeyContext(null, null)).toBe("uncertain")
 })

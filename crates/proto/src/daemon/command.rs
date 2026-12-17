@@ -783,6 +783,13 @@ pub enum Command {
     BrowserWatch,
     /// From the browser host: its tabs for a sign-in's preflight, or how a
     /// sign-in it was told to go with stands. Replies `done`.
+    BrowserPasskey {
+        origin: String,
+        rp_id: Option<String>,
+        vault: Option<String>,
+        purpose: String,
+    },
+    BrowserPasskeyRedeem(crate::daemon::PasskeyRedeem),
     BrowserLoginReport {
         request: String,
         report: crate::daemon::LoginReport,
@@ -872,6 +879,11 @@ impl Command {
             | Self::SshGenerate { .. }
             | Self::BrowserProfile
             | Self::BrowserLoginReport { .. } => P::QUIET,
+            Self::BrowserPasskeyRedeem(_) => Policy {
+                client_secret: true,
+                ..P::QUIET
+            },
+            Self::BrowserPasskey { .. } => P::USE,
             // A passkey ceremony carries a secret of the client's only when
             // it carries the passphrase: Touch ID asks for none.
             Self::PasskeyCreate { passphrase, .. } | Self::PasskeyGet { passphrase, .. } => {
@@ -1050,6 +1062,8 @@ impl Command {
             Self::BrowserFillStatus { .. } => "browser-fill-status",
             Self::BrowserFillFocus { .. } => "browser-fill-focus",
             Self::BrowserWatch => "browser-watch",
+            Self::BrowserPasskey { .. } => "browser-passkey",
+            Self::BrowserPasskeyRedeem(_) => "browser-passkey-redeem",
             Self::BrowserLoginReport { .. } => "browser-login-report",
         }
     }

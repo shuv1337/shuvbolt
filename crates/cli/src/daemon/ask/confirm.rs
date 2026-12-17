@@ -236,6 +236,25 @@ impl Daemon {
         slot: Option<ConfirmSlot<'a>>,
         card: Confirm<'_>,
     ) -> Result<Option<ChosenTarget>> {
+        self.confirm_card(conv, slot, card, None).await
+    }
+
+    pub(in crate::daemon) async fn confirm_passkey_on_card(
+        self: &Arc<Self>,
+        conv: &Conversation,
+        card: Confirm<'_>,
+        deadline: Instant,
+    ) -> Result<Option<ChosenTarget>> {
+        self.confirm_card(conv, None, card, Some(deadline)).await
+    }
+
+    async fn confirm_card<'a>(
+        self: &'a Arc<Self>,
+        conv: &Conversation,
+        slot: Option<ConfirmSlot<'a>>,
+        card: Confirm<'_>,
+        passkey_deadline: Option<Instant>,
+    ) -> Result<Option<ChosenTarget>> {
         let has_candidates = !card.candidates.is_empty();
         let mut slot = match slot {
             Some(mut existing) => {
@@ -313,12 +332,22 @@ impl Daemon {
                 raw.map(|s| clean_text(s, max, ""))
                     .filter(|s| !s.is_empty())
             };
+            if let Some(deadline) = passkey_deadline {
+                shown.destination = card.destination.to_owned();
+                shown.expires_secs = shown.expires_secs.min(
+                    u32::try_from(deadline.saturating_duration_since(Instant::now()).as_secs())
+                        .unwrap_or(u32::MAX),
+                );
+            }
             shown.confirm = Some(AskConfirm {
                 title: clean_text(card.title, 80, "Approve"),
                 note: clean_text(card.note, 180, ""),
                 allow: clean_text(card.allow, 24, "Allow"),
                 username: opt_text(card.username, 96),
-                saved_host: opt_text(card.saved_host, 80),
+                saved_host: opt_text(
+                    card.saved_host,
+                    if passkey_deadline.is_some() { 253 } else { 80 },
+                ),
                 open_tab: opt_text(card.open_tab, 64),
             });
             if !self.deliver_prompt_to_app(shown).await {
@@ -333,6 +362,9 @@ impl Daemon {
             .wait_for_settlement(conv, &slot.id, &mut slot.rx, None)
             .await?;
         match settled.outcome {
+            Outcome::Decided(AskDecision::AllowSession) if passkey_deadline.is_some() => {
+                Err(fail(ErrorCode::Denied, "passkey approval is one-time only"))
+            }
             Outcome::Decided(AskDecision::AllowOnce | AskDecision::AllowSession) => {
                 if has_candidates && settled.chosen.len() != 1 {
                     return Err(fail(ErrorCode::Cancelled, "no login selected"));

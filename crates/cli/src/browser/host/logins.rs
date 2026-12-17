@@ -4,9 +4,9 @@
 //! `login-report`s back. The host fills nothing itself: the extension signs
 //! in with ordinary `fill`s, as a pick in its own menu would.
 
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 
-use deadbolt_proto::daemon::{Change, LoginReport};
+use deadbolt_proto::daemon::{BrowserLogin, Change, LoginReport};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
@@ -26,12 +26,22 @@ pub(super) async fn forward(paths: Paths, frames: mpsc::WeakSender<Zeroizing<Vec
     while frames.strong_count() > 0 {
         if let Ok(mut changes) = deadbolt_client::watch_browser(&paths).await {
             delay = RECONNECT_MIN;
+            let mut passkeys = HashSet::new();
             loop {
                 let login = match changes.next().await {
                     Ok(Some(Change::BrowserLogin { login })) => login,
                     Ok(Some(_)) => continue,
                     Ok(None) | Err(_) => break,
                 };
+                match &login {
+                    BrowserLogin::PasskeyProbe { request, .. } => {
+                        passkeys.insert(request.clone());
+                    }
+                    BrowserLogin::Cancel { request } => {
+                        passkeys.remove(request);
+                    }
+                    _ => {}
+                }
                 let Some(tx) = frames.upgrade() else {
                     return;
                 };
@@ -43,6 +53,22 @@ pub(super) async fn forward(paths: Paths, frames: mpsc::WeakSender<Zeroizing<Vec
                     continue;
                 };
                 if tx.send(frame).await.is_err() {
+                    return;
+                }
+            }
+            // The browser's native port can outlive the daemon's browser-watch.
+            // Release any reservations that belonged to this exact watch.
+            for request in passkeys {
+                let Some(tx) = frames.upgrade() else { return };
+                let envelope = Envelope {
+                    id: None,
+                    body: Body::Login {
+                        login: BrowserLogin::Cancel { request },
+                    },
+                };
+                if let Ok(frame) = encode(&envelope)
+                    && tx.send(frame).await.is_err()
+                {
                     return;
                 }
             }

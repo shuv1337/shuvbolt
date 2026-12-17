@@ -81,7 +81,7 @@ pub(in crate::panel) fn card(s: &App, k: &Kit) -> Option<(El, El)> {
                 }
             }
             AskKind::BrowserConnect => icon(&BROWSER, 17.0).color(k.c.icon_base),
-            AskKind::Confirm => icon(&KEYHOLE, 17.0).color(k.c.icon_base),
+            AskKind::BrowserPasskey | AskKind::Confirm => icon(&KEYHOLE, 17.0).color(k.c.icon_base),
             AskKind::Broker => icon(&LOGIN, 17.0).color(k.c.icon_base),
         }
     };
@@ -273,6 +273,22 @@ fn well_fill(k: &Kit) -> Color {
 
 fn confirm_facts(k: &Kit, ask: &Ask) -> Vec<Fact> {
     let mut facts = Vec::new();
+    if ask.kind() == AskKind::BrowserPasskey {
+        let value = |s: &str| {
+            text(s.to_owned())
+                .font(k.ty.text_small_medium)
+                .color(k.c.text_strong)
+                .wrap()
+        };
+        facts.push(Fact::hanging("Browser", value(&ask.service)));
+        if let Some(rp) = ask
+            .confirm
+            .as_ref()
+            .and_then(|confirm| confirm.saved_host.as_deref())
+        {
+            facts.push(Fact::hanging("RP ID", value(rp)));
+        }
+    }
     if ask.kind() == AskKind::BrowserPassword {
         let value = |s: &str| {
             text(s.to_owned())
@@ -354,7 +370,12 @@ fn confirm_facts(k: &Kit, ask: &Ask) -> Vec<Fact> {
     }
     if ask.needs_origin_row() {
         let insecure = ask.is_insecure_http();
-        let origin_text = text(ask.display_origin())
+        let origin = if ask.kind() == AskKind::BrowserPasskey {
+            ask.destination.clone()
+        } else {
+            ask.display_origin()
+        };
+        let origin_text = text(origin)
             .font(k.ty.mono)
             .color(if insecure {
                 k.c.warning.fg
@@ -528,7 +549,7 @@ fn locked_body(s: &App, k: &Kit, ask: &Ask) -> El {
 
 fn candidate_picker(s: &App, k: &Kit, ask: &Ask) -> El {
     let inert = s.panel_inert() || ask.deciding.is_some();
-    let is_browser_sign_in = ask.kind() == AskKind::BrowserSignIn;
+    let is_browser_sign_in = matches!(ask.kind(), AskKind::BrowserSignIn | AskKind::BrowserPasskey);
     let rows: Vec<El> = ask
         .candidates
         .iter()

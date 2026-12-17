@@ -112,5 +112,6 @@ replies! {
     /// Secrets approved by `deadbolt ask` for the local broker.
     asked: Asked { secrets, auto_approved, .. } => (Vec<ResolvedSecret>, bool) [secrets, auto_approved];
     /// Where an agent's browser sign-in stands.
+    browser_passkey: BrowserPasskey { status, .. } => crate::protocol::PasskeyStatus [status];
     browser_fill: BrowserFill { status, .. } => FillStatus [status];
 }

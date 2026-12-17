@@ -12,7 +12,7 @@ fn code(error: &anyhow::Error) -> Option<ErrorCode> {
     crate::client::code(error)
 }
 
-fn agent() -> CallerInfo {
+pub(super) fn agent() -> CallerInfo {
     CallerInfo::unverified("claude › deadbolt")
 }
 
@@ -53,7 +53,7 @@ async fn save_login(f: &Fixture, title: &str) {
 }
 
 /// An enrolled profile, by Touch ID (which stays on, for the sign-ins).
-async fn enrolled(f: &Fixture, byte: u8) -> Secret {
+pub(super) async fn enrolled(f: &Fixture, byte: u8) -> Secret {
     touch_id(f);
     let (conv, _closed) = conversation();
     f.daemon
@@ -63,7 +63,7 @@ async fn enrolled(f: &Fixture, byte: u8) -> Secret {
     secret(byte)
 }
 
-async fn next_login(sub: &Subscription<'_>) -> BrowserLogin {
+pub(super) async fn next_login(sub: &Subscription<'_>) -> BrowserLogin {
     loop {
         let changes = tokio::time::timeout(Duration::from_secs(5), sub.next())
             .await
@@ -77,7 +77,7 @@ async fn next_login(sub: &Subscription<'_>) -> BrowserLogin {
     }
 }
 
-async fn next_card(app: &Subscription<'_>) -> AskPrompt {
+pub(super) async fn next_card(app: &Subscription<'_>) -> AskPrompt {
     loop {
         let changes = tokio::time::timeout(Duration::from_secs(5), app.next())
             .await

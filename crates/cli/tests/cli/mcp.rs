@@ -14,9 +14,27 @@ const API_KEY: &str = "sk-live-API-KEY-NEVER-LEAK-4242";
 /// raw stdout and stderr and the replies.
 fn mcp(device: &Device, requests: &[Value]) -> (String, String, Vec<Value>) {
     let input: String = requests.iter().map(|r| format!("{r}\n")).collect();
-    let out = device.with_stdin(device.cmd(&["mcp"]), &input);
+    let mut child = device
+        .cmd(&["mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    stdin.write_all(input.as_bytes()).unwrap();
+    let mut stdout = String::new();
+    for _ in requests.iter().filter(|r| r.get("id").is_some()) {
+        assert_ne!(
+            reader.read_line(&mut stdout).unwrap(),
+            0,
+            "missing MCP reply"
+        );
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "shuvbolt mcp failed");
-    let stdout = String::from_utf8(out.stdout).unwrap();
     let stderr = String::from_utf8(out.stderr).unwrap();
     let replies = stdout
         .lines()
@@ -58,6 +76,9 @@ fn calls(tools: &[Value]) -> Vec<(String, Value)> {
                 json!({"item": "Plans", "upstream": "https://api.example.com", "header": "x-api-key"}),
                 json!({"match": "openai prod", "service": "openai", "purpose": "deploy worker", "command": "curl"}),
             ],
+            "deadbolt_browser_passkey" => vec![json!({
+                "origin": "https://absent.example", "rp_id": "absent.example", "purpose": "approve assertion",
+            })],
             "deadbolt_browser_fill" => vec![json!({
                 "origin": "https://absent.example",
                 "purpose": "open dashboard",
@@ -173,6 +194,9 @@ fn mcp_tools_show_metadata_and_never_a_value() {
             assert_eq!(reply["result"]["isError"], false, "{reply}");
         }
     }
+    let passkey = &result(&calls, &replies, "deadbolt_browser_passkey", 0)["structuredContent"];
+    assert_eq!(passkey["state"], "refused", "{passkey}");
+    assert_eq!(passkey["reason"], "no_pending", "{passkey}");
     let fill = &result(&calls, &replies, "deadbolt_browser_fill", 0)["structuredContent"];
     assert_eq!(fill["state"], "refused", "{fill}");
     assert_eq!(fill["reason"], "no_login", "{fill}");
@@ -286,6 +310,7 @@ fn mcp_tools_show_metadata_and_never_a_value() {
                 assert_eq!(structured["vault_count"], Value::Null);
             }
             "deadbolt_browser_fill"
+            | "deadbolt_browser_passkey"
             | "deadbolt_browser_set_password"
             | "deadbolt_browser_fill_status" => {
                 assert_eq!(result["isError"], false, "{reply}");

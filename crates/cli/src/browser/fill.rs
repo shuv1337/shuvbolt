@@ -149,3 +149,53 @@ fn print_status(status: &FillStatus, json: bool) -> Result<ExitCode> {
         _ => ExitCode::SUCCESS,
     })
 }
+
+#[derive(Args)]
+pub struct BrowserPasskeyArgs {
+    /// Page origin (https://host[:port], with no path).
+    #[arg(long)]
+    origin: String,
+    /// Match only this relying party ID.
+    #[arg(long)]
+    rp_id: Option<String>,
+    /// Reason shown on Shuvbolt's approval card as unverified text.
+    #[arg(long)]
+    purpose: String,
+    /// Print the terminal status as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+pub async fn passkey(
+    paths: &Paths,
+    args: BrowserPasskeyArgs,
+    vault: Option<String>,
+) -> Result<ExitCode> {
+    use crate::protocol::{PasskeyReason, PasskeyState};
+
+    client::ensure_running(paths).await?;
+    let status = client::simple(
+        paths,
+        Command::BrowserPasskey {
+            origin: args.origin,
+            rp_id: args.rp_id,
+            vault,
+            purpose: args.purpose,
+        },
+    )
+    .await?
+    .browser_passkey()?;
+    if args.json {
+        println!("{}", serde_json::to_string(&status)?);
+    } else if let Some(reason) = status.reason {
+        println!("refused: {} ({})", reason.label(), status.request);
+    } else {
+        println!("asserted ({})", status.request);
+    }
+    Ok(match (status.state, status.reason) {
+        (PasskeyState::Asserted, _) => ExitCode::SUCCESS,
+        (_, Some(PasskeyReason::Locked)) => ExitCode::from(crate::EXIT_LOCKED),
+        (_, Some(PasskeyReason::Denied)) => ExitCode::from(crate::EXIT_DENIED),
+        _ => ExitCode::FAILURE,
+    })
+}

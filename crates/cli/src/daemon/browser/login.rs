@@ -876,6 +876,9 @@ impl Daemon {
             ));
         }
         self.with(|_| Ok(()))?;
+        if self.focus_passkey(request) {
+            return Ok(Reply::Done);
+        }
         let Some(login) = self.logins.get(request) else {
             return Err(fail(ErrorCode::NotFound, "no such sign-in"));
         };
@@ -935,11 +938,20 @@ impl Daemon {
             .map(ProfileId::of)
             .transpose()?
             .ok_or_else(|| fail(ErrorCode::NotEnrolled, "a report names its browser profile"))?;
+        let report = match report {
+            LoginReport::PasskeyCandidate { .. } | LoginReport::PasskeyResult { .. } => {
+                return self.passkey_report(from, request, report);
+            }
+            report => report,
+        };
         let Some(login) = self.logins.get(request) else {
             return Err(fail(ErrorCode::NotFound, "no such sign-in"));
         };
         let not_asked = || fail(ErrorCode::Forbidden, "this browser wasn't asked");
         match report {
+            LoginReport::PasskeyCandidate { .. } | LoginReport::PasskeyResult { .. } => {
+                unreachable!("passkey reports were dispatched above")
+            }
             LoginReport::Candidates {
                 conn,
                 candidates,
@@ -993,7 +1005,10 @@ impl Daemon {
     }
 }
 
+mod passkey;
 mod password;
+
+pub(in crate::daemon) use passkey::PasskeyFlights;
 
 #[cfg(test)]
 mod tests;

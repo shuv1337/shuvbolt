@@ -51,13 +51,14 @@ pub const MAX_REPLY: usize = 1024 * 1024;
 /// What this host does, in `hello`. The extension offers a feature only when
 /// the host names it, and checks each name against this list: the bindings
 /// carry it as `CAPABILITIES` and its `Capability` union.
-pub const CAPABILITIES: [&str; 15] = [
+pub const CAPABILITIES: [&str; 16] = [
     "list",
     "fill",
     "check",
     "save",
     "generate",
     "passkeys",
+    "agent-passkey",
     "learn",
     "learn-files",
     "forms",
@@ -194,6 +195,7 @@ pub enum Request {
     PasskeyList(PasskeyList),
     PasskeyCreate(PasskeyCreate),
     PasskeyGet(PasskeyGet),
+    PasskeyRedeem(daemon::PasskeyRedeem),
     PasskeyCancel(PasskeyCancel),
     PasskeySignal {
         origin: String,

@@ -47,16 +47,19 @@ async fn exchange(paths: &Paths, lines: &[Value]) -> Vec<Value> {
         client_write.write_all(&bytes).await.unwrap();
     }
     client_write.write_all(b"not json\n").await.unwrap();
-    client_write.shutdown().await.unwrap();
-    serving.await.unwrap().unwrap();
     let mut replies: Vec<Value> = Vec::new();
     let mut reader = BufReader::new(client_read).lines();
-    while let Some(line) = reader.next_line().await.unwrap() {
-        replies.push(serde_json::from_str(&line).unwrap());
+    loop {
+        let line = reader.next_line().await.unwrap().unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        // The trailing parse error marks the end.
+        if reply["error"]["code"] == PARSE_ERROR {
+            break;
+        }
+        replies.push(reply);
     }
-    // The trailing parse error marks the end.
-    let last = replies.pop().unwrap();
-    assert_eq!(last["error"]["code"], PARSE_ERROR, "{last}");
+    client_write.shutdown().await.unwrap();
+    serving.await.unwrap().unwrap();
     replies
 }
 
@@ -75,12 +78,13 @@ fn words(text: &str) -> Vec<String> {
 #[test]
 fn tool_annotations_match_effects_and_offer_no_values() {
     let tools = tools::list();
-    assert_eq!(tools.len(), 8);
+    assert_eq!(tools.len(), 9);
     for tool in &tools {
         let name = tool["name"].as_str().unwrap();
         let annotations = &tool["annotations"];
         let rotates = name == "deadbolt_browser_set_password";
-        let expected_ro = !rotates && name != "deadbolt_browser_fill";
+        let expected_ro =
+            !rotates && !matches!(name, "deadbolt_browser_fill" | "deadbolt_browser_passkey");
         assert_eq!(annotations["readOnlyHint"], expected_ro, "{name}");
         assert_eq!(annotations["idempotentHint"], expected_ro, "{name}");
         assert_eq!(annotations["destructiveHint"], rotates, "{name}");
@@ -118,6 +122,7 @@ fn tool_annotations_match_effects_and_offer_no_values() {
             "deadbolt_list_items",
             "deadbolt_health_summary",
             "deadbolt_ask",
+            "deadbolt_browser_passkey",
             "deadbolt_browser_fill",
             "deadbolt_browser_set_password",
             "deadbolt_browser_fill_status",
@@ -284,7 +289,7 @@ async fn a_stopped_daemon_is_a_tool_result() {
         .map(|(i, name)| {
             let arguments = match name.as_str() {
                 "deadbolt_ask" => json!({"item": "OpenAI", "service": "openai"}),
-                "deadbolt_browser_fill" => {
+                "deadbolt_browser_fill" | "deadbolt_browser_passkey" => {
                     json!({"origin": "https://acme.test", "purpose": "sign in"})
                 }
                 "deadbolt_browser_set_password" => {
@@ -476,4 +481,30 @@ async fn an_update_that_cannot_answer_is_an_error_reply_not_a_hangup() {
                 .is_empty()
         );
     }
+}
+
+#[test]
+fn browser_passkey_mcp_exposes_only_the_public_request() {
+    let tool = tools::list()
+        .into_iter()
+        .find(|t| t["name"] == "deadbolt_browser_passkey")
+        .unwrap();
+    let schema = &tool["inputSchema"];
+    assert_eq!(schema["required"], json!(["origin", "purpose"]));
+    let fields = schema["properties"].as_object().unwrap();
+    assert_eq!(
+        fields.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["origin", "purpose", "rp_id", "vault"]
+    );
+    let command = serde_json::from_value::<Command>(json!({
+        "cmd": "browser-passkey-redeem",
+        "request": "request",
+        "grant": "grant",
+        "watcher": "watcher",
+        "pin": { "tabId": 1, "frameId": 0, "documentId": "document", "origin": "https://acme.test", "rpId": "acme.test" },
+        "nonce": "nonce",
+        "ref": "ref",
+        "options": { "challenge": "challenge", "allowCredentials": [], "userVerification": "preferred" },
+    })).unwrap();
+    assert!(!value_free(&command));
 }

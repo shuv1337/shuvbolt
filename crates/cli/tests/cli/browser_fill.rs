@@ -608,3 +608,114 @@ fn locked_browser_fill_and_fuzzy_ask_prompt_unlock_then_proceed_and_enforce_no_u
     assert_eq!(cooled_json["reason"], "denied");
     host.close();
 }
+
+#[test]
+fn browser_passkey_cli_returns_fixed_statuses_through_native_host() {
+    use serde_json::{Value, json};
+
+    let d = Device::new();
+    d.run(&["init", "--device-name", "passkey-test"]);
+    let args = [
+        "browser-passkey",
+        "--origin",
+        "https://acme.test:8443",
+        "--rp-id",
+        "acme.test",
+        "--purpose",
+        "approve the pending ceremony",
+        "--json",
+    ];
+    d.run(&["lock"]);
+    let locked = d.output(&mut d.cmd(&args));
+    assert_eq!(locked.status.code(), Some(3), "{locked:?}");
+    let status: Value = serde_json::from_slice(&locked.stdout).unwrap();
+    assert_eq!(status["reason"], "locked");
+    d.run(&["unlock"]);
+
+    let profile = "55".repeat(32);
+    let mut host = Host::start_profiled(&d);
+    let hello = host.ask(json!({"type": "hello", "profile": profile}));
+    assert!(
+        hello["capabilities"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("agent-passkey"))
+    );
+    let (mut setup, mut lines) = start_approver(&d, false, 0);
+    assert_eq!(
+        host.ask(json!({"type": "unlock-prompt"}))["type"],
+        "unlock-prompt"
+    );
+    assert!(lines.next().unwrap().is_ok());
+    assert!(wait(&mut setup, Duration::from_secs(30)).success());
+    assert_eq!(
+        host.ask(json!({"type": "hello", "profile": profile}))["status"],
+        "ready"
+    );
+    let origin = "https://acme.test:8443";
+    let key = host.ask(json!({
+        "type": "passkey-create", "origin": origin, "rpId": "acme.test",
+        "challenge": "AAAAAAAAAAAAAAAAAAAAAA", "exclude": [],
+        "user": { "id": "YWxleA", "name": "test-account" }, "userVerification": "discouraged",
+    }));
+    assert_eq!(key["type"], "passkey-created", "{key}");
+
+    for (expected, reason) in [(0, None), (1, Some("no_pending")), (4, Some("denied"))] {
+        let approval = (expected != 1).then(|| start_approver(&d, expected == 4, 0));
+        let child = d
+            .cmd(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let probe = host.login_push(|msg| msg["login"]["step"] == "passkey-probe");
+        let request = &probe["login"]["request"];
+        let watcher = &probe["login"]["watcher"];
+        let options = json!({
+            "challenge": "AQEBAQEBAQEBAQEBAQEBAQ", "allowCredentials": [&key["credentialId"]], "userVerification": "preferred",
+        });
+        let pin = json!({ "origin": origin, "rpId": "acme.test", "tabId": 11, "frameId": 0, "documentId": "passkey-doc" });
+        let nonce = "31".repeat(16);
+        let candidate = if expected == 1 {
+            json!({"state": "none"})
+        } else {
+            json!({
+                "state": "one", "pin": pin, "nonce": nonce, "options": options,
+                "context": "reauth", "remaining_ms": 25000,
+            })
+        };
+        let report = host.ask(json!({
+            "type": "login-report", "request": request, "report": {
+                "kind": "passkey-candidate", "watcher": watcher, "candidate": candidate,
+            },
+        }));
+        assert_eq!(report["type"], "login-report", "{report}");
+        if let Some((mut approver, mut lines)) = approval {
+            let card: Value = serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+            assert_eq!(card["confirm"]["title"], "Re-authenticate with a passkey");
+            assert!(wait(&mut approver, Duration::from_secs(30)).success());
+        }
+        if expected == 0 {
+            let go = host.login_push(|msg| msg["login"]["step"] == "passkey-go");
+            let reply = host.ask(json!({
+                "type": "passkey-redeem", "request": request, "watcher": watcher, "grant": go["login"]["grant"],
+                "pin": pin, "nonce": nonce, "ref": key["ref"], "options": options,
+            }));
+            assert_eq!(reply["type"], "passkey-assertion", "{reply}");
+            assert_eq!(reply["credentialId"], key["credentialId"]);
+            host.ask(json!({"type":"login-report", "request":request, "report":{
+                "kind":"passkey-result", "watcher":watcher, "state":"asserted",
+            }}));
+        }
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(expected), "{output:?}");
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            reply,
+            match reason {
+                None => json!({"request":request, "state":"asserted"}),
+                Some(reason) => json!({"request":request, "state":"refused", "reason":reason}),
+            }
+        );
+    }
+}
