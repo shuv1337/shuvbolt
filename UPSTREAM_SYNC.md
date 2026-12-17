@@ -18,7 +18,10 @@ and the optional `ItemRemove.delete_linked_passkeys` list.
 Daemon 1,000,049 adds `BrowserSetPassword`, its probe/prepare/fill exchange,
 and support for `SiteLink` without a provider account. Browser 1,000,008
 adds diagnostic notices, the password exchange and an optional `EntrySignIn`
-account. Run `python3 scripts/test-proto-drift.py` when changing the allowlist.
+account. Daemon 1,000,050 and browser 1,000,009 add the enrolled native
+`browser-passkey` approval flow, including pending-ceremony discovery,
+single-use redemption and a terminal browser report. Run
+`python3 scripts/test-proto-drift.py` when changing the allowlist.
 
 Start with the pre-flight, which fetches, checks the `dev` mirror can
 fast-forward (`--push-mirror` pushes it), forecasts conflicts with

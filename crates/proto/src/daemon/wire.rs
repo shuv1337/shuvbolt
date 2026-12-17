@@ -313,6 +313,9 @@ pub struct CreatedVault {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "reply", rename_all = "kebab-case")]
 pub enum Reply {
+    BrowserPasskey {
+        status: super::PasskeyStatus,
+    },
     Status(Box<Status>),
     Done,
     /// `app-activate` reached a running app.

@@ -18,7 +18,7 @@
 
 import { clientExtensions, serializeCreate, serializeGet, snapshot, type Extensions } from "./passkey-options"
 
-type Reply = { id: number; ok: boolean; result?: any; error?: { name?: string; message?: string } }
+type Reply = { id: number; ok: boolean; result?: any; delivery?: string; error?: { name?: string; message?: string } }
 
 const marker = Symbol.for("deadbolt.passkeys")
 const proto = (globalThis as any).CredentialsContainer?.prototype
@@ -42,7 +42,14 @@ window.addEventListener(
       const w = waiting.get(m.data?.id)
       if (!w) return
       waiting.delete(m.data.id)
-      if (m.data.ok) return w.resolve(m.data.result)
+      if (m.data.ok) {
+        const token = m.data.delivery
+        const id = m.data.id
+        return w.resolve(typeof token === "string" ? {
+          credential: m.data.result,
+          acknowledge: () => port?.postMessage({ id, op: "delivered", payload: token }),
+        } : m.data.result)
+      }
       const name = m.data.error?.name && ERRORS.has(m.data.error.name) ? m.data.error.name : "NotAllowedError"
       if (name === "TypeError") return w.reject(new TypeError(m.data.error?.message))
       w.reject(new DOMException(m.data.error?.message || "The operation either timed out or was not allowed.", name))
@@ -274,6 +281,11 @@ if (proto && !proto[marker]) {
     return (async () => {
       for (;;) {
         const r = await ask(kind, payload, options.signal)
+        if (r?.acknowledge) {
+          const assertion = credential(kind, r.credential, extensions.results)
+          setTimeout(r.acknowledge, 0)
+          return assertion
+        }
         if (!r?.fallback) return credential(kind, r, extensions.results)
         if (!r.later) return native()
         const back = await lend(original, self, options)

@@ -57,6 +57,7 @@ export interface ReplyFor {
   "passkey-list": PasskeysReply
   "passkey-create": PasskeyCreatedReply
   "passkey-get": PasskeyAssertionReply
+  "passkey-redeem": PasskeyAssertionReply
   "passkey-cancel": PasskeyCancelledReply
   "passkey-signal": ReplyOf<"passkey-signal">
   learn: LearnedReply
@@ -87,6 +88,7 @@ export const REPLY_TYPE: { [K in keyof ReplyFor]: ReplyFor[K]["type"] } = {
   "passkey-list": "passkeys",
   "passkey-create": "passkey-created",
   "passkey-get": "passkey-assertion",
+  "passkey-redeem": "passkey-assertion",
   "passkey-cancel": "passkey-cancelled",
   "passkey-signal": "passkey-signal",
   learn: "learned",
@@ -242,6 +244,22 @@ function cleanOrigin(v: unknown): string | null {
 function parseBrowserLogin(raw: unknown): BrowserLogin | null {
   if (!isObject(raw) || typeof raw.step !== "string" || typeof raw.request !== "string" || !LOGIN_REQUEST.test(raw.request)) return null
   switch (raw.step) {
+    case "passkey-probe": {
+      const origin = cleanOrigin(raw.origin)
+      const rp_id = raw.rp_id === undefined ? undefined : str(raw.rp_id, 253)
+      if (!origin || (raw.rp_id !== undefined && !rp_id) || typeof raw.watcher !== "string" || !LOGIN_REQUEST.test(raw.watcher)) return null
+      return { step: raw.step, request: raw.request, origin, rp_id, watcher: raw.watcher }
+    }
+    case "passkey-go": {
+      const pin = raw.pin
+      if (!isObject(pin) || pin.frameId !== 0 || typeof pin.tabId !== "number" || !Number.isSafeInteger(pin.tabId) || pin.tabId < 0) return null
+      const origin = cleanOrigin(pin.origin)
+      const documentId = str(pin.documentId, 256)
+      const rpId = str(pin.rpId, 253)
+      if (!origin || !documentId || !rpId || !isRef(raw.ref) || typeof raw.grant !== "string" || !LOGIN_REQUEST.test(raw.grant)
+          || typeof raw.nonce !== "string" || !LOGIN_REQUEST.test(raw.nonce)) return null
+      return { step: raw.step, request: raw.request, pin: { origin, documentId, rpId, tabId: pin.tabId, frameId: 0 }, grant: raw.grant, nonce: raw.nonce, ref: raw.ref }
+    }
     case "password-probe":
     case "preflight": {
       const origin = cleanOrigin(raw.origin)

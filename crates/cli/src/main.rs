@@ -346,6 +346,9 @@ enum Commands {
     /// Ask Shuvbolt to sign in to ORIGIN in your visible browser tab, printing
     /// only how it went (never a credential, title or username).
     BrowserFill(browser::fill::BrowserFillArgs),
+
+    /// Ask for one passkey assertion in an enrolled native browser.
+    BrowserPasskey(browser::fill::BrowserPasskeyArgs),
     /// Generate, save and fill a new password in a visible browser tab after one approval.
     BrowserSetPassword(browser::fill::SetPasswordArgs),
     /// Check where a `shuvbolt browser-fill` sign-in stands.
@@ -784,6 +787,7 @@ fn takes_vault(command: &Commands) -> bool {
         | Commands::Health(_)
         | Commands::Ask(_)
         | Commands::BrowserSetPassword(_)
+        | Commands::BrowserPasskey(_)
         | Commands::BrowserFill(_)
         | Commands::Vault(VaultCommand::ConfirmReinstated { .. } | VaultCommand::Leave { .. }) => {
             true
@@ -809,6 +813,7 @@ fn notices_updates(command: &Commands) -> bool {
             | Commands::Run(_)
             | Commands::Ask(_)
             | Commands::BrowserSetPassword(_)
+            | Commands::BrowserPasskey(_)
             | Commands::BrowserFill(_)
             | Commands::BrowserFillStatus(_)
             | Commands::Mcp
@@ -920,6 +925,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         Commands::BrowserSetPassword(args) => {
             return browser::fill::set_password(&paths, args, vault).await;
         }
+        Commands::BrowserPasskey(args) => return browser::fill::passkey(&paths, args, vault).await,
         Commands::BrowserFill(args) => return browser::fill::run(&paths, args, vault).await,
         Commands::BrowserFillStatus(args) => return browser::fill::status(&paths, args).await,
         Commands::BrowserHost {

@@ -289,9 +289,13 @@ impl Daemon {
                 };
                 match watching {
                     Ok(profile) => {
-                        return self
-                            .watch(&conversation, self.watchers.subscribe_browser(profile))
-                            .await;
+                        let subscription = self.watchers.subscribe_browser(profile);
+                        let browser = subscription.browser();
+                        let result = self.watch(&conversation, subscription).await;
+                        if let Some(browser) = browser {
+                            self.passkey_flights.browser_gone(browser.conn);
+                        }
+                        return result;
                     }
                     Err(screened) => screened,
                 }

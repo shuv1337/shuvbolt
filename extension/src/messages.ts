@@ -287,6 +287,7 @@ export type ToBackground =
   /** `request`: the hook's id for the call; `options`: the page's options, checked in the background. */
   | { type: "pk:get" | "pk:create"; request: number; options: unknown; allowed: boolean }
   | { type: "pk:cancel"; request: number }
+  | { type: "pk:delivered"; request: number; token: string }
   | { type: "pk:surface-choose"; token: string; choice: PasskeyChoice }
   | { type: "pk:capabilities" }
   | { type: "pk:signal"; options: unknown }
@@ -685,7 +686,7 @@ export interface MenuPasskey {
 }
 
 /** The background's answer to the page's hook. `credential` holds base64url fields. */
-export type HookReply = { credential: Record<string, string> } | { fallback: true; later?: true } | { error: { name: string; message: string } }
+export type HookReply = { credential: Record<string, string>; delivery?: string } | { fallback: true; later?: true } | { error: { name: string; message: string } }
 
 /**
  * What the popup asks about a page's passkey call. `verify`: Shuvbolt asks

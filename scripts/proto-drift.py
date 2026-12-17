@@ -1,5 +1,6 @@
 """Report unexpected fork protocol additions in a zero-context Git diff."""
 
+import hashlib
 import re
 import sys
 from pathlib import Path
@@ -37,6 +38,48 @@ accounts = {
 }
 
 
+# Reviewed passkey additions matched as complete hunks, never by field name.
+passkeys = {
+    "browser.rs": {
+        'pub const CAPABILITIES: [&str; 16] = [',
+        '"agent-passkey",',
+        'PasskeyRedeem(daemon::PasskeyRedeem),',
+    },
+    "daemon.rs": {
+        'mod agent_passkey;',
+        'pub mod accounts; mod agent_passkey;',
+        'pub use agent_passkey::*;',
+    },
+    "daemon/command.rs": {
+        'BrowserPasskey { origin: String, rp_id: Option<String>, vault: Option<String>, purpose: '
+        'String, }, BrowserPasskeyRedeem(crate::daemon::PasskeyRedeem),',
+        'Self::BrowserPasskeyRedeem(_) => Policy { client_secret: true, ..P::QUIET }, '
+        'Self::BrowserPasskey { .. } => P::USE,',
+        'Self::BrowserPasskey { .. } => "browser-passkey", Self::BrowserPasskeyRedeem(_) => "browser-'
+        'passkey-redeem",',
+    },
+    "daemon/login.rs": {
+        'PasskeyProbe { request: String, origin: String, rp_id: Option<String>, watcher: '
+        'super::Secret, }, PasskeyGo { request: String, pin: Box<super::PasskeyPin>, nonce: '
+        'super::Secret, selected: String, grant: super::Secret, },',
+        'PasskeyCandidate { watcher: super::Secret, candidate: super::PasskeyCandidate, }, '
+        'PasskeyResult { watcher: super::Secret, state: super::PasskeyState, },',
+    },
+    "daemon/wire.rs": {
+        'BrowserPasskey { status: super::PasskeyStatus, },',
+    },
+    "typescript.rs": {
+        'types.add::<crate::daemon::PasskeyPin>(); types.add::<crate::daemon::PasskeyOptions>(); '
+        'types.add::<crate::daemon::PasskeyContext>(); '
+        'types.add::<crate::daemon::PasskeyCandidate>(); types.add::<crate::daemon::PasskeyState>(); '
+        'types.add::<crate::daemon::PasskeyRedeem>();',
+    },
+}
+
+# Reviewed standalone passkey wire schema, including serialization attributes.
+passkey_schema = "f170dd9915b66157f5aa4eb329ca89185b242f38fd5f43df81399cff3d2dd4ba"
+
+
 def drift(diff, command):
     # Zero-context hunks don't name the enclosing variant. Check the postimage.
     source = re.sub(r"//.*", "", command)
@@ -62,6 +105,11 @@ def drift(diff, command):
 
 def unexpected(path, removed, added):
     code = [line.partition("//")[0].strip() for line in added]
+    if path == "daemon/agent_passkey.rs" and not removed:
+        if hashlib.sha256(" ".join(" ".join(added).split()).encode()).hexdigest() == passkey_schema:
+            return
+    if " ".join(line for line in code if line and not line.startswith("#[")) in passkeys.get(path, ()):
+        return
     if not removed and " ".join(filter(None, code)) in accounts.get(path, ()):
         return
     del_words = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", "\n".join(removed)))

@@ -156,7 +156,10 @@ agentLogins = new AgentLogins(host, autofill, {
 })
 if (DEADBOLT_NATIVE) {
   const native = host as Host
-  native.onLogin((login) => void agentLogins!.handle(login))
+  native.onLogin((login) => {
+    void passkeys.agentStep(login)
+    void agentLogins!.handle(login)
+  })
   native.onHello((hello) => void reloader.hello(hello.extensionVersion))
 }
 reloader.listen()
@@ -410,6 +413,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   void reloader.idle()
 })
 chrome.webNavigation.onBeforeNavigate.addListener((d) => {
+  passkeys.agentNavigation(d.tabId, d.frameId)
   sso.beforeNavigate(d)
 })
 chrome.webNavigation.onCommitted.addListener((d) => {
@@ -447,7 +451,9 @@ chrome.webNavigation.onDOMContentLoaded.addListener((d) => {
     void signInWith.loaded(d)
   }
 })
+chrome.webNavigation.onReferenceFragmentUpdated.addListener((d) => passkeys.agentNavigation(d.tabId, d.frameId))
 chrome.webNavigation.onHistoryStateUpdated.addListener((d) => {
+  passkeys.agentNavigation(d.tabId, d.frameId)
   void learner.navigated(d)
   if (providers.active(d.tabId)) { providers.navigated(d); void providers.loaded(d) }
   else void signInWith.loaded(d)

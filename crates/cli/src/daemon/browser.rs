@@ -191,6 +191,11 @@ impl Daemon {
         command: &Command,
         profile: Option<&Secret>,
     ) -> Result<()> {
+        // Redemption checks enrollment again inside the signing transaction,
+        // after taking the grant even when the supplied profile is wrong.
+        if matches!(command, Command::BrowserPasskeyRedeem(_)) {
+            return Ok(());
+        }
         if (caller.class != CallerClass::BrowserHost && profile.is_none())
             || open_to_unenrolled(command)
         {
@@ -273,8 +278,12 @@ impl Daemon {
                         enrolled_unix: now(),
                     },
                 );
-                list.truncate(MAX_PROFILES);
+                let evicted = list.split_off(list.len().min(MAX_PROFILES));
                 set_json(s.store(), META, &list)?;
+                for profile in evicted {
+                    self.passkey_flights.profile_gone(&profile.id);
+                    self.watchers.drop_browser_profile(&profile.id);
+                }
             }
             #[cfg(windows)]
             write_enrolled_profiles_cache(&self.paths.enrolled_profiles(), &list);
@@ -379,6 +388,7 @@ impl Daemon {
                     set_json(s.store(), META, &list)?;
                     #[cfg(windows)]
                     write_enrolled_profiles_cache(&self.paths.enrolled_profiles(), &list);
+                    self.passkey_flights.profile_gone(&removed.id);
                     self.watchers.drop_browser_profile(&removed.id);
                     Ok(Reply::Done)
                 }
@@ -397,7 +407,7 @@ impl Daemon {
 
 mod login;
 
-pub(super) use login::Logins;
+pub(super) use login::{Logins, PasskeyFlights};
 
 #[cfg(test)]
 mod tests;

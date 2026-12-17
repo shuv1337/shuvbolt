@@ -7,7 +7,7 @@ import { initPasskeyChannel } from "../src/content/passkeys"
 import "../src/passkey-hook"
 import { clientExtensions, serializeCreate, serializeGet } from "../src/passkey-options"
 import type { HookReply, PasskeyChoice, PasskeyPrompt, ToBackground } from "../src/messages"
-import { parseHostMessage, PROTOCOL, type RequestBody as Request } from "../src/protocol"
+import { parseHostMessage, PROTOCOL, type BrowserLogin, type RequestBody as Request } from "../src/protocol"
 import { passkeyCard, passkeyFocus } from "../src/ui/passkey"
 import { ACCOUNTS, fakeHost, ID, installChrome, menuSender, pageSender, POPUP_URL, settle, type FakeChrome } from "./chrome"
 
@@ -117,7 +117,7 @@ function passkeyHost(canVerify = false, canVerifyPassphrase = false) {
   let hold = false
   const gates: { connect?: Promise<void>; list?: Promise<void> } = {}
   /** `logins`: how many logins the site has; `passkeys`: whether it has the passkey. */
-  const answers: { crossOrigin?: boolean; createError?: HostError; logins?: number; passkeys?: boolean; verified?: boolean } = {}
+  const answers: { crossOrigin?: boolean; wrongChallenge?: boolean; lostReport?: boolean; createError?: HostError; logins?: number; passkeys?: boolean; verified?: boolean } = {}
   const host = {
     status: { state: "ready", version: "0.0.0" },
     capabilities: ["list", "fill", "check", "save", "passkeys"],
@@ -125,7 +125,7 @@ function passkeyHost(canVerify = false, canVerifyPassphrase = false) {
     send: async (req: Request, { onId }: { onId?: (id: number) => void } = {}) => {
       requests.push(req)
       onId?.(40 + requests.length)
-      if ((req.type === "passkey-create" || req.type === "passkey-get") && hold)
+      if ((req.type === "passkey-create" || req.type === "passkey-get" || req.type === "passkey-redeem") && hold)
         await new Promise<void>((resolve, reject) => (ceremony = { resolve, reject }))
       switch (req.type) {
         case "passkey-list":
@@ -142,6 +142,11 @@ function passkeyHost(canVerify = false, canVerifyPassphrase = false) {
         case "passkey-get":
           if (!answers.verified && canVerifyPassphrase && !canVerify && req.passphrase !== PASSPHRASE) throw new HostError("wrong_passphrase", "wrong passphrase")
           return { type: "passkey-assertion", credentialId: "Y3JlZA", clientDataJSON: clientData("webauthn.get", req.origin, answers.crossOrigin), authenticatorData: "YWQ", signature: "c2ln", userHandle: "YWxleA", verified: !!req.passphrase }
+        case "passkey-redeem":
+          return { type: "passkey-assertion", credentialId: "Y3JlZA", clientDataJSON: clientData("webauthn.get", req.pin.origin, false, answers.wrongChallenge ? "AQ" : req.options.challenge), authenticatorData: "YWQ", signature: "c2ln", userHandle: "YWxleA", verified: true }
+        case "login-report":
+          if (answers.lostReport) throw new HostError("timeout", "lost acknowledgement")
+          return { type: "login-report" }
         case "passkey-cancel":
           ceremony?.reject(new HostError("cancelled", "cancelled"))
           return { type: "passkey-cancelled", found: !!ceremony }
@@ -533,7 +538,7 @@ class NativePort {
   private gone: Array<() => void> = []
   onMessage = { addListener: (l: (m: unknown) => void) => this.heard.push(l) }
   onDisconnect = { addListener: (l: () => void) => this.gone.push(l) }
-  constructor(private holdHello: boolean) {}
+  constructor(private holdHello: boolean, private features = ["passkeys"]) {}
   postMessage(m: Record<string, any>) {
     this.sent.push(m)
     if (m.type === "hello" && !this.holdHello) this.hello()
@@ -545,7 +550,7 @@ class NativePort {
   /** Answers the hello. */
   hello() {
     const id = this.sent.find((m) => m.type === "hello")!.id
-    queueMicrotask(() => this.push({ id, type: "hello", protocol: PROTOCOL, version: "0.0.0", status: "ready", capabilities: ["passkeys"] }))
+    queueMicrotask(() => this.push({ id, type: "hello", protocol: PROTOCOL, version: "0.0.0", status: "ready", capabilities: this.features }))
   }
   push(m: unknown) {
     for (const l of this.heard) l(m)
@@ -1691,5 +1696,124 @@ describe("modal ceremony ownership", () => {
       expect(await pending).toMatchObject({ error: { name: "NotAllowedError" } })
     }
     expect(kinds().filter(k => k === "passkey-create")).toEqual([])
+  })
+})
+
+describe("native agent passkeys", () => {
+  const probe = {
+    step: "passkey-probe", request: "90".repeat(16), watcher: "65".repeat(16),
+    origin: "https://www.example.com", rp_id: "example.com",
+  } as const
+
+  async function reserve(): Promise<Extract<BrowserLogin, { step: "passkey-go" }>> {
+    h.host.capabilities.push("agent-passkey")
+    await passkeys.agentStep(probe)
+    const reply = h.requests.at(-1)
+    if (reply?.type !== "login-report" || reply.report.kind !== "passkey-candidate" || reply.report.candidate.state !== "one")
+      throw new Error("expected a reserved modal passkey")
+    const { pin, nonce, options } = reply.report.candidate
+    expect(options).toEqual({ challenge: CHALLENGE, allowCredentials: ["Y3JlZA"], userVerification: "preferred" })
+    return { step: "passkey-go", request: probe.request, pin, nonce, ref: REF, grant: "f1".repeat(16) }
+  }
+
+  const modal = (id: number) => call("get", pageSender(), id, get({ rpId: "example.com", allow: ["Y3JlZA"] }))
+
+  test("reserves a live modal, blocks stale popup clicks, and reports only after page acknowledgement", async () => {
+    const page = modal(41)
+    await tick()
+    const prompt = passkeys.prompt(1)!
+    const go = await reserve()
+    expect(passkeys.prompt(1)).toBeUndefined()
+    expect(await passkeys.choose(1, prompt.id, { action: "use", ref: REF })).toEqual({ ok: false })
+
+    const first = passkeys.agentStep(go)
+    await passkeys.agentStep(go)
+    const answer = await page
+    if (!("credential" in answer) || !answer.delivery) throw new Error("expected a delivered assertion")
+    expect(h.requests.filter((r) => r.type === "passkey-redeem")).toHaveLength(1)
+    expect(h.requests.filter((r) => r.type === "login-report")).toHaveLength(1)
+
+    expect(await passkeys.handle({ type: "pk:delivered", request: 41, token: answer.delivery }, pageSender({ documentId: "wrong" }))).toBe(false)
+    expect(await passkeys.handle({ type: "pk:delivered", request: 41, token: answer.delivery }, pageSender())).toBe(true)
+    await first
+    expect(h.requests.at(-1)).toMatchObject({ type: "login-report", report: { kind: "passkey-result", state: "asserted" } })
+  })
+
+  test("a signed assertion for a different challenge is refused", async () => {
+    h.answers.wrongChallenge = true
+    const page = modal(42)
+    await tick()
+    const go = await reserve()
+    await passkeys.agentStep(go)
+    expect(await page).toMatchObject({ error: { name: "NotAllowedError" } })
+    expect(h.requests.at(-1)).toMatchObject({ type: "login-report", report: { kind: "passkey-result", state: "refused" } })
+  })
+
+  test.each(["abort", "navigate", "cancel"] as const)("a reserved ceremony cannot be replaced or redeemed after %s", async (event) => {
+    const page = modal(43)
+    await tick()
+    const go = await reserve()
+    if (event === "abort") passkeys.cancelFrom(pageSender(), 43)
+    if (event === "navigate") passkeys.agentNavigation(1, 0)
+    if (event === "cancel") {
+      await passkeys.agentStep({ step: "cancel", request: go.request })
+      expect(passkeys.prompt(1)?.kind).toBe("get")
+      passkeys.cancelFrom(pageSender(), 43)
+    }
+    expect(await page).toHaveProperty("error")
+    const replacement = modal(44)
+    await tick()
+    await passkeys.agentStep(go)
+    expect(h.requests.filter((r) => r.type === "passkey-redeem")).toHaveLength(0)
+    expect(passkeys.prompt(1)?.kind).toBe("get")
+    passkeys.cancelFrom(pageSender(), 44)
+    await replacement
+  })
+
+  test("a lost preflight acknowledgement ends the reserved call", async () => {
+    h.host.capabilities.push("agent-passkey")
+    h.answers.lostReport = true
+    const page = modal(46)
+    await tick()
+    const prompt = passkeys.prompt(1)!
+    await passkeys.agentStep(probe)
+    expect(await page).toMatchObject({ error: { name: "NotAllowedError" } })
+    expect(await passkeys.choose(1, prompt.id, { action: "use", ref: REF })).toEqual({ ok: false })
+  })
+
+  test("losing the native port ends a reserved ceremony and ignores a later grant", async () => {
+    const port = new NativePort(false, ["passkeys", "agent-passkey"])
+    const host = new Host(() => port as unknown as chrome.runtime.Port, () => "31".repeat(32))
+    Object.assign(chrome.webNavigation, { onCommitted: { addListener() {} } })
+    Object.assign(chrome.tabs, { onRemoved: { addListener() {} } })
+    passkeys = new Passkeys(host, { openPopup: async () => {} })
+    passkeys.listen()
+    const page = modal(47)
+    await prompted()
+    const reserving = passkeys.agentStep(probe)
+    await tick()
+    const message = port.sent.at(-1)!
+    expect(message.report.candidate.state).toBe("one")
+    port.push({ id: message.id, type: "login-report" })
+    await reserving
+    port.exit()
+    expect(await page).toMatchObject({ error: { name: "NotAllowedError" } })
+    await passkeys.agentStep({
+      step: "passkey-go", request: probe.request, pin: message.report.candidate.pin, nonce: message.report.candidate.nonce,
+      ref: REF, grant: "11".repeat(16),
+    })
+    expect(port.sent.filter((m) => m.type === "passkey-redeem")).toHaveLength(0)
+  })
+
+  test("no pre-arming while no modal exists or a conditional call waits", async () => {
+    h.host.capabilities.push("agent-passkey")
+    await passkeys.agentStep(probe)
+    expect(h.requests.at(-1)).toMatchObject({ report: { candidate: { state: "none" } } })
+    const conditional = call("get", pageSender(), 45, get({ rpId: "example.com", mediation: "conditional" }))
+    await tick()
+    await passkeys.agentStep(probe)
+    expect(h.requests.at(-1)).toMatchObject({ report: { candidate: { state: "none" } } })
+    passkeys.cancelFrom(pageSender(), 45)
+    await conditional
   })
 })

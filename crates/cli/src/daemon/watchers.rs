@@ -489,6 +489,10 @@ pub struct Subscription<'a> {
 }
 
 impl Subscription<'_> {
+    pub fn browser(&self) -> Option<Browser> {
+        self.watcher.browser
+    }
+
     /// Waits for changes, gathers them for [`COALESCE`] and returns them.
     /// Cancel-safe: the pending set, not the wake-up, says whether to send,
     /// and it is only taken at the end.

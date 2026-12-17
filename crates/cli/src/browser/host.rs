@@ -475,6 +475,7 @@ async fn triage(
     let ceremony = match request {
         Request::PasskeyCreate(create) => passkeys::create_command(create),
         Request::PasskeyGet(get) => passkeys::get_command(get),
+        Request::PasskeyRedeem(redemption) => Ok(Command::BrowserPasskeyRedeem(redemption)),
         Request::PasskeyCancel(cancel) => {
             let body = ceremonies.cancel(cancel, frames).await;
             return Triage::Now(Envelope { id: Some(id), body });
@@ -866,9 +867,10 @@ impl Serial {
                 }
                 passkeys::signal(&self.paths, &origin, signal).await
             }
-            Request::PasskeyCreate(_) | Request::PasskeyGet(_) | Request::PasskeyCancel(_) => {
-                Err(unexpected("passkey-list"))
-            }
+            Request::PasskeyCreate(_)
+            | Request::PasskeyGet(_)
+            | Request::PasskeyRedeem(_)
+            | Request::PasskeyCancel(_) => Err(unexpected("passkey-list")),
             Request::Learn { session, line } => {
                 if !self.learns.take(Instant::now()) {
                     return Err(Refusal::slow_down());

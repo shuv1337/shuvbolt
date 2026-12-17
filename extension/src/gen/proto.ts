@@ -7,10 +7,10 @@
 // adds the TypeScript-only helpers and the checks on what the host sends.
 
 export const NATIVE_HOST = "anomaly.deadbolt.browser"
-export const PROTOCOL = 1000008
+export const PROTOCOL = 1000009
 
 /** What a host can say it does, in `hello`. A feature is offered only when the host names it. */
-export const CAPABILITIES = ["list", "fill", "check", "save", "generate", "passkeys", "learn", "learn-files", "forms", "save-form", "unlock-prompt", "open-app", "site-recipe", "card-copy", "agent-login"] as const
+export const CAPABILITIES = ["list", "fill", "check", "save", "generate", "passkeys", "agent-passkey", "learn", "learn-files", "forms", "save-form", "unlock-prompt", "open-app", "site-recipe", "card-copy", "agent-login"] as const
 export type Capability = (typeof CAPABILITIES)[number]
 
 /** An identity's fields a form may ask for, named after the HTML autocomplete tokens (`city` is `address-level2`, `region` `address-level1`). */
@@ -361,8 +361,58 @@ export type LoginCandidate = {
   state: CandidateState
 }
 
+export type PasskeyPin = {
+  tabId: number
+  frameId: number
+  documentId: string
+  origin: string
+  rpId: string
+}
+
+export type PasskeyOptions = {
+  challenge: Secret
+  allowCredentials: string[]
+  userVerification: UserVerification
+}
+
+export type PasskeyContext = "sign_in" | "reauth" | "uncertain"
+
+export type PasskeyCandidate =
+  | { state: "none" }
+  | { state: "ambiguous" }
+  | {
+      state: "one"
+      pin: PasskeyPin
+      nonce: Secret
+      options: PasskeyOptions
+      context: PasskeyContext
+      remaining_ms: number
+    }
+
+export type PasskeyState = "asserted" | "refused"
+
+export type PasskeyRedeem = {
+  request: string
+  grant: Secret
+  watcher: Secret
+  pin: PasskeyPin
+  nonce: Secret
+  ref: string
+  options: PasskeyOptions
+}
+
 /** A browser's answer about one sign-in. */
 export type LoginReport =
+  | {
+      kind: "passkey-candidate"
+      watcher: Secret
+      candidate: PasskeyCandidate
+    }
+  | {
+      kind: "passkey-result"
+      watcher: Secret
+      state: PasskeyState
+    }
   | {
       kind: "candidates"
       conn: number
@@ -384,6 +434,21 @@ export type LoginReport =
  * sign-in.
  */
 export type BrowserLogin =
+  | {
+      step: "passkey-probe"
+      request: string
+      origin: string
+      rp_id?: string
+      watcher: Secret
+    }
+  | {
+      step: "passkey-go"
+      request: string
+      pin: PasskeyPin
+      nonce: Secret
+      ref: string
+      grant: Secret
+    }
   | {
       step: "preflight"
       request: string
@@ -510,6 +575,7 @@ export type RequestBody =
   | { type: "passkey-list" } & PasskeyList
   | { type: "passkey-create" } & PasskeyCreate
   | { type: "passkey-get" } & PasskeyGet
+  | { type: "passkey-redeem" } & PasskeyRedeem
   | { type: "passkey-cancel" } & PasskeyCancel
   | {
       type: "passkey-signal"

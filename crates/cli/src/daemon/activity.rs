@@ -96,8 +96,23 @@ impl Daemon {
             socket: socket.label(),
         };
         let mut result = match screened {
-            Some(result) => result,
-            None => self.clone().dispatch(command, &ctx).await,
+            Some(result) => {
+                if let (Command::BrowserPasskey { origin, rp_id, .. }, Err(error)) =
+                    (&command, &result)
+                {
+                    recorded = false;
+                    self.screened_browser_passkey(ctx.caller, origin, rp_id.as_deref(), error)
+                } else {
+                    result
+                }
+            }
+            None => {
+                if matches!(command, Command::BrowserPasskey { .. }) {
+                    // The handler records the browser's effective RP, context and account.
+                    recorded = false;
+                }
+                self.clone().dispatch(command, &ctx).await
+            }
         };
         // One line per failed request, and only when it failed: the
         // command, its code, who asked, the socket, how long it took. An

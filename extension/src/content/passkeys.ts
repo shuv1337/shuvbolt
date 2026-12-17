@@ -52,6 +52,8 @@ export function initPasskeyChannel(send: <T>(message: ToBackground) => Promise<T
     if (message.op === "ack") return void (acked = true)
     if (!acked || typeof message.id !== "number" || !Number.isSafeInteger(message.id)) return
     const id = message.id
+    if (message.op === "delivered" && typeof message.payload === "string")
+      return void send({ type: "pk:delivered", request: id, token: message.payload })
     if (message.op === "cancel") return void (open.delete(id), send({ type: "pk:cancel", request: id }))
     if (message.op === "capabilities" || message.op === "signal") {
       void send<any>(message.op === "capabilities" ? { type: "pk:capabilities" } : { type: "pk:signal", options: message.payload }).then((reply) => {
@@ -75,7 +77,8 @@ export function initPasskeyChannel(send: <T>(message: ToBackground) => Promise<T
         // No answer (the extension reloaded, or the worker went away): the browser's own flow.
         if (!reply) return port.postMessage({ id, ok: true, result: { fallback: true } })
         if ("error" in reply) return port.postMessage({ id, ok: false, error: reply.error })
-        port.postMessage({ id, ok: true, result: "fallback" in reply ? { fallback: true, ...(reply.later ? { later: true } : {}) } : reply.credential })
+        if ("fallback" in reply) return port.postMessage({ id, ok: true, result: { fallback: true, ...(reply.later ? { later: true } : {}) } })
+        port.postMessage({ id, ok: true, result: reply.credential, delivery: reply.delivery })
       })
     }
     ask()

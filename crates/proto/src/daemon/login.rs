@@ -110,6 +110,22 @@ impl FillStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "step", rename_all = "kebab-case")]
 pub enum BrowserLogin {
+    PasskeyProbe {
+        request: String,
+        origin: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        rp_id: Option<String>,
+        watcher: super::Secret,
+    },
+    PasskeyGo {
+        request: String,
+        pin: Box<super::PasskeyPin>,
+        nonce: super::Secret,
+        #[serde(rename = "ref")]
+        selected: String,
+        grant: super::Secret,
+    },
     /// Which of your tabs show `origin`'s sign-in? Answer with
     /// `browser-login-report` naming `conn`.
     Preflight {
@@ -165,6 +181,14 @@ pub enum BrowserLogin {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum LoginReport {
+    PasskeyCandidate {
+        watcher: super::Secret,
+        candidate: super::PasskeyCandidate,
+    },
+    PasskeyResult {
+        watcher: super::Secret,
+        state: super::PasskeyState,
+    },
     /// Its tabs on the origin a preflight named, `conn` as it named it.
     Candidates {
         conn: u64,

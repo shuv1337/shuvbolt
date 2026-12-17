@@ -111,12 +111,13 @@ pub fn tier(command: &Command) -> Tier {
         | C::AutofillFill { .. }
         | C::AutofillPasskeyGet { .. }
         | C::AutofillPasskeyCreate { .. }
+        | C::BrowserPasskeyRedeem(_)
         | C::BrowserLoginReport { .. } => Tier::Browser,
         C::Resolve { purpose, .. } => match purpose {
             Purpose::Run | Purpose::Inject => Tier::Use,
             Purpose::Read => Tier::Read,
         },
-        C::Ask { .. } | C::BrowserSetPassword { .. } | C::BrowserFill { .. } => Tier::Use,
+        C::Ask { .. } | C::BrowserPasskey { .. } | C::BrowserSetPassword { .. } | C::BrowserFill { .. } => Tier::Use,
     }
 }
 
@@ -206,12 +207,15 @@ pub fn draft(command: &Command, class: CallerClass) -> Option<Draft> {
     // asked, and not before: a code that ends unused added no one.
     if matches!(
         command,
-        Command::ActivityList { .. } | Command::DeviceAdd { .. }
+        Command::ActivityList { .. } | Command::DeviceAdd { .. } | Command::BrowserPasskeyRedeem(_)
     ) {
         return None;
     }
     // Secrets for commands are entries from anyone.
-    let daemon = matches!(command, Command::Resolve { .. } | Command::Ask { .. });
+    let daemon = matches!(
+        command,
+        Command::Resolve { .. } | Command::Ask { .. } | Command::BrowserPasskey { .. }
+    );
     // What a class asks without it being a request of its own.
     let quiet = match class {
         CallerClass::App => true,
@@ -720,5 +724,70 @@ mod tests {
         let auto = ask_entry(true);
         assert_eq!(auto.command, "ask-auto");
         assert_eq!(auto.items[0].title, "OpenAI API · api.openai.com/v1");
+    }
+}
+
+/// Public passkey request metadata, independent of the ceremony and its caller's purpose.
+#[derive(Default)]
+pub struct PasskeyAudit {
+    pub origin: Option<String>,
+    pub rp_id: Option<String>,
+    pub context: Option<deadbolt_proto::daemon::PasskeyContext>,
+    pub selected: Option<deadbolt_proto::daemon::LoginRef>,
+}
+
+impl PasskeyAudit {
+    pub fn entry(
+        self,
+        mut caller: CallerInfo,
+        time: u64,
+        status: &deadbolt_proto::daemon::PasskeyStatus,
+    ) -> ActivityEntry {
+        use deadbolt_proto::daemon::PasskeyReason;
+
+        ledger::bound_caller(&mut caller);
+        let outcome = match status.reason {
+            None => Outcome::Allowed,
+            Some(PasskeyReason::Locked) => Outcome::Locked,
+            Some(PasskeyReason::Denied | PasskeyReason::Cancelled) => Outcome::Refused,
+            Some(_) => Outcome::Failed,
+        };
+        let decision = if status.reason == Some(PasskeyReason::Denied) {
+            "denied"
+        } else if self.selected.is_some() {
+            "allowed_once"
+        } else {
+            "unapproved"
+        };
+        let fields = vec![
+            format!("request={}", status.request),
+            format!("rp_id={}", self.rp_id.as_deref().unwrap_or("unknown")),
+            format!("context={}", self.context.map_or("unknown", |c| c.label())),
+            format!("decision={decision}"),
+            format!(
+                "outcome={}",
+                status.reason.map_or("asserted", PasskeyReason::label)
+            ),
+        ];
+        let items = self
+            .origin
+            .into_iter()
+            .map(|title| ActivityItem {
+                title,
+                vault: self.selected.as_ref().map(|r| r.vault.clone()),
+                id: self.selected.as_ref().map(|r| r.item.clone()),
+            })
+            .collect();
+        ActivityEntry {
+            id: 0,
+            time,
+            caller,
+            tier: Tier::Use,
+            command: "browser-passkey".into(),
+            items,
+            fields,
+            outcome,
+            more: 0,
+        }
     }
 }

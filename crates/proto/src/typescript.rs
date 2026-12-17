@@ -106,6 +106,12 @@ export type FormField = IdentityField | CardField
     types.add::<FillReason>();
     types.add::<CandidateState>();
     types.add::<LoginCandidate>();
+    types.add::<crate::daemon::PasskeyPin>();
+    types.add::<crate::daemon::PasskeyOptions>();
+    types.add::<crate::daemon::PasskeyContext>();
+    types.add::<crate::daemon::PasskeyCandidate>();
+    types.add::<crate::daemon::PasskeyState>();
+    types.add::<crate::daemon::PasskeyRedeem>();
     types.add::<LoginReport>();
     types.add::<BrowserLogin>();
     types.add::<Request>();

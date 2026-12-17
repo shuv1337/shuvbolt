@@ -501,6 +501,9 @@ impl Session {
             Request::PasskeyCreate(_) | Request::PasskeyGet(_) => {
                 Err(Refusal::bad("passkey ceremonies are answered on their own"))
             }
+            Request::PasskeyRedeem(_) => Err(Refusal::bad(
+                "passkey approval requires the enrolled native host",
+            )),
             Request::PasskeyCancel(_) => Ok(Body::PasskeyCancelled { found: false }),
             Request::Hello { .. }
             | Request::UnlockPrompt

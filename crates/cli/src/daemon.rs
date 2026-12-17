@@ -360,6 +360,7 @@ pub struct Daemon {
     ask: ask::AskHub,
     /// Agents' browser sign-ins (`browser-fill`) under way or just ended.
     logins: browser::Logins,
+    passkey_flights: browser::PasskeyFlights,
     /// Who connections come from.
     callers: caller::Callers,
     /// The `shuvbolt run`s going on, whose processes get nothing.
@@ -426,6 +427,7 @@ impl Daemon {
             watchers: Watchers::default(),
             ask: ask::AskHub::default(),
             logins: browser::Logins::default(),
+            passkey_flights: browser::PasskeyFlights::default(),
             callers: caller::Callers::new(),
             taints: Mutex::default(),
             activity: Mutex::default(),
@@ -577,6 +579,9 @@ impl Daemon {
                 }
                 SystemEvent::ScreenState { locked } => {
                     self.screen_locked.store(locked, Ordering::Release);
+                    if locked {
+                        self.passkey_flights.on_lock();
+                    }
                     continue;
                 }
                 SystemEvent::ScreenLocked => {
@@ -600,6 +605,7 @@ impl Daemon {
                 }
                 SystemEvent::Sleep | SystemEvent::Slept(_) => {}
             }
+            self.passkey_flights.on_lock();
             // The session the event is about, read before anything waits:
             // `transition` can let a lock and a fresh unlock go by, and both
             // a lock and a sleep must never act on a session newer than the
@@ -1479,6 +1485,7 @@ impl Daemon {
         self.settle_activity(true);
         *lock(&self.biometric_cooldown_until) = None;
         let session = lock(&self.session).take();
+        self.passkey_flights.on_lock();
         self.ready.send_replace(false);
         self.retire_asks_on_lock(session.as_ref()).await;
         self.logins.on_lock(&self.watchers);

@@ -491,3 +491,23 @@ describe("what a fill asks for", () => {
     expect(menuAccounts([account({ hasPassword: false })], "password")).toEqual([])
   })
 })
+
+test("agent passkey pushes require a capable live native port", async () => {
+  const got: string[] = []
+  host.onLogin((login) => got.push(login.step))
+  const ready = host.connect()
+  ports[0].push(hello(1))
+  await ready
+  const probe = { type: "login", login: { step: "passkey-probe", request: "11".repeat(16), watcher: "22".repeat(16), origin: "https://example.com" } }
+  ports[0].push(probe)
+  expect(got).toEqual([])
+  const negotiating = host.hello()
+  await tick()
+  ports[0].push(hello(ports[0].last().id, "ready", { capabilities: ["passkeys", "agent-passkey"] }))
+  await negotiating
+  ports[0].push(probe)
+  expect(got).toEqual(["passkey-probe"])
+  ports[0].exit()
+  ports[0].push(probe)
+  expect(got).toEqual(["passkey-probe"])
+})

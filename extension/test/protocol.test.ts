@@ -169,3 +169,14 @@ test("isRef", () => {
   expect(isRef(`${REF}x`)).toBe(false)
   expect(isRef(42)).toBe(false)
 })
+
+test("a pushed passkey grant keeps the exact top document and rejects malformed pins and grants", () => {
+  const login = {
+    step: "passkey-go" as const, request: "ab".repeat(16), nonce: "cd".repeat(16), grant: "ef".repeat(16), ref: REF,
+    pin: { origin: "https://example.com:8443", rpId: "example.com", tabId: 4, frameId: 0, documentId: "doc-4" },
+  }
+  expect(parseHostMessage({ type: "login", login })).toEqual({ kind: "login", login })
+  for (const pin of [{ ...login.pin, frameId: 1 }, { ...login.pin, documentId: "" }, { ...login.pin, origin: "https://example.com/path" }])
+    expect(parseHostMessage({ type: "login", login: { ...login, pin } })).toBeNull()
+  expect(parseHostMessage({ type: "login", login: { ...login, grant: "short" } })).toBeNull()
+})
