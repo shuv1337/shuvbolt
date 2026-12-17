@@ -60,8 +60,9 @@ enum AutoFillUnlockPolicy {
         var retriesRemaining = automatic ? 1 : 0
         while true {
             guard !Task.isCancelled else { throw .notInteractive }
+            let verified: T
             do {
-                return try await attempt()
+                verified = try await attempt()
             } catch {
                 let mapped = classifyBiometricError(error, describe: describe)
                 if mapped == .notInteractive, retriesRemaining > 0, !Task.isCancelled {
@@ -72,6 +73,8 @@ enum AutoFillUnlockPolicy {
                 }
                 throw mapped
             }
+            guard !Task.isCancelled else { throw .notInteractive }
+            return verified
         }
     }
 }

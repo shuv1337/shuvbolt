@@ -135,6 +135,21 @@ final class AutoFillTests: XCTestCase {
         }
         XCTAssertEqual(attempts, 1)
         XCTAssertEqual(sleeps, 0)
+
+        // Task cancelled while biometric verification was in flight must not proceed to Keychain/outbox work.
+        let cancelledTask = Task { @MainActor () -> AutoFillVaultLoadError? in
+            do {
+                let _: String = try await AutoFillUnlockPolicy.verify(automatic: true) {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    return "ok"
+                }
+                return nil
+            } catch {
+                return error as? AutoFillVaultLoadError
+            }
+        }
+        let cancelledError = await cancelledTask.value
+        XCTAssertEqual(cancelledError, .notInteractive)
     }
 
     func testPresentationGateWaitsForViewDidAppearAndHandlesReuse() {
@@ -184,6 +199,7 @@ final class AutoFillTests: XCTestCase {
         let recorder = SyncHookRecorder()
         let peerSyncStarted = DispatchSemaphore(value: 0)
         let releasePeerSync = DispatchSemaphore(value: 0)
+        let peerSyncReleased = OSAllocatedUnfairLock(initialState: false)
         defer { releasePeerSync.signal() }
 
         let peerId = String(repeating: "ab", count: 32)
@@ -192,7 +208,8 @@ final class AutoFillTests: XCTestCase {
             deleteBundle: { id in recorder.delete(id) },
             syncPeers: { _ in
                 peerSyncStarted.signal()
-                _ = releasePeerSync.wait(timeout: .now() + 10)
+                let waited = releasePeerSync.wait(timeout: .now() + 10)
+                peerSyncReleased.withLock { $0 = (waited == .success) }
                 return [MobilePeerSyncResult(deviceId: peerId, deviceName: "Mac", sent: 0, received: 0, error: "timed out")]
             },
             publishIdentities: { records in recorder.publish(records) }
@@ -238,6 +255,7 @@ final class AutoFillTests: XCTestCase {
         releasePeerSync.signal()
         try await waitUntil { !model.isSyncing }
 
+        XCTAssertTrue(peerSyncReleased.withLock { $0 }, "blocked peer sync should be unblocked explicitly, not time out")
         XCTAssertEqual(model.phase, .locked)
         XCTAssertTrue(model.peerSync.isEmpty, "post-lock peer results must be discarded")
         XCTAssertEqual(recorder.publishCount, 1, "post-lock sync must not republish identities")
@@ -282,6 +300,65 @@ final class AutoFillTests: XCTestCase {
         XCTAssertEqual(recorder.saveCount, 1, "unchanged local vault should not rewrite its Keychain bundle twice")
         XCTAssertEqual(recorder.publishCount, 1, "unchanged identities should not republish twice")
         XCTAssertNotNil(recorder.bundle(for: vaultId))
+        model.lock(animated: false)
+    }
+
+    @MainActor
+    func testLocalRefreshDuringActiveRemoteSyncDoesNotCancelRemoteSync() async throws {
+        let vaultId = try seedVaultWithLogin()
+        let recorder = SyncHookRecorder()
+        let firstSaveStarted = DispatchSemaphore(value: 0)
+        let releaseFirstSave = DispatchSemaphore(value: 0)
+        let firstSaveReleased = OSAllocatedUnfairLock(initialState: false)
+        let peerSyncCalls = OSAllocatedUnfairLock(initialState: 0)
+        defer { releaseFirstSave.signal() }
+
+        let peerId = String(repeating: "ef", count: 32)
+        let hooks = AutoFillSyncHooks(
+            saveBundle: { data, id in
+                let isFirst = recorder.save(data, for: id) == 1
+                if isFirst {
+                    firstSaveStarted.signal()
+                    let waited = releaseFirstSave.wait(timeout: .now() + 10)
+                    firstSaveReleased.withLock { $0 = (waited == .success) }
+                }
+            },
+            deleteBundle: { id in recorder.delete(id) },
+            syncPeers: { _ in
+                peerSyncCalls.withLock { $0 += 1 }
+                return [MobilePeerSyncResult(deviceId: peerId, deviceName: "Mac", sent: 1, received: 0, error: nil)]
+            },
+            publishIdentities: { records in recorder.publish(records) }
+        )
+
+        let model = AppModel(
+            dataDir: privateDir,
+            sharedDir: sharedDir,
+            publishesAutoFill: true,
+            syncHooks: hooks
+        )
+        let unlocked = await model.unlock(passphrase: Self.passphrase)
+        XCTAssertTrue(unlocked)
+
+        let enteredFirstPhase = await Task.detached {
+            firstSaveStarted.wait(timeout: .now() + 10) == .success
+        }.value
+        XCTAssertTrue(enteredFirstPhase, "unlock should enter the initial publish phase of the remote sync")
+
+        // Scheduling a local-only edit refresh while Phase 1 is in flight must not
+        // cancel the active remote sync or drop its subsequent peer sync phase.
+        model.scheduleAutofillRefresh(vault: vaultId)
+        releaseFirstSave.signal()
+
+        try await waitUntil { model.peerSync.count == 1 }
+        XCTAssertTrue(firstSaveReleased.withLock { $0 })
+        XCTAssertEqual(peerSyncCalls.withLock { $0 }, 1)
+        XCTAssertEqual(model.syncStatus?.devicesReached, 1)
+
+        // The queued local refresh then runs cleanly once the active remote sync completes.
+        try await waitUntil { recorder.saveCount >= 2 && !model.isSyncing }
+        XCTAssertEqual(recorder.saveCount, 2)
+        XCTAssertEqual(peerSyncCalls.withLock { $0 }, 1, "follow-up local refresh must not re-run peer sync")
         model.lock(animated: false)
     }
 
@@ -333,10 +410,12 @@ private final class SyncHookRecorder: Sendable {
 
     private let state = OSAllocatedUnfairLock(initialState: State())
 
-    func save(_ data: Data, for vaultId: String) {
+    @discardableResult
+    func save(_ data: Data, for vaultId: String) -> Int {
         state.withLock {
             $0.bundles[vaultId] = data
             $0.saveCount += 1
+            return $0.saveCount
         }
     }
 

@@ -8,14 +8,15 @@ struct RefreshOutcome: Sendable {
     var complete: Bool
 }
 
-struct NetworkSyncOutcome: Sendable {
+struct PeerSyncOutcome: Sendable {
     var outcome: RefreshOutcome
     var peers: [MobilePeerSyncResult]?
-    /// True when the network pass ran a fresh `refresh(...)` (peer frames
-    /// arrived, a targeted vault has a remote, or the local pre-pass was incomplete).
+    /// True when peer frames or vault changes triggered a follow-up `refresh(...)`.
     var refreshed: Bool
-    /// Outbox items drained during the network pass itself.
+    /// Outbox items drained during the post-peer refresh itself.
     var newlyDrained: UInt32
+    /// Frames received from peers or pulled during the post-peer refresh itself.
+    var newlyPulled: UInt32
 }
 
 /// Injectable side effects for `AppModel.syncNow` and `AutoFillPublisher`:
@@ -146,31 +147,35 @@ enum AutoFillPublisher {
         return RefreshOutcome(status: status, records: records, complete: status.failures.isEmpty)
     }
 
-    /// Local-only AutoFill publish: drains outbox, repacks (or reuses clean
-    /// packs), saves Keychain bundles, writes `vaults.json`, protects the
-    /// private container, and collects identities with zero network I/O.
-    static func refreshLocal(
+    /// Runs the initial AutoFill refresh before `syncPeers()` dials other
+    /// devices: when `syncRemote` is true, vaults with a remote run
+    /// `syncAndRepack` first so remote rollback checks precede any outbox drain
+    /// or repack, while local-only vaults run `repackForAutofill`.
+    static func refreshInitial(
         session: MobileSession,
         vaults: [MobileVaultInfo],
         sharedDir: URL,
         privateDir: URL?,
+        syncRemote: Bool,
         only: Set<String>? = nil,
         storesBundles: Bool = true,
         hooks: AutoFillSyncHooks = .live
     ) throws -> RefreshOutcome {
-        let outcome = try refresh(
-            session: session, vaults: vaults, dataDir: sharedDir, syncRemote: false,
+        var outcome = try refresh(
+            session: session, vaults: vaults, dataDir: sharedDir, syncRemote: syncRemote,
             only: only, storesBundles: storesBundles, hooks: hooks
         )
         protectPrivateDir(privateDir, sharedDir: sharedDir)
+        outcome.status.usedRemote = syncRemote && vaults.contains {
+            $0.isMember && $0.hasRemote && (only?.contains($0.id) ?? true)
+        }
         return outcome
     }
 
-    /// Runs direct peer sync (when `direct`) and remote vault sync/repack when
-    /// peers delivered frames, any targeted vault has a remote, the vault set
-    /// changed, or the local pre-pass was incomplete. Merges local outbox counts
-    /// and peer stats into the returned `RefreshOutcome`.
-    static func syncNetwork(
+    /// Runs direct peer sync (when `direct`) after the initial AutoFill publish.
+    /// Re-runs `refresh(..., syncRemote: true)` only when peers delivered frames
+    /// or the vault set changed, merging initial and peer counts.
+    static func syncPeersAndRepack(
         session: MobileSession,
         vaults: [MobileVaultInfo],
         sharedDir: URL,
@@ -178,10 +183,10 @@ enum AutoFillPublisher {
         only: Set<String>?,
         direct: Bool,
         storesBundles: Bool,
-        local: RefreshOutcome,
+        initial: RefreshOutcome,
         forceRefresh: Bool = false,
         hooks: AutoFillSyncHooks = .live
-    ) throws -> NetworkSyncOutcome {
+    ) throws -> PeerSyncOutcome {
         var peers: [MobilePeerSyncResult]?
         var peerError: String?
         if direct {
@@ -197,14 +202,14 @@ enum AutoFillPublisher {
         // What peers sent can touch any vault, and add or rename one:
         // list them again and repack every one.
         let received = peers?.contains { $0.received > 0 } == true
+        let peerPulled = peers?.reduce(0) { $0 + $1.received } ?? 0
+        let peerPushed = peers?.reduce(0) { $0 + $1.sent } ?? 0
         let currentVaults = received ? ((try? session.listVaults()) ?? vaults) : vaults
-        let hasRemote = currentVaults.contains {
-            $0.isMember && $0.hasRemote && (received || (only?.contains($0.id) ?? true))
-        }
-        let needsRefresh = !local.complete || forceRefresh || received || hasRemote
+        let needsRefresh = forceRefresh || received
 
         var result: RefreshOutcome
         let newlyDrained: UInt32
+        let newlyPulled: UInt32
         if needsRefresh {
             result = try refresh(
                 session: session, vaults: currentVaults, dataDir: sharedDir, syncRemote: true,
@@ -212,25 +217,37 @@ enum AutoFillPublisher {
             )
             protectPrivateDir(privateDir, sharedDir: sharedDir)
             newlyDrained = result.status.drained
-            result.status.drained += local.status.drained
-            result.status.rejected += local.status.rejected
+            newlyPulled = result.status.pulled + peerPulled
+            result.status.drained += initial.status.drained
+            result.status.rejected += initial.status.rejected
+            result.status.pulled += initial.status.pulled
+            result.status.pushed += initial.status.pushed
+            for anomaly in initial.status.anomalies where !result.status.anomalies.contains(anomaly) {
+                result.status.anomalies.append(anomaly)
+            }
+            result.status.usedRemote = initial.status.usedRemote || currentVaults.contains {
+                $0.isMember && $0.hasRemote && (received || (only?.contains($0.id) ?? true))
+            }
         } else {
-            result = local
+            result = initial
             result.status.finishedAt = Date()
             newlyDrained = 0
+            newlyPulled = peerPulled
         }
 
         if let peers {
-            result.status.pulled += peers.reduce(0) { $0 + $1.received }
-            result.status.pushed += peers.reduce(0) { $0 + $1.sent }
+            result.status.pulled += peerPulled
+            result.status.pushed += peerPushed
             result.status.devicesTried = peers.count
             result.status.devicesReached = peers.filter { $0.error == nil }.count
         }
         // After `complete` was decided: a missed device never holds
         // back AutoFill's identities.
         if let peerError { result.status.failures.append(String(localized: "Direct sync: \(peerError)")) }
-        result.status.usedRemote = hasRemote
-        return NetworkSyncOutcome(outcome: result, peers: peers, refreshed: needsRefresh, newlyDrained: newlyDrained)
+        return PeerSyncOutcome(
+            outcome: result, peers: peers, refreshed: needsRefresh,
+            newlyDrained: newlyDrained, newlyPulled: newlyPulled
+        )
     }
 
     private static func protectPrivateDir(_ privateDir: URL?, sharedDir: URL) {
