@@ -58,6 +58,9 @@ fn calls(tools: &[Value]) -> Vec<(String, Value)> {
                 json!({"item": "Plans", "upstream": "https://api.example.com", "header": "x-api-key"}),
                 json!({"match": "openai prod", "service": "openai", "purpose": "deploy worker", "command": "curl"}),
             ],
+            "deadbolt_browser_passkey" => vec![json!({
+                "origin": "https://absent.example", "rp_id": "absent.example", "purpose": "approve assertion",
+            })],
             "deadbolt_browser_fill" => vec![json!({
                 "origin": "https://absent.example",
                 "purpose": "open dashboard",
@@ -173,6 +176,9 @@ fn mcp_tools_show_metadata_and_never_a_value() {
             assert_eq!(reply["result"]["isError"], false, "{reply}");
         }
     }
+    let passkey = &result(&calls, &replies, "deadbolt_browser_passkey", 0)["structuredContent"];
+    assert_eq!(passkey["state"], "refused", "{passkey}");
+    assert_eq!(passkey["reason"], "no_pending", "{passkey}");
     let fill = &result(&calls, &replies, "deadbolt_browser_fill", 0)["structuredContent"];
     assert_eq!(fill["state"], "refused", "{fill}");
     assert_eq!(fill["reason"], "no_login", "{fill}");
@@ -286,6 +292,7 @@ fn mcp_tools_show_metadata_and_never_a_value() {
                 assert_eq!(structured["vault_count"], Value::Null);
             }
             "deadbolt_browser_fill"
+            | "deadbolt_browser_passkey"
             | "deadbolt_browser_set_password"
             | "deadbolt_browser_fill_status" => {
                 assert_eq!(result["isError"], false, "{reply}");
