@@ -17,6 +17,23 @@ type HookMessage = { id?: unknown; op?: unknown; payload?: unknown }
 /** An unanswered call was held at least this long: its worker stopped, it didn't refuse. */
 const HELD_MS = 5000
 
+/** Wait slightly longer than the worker's receipt window for its reply. */
+const RECEIPT_MS = 2500
+
+async function confirmReceipt(sendReceipt: () => Promise<boolean | null>): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return (await Promise.race([
+      sendReceipt(),
+      new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), RECEIPT_MS) }),
+    ])) === true
+  } catch {
+    return false
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 /**
  * Whether this frame's Permissions Policy lets it make the call. Read here,
  * in the isolated world, where page scripts can't change the answer.
@@ -38,7 +55,7 @@ export function initPasskeyChannel(send: <T>(message: ToBackground) => Promise<T
   const channel = new MessageChannel()
   const port = channel.port1
   let acked = false
-  /** Calls the background hasn't answered and the page hasn't aborted. */
+  /** Calls awaiting a reply or receipt confirmation that the page hasn't aborted. */
   const open = new Set<number>()
   // The unlock: the hook takes back the autofill sign-in it lent the browser (see passkey-hook.ts).
   chrome.runtime?.onMessage?.addListener((message: ToContent, _sender, respond) => {
@@ -52,8 +69,6 @@ export function initPasskeyChannel(send: <T>(message: ToBackground) => Promise<T
     if (message.op === "ack") return void (acked = true)
     if (!acked || typeof message.id !== "number" || !Number.isSafeInteger(message.id)) return
     const id = message.id
-    if (message.op === "delivered" && typeof message.payload === "string")
-      return void send({ type: "pk:delivered", request: id, token: message.payload })
     if (message.op === "cancel") return void (open.delete(id), send({ type: "pk:cancel", request: id }))
     if (message.op === "capabilities" || message.op === "signal") {
       void send<any>(message.op === "capabilities" ? { type: "pk:capabilities" } : { type: "pk:signal", options: message.payload }).then((reply) => {
@@ -68,17 +83,24 @@ export function initPasskeyChannel(send: <T>(message: ToBackground) => Promise<T
     open.add(id)
     const ask = () => {
       const at = Date.now()
-      void send<HookReply>({ type: op === "get" ? "pk:get" : "pk:create", request: id, options: message.payload, allowed: allows(op) }).then((reply) => {
+      void send<HookReply>({ type: op === "get" ? "pk:get" : "pk:create", request: id, options: message.payload, allowed: allows(op) }).then(async (reply) => {
         if (!open.has(id)) return
         // A held autofill sign-in whose worker stopped is the next worker's
         // to hold: handed to the browser, its dropdown would cover the menu.
         if (!reply && conditional && Date.now() - at >= HELD_MS) return ask()
-        open.delete(id)
+        if (reply && "credential" in reply && reply.delivery !== undefined) {
+          // Keep the assertion and token here until the worker accepts this
+          // document's receipt. The page can navigate as soon as it gets the assertion.
+          const token = reply.delivery
+          if (!await confirmReceipt(() => send<boolean>({ type: "pk:delivered", request: id, token })))
+            reply = { error: { name: "NotAllowedError", message: "The operation either timed out or was not allowed." } }
+        }
+        if (!open.delete(id)) return
         // No answer (the extension reloaded, or the worker went away): the browser's own flow.
         if (!reply) return port.postMessage({ id, ok: true, result: { fallback: true } })
         if ("error" in reply) return port.postMessage({ id, ok: false, error: reply.error })
         if ("fallback" in reply) return port.postMessage({ id, ok: true, result: { fallback: true, ...(reply.later ? { later: true } : {}) } })
-        port.postMessage({ id, ok: true, result: reply.credential, delivery: reply.delivery })
+        port.postMessage({ id, ok: true, result: reply.credential })
       })
     }
     ask()

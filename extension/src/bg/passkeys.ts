@@ -384,6 +384,8 @@ export class Passkeys {
         const frame = this.frameOf(sender)
         const delivery = this.deliveries.get(`${sender.documentId}:${message.request}`)
         if (!("tabId" in frame) || !delivery || !samePin(frame, delivery.target) || message.token !== delivery.token) return false
+        // The isolated content script holds the assertion until we confirm
+        // its receipt from the pinned document.
         delivery.settle(true)
         return true
       }

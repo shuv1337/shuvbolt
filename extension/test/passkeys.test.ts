@@ -4,7 +4,6 @@ import { HostError } from "../src/bg/backend"
 import { Host } from "../src/bg/host"
 import { parseOptions, Passkeys, rpIdFor } from "../src/bg/passkeys"
 import { initPasskeyChannel } from "../src/content/passkeys"
-import "../src/passkey-hook"
 import { clientExtensions, serializeCreate, serializeGet } from "../src/passkey-options"
 import type { HookReply, PasskeyChoice, PasskeyPrompt, ToBackground } from "../src/messages"
 import { parseHostMessage, PROTOCOL, type BrowserLogin, type RequestBody as Request } from "../src/protocol"
@@ -1545,6 +1544,7 @@ describe("the page channel", () => {
   })
 
   test("the hook keeps the first offered port, and the page never sees it", async () => {
+    await import("../src/passkey-hook")
     const offer = () => {
       const channel = new MessageChannel()
       const acks: unknown[] = []
@@ -1718,7 +1718,164 @@ describe("native agent passkeys", () => {
 
   const modal = (id: number) => call("get", pageSender(), id, get({ rpId: "example.com", allow: ["Y3JlZA"] }))
 
-  test("reserves a live modal, blocks stale popup clicks, and reports only after page acknowledgement", async () => {
+  let hookCopies = 0
+  async function agentPage(action: (message: ToBackground) => Promise<unknown>, hidden = false, signal?: AbortSignal) {
+    class CredentialsContainer {
+      async get(_options: CredentialRequestOptions): Promise<Credential | null> {
+        throw new Error("unexpected native WebAuthn fallback")
+      }
+    }
+    const globals = globalThis as { CredentialsContainer?: unknown }
+    const originalContainer = globals.CredentialsContainer
+    const originalPost = window.postMessage
+    const overrides: Array<[object, string, unknown]> = [
+      [window, "isSecureContext", true],
+      [document, "featurePolicy", { allowsFeature: (name: string) => name === "publickey-credentials-get" }],
+      [document, "hidden", hidden],
+      [document, "visibilityState", hidden ? "hidden" : "visible"],
+      [document, "hasFocus", () => !hidden],
+    ]
+    const originals = overrides.map(([object, key]) => Object.getOwnPropertyDescriptor(object, key))
+    for (const [object, key, value] of overrides) Object.defineProperty(object, key, { configurable: true, value })
+    let port: MessagePort | undefined
+    const replies: unknown[] = []
+    const close = () => {
+      port?.close()
+      overrides.forEach(([object, key], index) => {
+        const original = originals[index]
+        if (original) Object.defineProperty(object, key, original)
+        else Reflect.deleteProperty(object, key)
+      })
+    }
+    window.postMessage = ((data: unknown, _origin: string, transfer?: Transferable[]) => {
+      port = transfer![0] as MessagePort
+      port.addEventListener("message", (event) => replies.push(event.data))
+      const event = new MessageEvent("message", { data, source: window, ports: [port] })
+      Object.defineProperty(event, "isTrusted", { value: true })
+      window.dispatchEvent(event)
+    }) as typeof window.postMessage
+    globals.CredentialsContainer = CredentialsContainer
+    try {
+      const path = `../src/passkey-hook.ts?agent=${++hookCopies}`
+      await import(path)
+      initPasskeyChannel(async <T,>(message: ToBackground) => await action(message) as T)
+      const result = new CredentialsContainer().get({
+        publicKey: { challenge: Uint8Array.from(atob(CHALLENGE + "=="), (c) => c.charCodeAt(0)), rpId: "example.com",
+          allowCredentials: [{ type: "public-key", id: new TextEncoder().encode("cred") }] },
+        signal,
+      })
+      return { result, replies, close }
+    } catch (error) {
+      close()
+      throw error
+    } finally {
+      if (originalContainer === undefined) delete globals.CredentialsContainer
+      else globals.CredentialsContainer = originalContainer
+      window.postMessage = originalPost
+    }
+  }
+
+  const report = () => h.requests.findLast((r) => r.type === "login-report" && r.report.kind === "passkey-result")
+  const commit = () => passkeys.navigated({ tabId: 1, frameId: 0, documentId: "replacement" })
+
+  test.each(["immediate navigation", "hidden tab"] as const)("brokered page delivery succeeds with %s", async (scenario) => {
+    const hidden = scenario === "hidden tab"
+    if (hidden) {
+      fake.tabs[1]!.active = false
+      fake.tabs[2] = { active: true, windowId: 7 }
+    }
+    const sender = pageSender({ tab: { ...fake.tabs[1], id: 1, incognito: false } as chrome.tabs.Tab })
+    const page = await agentPage((message) => passkeys.handle(message, sender), hidden)
+    const result = page.result.then((assertion) => {
+      if (!hidden) {
+        passkeys.agentNavigation(1, 0)
+        commit()
+      }
+      return assertion
+    })
+    try {
+      await prompted()
+      const go = await reserve()
+      const redeem = passkeys.agentStep(go)
+      expect(await result).toMatchObject({ id: "Y3JlZA", type: "public-key" })
+      await redeem
+      expect(report()).toMatchObject({ report: { state: "asserted" } })
+      expect(page.replies).toEqual([{ id: 1, ok: true, result: expect.objectContaining({ credentialId: "Y3JlZA" }) }])
+      expect(fake.updatedTabs).toEqual([])
+      expect(fake.updatedWindows).toEqual([])
+    } finally {
+      page.close()
+    }
+  })
+
+  test.each(["before navigate", "commit", "tab close", "wrong token", "null confirmation", "rejected confirmation", "dropped receipt", "lost reply"] as const)("withholds the assertion on %s", async (event) => {
+    const page = await agentPage(async (message) => {
+      if (message.type !== "pk:delivered") return passkeys.handle(message, pageSender())
+      if (event === "before navigate") passkeys.agentNavigation(1, 0)
+      if (event === "commit") commit()
+      if (event === "tab close") passkeys.forgetTab(1)
+      if (event === "null confirmation") return null
+      if (event === "rejected confirmation") throw new Error("worker disconnected")
+      if (event === "dropped receipt") return new Promise(() => {})
+      const confirmed = await passkeys.handle(event === "wrong token" ? { ...message, token: "wrong" } : message, pageSender())
+      if (event === "lost reply") return new Promise(() => {})
+      return confirmed
+    })
+    const result = page.result.catch((error: unknown) => error)
+    try {
+      await prompted()
+      await passkeys.agentStep(await reserve())
+      expect(await result).toMatchObject({ name: "NotAllowedError" })
+      expect(page.replies).toEqual([{ id: 1, ok: false, error: { name: "NotAllowedError", message: expect.any(String) } }])
+      expect(report()).toMatchObject({ report: { state: event === "lost reply" ? "asserted" : "refused" } })
+    } finally {
+      page.close()
+    }
+  })
+
+  test("an abort while confirmation is in flight discards the assertion", async () => {
+    const abort = new AbortController()
+    const receipt = Promise.withResolvers<void>()
+    const confirmation = Promise.withResolvers<void>()
+    const cancelled = Promise.withResolvers<void>()
+    const page = await agentPage(async (message) => {
+      const reply = await passkeys.handle(message, pageSender())
+      if (message.type === "pk:cancel") cancelled.resolve()
+      if (message.type === "pk:delivered") {
+        receipt.resolve()
+        await confirmation.promise
+      }
+      return reply
+    }, false, abort.signal)
+    const result = page.result.catch((error: unknown) => error)
+    try {
+      await prompted()
+      const redeem = passkeys.agentStep(await reserve())
+      await receipt.promise
+      abort.abort()
+      await cancelled.promise
+      confirmation.resolve()
+      expect(await result).toMatchObject({ name: "AbortError" })
+      await redeem
+      await tick()
+      expect(page.replies).toEqual([])
+    } finally {
+      confirmation.resolve()
+      page.close()
+    }
+  })
+
+  test("sending an assertion without an isolated receipt times out refused", async () => {
+    const page = modal(48)
+    await prompted()
+    const redeem = passkeys.agentStep(await reserve())
+    expect(await page).toHaveProperty("delivery")
+    expect(report()).toBeUndefined()
+    await redeem
+    expect(report()).toMatchObject({ report: { state: "refused" } })
+  })
+
+  test("reserves a live modal, blocks stale popup clicks, and reports only after the pinned receipt", async () => {
     const page = modal(41)
     await tick()
     const prompt = passkeys.prompt(1)!
