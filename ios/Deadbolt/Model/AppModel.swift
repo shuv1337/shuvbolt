@@ -184,6 +184,7 @@ final class AppModel {
     private var migrationPending = false
     private var pollTask: Task<Void, Never>?
     private var refreshTask: Task<Void, Never>?
+    private var activeSyncTask: Task<Void, Never>?
     /// The quiet direct sync `checkPeersIfDue` runs; a sync waits for it.
     private var peerCheck: Task<[MobilePeerSyncResult]?, Never>?
     /// When other devices were last asked directly (a check or a sync).
@@ -220,6 +221,8 @@ final class AppModel {
     private let publishesAutoFill: Bool
     /// The Face ID wrapping key's home: the Keychain, or memory in demo mode.
     private let biometricKeys: BiometricKeyStore
+    /// Side effects for AutoFill publishing and peer sync (live in production, fakes in tests).
+    private let syncHooks: AutoFillSyncHooks
     /// `AutoLock.now`, or a test's clock.
     private let clock: @Sendable () -> TimeInterval?
     /// Removed in `deinit`, which runs off the main actor.
@@ -228,7 +231,7 @@ final class AppModel {
     init(
         dataDir: URL? = nil, sharedDir: URL? = nil, preferences: SecurityPreferences = .standard,
         clock: @escaping @Sendable () -> TimeInterval? = AutoLock.now, publishesAutoFill: Bool = true,
-        biometricKeys: BiometricKeyStore = .keychain
+        biometricKeys: BiometricKeyStore = .keychain, syncHooks: AutoFillSyncHooks = .live
     ) {
         if let dataDir {
             self.dataDir = dataDir
@@ -240,6 +243,7 @@ final class AppModel {
         self.preferences = preferences
         self.publishesAutoFill = publishesAutoFill
         self.biometricKeys = biometricKeys
+        self.syncHooks = syncHooks
         self.clock = clock
         autoLock = preferences.autoLock
         start()
@@ -505,7 +509,7 @@ final class AppModel {
                 }
             }
             await didUnlock(session, epoch: epoch)
-        } catch Biometrics.Failure.cancelled, Biometrics.Failure.interrupted {
+        } catch Biometrics.Failure.cancelled, Biometrics.Failure.interrupted, Biometrics.Failure.notInteractive {
             return
         } catch MobileError.InvalidBiometric {
             forgetFaceID(reason: changed)
@@ -577,7 +581,7 @@ final class AppModel {
             return .done
         } catch Biometrics.Failure.cancelled {
             return .cancelled
-        } catch Biometrics.Failure.interrupted {
+        } catch Biometrics.Failure.interrupted, Biometrics.Failure.notInteractive {
             return .interrupted
         } catch {
             return .failed(ErrorText.describe(error))
@@ -696,6 +700,9 @@ final class AppModel {
         }
         stopPolling()
         refreshTask?.cancel()
+        refreshTask = nil
+        activeSyncTask?.cancel()
+        activeSyncTask = nil
         pendingVaults = []
         pendingRemote = false
         Self.zeroize(session)
@@ -757,6 +764,9 @@ final class AppModel {
         // A waiting AutoFill refresh would sync over a network iOS is about
         // to suspend: the return (`wasInBackground`) syncs everything instead.
         refreshTask?.cancel()
+        refreshTask = nil
+        activeSyncTask?.cancel()
+        activeSyncTask = nil
         wasInBackground = true
         // An unlock still deriving its key started before the app left: it
         // could finish long after the auto-lock would have run. Discard it.
@@ -1247,7 +1257,8 @@ final class AppModel {
 
     /// Debounces AutoFill refreshes. Requests merge until it runs: the vaults
     /// edits touched (`vault`), or every vault (nil), and a remote sync if
-    /// any asked for one. A refresh due while a sync runs waits for it.
+    /// any asked for one. Only the pending debounce timer (`refreshTask`) is
+    /// cancelled on new requests — never an already running `activeSyncTask`.
     func scheduleAutofillRefresh(syncRemote: Bool = false, vault: String? = nil) {
         if let vault { pendingVaults?.insert(vault) } else { pendingVaults = nil }
         pendingRemote = pendingRemote || syncRemote
@@ -1261,83 +1272,93 @@ final class AppModel {
             let only = pendingVaults, remote = pendingRemote
             pendingVaults = []
             pendingRemote = false
-            await syncNow(remote: remote, quiet: true, only: only)
+            refreshTask = nil
+            activeSyncTask = Task { [weak self] in
+                await self?.syncNow(remote: remote, quiet: true, only: only)
+            }
         }
     }
 
-    /// Syncs vaults that have a remote (when `remote`), drains AutoFill's
-    /// outbox, repacks each vault (or just `only`), stores fresh bundles in
-    /// the Keychain and republishes AutoFill identities if they changed.
+    /// Publishes AutoFill state before `syncPeers()` dials other devices: when
+    /// `remote` is true, vaults with a remote run `syncAndRepack` first so
+    /// remote rollback checks run before any repack, and local-only vaults
+    /// repack immediately. Peer sync then runs afterward, repacking again only
+    /// if peers delivered frames or the vault set changed.
     func syncNow(remote: Bool = true, quiet: Bool = false, only: Set<String>? = nil) async {
         guard session != nil, !isSyncing else { return }
         isSyncing = true
         defer { isSyncing = false }
-        // A quiet direct check in flight finishes first: one sync at a time.
-        _ = await peerCheck?.value
         guard let session, let sharedDir else { return }
         let vaults = self.vaults
         let privateDir = self.dataDir
-        // The direct network is down outside the foreground.
-        let direct = remote && isActive
-        if direct { lastPeerCheck = .now }
         let publishes = publishesAutoFill
+        let hooks = syncHooks
         do {
-            let (outcome, peers) = try await Self.background {
-                // Other devices first, directly, so the repack below already
-                // holds what they sent. Offline devices are only reported.
-                var peers: [MobilePeerSyncResult]?
-                var peerError: String?
-                if direct {
-                    do {
-                        peers = try session.syncPeers()
-                    } catch MobileError.Locked {
-                        throw MobileError.Locked
-                    } catch {
-                        // Only a problem when there was another device to reach.
-                        if ((try? session.networkStatus())?.knownPeers ?? 0) > 0 { peerError = ErrorText.describe(error) }
-                    }
-                }
-                // What they sent can touch any vault, and add or rename one:
-                // list them again and repack every one.
-                let received = peers?.contains { $0.received > 0 } == true
-                var result = try AutoFillPublisher.refresh(
-                    session: session, vaults: received ? (try? session.listVaults()) ?? vaults : vaults,
-                    dataDir: sharedDir, syncRemote: remote, only: received ? nil : only, storesBundles: publishes
+            let initial = try await Self.background {
+                try AutoFillPublisher.refreshInitial(
+                    session: session, vaults: vaults, sharedDir: sharedDir, privateDir: privateDir,
+                    syncRemote: remote, only: only, storesBundles: publishes, hooks: hooks
                 )
-                if let privateDir, privateDir.standardizedFileURL != sharedDir.standardizedFileURL {
-                    AppGroup.protectDirectoryRecursively(at: privateDir)
-                }
-                if let peers {
-                    result.status.pulled += peers.reduce(0) { $0 + $1.received }
-                    result.status.pushed += peers.reduce(0) { $0 + $1.sent }
-                    result.status.devicesTried = peers.count
-                    result.status.devicesReached = peers.filter { $0.error == nil }.count
-                }
-                // After `complete` was decided: a missed device never holds
-                // back AutoFill's identities.
-                if let peerError { result.status.failures.append(String(localized: "Direct sync: \(peerError)")) }
-                result.status.usedRemote = remote && vaults.contains { $0.isMember && $0.hasRemote }
-                return (result, peers)
             }
             // Locked (or relocked) while the refresh ran: publish nothing.
             guard self.session === session else { return }
-            if let peers { peerSync = peers }
-            if outcome.complete, publishesAutoFill { try? await CredentialStoreSync.publish(outcome.records) }
-            syncStatus = outcome.status
-            if outcome.status.pulled > 0 {
+            if initial.complete, publishes {
+                try? await hooks.publishIdentities(initial.records)
+                guard self.session === session else { return }
+            }
+            if initial.status.pulled > 0 {
                 await reloadVaults()
                 guard self.session === session else { return }
             }
-            if outcome.status.drained > 0 || outcome.status.pulled > 0 { revision += 1 }
-            if !quiet {
-                let status = outcome.status
-                show(status.summary, symbol: status.isClean ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+            if initial.status.drained > 0 || initial.status.pulled > 0 { revision += 1 }
+            if !remote || (quiet && Task.isCancelled) {
+                syncStatus = initial.status
+                if !quiet { showSyncResult(initial.status) }
+                return
             }
+            if syncStatus == nil { syncStatus = initial.status }
+
+            // A quiet direct check in flight finishes first: one peer sync at a time.
+            _ = await peerCheck?.value
+            guard self.session === session else { return }
+            if quiet && Task.isCancelled {
+                syncStatus = initial.status
+                return
+            }
+            let syncVaults = self.vaults
+            let vaultsChanged = Set(syncVaults.map(\.id)) != Set(vaults.map(\.id))
+            // The direct network is down outside the foreground.
+            let direct = isActive
+            if direct { lastPeerCheck = .now }
+            let net = try await Self.background {
+                try AutoFillPublisher.syncPeersAndRepack(
+                    session: session, vaults: syncVaults, sharedDir: sharedDir, privateDir: privateDir,
+                    only: only, direct: direct, storesBundles: publishes, initial: initial,
+                    forceRefresh: vaultsChanged, hooks: hooks
+                )
+            }
+            guard self.session === session else { return }
+            if let peers = net.peers { peerSync = peers }
+            if net.refreshed, net.outcome.complete, publishes {
+                try? await hooks.publishIdentities(net.outcome.records)
+                guard self.session === session else { return }
+            }
+            syncStatus = net.outcome.status
+            if net.newlyPulled > 0 {
+                await reloadVaults()
+                guard self.session === session else { return }
+            }
+            if net.newlyDrained > 0 || net.newlyPulled > 0 { revision += 1 }
+            if !quiet { showSyncResult(net.outcome.status) }
         } catch MobileError.Locked {
             return
         } catch {
             if !quiet { report(error) }
         }
+    }
+
+    private func showSyncResult(_ status: SyncStatus) {
+        show(status.summary, symbol: status.isClean ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
     }
 
     // MARK: - Direct network
@@ -1413,6 +1434,7 @@ final class AppModel {
         if case MobileError.Locked = error { return }
         if case Biometrics.Failure.cancelled = error { return }
         if case Biometrics.Failure.interrupted = error { return }
+        if case Biometrics.Failure.notInteractive = error { return }
         alert = ErrorText.describe(error)
     }
 }

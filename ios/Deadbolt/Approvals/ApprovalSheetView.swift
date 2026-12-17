@@ -263,7 +263,7 @@ struct ApprovalSheetView: View {
                 dismiss()
             } catch MobileError.Conflict {
                 await refreshChanged(approval)
-            } catch Biometrics.Failure.cancelled, Biometrics.Failure.interrupted {
+            } catch Biometrics.Failure.cancelled, Biometrics.Failure.interrupted, Biometrics.Failure.notInteractive {
             } catch {
                 self.error = ErrorText.describe(error)
             }

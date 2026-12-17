@@ -68,7 +68,7 @@ enum SafariVaultLoader {
         let context: LAContext
         do {
             context = try await Biometrics.verify(reason: reason)
-        } catch Biometrics.Failure.cancelled, Biometrics.Failure.interrupted {
+        } catch Biometrics.Failure.cancelled, Biometrics.Failure.interrupted, Biometrics.Failure.notInteractive {
             throw .cancelled
         } catch let Biometrics.Failure.unavailable(msg) {
             throw .biometryUnavailable(msg)

@@ -50,11 +50,14 @@ final class TextInsertModel {
         vaults.first { $0.id == id }?.name ?? String(localized: "Vault")
     }
 
-    func unlock() async {
+    func unlock(automatic: Bool = false) async {
         guard phase == .locked, !isCompleting else { return }
         phase = .unlocking
         do {
-            let opened = try await AutoFillVaultLoader.unlock(reason: String(localized: "Insert from Shuvbolt"))
+            let opened = try await AutoFillVaultLoader.unlock(
+                reason: String(localized: "Insert from Shuvbolt"),
+                automatic: automatic
+            )
             guard !isCompleting else { return }
             vaults = opened.vaults
             handles = opened.handles
@@ -67,12 +70,17 @@ final class TextInsertModel {
             guard !isCompleting else { return }
             entries = loaded
             phase = .ready
-        } catch AutoFillVaultLoadError.cancelled {
-            phase = .locked
-            finishCancelled(.userCanceled)
-        } catch AutoFillVaultLoadError.unavailable(let message) {
-            clearSensitiveState()
-            phase = .unavailable(message)
+        } catch let error as AutoFillVaultLoadError {
+            switch error.failureAction {
+            case .dismissCancelled:
+                phase = .locked
+                finishCancelled(.userCanceled)
+            case .stayLocked:
+                phase = .locked
+            case .showUnavailable(let message):
+                clearSensitiveState()
+                phase = .unavailable(message)
+            }
         } catch {
             guard !isCompleting else { return }
             clearSensitiveState()
@@ -190,7 +198,6 @@ struct TextInsertView: View {
                 TextInsertFieldsView(model: model, entry: entry)
             }
         }
-        .task { await model.unlock() }
     }
 
     private var locked: some View {
