@@ -308,16 +308,16 @@ final class AppModel {
     // MARK: - Running FFI calls
 
     /// Runs `work` on a background thread: every `MobileSession` call blocks.
-    nonisolated static func background<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
-        try await Task.detached(priority: .userInitiated) { try work() }.value
+    nonisolated static func background<T: Sendable>(qos priority: BlockingWork.Priority = .userInitiated, _ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await BlockingWork.throwing(priority) { try work() }
     }
 
     /// Runs `work` against the unlocked session, off the main actor. A
     /// `Locked` error means the session went away underneath us: show unlock.
-    func run<T: Sendable>(_ work: @escaping @Sendable (MobileSession) throws -> T) async throws -> T {
+    func run<T: Sendable>(qos priority: BlockingWork.Priority = .userInitiated, _ work: @escaping @Sendable (MobileSession) throws -> T) async throws -> T {
         guard let session else { throw MobileError.Locked }
         do {
-            return try await Self.background { try work(session) }
+            return try await Self.background(qos: priority) { try work(session) }
         } catch MobileError.Locked {
             lock()
             throw MobileError.Locked
@@ -463,7 +463,7 @@ final class AppModel {
         firstJoin = nil
         guard let pending = pendingJoin else { return }
         pendingJoin = nil
-        Task.detached(priority: .userInitiated) { pending.cancel() }
+        BlockingWork.enqueue(.userInitiated) { pending.cancel() }
     }
 
     /// `offerFaceID` is the unlock screen's "Turn on Face ID" box, or nil when not shown.
@@ -639,7 +639,7 @@ final class AppModel {
         zeroizeTask = Task {
             defer { task.end() }
             await previous?.value
-            await Task.detached(priority: .high) { session.lock() }.value
+            await BlockingWork.run { session.lock() }
         }
     }
 
@@ -1162,7 +1162,7 @@ final class AppModel {
             // Requests reach this iPhone two ways: a vault's remote mailbox,
             // and directly from the asking device over iroh. A mailbox that
             // can't be reached doesn't hide the direct ones.
-            let (pending, mailboxError) = try await run { session in
+            let (pending, mailboxError) = try await run(qos: .utility) { session in
                 var seen = Set<String>()
                 var mailbox: [MobilePendingApproval] = []
                 var mailboxError: String?
@@ -1200,10 +1200,12 @@ final class AppModel {
               lastPeerCheck.map({ ContinuousClock.now - $0 >= Self.peerCheckInterval }) ?? true
         else { return }
         lastPeerCheck = .now
-        let check = Task.detached(priority: .utility) { () -> [MobilePeerSyncResult]? in
-            // No node or no other devices: nothing to ask, and nothing dialed.
-            guard let status = try? session.networkStatus(), status.running, status.knownPeers > 0 else { return nil }
-            return try? session.syncPeers()
+        let check = Task { () -> [MobilePeerSyncResult]? in
+            await BlockingWork.run(.utility) {
+                // No node or no other devices: nothing to ask, and nothing dialed.
+                guard let status = try? session.networkStatus(), status.running, status.knownPeers > 0 else { return nil }
+                return try? session.syncPeers()
+            }
         }
         peerCheck = check
         Task { [weak self] in
@@ -1284,7 +1286,7 @@ final class AppModel {
         let publishes = publishesAutoFill
         let hooks = syncHooks
         do {
-            let initial = try await Self.background {
+            let initial = try await Self.background(qos: .utility) {
                 try AutoFillPublisher.refreshInitial(
                     session: session, vaults: vaults, sharedDir: sharedDir, privateDir: privateDir,
                     syncRemote: remote, only: only, storesBundles: publishes, hooks: hooks
@@ -1320,7 +1322,7 @@ final class AppModel {
             // The direct network is down outside the foreground.
             let direct = isActive
             if direct { lastPeerCheck = .now }
-            let net = try await Self.background {
+            let net = try await Self.background(qos: .utility) {
                 try AutoFillPublisher.syncPeersAndRepack(
                     session: session, vaults: syncVaults, sharedDir: sharedDir, privateDir: privateDir,
                     only: only, direct: direct, storesBundles: publishes, initial: initial,
@@ -1378,7 +1380,7 @@ final class AppModel {
         let previous = networkTail
         networkTail = Task {
             await previous?.value
-            await Task.detached(priority: .utility) { session.stopNetwork() }.value
+            await BlockingWork.run(.utility) { session.stopNetwork() }
         }
     }
 

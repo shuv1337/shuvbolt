@@ -77,12 +77,12 @@ enum SafariVaultLoader {
         }
 
         let evaluated = EvaluatedContext(context)
-        let result = await Task.detached(priority: .userInitiated) { () -> Result<T, SafariVaultError> in
+        let result = await BlockingWork.run { () -> Result<T, SafariVaultError> in
             switch open(evaluated, vaultId: vaultId) {
             case let .success(opened): run(work, on: opened)
             case let .failure(error): .failure(error)
             }
-        }.value
+        }
         switch result {
         case let .success(value): return value
         case let .failure(error): throw error

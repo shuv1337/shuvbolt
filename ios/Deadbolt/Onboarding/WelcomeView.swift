@@ -211,9 +211,9 @@ struct FirstPassphraseView: View {
         guard !typed.isEmpty else { return }
         try? await Task.sleep(for: .milliseconds(150))
         guard !Task.isCancelled else { return }
-        let result = await Task.detached(priority: .userInitiated) {
+        let result = await BlockingWork.run {
             mobileCheckPassphraseStrength(passphrase: typed)
-        }.value
+        }
         guard !Task.isCancelled else { return }
         check = result
         checking = false

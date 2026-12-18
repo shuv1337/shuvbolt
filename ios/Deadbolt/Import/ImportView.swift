@@ -298,7 +298,7 @@ struct ImportView: View {
         reading = true
         error = nil
         Task {
-            let result = await Task.detached(priority: .userInitiated) { FileImport.plan(at: url) }.value
+            let result = await BlockingWork.run { FileImport.plan(at: url) }
             reading = false
             switch result {
             case let .success(plan): withAnimation { self.plan = plan }

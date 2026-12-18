@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use deadbolt_core::approve::{DecisionPayload, SignedResponse, mailbox_epoch_key};
 use deadbolt_core::v2::EpochKey;
 use deadbolt_core::{VaultId, approve};
-use deadbolt_remote::approve as mailbox;
+use deadbolt_remote::{RemoteError, approve as mailbox};
 
 use super::candidates::shared_vaults_for;
 use super::{
@@ -25,6 +25,32 @@ const P2P_GRACE_AFTER_MAILBOX: Duration = Duration::from_millis(500);
 /// After P2P delivery succeeds, wait at most this long for the parallel mailbox
 /// PUT before returning success.
 const MAILBOX_GRACE_AFTER_P2P: Duration = Duration::from_millis(1500);
+
+const MAILBOX_ATTEMPT_BUDGET: Duration = Duration::from_secs(7);
+
+/// The enclosing network pass still enforces the shared deadline and cancels
+/// work on lock. Retry only a timeout or transport failure, with the same
+/// signed response and conditional create on a retried PUT.
+async fn mailbox_attempt<T, F>(
+    budget: Duration,
+    mut attempt: impl FnMut() -> F,
+    map_error: impl FnOnce(mailbox::MailboxError) -> MobileError,
+) -> Result<T>
+where
+    F: Future<Output = std::result::Result<T, mailbox::MailboxError>>,
+{
+    let result = match tokio::time::timeout(budget, attempt()).await {
+        Err(_) | Ok(Err(mailbox::MailboxError::Remote(RemoteError::Transport { .. }))) => {
+            tokio::time::timeout(budget, attempt()).await
+        }
+        result => result,
+    };
+    result
+        .map_err(|_| MobileError::Network {
+            message: "network request timed out".into(),
+        })?
+        .map_err(map_error)
+}
 
 async fn deliver_decision<FP, FM>(
     p2p: Option<FP>,
@@ -287,10 +313,13 @@ impl MobileSession {
                             present: None,
                         });
                     };
-                    let present = mailbox::get_request(remote, *vault, epoch, parsed_id, now)
-                        .await
-                        .map_err(mailbox_error)?
-                        .is_some();
+                    let present = mailbox_attempt(
+                        MAILBOX_ATTEMPT_BUDGET,
+                        || mailbox::get_request(remote, *vault, epoch, parsed_id, now),
+                        mailbox_error,
+                    )
+                    .await?
+                    .is_some();
                     Ok(Fetched::Cached {
                         prepared: Box::new(prepared),
                         present: Some(present),
@@ -299,8 +328,12 @@ impl MobileSession {
                 Err(candidates) => {
                     let mut found = Vec::new();
                     for (vault, epoch, remote) in candidates {
-                        if let Ok(Some(signed)) =
-                            mailbox::get_request(&remote, vault, &epoch, parsed_id, now).await
+                        if let Ok(Some(signed)) = mailbox_attempt(
+                            MAILBOX_ATTEMPT_BUDGET,
+                            || mailbox::get_request(&remote, vault, &epoch, parsed_id, now),
+                            mailbox_error,
+                        )
+                        .await
                         {
                             found.push((vault, signed, remote));
                         }
@@ -468,9 +501,10 @@ impl MobileSession {
         });
         let request = approved.request;
         let mailbox = target.mailbox.map(|(remote, vault, _epoch)| async move {
-            mailbox::put_response(&remote, vault, &request, &response, now)
-                .await
-                .map_err(|error| match error {
+            mailbox_attempt(
+                MAILBOX_ATTEMPT_BUDGET,
+                || mailbox::put_response(&remote, vault, &request, &response, now),
+                |error| match error {
                     mailbox::MailboxError::Exists => MobileError::Conflict {
                         message: "approval decision was already submitted".into(),
                     },
@@ -478,7 +512,9 @@ impl MobileSession {
                     other => MobileError::InvalidInput {
                         message: other.to_string(),
                     },
-                })
+                },
+            )
+            .await
         });
         self.run_net_until(
             generation,
@@ -561,6 +597,67 @@ pub(crate) fn decide_local(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn mailbox_retries_one_timeout_or_transport_failure() {
+        for stall in [true, false] {
+            let mut calls = 0;
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                mailbox_attempt(
+                    Duration::from_millis(10),
+                    || {
+                        calls += 1;
+                        let first = calls == 1;
+                        async move {
+                            match (first, stall) {
+                                (true, true) => std::future::pending().await,
+                                (true, false) => Err(RemoteError::Transport {
+                                    verb: "GET",
+                                    name: "approval".into(),
+                                    detail: "connection reset".into(),
+                                }
+                                .into()),
+                                (false, _) => Ok(()),
+                            }
+                        }
+                    },
+                    mailbox_error,
+                ),
+            )
+            .await;
+            assert!(matches!(result, Ok(Ok(()))));
+            assert_eq!(calls, 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn mailbox_returns_permanent_failures_without_retry() {
+        for error in [
+            mailbox::MailboxError::Exists,
+            mailbox::MailboxError::Approval(approve::ApprovalError::Expired),
+            mailbox::MailboxError::Invalid,
+        ] {
+            let mut error = Some(error);
+            let result = mailbox_attempt(
+                Duration::from_secs(1),
+                || std::future::ready(Err::<(), _>(error.take().expect("only one attempt"))),
+                |error| match error {
+                    mailbox::MailboxError::Exists => MobileError::Conflict {
+                        message: "already submitted".into(),
+                    },
+                    other => mailbox_error(other),
+                },
+            )
+            .await;
+            assert!(matches!(
+                result,
+                Err(MobileError::Conflict { .. }
+                    | MobileError::Expired { .. }
+                    | MobileError::Forbidden { .. })
+            ));
+        }
+    }
 
     #[tokio::test]
     async fn stalled_p2p_never_starves_mailbox_delivery() {

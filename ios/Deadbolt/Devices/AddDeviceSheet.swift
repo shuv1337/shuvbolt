@@ -239,7 +239,7 @@ struct AddDeviceSheet: View {
     }
 
     private static func cancel(_ handle: MobilePairingHandle) {
-        Task.detached(priority: .utility) { handle.cancel() }
+        BlockingWork.enqueue(.utility) { handle.cancel() }
     }
 
     private func remove(_ device: MobileDeviceInfo) {
