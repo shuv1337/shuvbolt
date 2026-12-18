@@ -194,6 +194,7 @@ targets:
     platform: iOS
     sources:
       - path: DeadboltSafari
+      - path: Shared/BlockingWork.swift
       - path: Shared/AppGroup.swift
       - path: Shared/KeychainStore.swift
       - path: Generated/Viewer

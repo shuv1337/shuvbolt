@@ -25,7 +25,7 @@ enum AutoFillVaultLoader {
     /// Runs `work` off the main actor: every `ViewerHandle` call blocks
     /// (disk, decryption, signing), like the app's `AppModel.background`.
     nonisolated static func background<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
-        try await Task.detached(priority: .userInitiated) { try work() }.value
+        try await BlockingWork.throwing { try work() }
     }
 
     /// Face ID on the main actor, then everything else off it.
@@ -37,7 +37,7 @@ enum AutoFillVaultLoader {
             try await Biometrics.verify(reason: reason)
         }
         let evaluated = EvaluatedContext(context)
-        let result = await Task.detached(priority: .userInitiated) { open(with: evaluated) }.value
+        let result = await BlockingWork.run { open(with: evaluated) }
         switch result {
         case let .success(opened): return opened
         case let .failure(error): throw error

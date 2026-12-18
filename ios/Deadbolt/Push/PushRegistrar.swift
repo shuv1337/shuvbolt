@@ -233,7 +233,7 @@ final class PushRegistrar {
     /// Clears each vault's routing ID; returns the vaults that didn't take it.
     private func clearRoutes(_ vaults: [String], model: AppModel) async -> [String] {
         guard !vaults.isEmpty else { return [] }
-        let failed = try? await model.run { session in
+        let failed = try? await model.run(qos: .utility) { session in
             vaults.filter { vault in (try? session.clearPushRegistration(vault: vault)) == nil }
         }
         return failed ?? vaults
@@ -342,7 +342,7 @@ final class PushRegistrar {
     /// Writes each vault's routing ID into it. Fails only when no vault took one.
     private func publish(_ routes: [String: String], relay: String, model: AppModel) async throws {
         guard !routes.isEmpty else { return }
-        try await model.run { session in
+        try await model.run(qos: .utility) { session in
             var published = 0
             var firstError: Error?
             for (vault, routingId) in routes {
