@@ -351,7 +351,36 @@ impl MobileSession {
                         entry.vault = current.vault;
                     }
                     match &entry.source {
-                        ApprovalSource::P2p { .. } => target.mailbox = None,
+                        ApprovalSource::P2p { .. } => {
+                            let allow_mailbox = match entry
+                                .signed
+                                .request
+                                .passkey()
+                                .filter(|_| entry.signed.request.vault_hint.is_none())
+                            {
+                                Some(approve::AskTargetSpec::Passkey { candidates, .. }) => {
+                                    let vault = s.engine.vault(&entry.vault);
+                                    let mut vaults: std::collections::HashSet<VaultId> =
+                                        candidates.iter().map(|c| c.vault).collect();
+                                    vaults.insert(entry.vault);
+                                    vault.members().all(|m| {
+                                        vaults.iter().all(|v| {
+                                            s.engine
+                                                .vaults
+                                                .get(v)
+                                                .is_some_and(|vv| vv.is_member(&m))
+                                        })
+                                    })
+                                }
+                                _ => true,
+                            };
+                            if allow_mailbox
+                                && target.mailbox.is_none()
+                                && let Ok((remote, epoch)) = mailbox_epoch(&s.engine, entry.vault)
+                            {
+                                target.mailbox = Some((remote, entry.vault, epoch));
+                            }
+                        }
                         ApprovalSource::Mailbox | ApprovalSource::Both { .. } => {
                             if target.mailbox.is_none() {
                                 let (remote, epoch) = mailbox_epoch(&s.engine, entry.vault)?;
