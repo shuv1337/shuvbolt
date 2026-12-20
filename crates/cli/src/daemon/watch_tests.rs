@@ -335,17 +335,9 @@ async fn system_events_lock_unless_lock_on_sleep_is_off() {
         unlocked(),
         "screen lock stays unlocked when lock_on_screen_lock = false"
     );
-    assert!(
-        daemon
-            .screen_locked
-            .load(std::sync::atomic::Ordering::Acquire)
-    );
+    assert!(daemon.screen_locked.is_locked());
     deliver(&[SystemEvent::ScreenUnlocked]).await;
-    assert!(
-        !daemon
-            .screen_locked
-            .load(std::sync::atomic::Ordering::Acquire)
-    );
+    assert!(!daemon.screen_locked.is_locked());
     deliver(&[SystemEvent::Sleep]).await;
     assert!(
         !unlocked(),
@@ -480,6 +472,151 @@ async fn system_events_clear_passkey_grace_even_with_lock_on_sleep_off() {
         );
     }
     daemon.lock().await;
+}
+
+/// What Linux's logind tracker reports takes the same screen-lock path as
+/// macOS and Windows, failing closed: a `Lock` request locks the vault and
+/// holds `screen_locked` however long the locker stays silent; only an
+/// `Unlock`, a cleared `LockedHint` or a passphrase unlock ends it; a
+/// confirmed lock ignores `Unlock`; and a logged-out session locks.
+#[tokio::test]
+async fn logind_screen_lock_takes_the_shared_screen_lock_path() {
+    use super::system::logind::{Input, Tracker};
+
+    async fn feed(daemon: &Arc<Daemon>, tracker: &mut Tracker, inputs: &[Input]) {
+        let events: Vec<SystemEvent> = inputs.iter().filter_map(|i| tracker.step(*i)).collect();
+        let (tx, rx) = mpsc::channel(events.len().max(1));
+        for event in events {
+            tx.try_send(event).unwrap();
+        }
+        drop(tx);
+        daemon.clone().follow_system(rx).await;
+    }
+
+    async fn deliver_lost(daemon: &Arc<Daemon>) {
+        let (tx, rx) = mpsc::channel(1);
+        tx.try_send(SystemEvent::WatcherLost).unwrap();
+        drop(tx);
+        daemon.clone().follow_system(rx).await;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = daemon(dir.path());
+    let unlocked = || daemon.session.lock().unwrap().is_some();
+    let mut connections = JoinSet::new();
+    let (mut lines, _write) = subscribe(&daemon, &mut connections).await;
+    daemon.setup(passphrase(), "device".into()).await.unwrap();
+    assert_eq!(next(&mut lines).await, Some(Change::Unlocked));
+
+    // A locker that keeps `LockedHint` (GNOME, KDE): `Unlock` is only a
+    // request until the hint clears.
+    let mut tracker = Tracker::default();
+    feed(&daemon, &mut tracker, &[Input::Snapshot(false)]).await;
+    assert!(unlocked() && !daemon.is_screen_locked());
+    feed(&daemon, &mut tracker, &[Input::LockRequested]).await;
+    assert!(!unlocked(), "a Lock request locks the vault");
+    assert!(daemon.is_screen_locked());
+    assert_eq!(next(&mut lines).await, Some(Change::Locked));
+    feed(
+        &daemon,
+        &mut tracker,
+        &[Input::Hint(true), Input::UnlockRequested],
+    )
+    .await;
+    assert!(
+        daemon.is_screen_locked(),
+        "Unlock can't end a confirmed lock"
+    );
+    daemon.unlock(passphrase(), None).await.unwrap();
+    assert_eq!(next(&mut lines).await, Some(Change::Unlocked));
+    assert!(
+        daemon.is_screen_locked(),
+        "a passphrase unlock can't end a confirmed lock either"
+    );
+    daemon.lock().await;
+    assert_eq!(next(&mut lines).await, Some(Change::Locked));
+    feed(&daemon, &mut tracker, &[Input::Hint(false)]).await;
+    assert!(!daemon.is_screen_locked());
+    assert_eq!(next(&mut lines).await, Some(Change::ScreenUnlocked));
+
+    // A locker without `LockedHint`: the lock holds, with no timer to end it.
+    daemon.unlock(passphrase(), None).await.unwrap();
+    assert_eq!(next(&mut lines).await, Some(Change::Unlocked));
+    feed(&daemon, &mut tracker, &[Input::LockRequested]).await;
+    assert!(!unlocked() && daemon.is_screen_locked());
+    assert_eq!(next(&mut lines).await, Some(Change::Locked));
+    tokio::time::sleep(QUIET).await;
+    feed(&daemon, &mut tracker, &[Input::Hint(false)]).await;
+    assert!(daemon.is_screen_locked(), "a hint still false is no unlock");
+    assert!(
+        daemon
+            .unlock(Zeroizing::new("wrong".into()), None)
+            .await
+            .is_err(),
+        "a wrong passphrase"
+    );
+    assert!(
+        daemon.is_screen_locked(),
+        "a wrong passphrase clears nothing"
+    );
+    // Typing the passphrase is the unlock evidence such a locker never gives.
+    daemon.unlock(passphrase(), None).await.unwrap();
+    assert_eq!(next(&mut lines).await, Some(Change::Unlocked));
+    assert!(!daemon.is_screen_locked());
+    // The next request locks again, and an `Unlock` signal ends it too.
+    feed(&daemon, &mut tracker, &[Input::LockRequested]).await;
+    assert!(!unlocked() && daemon.is_screen_locked());
+    assert_eq!(next(&mut lines).await, Some(Change::Locked));
+    feed(&daemon, &mut tracker, &[Input::UnlockRequested]).await;
+    assert!(!daemon.is_screen_locked());
+    assert_eq!(next(&mut lines).await, Some(Change::ScreenUnlocked));
+
+    // With lock_on_screen_lock off the vault stays open behind an
+    // unconfirmed lock, which still holds until the passphrase is checked,
+    // even with the idle timeout loosening nothing.
+    std::fs::write(&daemon.paths.config, "lock_on_screen_lock = false\n").unwrap();
+    daemon.unlock(passphrase(), None).await.unwrap();
+    assert_eq!(next(&mut lines).await, Some(Change::Unlocked));
+    feed(&daemon, &mut tracker, &[Input::LockRequested]).await;
+    tokio::time::sleep(QUIET).await;
+    assert!(unlocked() && daemon.is_screen_locked());
+    assert!(
+        daemon
+            .unlock(Zeroizing::new("wrong".into()), Some(60))
+            .await
+            .is_err(),
+        "an unconfirmed lock makes even a tightening unlock check the passphrase"
+    );
+    assert!(daemon.is_screen_locked());
+    daemon.unlock(passphrase(), Some(60)).await.unwrap();
+    assert!(unlocked() && !daemon.is_screen_locked());
+
+    // A watcher lost during an unconfirmed lock holds it as confirmed, so a
+    // passphrase can't end it while the daemon is blind; the reconnect to the
+    // same session re-asserts it as unconfirmed, and then one can.
+    feed(&daemon, &mut tracker, &[Input::LockRequested]).await;
+    deliver_lost(&daemon).await;
+    daemon.unlock(passphrase(), Some(60)).await.unwrap();
+    assert!(
+        daemon.is_screen_locked(),
+        "a passphrase can't clear a lost watcher's lock"
+    );
+    feed(&daemon, &mut tracker, &[Input::Snapshot(false)]).await;
+    assert!(daemon.is_screen_locked(), "the reconnect keeps the lock");
+    daemon.unlock(passphrase(), Some(60)).await.unwrap();
+    assert!(!daemon.is_screen_locked());
+
+    // A logged-out session locks like a confirmed lock screen.
+    std::fs::write(&daemon.paths.config, "").unwrap();
+    let mut tracker = Tracker::default();
+    feed(
+        &daemon,
+        &mut tracker,
+        &[Input::Snapshot(false), Input::SessionGone],
+    )
+    .await;
+    assert!(!unlocked(), "logging out of the watched session locks");
+    assert!(daemon.is_screen_locked());
 }
 
 /// One request over a socket pair, and its reply.

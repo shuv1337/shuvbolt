@@ -82,7 +82,7 @@ use crate::protocol::ErrorCode;
 #[cfg(unix)]
 use crate::protocol::{Command, Message, Reply};
 use session::{Loaded, Session, clean_name};
-use system::SystemEvent;
+use system::{ScreenLockState, SystemEvent};
 #[cfg(test)]
 #[cfg(unix)]
 use tokio::io::AsyncWriteExt;
@@ -298,7 +298,7 @@ pub struct Daemon {
     session_epochs: AtomicU64,
     /// Set while the OS screen is locked; suppresses `auto_approve_vaults` and
     /// cached ask leases when `lock_on_screen_lock = false`.
-    pub(crate) screen_locked: AtomicBool,
+    pub(crate) screen_locked: system::ScreenLock,
     /// Sync membership gate: active members plus removed sync-repair peers.
     members: Arc<RwLock<HashSet<PeerId>>>,
     /// Approval membership gate: strictly active co-members only.
@@ -398,7 +398,7 @@ impl Daemon {
             kdf,
             session: Mutex::default(),
             session_epochs: AtomicU64::new(0),
-            screen_locked: AtomicBool::new(false),
+            screen_locked: system::ScreenLock::default(),
             members: Arc::default(),
             approve_members: Arc::default(),
             introductions: Arc::default(),
@@ -550,7 +550,16 @@ impl Daemon {
 
     /// Whether the OS screen is currently reported as locked.
     pub(crate) fn is_screen_locked(&self) -> bool {
-        self.screen_locked.load(Ordering::Acquire)
+        self.screen_locked.is_locked()
+    }
+
+    /// The person proved themselves with the passphrase: a screen lock the
+    /// locker never confirmed (and whose unlock it won't report either) ends.
+    /// Never a confirmed one, even one that raced in.
+    fn clear_unconfirmed_screen_lock(&self) {
+        if self.screen_locked.clear_unconfirmed() {
+            info!("passphrase unlock clears an unconfirmed screen lock");
+        }
     }
 
     /// Whether a locked store may open Deadbolt's `ask-locked` card and wait
@@ -573,24 +582,29 @@ impl Daemon {
         while let Some(event) = events.recv().await {
             match event {
                 SystemEvent::ScreenUnlocked => {
-                    self.screen_locked.store(false, Ordering::Release);
+                    self.screen_locked.set(ScreenLockState::Unlocked);
                     self.watchers.screen_unlocked();
                     continue;
                 }
                 SystemEvent::ScreenState { locked } => {
-                    self.screen_locked.store(locked, Ordering::Release);
+                    self.screen_locked.set(if locked {
+                        ScreenLockState::Confirmed
+                    } else {
+                        ScreenLockState::Unlocked
+                    });
                     if locked {
                         self.passkey_flights.on_lock();
                     }
                     continue;
                 }
-                SystemEvent::ScreenLocked => {
-                    self.screen_locked.store(true, Ordering::Release);
+                SystemEvent::ScreenLocked => self.screen_locked.set(ScreenLockState::Confirmed),
+                SystemEvent::ScreenLockRequested => {
+                    self.screen_locked.set(ScreenLockState::Unconfirmed);
                 }
                 SystemEvent::WatcherLost => {
                     // Fail closed while the screen-lock watcher is down; cleared
                     // on reconnect when the watcher reports `state=unlocked`.
-                    self.screen_locked.store(true, Ordering::Release);
+                    self.screen_locked.set(ScreenLockState::Confirmed);
                 }
                 SystemEvent::HidIdle(idle) => {
                     // Active Mac keyboard/mouse input resets the idle timer only
@@ -619,7 +633,9 @@ impl Daemon {
             };
             let enabled = match Config::load(&self.paths.config) {
                 Ok(config) => match event {
-                    SystemEvent::ScreenLocked => config.lock_on_screen_lock(),
+                    SystemEvent::ScreenLocked | SystemEvent::ScreenLockRequested => {
+                        config.lock_on_screen_lock()
+                    }
                     SystemEvent::Sleep | SystemEvent::Slept(_) => config.lock_on_sleep(),
                     SystemEvent::WatcherLost => {
                         config.lock_on_sleep() || config.lock_on_screen_lock()
@@ -766,7 +782,10 @@ impl Daemon {
             if !can_show_kits {
                 self.with(|s| upgrade::require_collected(s))?;
             }
-            if self.with(|s| Ok(upgrade::pending(s)?.is_empty()))?
+            // An unconfirmed screen lock needs the passphrase checked to
+            // clear, even when only tightening the timeout would skip it.
+            if self.screen_locked.get() != ScreenLockState::Unconfirmed
+                && self.with(|s| Ok(upgrade::pending(s)?.is_empty()))?
                 && self.with(|_| self.tighten_timeout(timeout_secs))?
             {
                 return Ok(Vec::new());
@@ -778,6 +797,7 @@ impl Daemon {
             if !right {
                 return Err(crate::disk::Error::WrongPassphrase.into());
             }
+            self.clear_unconfirmed_screen_lock();
             return self.with(|s| {
                 self.set_timeout(timeout_secs)?;
                 let migrated = upgrade::pending(s)?;
@@ -895,6 +915,7 @@ impl Daemon {
             Err(_) => drop(turn),
         }
         let (loaded, slot_meta, migrated) = opened?;
+        self.clear_unconfirmed_screen_lock();
         self.cancel_biometric_prompt();
         self.remember_slot(slot_meta);
         self.start(loaded, timeout_secs, true, &_transition).await?;

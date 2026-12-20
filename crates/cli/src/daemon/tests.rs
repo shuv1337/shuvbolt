@@ -1036,7 +1036,7 @@ async fn settings_set_writes_config_and_applies_the_timeout() {
     // Re-enabling lock_on_screen_lock while the screen is already locked locks immediately.
     daemon
         .screen_locked
-        .store(true, std::sync::atomic::Ordering::Release);
+        .set(crate::daemon::system::ScreenLockState::Confirmed);
     daemon
         .set_settings(crate::config::SettingsPatch {
             lock_on_screen_lock: Some(true),

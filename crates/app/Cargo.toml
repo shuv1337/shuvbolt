@@ -49,7 +49,7 @@ rustix = { workspace = true, features = ["system", "fs", "std"] }
 
 # Cross-workspace approval notifications (`org.freedesktop.Notifications`, same zbus Rune links).
 [target.'cfg(target_os = "linux")'.dependencies]
-zbus = { version = "5.19", default-features = false, features = ["async-io"] }
+zbus = { workspace = true }
 
 # The quick panel's WindowServer probe (`panel/probe.rs`), in debug builds only.
 [target.'cfg(target_os = "macos")'.dependencies]

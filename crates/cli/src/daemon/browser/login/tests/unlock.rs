@@ -260,7 +260,7 @@ async fn locked_browser_fill_enforces_cooldown_and_screen_lock() {
 
     // 2. OS screen locked: fails fast with `locked` even with an app watcher attached.
     d.screen_locked
-        .store(true, std::sync::atomic::Ordering::Release);
+        .set(crate::daemon::system::ScreenLockState::Confirmed);
     {
         let (conv, _closed) = conversation();
         let status = fill_status(
@@ -281,7 +281,7 @@ async fn locked_browser_fill_enforces_cooldown_and_screen_lock() {
         assert_eq!(status.reason, Some(FillReason::Locked));
     }
     d.screen_locked
-        .store(false, std::sync::atomic::Ordering::Release);
+        .set(crate::daemon::system::ScreenLockState::Unlocked);
 
     // 3. Cancel (`⌘W`) while locked returns `locked` with NO cooldown.
     let cancel_fill = tokio::spawn({
@@ -470,7 +470,7 @@ async fn screen_lock_retires_an_open_unlock_card() {
     });
     let card_sl = next_card(&app).await;
     d.screen_locked
-        .store(true, std::sync::atomic::Ordering::Release);
+        .set(crate::daemon::system::ScreenLockState::Confirmed);
     d.retire_asks_for_shutdown().await;
     assert_eq!(next_ask_gone(&app).await, card_sl.id);
     assert_eq!(

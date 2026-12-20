@@ -528,7 +528,7 @@ async fn auto_approve_vault_brokers_without_prompting() {
     // an explicit approval decision instead of returning immediately.
     daemon
         .screen_locked
-        .store(true, std::sync::atomic::Ordering::Release);
+        .set(crate::daemon::system::ScreenLockState::Confirmed);
     let mut conns = JoinSet::new();
     let (mut app_lines, _app_w) = watch_app(&daemon, &mut conns).await;
     let d_locked = daemon.clone();
@@ -607,7 +607,7 @@ async fn auto_approve_vault_brokers_without_prompting() {
     // reports locked before `replan_unlocked`, auto-approve remains suppressed.
     daemon
         .screen_locked
-        .store(false, std::sync::atomic::Ordering::Release);
+        .set(crate::daemon::system::ScreenLockState::Unlocked);
     let d_relock = daemon.clone();
     let task3 = tokio::spawn(async move {
         send_cmd(
@@ -622,7 +622,7 @@ async fn auto_approve_vault_brokers_without_prompting() {
     let locked_prompt = next_ask(&mut app_lines).await;
     daemon
         .screen_locked
-        .store(true, std::sync::atomic::Ordering::Release);
+        .set(crate::daemon::system::ScreenLockState::Confirmed);
     assert_eq!(locked_prompt.vault, "");
     daemon
         .unlock(Zeroizing::new("pass".into()), None)

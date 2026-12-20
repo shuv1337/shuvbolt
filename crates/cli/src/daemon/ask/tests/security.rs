@@ -436,7 +436,7 @@ async fn untruncated_fuzzy_scope_and_blind_pre_approval_errors() {
     // While the OS screen is locked, that same `q1` lease must not bypass prompting:
     daemon
         .screen_locked
-        .store(true, std::sync::atomic::Ordering::Release);
+        .set(crate::daemon::system::ScreenLockState::Confirmed);
     let d_locked = daemon.clone();
     let q1_locked = q1.clone();
     let t_locked = tokio::spawn(async move {
@@ -459,7 +459,7 @@ async fn untruncated_fuzzy_scope_and_blind_pre_approval_errors() {
     assert!(matches!(t_locked.await.unwrap(), Message::Ok { .. }));
     daemon
         .screen_locked
-        .store(false, std::sync::atomic::Ordering::Release);
+        .set(crate::daemon::system::ScreenLockState::Unlocked);
 
     // `q2` differs ONLY past char 184 -> MUST NOT match `q1`'s lease!
     let d2 = daemon.clone();
