@@ -35,7 +35,9 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 use zbus::{Connection, MatchRule, Message, MessageStream, Proxy, proxy::CacheProperties};
 
 use super::SystemEvent;
-use super::logind::{HintUpdate, Input, SESSION_INTERFACE, Tracker, display_session, hint_update};
+use super::logind::{
+    HintUpdate, Input, SESSION_INTERFACE, Tracker, absent_error, display_session, hint_update,
+};
 
 const LOGIN1: &str = "org.freedesktop.login1";
 const MANAGER_PATH: &str = "/org/freedesktop/login1";
@@ -53,7 +55,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Every method call, including zbus's own `AddMatch` and `GetNameOwner`.
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 const SIGNAL_QUEUE: usize = 64;
-const RETRY: Duration = Duration::from_secs(5);
+const RETRY: Duration = if cfg!(test) {
+    Duration::from_millis(100)
+} else {
+    Duration::from_secs(5)
+};
 const RETRY_MAX: Duration = Duration::from_secs(300);
 
 pub async fn run(events: mpsc::Sender<SystemEvent>) {
@@ -71,11 +77,32 @@ fn system_bus() -> Vec<String> {
     }
 }
 
+/// The last watched session and its tracker, kept across reconnects so a
+/// reconnect's snapshot can't drop an unconfirmed lock.
+#[derive(Default)]
+struct Memory {
+    path: Option<OwnedObjectPath>,
+    tracker: Tracker,
+}
+
+impl Memory {
+    fn tracker_for(&mut self, path: &OwnedObjectPath) -> &mut Tracker {
+        if self.path.as_ref() != Some(path) {
+            *self = Self {
+                path: Some(path.clone()),
+                tracker: Tracker::default(),
+            };
+        }
+        &mut self.tracker
+    }
+}
+
 async fn run_at(events: &mpsc::Sender<SystemEvent>, addresses: &[String]) {
     let mut retry = RETRY;
+    let mut memory = Memory::default();
     loop {
         let mut was_ready = false;
-        match watch(events, addresses, &mut retry, &mut was_ready).await {
+        match watch(events, addresses, &mut memory, &mut retry, &mut was_ready).await {
             Ok(()) => return,
             Err(error) if was_ready => {
                 warn!("logind screen-lock watcher stopped: {error:#}");
@@ -117,6 +144,7 @@ async fn connect(addresses: &[String]) -> Result<Connection> {
 async fn watch(
     events: &mpsc::Sender<SystemEvent>,
     addresses: &[String],
+    memory: &mut Memory,
     retry: &mut Duration,
     was_ready: &mut bool,
 ) -> Result<()> {
@@ -127,7 +155,7 @@ async fn watch(
     let mut sessions = manager.receive_all_signals().await?;
     let euid = rustix::process::geteuid().as_raw();
     loop {
-        let Some(session) = resolve(&manager, euid).await else {
+        let Some(session) = resolve(&manager, euid).await? else {
             debug!("no logind session to watch for screen lock");
             tokio::select! {
                 () = events.closed() => return Ok(()),
@@ -147,8 +175,10 @@ async fn watch(
             path: &session,
             euid,
         };
+        let tracker = memory.tracker_for(&session);
         match follow(
             watched,
+            tracker,
             &mut owners,
             &mut sessions,
             events,
@@ -179,6 +209,7 @@ enum Followed {
 /// Follows one session's lock state, every session signal in bus order.
 async fn follow(
     watched: Watched<'_>,
+    tracker: &mut Tracker,
     owners: &mut (impl Stream<Item = Option<UniqueName<'static>>> + Unpin),
     sessions: &mut (impl Stream<Item = Message> + Unpin),
     events: &mpsc::Sender<SystemEvent>,
@@ -212,7 +243,6 @@ async fn follow(
     );
     *retry = RETRY;
     *was_ready = true;
-    let mut tracker = Tracker::default();
     let mut input = Some(Input::Snapshot(hint));
     loop {
         if let Some(input) = input.take() {
@@ -258,9 +288,11 @@ async fn follow(
                         Some(Input::SessionGone)
                     }
                     // Replaced (say, a new graphical login): a lock boundary
-                    // before the new session's snapshot.
+                    // before the new session's snapshot. A failed lookup fails closed rather than keeping a
+                    // session that may have been replaced.
                     Some(SessionSignal::New) => resolve(manager, euid)
                         .await
+                        .context("resolving the session after SessionNew")?
                         .is_some_and(|now| now != *path)
                         .then_some(Input::SessionGone),
                     _ => None,
@@ -270,35 +302,67 @@ async fn follow(
     }
 }
 
-/// `euid`'s display session, else the daemon's own, as long as `euid` owns it.
-async fn resolve(manager: &Proxy<'static>, euid: u32) -> Option<OwnedObjectPath> {
+/// `euid`'s display session, else the daemon's own, as long as `euid` owns
+/// it. `Ok(None)` only when logind says there is no such user or session;
+/// any other failure (a timeout, a lost bus) is an error.
+async fn resolve(manager: &Proxy<'static>, euid: u32) -> Result<Option<OwnedObjectPath>> {
     let conn = manager.connection();
-    if let Some(display) = display(manager, euid).await
-        && session_uid(conn, &display).await == Some(euid)
+    if let Some(display) = display(manager, euid).await?
+        && session_uid(conn, &display).await? == Some(euid)
     {
-        return Some(display);
+        return Ok(Some(display));
     }
-    let own: OwnedObjectPath = rpc(manager.call("GetSessionByPID", &(std::process::id(),)))
-        .await
-        .ok()?;
-    (session_uid(conn, &own).await == Some(euid)).then_some(own)
+    let own: Option<OwnedObjectPath> =
+        lookup(manager.call("GetSessionByPID", &(std::process::id(),))).await?;
+    let Some(own) = own else {
+        return Ok(None);
+    };
+    Ok((session_uid(conn, &own).await? == Some(euid)).then_some(own))
 }
 
-async fn display(manager: &Proxy<'static>, euid: u32) -> Option<OwnedObjectPath> {
-    let user: OwnedObjectPath = rpc(manager.call("GetUser", &(euid,))).await.ok()?;
-    let user = proxy(manager.connection(), user.as_str(), USER_INTERFACE)
-        .await
-        .ok()?;
-    let (id, path): (String, OwnedObjectPath) = rpc(user.get_property("Display")).await.ok()?;
-    display_session(&id, path.as_str())?;
-    Some(path)
+async fn display(manager: &Proxy<'static>, euid: u32) -> Result<Option<OwnedObjectPath>> {
+    let user: Option<OwnedObjectPath> = lookup(manager.call("GetUser", &(euid,))).await?;
+    let Some(user) = user else {
+        return Ok(None);
+    };
+    let user = proxy(manager.connection(), user.as_str(), USER_INTERFACE).await?;
+    let display: Option<(String, OwnedObjectPath)> = lookup(user.get_property("Display")).await?;
+    Ok(display.and_then(|(id, path)| {
+        display_session(&id, path.as_str())
+            .is_some()
+            .then_some(path)
+    }))
 }
 
 /// The UID that owns a session (its `User` property).
-async fn session_uid(conn: &Connection, path: &OwnedObjectPath) -> Option<u32> {
-    let session = proxy(conn, path.as_str(), SESSION_INTERFACE).await.ok()?;
-    let (uid, _user): (u32, OwnedObjectPath) = rpc(session.get_property("User")).await.ok()?;
-    Some(uid)
+async fn session_uid(conn: &Connection, path: &OwnedObjectPath) -> Result<Option<u32>> {
+    let session = proxy(conn, path.as_str(), SESSION_INTERFACE).await?;
+    let user: Option<(u32, OwnedObjectPath)> = lookup(session.get_property("User")).await?;
+    Ok(user.map(|(uid, _)| uid))
+}
+
+/// A logind call where "no such user or session" is an answer (`None`), not a
+/// failure.
+async fn lookup<T>(call: impl Future<Output = zbus::Result<T>>) -> Result<Option<T>> {
+    match tokio::time::timeout(RPC_TIMEOUT, call).await {
+        Err(_) => bail!("logind didn't answer in time"),
+        Ok(Ok(value)) => Ok(Some(value)),
+        Ok(Err(error)) if error_name(&error).as_deref().is_some_and(absent_error) => Ok(None),
+        Ok(Err(error)) => Err(error.into()),
+    }
+}
+
+/// The D-Bus error name of a failed call, however zbus wrapped it.
+fn error_name(error: &zbus::Error) -> Option<String> {
+    use zbus::DBusError;
+    match error {
+        zbus::Error::MethodError(name, _, _) => Some(name.as_str().to_owned()),
+        zbus::Error::FDO(fdo) => match fdo.as_ref() {
+            zbus::fdo::Error::ZBus(inner) => error_name(inner),
+            fdo => Some(fdo.name().as_str().to_owned()),
+        },
+        _ => None,
+    }
 }
 
 async fn login1_owner(conn: &Connection) -> Result<UniqueName<'static>> {

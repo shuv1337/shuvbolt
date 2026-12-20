@@ -67,7 +67,7 @@ async fn fuzzy_ask_while_locked_prompts_unlock_replans_candidates_and_enforces_g
     // 2. OS screen locked: fails fast with `ErrorCode::Locked` even with an app watcher attached.
     daemon
         .screen_locked
-        .store(true, std::sync::atomic::Ordering::Release);
+        .set(crate::daemon::system::ScreenLockState::Confirmed);
     assert!(matches!(
         send_cmd(
             &daemon,
@@ -81,7 +81,7 @@ async fn fuzzy_ask_while_locked_prompts_unlock_replans_candidates_and_enforces_g
     ));
     daemon
         .screen_locked
-        .store(false, std::sync::atomic::Ordering::Release);
+        .set(crate::daemon::system::ScreenLockState::Unlocked);
 
     // 3. Locked fuzzy ask -> `ask-locked` card (zero vault titles/names) -> unlock -> candidate picker -> approve.
     let d1 = daemon.clone();

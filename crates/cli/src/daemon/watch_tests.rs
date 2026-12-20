@@ -335,17 +335,9 @@ async fn system_events_lock_unless_lock_on_sleep_is_off() {
         unlocked(),
         "screen lock stays unlocked when lock_on_screen_lock = false"
     );
-    assert!(
-        daemon
-            .screen_locked
-            .load(std::sync::atomic::Ordering::Acquire)
-    );
+    assert!(daemon.screen_locked.is_locked());
     deliver(&[SystemEvent::ScreenUnlocked]).await;
-    assert!(
-        !daemon
-            .screen_locked
-            .load(std::sync::atomic::Ordering::Acquire)
-    );
+    assert!(!daemon.screen_locked.is_locked());
     deliver(&[SystemEvent::Sleep]).await;
     assert!(
         !unlocked(),
@@ -501,6 +493,13 @@ async fn logind_screen_lock_takes_the_shared_screen_lock_path() {
         daemon.clone().follow_system(rx).await;
     }
 
+    async fn deliver_lost(daemon: &Arc<Daemon>) {
+        let (tx, rx) = mpsc::channel(1);
+        tx.try_send(SystemEvent::WatcherLost).unwrap();
+        drop(tx);
+        daemon.clone().follow_system(rx).await;
+    }
+
     let dir = tempfile::tempdir().unwrap();
     let daemon = daemon(dir.path());
     let unlocked = || daemon.session.lock().unwrap().is_some();
@@ -591,6 +590,21 @@ async fn logind_screen_lock_takes_the_shared_screen_lock_path() {
     assert!(daemon.is_screen_locked());
     daemon.unlock(passphrase(), Some(60)).await.unwrap();
     assert!(unlocked() && !daemon.is_screen_locked());
+
+    // A watcher lost during an unconfirmed lock holds it as confirmed, so a
+    // passphrase can't end it while the daemon is blind; the reconnect to the
+    // same session re-asserts it as unconfirmed, and then one can.
+    feed(&daemon, &mut tracker, &[Input::LockRequested]).await;
+    deliver_lost(&daemon).await;
+    daemon.unlock(passphrase(), Some(60)).await.unwrap();
+    assert!(
+        daemon.is_screen_locked(),
+        "a passphrase can't clear a lost watcher's lock"
+    );
+    feed(&daemon, &mut tracker, &[Input::Snapshot(false)]).await;
+    assert!(daemon.is_screen_locked(), "the reconnect keeps the lock");
+    daemon.unlock(passphrase(), Some(60)).await.unwrap();
+    assert!(!daemon.is_screen_locked());
 
     // A logged-out session locks like a confirmed lock screen.
     std::fs::write(&daemon.paths.config, "").unwrap();

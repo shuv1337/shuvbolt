@@ -21,6 +21,10 @@
 //!   swaylock) on an `Unlock` signal, or, in the daemon, an interactive
 //!   passphrase unlock. Unlocking at such a locker by typing a password sends
 //!   neither, so without the passphrase path `screen_locked` would hold.
+//!
+//! The worker keeps a session's tracker across reconnects, so a reconnect's
+//! `LockedHint` false re-asserts an unconfirmed lock rather than clearing it,
+//! and a removed or replaced session always takes the lock path again.
 
 use super::SystemEvent;
 
@@ -49,7 +53,8 @@ enum State {
     Confirmed,
 }
 
-/// Screen-lock state of one watched logind session.
+/// Screen-lock state of one watched logind session, kept across reconnects
+/// to the same session.
 #[derive(Debug, Default)]
 pub(in crate::daemon) struct Tracker {
     state: State,
@@ -59,6 +64,15 @@ impl Tracker {
     /// Applies one input, returning the event to send, if any.
     pub(in crate::daemon) fn step(&mut self, input: Input) -> Option<SystemEvent> {
         let (next, event) = match (self.state, input) {
+            // A reconnect to the same session: `LockedHint` false is no
+            // unlock evidence for a lock the locker never confirmed, so the
+            // lock is re-asserted (`WatcherLost` held it as confirmed meanwhile).
+            (State::Requested, Input::Snapshot(false)) => {
+                (State::Requested, Some(SystemEvent::ScreenLockRequested))
+            }
+            (State::Requested, Input::Snapshot(true)) => {
+                (State::Confirmed, Some(SystemEvent::ScreenLocked))
+            }
             (_, Input::Snapshot(locked)) => (
                 if locked {
                     State::Confirmed
@@ -67,6 +81,9 @@ impl Tracker {
                 },
                 Some(SystemEvent::ScreenState { locked }),
             ),
+            // Always the whole lock path: a passphrase may have reopened the
+            // vault since the lock, and the person has left either way.
+            (_, Input::SessionGone) => (State::Confirmed, Some(SystemEvent::ScreenLocked)),
             // Repeated while unconfirmed: the daemon may have cleared the
             // unconfirmed lock after a passphrase unlock, and this one is new.
             (State::Unlocked | State::Requested, Input::LockRequested) => {
@@ -75,7 +92,7 @@ impl Tracker {
             // Confirming a requested lock takes the whole lock path again: a
             // passphrase unlock may have cleared the request meanwhile, and the
             // daemon now holds the lock as confirmed.
-            (State::Unlocked | State::Requested, Input::Hint(true) | Input::SessionGone) => {
+            (State::Unlocked | State::Requested, Input::Hint(true)) => {
                 (State::Confirmed, Some(SystemEvent::ScreenLocked))
             }
             (State::Confirmed, Input::Hint(false)) | (State::Requested, Input::UnlockRequested) => {
@@ -118,6 +135,19 @@ pub(in crate::daemon) fn hint_update(
         None if invalidated => HintUpdate::Refetch,
         None => HintUpdate::Unchanged,
     }
+}
+
+/// Whether a D-Bus error name only says the user or session doesn't exist
+/// (no session to watch), as opposed to a failure that must fail closed.
+pub(in crate::daemon) fn absent_error(name: &str) -> bool {
+    matches!(
+        name,
+        "org.freedesktop.login1.NoSuchUser"
+            | "org.freedesktop.login1.NoSuchSession"
+            | "org.freedesktop.login1.NoUserForPID"
+            | "org.freedesktop.login1.NoSessionForPID"
+            | "org.freedesktop.DBus.Error.UnknownObject"
+    )
 }
 
 /// The session in a logind user's `Display` property, `("", "/")` when the
@@ -223,10 +253,14 @@ mod tests {
     }
 
     #[test]
-    fn a_removed_session_is_a_confirmed_lock() {
+    fn a_removed_session_always_takes_the_lock_path() {
         let mut t = Tracker::default();
         assert_eq!(t.step(Input::SessionGone), Some(SystemEvent::ScreenLocked));
-        assert_eq!(t.step(Input::SessionGone), None);
+        assert_eq!(
+            t.step(Input::SessionGone),
+            Some(SystemEvent::ScreenLocked),
+            "even confirmed: a passphrase may have reopened the vault meanwhile"
+        );
         assert_eq!(t.step(Input::UnlockRequested), None);
 
         let mut t = Tracker::default();
@@ -236,6 +270,64 @@ mod tests {
             Some(SystemEvent::ScreenLocked),
             "a requested lock becomes one a passphrase unlock can't clear"
         );
+    }
+
+    #[test]
+    fn a_reconnect_keeps_an_unconfirmed_lock() {
+        let mut t = Tracker::default();
+        t.step(Input::Snapshot(false));
+        assert_eq!(
+            t.step(Input::LockRequested),
+            Some(SystemEvent::ScreenLockRequested)
+        );
+        // Watcher lost and reconnected to the same session, hint still false.
+        assert_eq!(
+            t.step(Input::Snapshot(false)),
+            Some(SystemEvent::ScreenLockRequested),
+            "a false hint on reconnect is no unlock"
+        );
+        assert_eq!(
+            t.step(Input::UnlockRequested),
+            Some(SystemEvent::ScreenUnlocked)
+        );
+
+        // A reconnect that finds the locker now confirms it locks for good.
+        t.step(Input::LockRequested);
+        assert_eq!(
+            t.step(Input::Snapshot(true)),
+            Some(SystemEvent::ScreenLocked)
+        );
+        assert_eq!(t.step(Input::UnlockRequested), None);
+        // A reconnect after a real unlock resyncs as before.
+        assert_eq!(
+            t.step(Input::Hint(false)),
+            Some(SystemEvent::ScreenUnlocked)
+        );
+        assert_eq!(
+            t.step(Input::Snapshot(false)),
+            Some(SystemEvent::ScreenState { locked: false })
+        );
+    }
+
+    #[test]
+    fn only_not_found_errors_mean_no_session() {
+        for absent in [
+            "org.freedesktop.login1.NoSuchUser",
+            "org.freedesktop.login1.NoSuchSession",
+            "org.freedesktop.login1.NoUserForPID",
+            "org.freedesktop.login1.NoSessionForPID",
+            "org.freedesktop.DBus.Error.UnknownObject",
+        ] {
+            assert!(absent_error(absent), "{absent}");
+        }
+        for failure in [
+            "org.freedesktop.DBus.Error.NoReply",
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+            "org.freedesktop.DBus.Error.AccessDenied",
+            "org.freedesktop.DBus.Error.Timeout",
+        ] {
+            assert!(!absent_error(failure), "{failure}");
+        }
     }
 
     #[test]

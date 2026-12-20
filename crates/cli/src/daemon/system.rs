@@ -15,6 +15,7 @@
 //!   only, failing closed (`system/linux.rs`, `system/logind.rs`). Without a
 //!   system bus, logind or a session (containers, CI), only the clock runs.
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -83,6 +84,60 @@ pub enum SystemEvent {
         )
     )]
     WatcherLost,
+}
+
+/// How locked the OS screen is, as the daemon last heard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum ScreenLockState {
+    Unlocked = 0,
+    /// A lock the screen locker never confirmed
+    /// ([`SystemEvent::ScreenLockRequested`]): an interactive passphrase
+    /// unlock may end it.
+    Unconfirmed = 1,
+    /// A confirmed lock, or a watcher gone blind: only the OS ends it.
+    Confirmed = 2,
+}
+
+/// [`ScreenLockState`] in one atomic, so ending an unconfirmed lock can never
+/// overwrite a confirmed one that raced in.
+#[derive(Debug)]
+pub(crate) struct ScreenLock(AtomicU8);
+
+impl Default for ScreenLock {
+    fn default() -> Self {
+        Self(AtomicU8::new(ScreenLockState::Unlocked as u8))
+    }
+}
+
+impl ScreenLock {
+    pub(crate) fn get(&self) -> ScreenLockState {
+        match self.0.load(Ordering::Acquire) {
+            0 => ScreenLockState::Unlocked,
+            1 => ScreenLockState::Unconfirmed,
+            _ => ScreenLockState::Confirmed,
+        }
+    }
+
+    pub(crate) fn is_locked(&self) -> bool {
+        self.get() != ScreenLockState::Unlocked
+    }
+
+    pub(crate) fn set(&self, state: ScreenLockState) {
+        self.0.store(state as u8, Ordering::Release);
+    }
+
+    /// Ends an unconfirmed lock, and only that: `true` if it did.
+    pub(crate) fn clear_unconfirmed(&self) -> bool {
+        self.0
+            .compare_exchange(
+                ScreenLockState::Unconfirmed as u8,
+                ScreenLockState::Unlocked as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
 }
 
 /// How often the clocks are compared.
@@ -372,6 +427,42 @@ mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_unconfirmed_screen_lock_clears() {
+        let lock = ScreenLock::default();
+        assert!(!lock.is_locked());
+        assert!(!lock.clear_unconfirmed(), "nothing to clear");
+        lock.set(ScreenLockState::Unconfirmed);
+        assert!(lock.is_locked());
+        assert!(lock.clear_unconfirmed());
+        assert_eq!(lock.get(), ScreenLockState::Unlocked);
+        // A confirmed lock (or WatcherLost) that raced in is never cleared.
+        lock.set(ScreenLockState::Unconfirmed);
+        lock.set(ScreenLockState::Confirmed);
+        assert!(!lock.clear_unconfirmed());
+        assert_eq!(lock.get(), ScreenLockState::Confirmed);
+    }
+
+    #[test]
+    fn a_confirmed_lock_racing_a_clear_survives() {
+        let lock = std::sync::Arc::new(ScreenLock::default());
+        for _ in 0..200 {
+            lock.set(ScreenLockState::Unconfirmed);
+            let confirm = {
+                let lock = lock.clone();
+                std::thread::spawn(move || lock.set(ScreenLockState::Confirmed))
+            };
+            let cleared = lock.clear_unconfirmed();
+            confirm.join().unwrap();
+            // Whichever ran first, the confirmed lock is what's left.
+            assert_eq!(
+                lock.get(),
+                ScreenLockState::Confirmed,
+                "cleared first: {cleared}"
+            );
+        }
+    }
 
     /// The event carries the sleep alone, not the tick that noticed it:
     /// the idle clock is moved by the wall time the monotonic clock missed.

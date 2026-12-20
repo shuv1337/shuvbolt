@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -197,16 +199,29 @@ mod fake {
         OwnedObjectPath::try_from(p).unwrap()
     }
 
-    pub struct Manager;
+    /// `fail` makes lookups fail the way a broken logind would (not "no such
+    /// user", which only means there is nothing to watch).
+    pub struct Manager {
+        pub fail: Arc<AtomicBool>,
+    }
+
+    impl Manager {
+        fn answer(&self, p: &str) -> zbus::fdo::Result<OwnedObjectPath> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(zbus::fdo::Error::Failed("logind is broken".into()));
+            }
+            Ok(path(p))
+        }
+    }
 
     #[interface(name = "org.freedesktop.login1.Manager")]
     impl Manager {
-        fn get_user(&self, _uid: u32) -> OwnedObjectPath {
-            path(USER_PATH)
+        fn get_user(&self, _uid: u32) -> zbus::fdo::Result<OwnedObjectPath> {
+            self.answer(USER_PATH)
         }
         #[zbus(name = "GetSessionByPID")]
-        fn get_session_by_pid(&self, _pid: u32) -> OwnedObjectPath {
-            path(super::SESSION_PATH)
+        fn get_session_by_pid(&self, _pid: u32) -> zbus::fdo::Result<OwnedObjectPath> {
+            self.answer(super::SESSION_PATH)
         }
     }
 
@@ -290,7 +305,7 @@ where
         .unwrap();
 }
 
-async fn set_hint(logind: &zbus::Connection, hint: &std::sync::atomic::AtomicBool, value: bool) {
+async fn set_hint(logind: &zbus::Connection, hint: &AtomicBool, value: bool) {
     hint.store(value, std::sync::atomic::Ordering::SeqCst);
     let changed: HashMap<&str, Value<'_>> = HashMap::from([("LockedHint", Value::from(value))]);
     emit(
@@ -302,6 +317,26 @@ async fn set_hint(logind: &zbus::Connection, hint: &std::sync::atomic::AtomicBoo
     .await;
 }
 
+/// Serves the fake logind on `bus` and takes `org.freedesktop.login1`.
+async fn start_logind(
+    bus: &PrivateBus,
+    hint: &Arc<AtomicBool>,
+    fail: &Arc<AtomicBool>,
+) -> zbus::Connection {
+    let logind = connect_to(&bus.address).await;
+    let server = logind.object_server();
+    let manager = fake::Manager { fail: fail.clone() };
+    server.at(MANAGER_PATH, manager).await.unwrap();
+    server.at(fake::USER_PATH, fake::User).await.unwrap();
+    let session = fake::Session {
+        uid: rustix::process::geteuid().as_raw(),
+        hint: hint.clone(),
+    };
+    server.at(SESSION_PATH, session).await.unwrap();
+    logind.request_name(LOGIN1).await.unwrap();
+    logind
+}
+
 /// End to end over a real bus: logind's own signals drive the tracker in
 /// order, the same signals from another peer are ignored, and logind going
 /// away fails closed with `WatcherLost`.
@@ -311,22 +346,8 @@ async fn a_private_bus_logind_drives_screen_lock_and_spoofs_are_ignored() {
         eprintln!("skipped: no dbus-daemon");
         return;
     };
-    let hint = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let logind = connect_to(&bus.address).await;
-    let server = logind.object_server();
-    server.at(MANAGER_PATH, fake::Manager).await.unwrap();
-    server.at(fake::USER_PATH, fake::User).await.unwrap();
-    server
-        .at(
-            SESSION_PATH,
-            fake::Session {
-                uid: rustix::process::geteuid().as_raw(),
-                hint: hint.clone(),
-            },
-        )
-        .await
-        .unwrap();
-    logind.request_name(LOGIN1).await.unwrap();
+    let hint = Arc::new(AtomicBool::new(false));
+    let logind = start_logind(&bus, &hint, &Arc::default()).await;
     let spoofer = connect_to(&bus.address).await;
 
     let (tx, mut rx) = mpsc::channel(16);
@@ -353,7 +374,7 @@ async fn a_private_bus_logind_drives_screen_lock_and_spoofs_are_ignored() {
     // `Unlock` can't end a confirmed lock, and a spoofed hint can't either:
     // only logind's own cleared hint does.
     emit(&logind, SESSION_INTERFACE, "Unlock", &()).await;
-    set_hint(&spoofer, &std::sync::atomic::AtomicBool::new(false), false).await;
+    set_hint(&spoofer, &AtomicBool::new(false), false).await;
     set_hint(&logind, &hint, false).await;
     assert_eq!(next_event().await, SystemEvent::ScreenUnlocked);
 
@@ -366,4 +387,104 @@ async fn a_private_bus_logind_drives_screen_lock_and_spoofs_are_ignored() {
         .await
         .expect("the watcher stops once events close")
         .unwrap();
+}
+
+/// A lookup that fails on `SessionNew` ends the watch (`WatcherLost`) rather
+/// than keeping a session that may have been replaced, and the reconnect to
+/// the same session keeps an unconfirmed lock: `LockedHint` still false is no
+/// unlock. logind's `Unlock` still ends it after the reconnect.
+#[tokio::test]
+async fn a_failed_lookup_fails_closed_and_a_reconnect_keeps_an_unconfirmed_lock() {
+    let Some(bus) = private_bus().await else {
+        eprintln!("skipped: no dbus-daemon");
+        return;
+    };
+    let hint = Arc::new(AtomicBool::new(false));
+    let fail = Arc::new(AtomicBool::new(false));
+    let logind = start_logind(&bus, &hint, &fail).await;
+
+    let (tx, mut rx) = mpsc::channel(16);
+    let addresses = vec![bus.address.clone()];
+    let watcher = tokio::spawn(async move { run_at(&tx, &addresses).await });
+    let mut next_event = async || {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("an event in time")
+            .expect("the watcher is running")
+    };
+    assert_eq!(
+        next_event().await,
+        SystemEvent::ScreenState { locked: false }
+    );
+    emit(&logind, SESSION_INTERFACE, "Lock", &()).await;
+    assert_eq!(next_event().await, SystemEvent::ScreenLockRequested);
+
+    fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let path = ObjectPath::try_from("/org/freedesktop/login1/session/c2").unwrap();
+    logind
+        .emit_signal(
+            None::<()>,
+            MANAGER_PATH,
+            MANAGER_INTERFACE,
+            "SessionNew",
+            &("c2", &path),
+        )
+        .await
+        .unwrap();
+    assert_eq!(next_event().await, SystemEvent::WatcherLost);
+
+    // logind recovers; the watcher reconnects to the same session.
+    fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        next_event().await,
+        SystemEvent::ScreenLockRequested,
+        "a reconnect's false hint can't clear an unconfirmed lock"
+    );
+    emit(&logind, SESSION_INTERFACE, "Unlock", &()).await;
+    assert_eq!(next_event().await, SystemEvent::ScreenUnlocked);
+
+    drop(next_event);
+    drop(rx);
+    tokio::time::timeout(Duration::from_secs(2), watcher)
+        .await
+        .expect("the watcher stops once events close")
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_not_found_lookups_mean_no_session() {
+    let call = Message::method_call(SESSION_PATH, "Get")
+        .unwrap()
+        .build(&())
+        .unwrap();
+    let failed = |name: &str| {
+        let reply = Message::error(&call.header(), name)
+            .unwrap()
+            .build(&("detail",))
+            .unwrap();
+        zbus::Error::from(reply)
+    };
+    let found = lookup(async { Ok::<_, zbus::Error>(7u32) }).await.unwrap();
+    assert_eq!(found, Some(7));
+    for absent in [
+        failed("org.freedesktop.login1.NoSuchUser"),
+        failed("org.freedesktop.login1.NoSessionForPID"),
+        zbus::Error::FDO(Box::new(zbus::fdo::Error::UnknownObject("gone".into()))),
+    ] {
+        let none = lookup(async { Err::<u32, _>(absent) }).await.unwrap();
+        assert_eq!(none, None);
+    }
+    for failure in [
+        failed("org.freedesktop.DBus.Error.NoReply"),
+        zbus::Error::FDO(Box::new(zbus::fdo::Error::Failed("broken".into()))),
+        zbus::Error::InputOutput(std::io::Error::other("bus gone").into()),
+    ] {
+        assert!(lookup(async { Err::<u32, _>(failure) }).await.is_err());
+    }
+    assert!(
+        lookup(std::future::pending::<zbus::Result<u32>>())
+            .await
+            .is_err(),
+        "a call that never answers fails"
+    );
 }
