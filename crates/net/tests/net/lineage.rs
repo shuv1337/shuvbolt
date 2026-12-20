@@ -342,4 +342,18 @@ fn disposable_vault_removal_rotation_and_forged_fraud_proofs() {
     .unwrap();
     restored.add_proofs(proofs);
     check(&restored);
+    let items: BTreeMap<_, _> = restored
+        .items()
+        .into_iter()
+        .map(|item| (item.name.unwrap(), item.fields["v"].value.to_string()))
+        .collect();
+    assert_eq!(
+        items,
+        [
+            ("a1".to_string(), "from a".to_string()),
+            ("b1".to_string(), "from b #1".to_string()),
+            ("b2".to_string(), "from b #2".to_string()),
+        ]
+        .into()
+    );
 }

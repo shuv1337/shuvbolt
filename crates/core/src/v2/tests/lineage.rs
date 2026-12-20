@@ -1224,6 +1224,155 @@ fn removed_device_post_removal_fork_above_pin_still_ignored() {
 }
 
 #[test]
+fn checkpoint_on_unpinned_data_fork_is_invalidated_below_pin() {
+    let p = pool();
+    let (r0, r0_sk) = (&p.roots[0], &p.root_sks[0]);
+    let (victim, remover) = (&p.devices[0], &p.devices[1]);
+    let k0 = EpochKey::from_bytes([0x51; 32]);
+    let create = build_create_frame(r0, p.nonce, &k0).unwrap();
+    let vault = create.header().vault;
+    let e0 = EpochId::from_frame_id(create.id());
+    let add_victim = build_add_frame(
+        r0_sk,
+        vault,
+        &view(&[&create]),
+        1,
+        create.id(),
+        vec![create.id()],
+        victim.device_id(),
+        victim.kem_public(),
+        sign_join_consent(victim, &vault, &r0.recovery_id()),
+        Some((e0, &k0)),
+    )
+    .unwrap();
+    let add_remover = build_add_frame(
+        r0_sk,
+        vault,
+        &view(&[&create, &add_victim]),
+        2,
+        add_victim.id(),
+        vec![add_victim.id()],
+        remover.device_id(),
+        remover.kem_public(),
+        sign_join_consent(remover, &vault, &r0.recovery_id()),
+        Some((e0, &k0)),
+    )
+    .unwrap();
+    let (honest_raw, honest0) = seal_item(
+        victim,
+        vault,
+        0,
+        FrameId::ZERO,
+        e0,
+        &k0,
+        vec![],
+        1,
+        "honest",
+    );
+    let (forged_raw, forged0) = seal_item(
+        victim,
+        vault,
+        0,
+        FrameId::ZERO,
+        e0,
+        &k0,
+        vec![],
+        3,
+        "forged",
+    );
+    let (honest1_raw, honest1) =
+        seal_item(victim, vault, 1, honest0.id, e0, &k0, vec![], 2, "tail");
+
+    // An honest peer checkpoints the only branch it has seen so far.
+    let before = view(&[&create, &add_victim, &add_remover]);
+    let before_adders = adders_from_frames(&before, [&create, &add_victim, &add_remover]);
+    let before_ctx = FoldContext {
+        membership: &before,
+        adders: &before_adders,
+    };
+    let pack = compact(&before_ctx, None, [&forged0]).unwrap();
+    let honest_pack = compact(&before_ctx, None, [&honest0]).unwrap();
+    assert_eq!(pack.meta.frontier[&victim.device_id()], (0, forged0.id));
+
+    let k1 = EpochKey::from_bytes([0x52; 32]);
+    let mut ring = EpochKeyring::new();
+    ring.insert(e0, k0);
+    let recipients = [
+        (r0.recovery_id(), r0.kem_public()),
+        (remover.device_id(), remover.kem_public()),
+    ]
+    .into();
+    let removal = build_remove_frame(
+        remover.sign_key(),
+        vault,
+        &before,
+        0,
+        FrameId::ZERO,
+        vec![add_remover.id()],
+        victim.device_id(),
+        Some(1),
+        Some(honest1.id),
+        None,
+        &k1,
+        vec![e0],
+        &ring,
+        &recipients,
+    )
+    .unwrap();
+    let proof = FraudProof::from_frames(&honest_raw, &forged_raw).unwrap();
+    let frames = [
+        create,
+        add_victim,
+        add_remover,
+        removal,
+        honest_raw,
+        forged_raw,
+        honest1_raw,
+    ];
+    let after = assert_matches_ref(vault, &frames, &[proof]);
+    let after_adders = adders_from_frames(&after, &frames);
+    let after_ctx = FoldContext {
+        membership: &after,
+        adders: &after_adders,
+    };
+    assert_eq!(after.pinned_data[&victim.device_id()], (1, honest1.id));
+    assert_eq!(check_counts(&after, &honest_pack.meta), Ok(()));
+    let proof_after_gc = FraudProof::from_frames(&frames[4], &frames[5]).unwrap();
+    let after_gc = resolve(
+        &vault,
+        frames
+            .iter()
+            .filter(|f| f.header().kind.log_kind() != LogKind::Data || f.header().seq > 0),
+        [&proof_after_gc],
+    );
+    assert_eq!(check_counts(&after_gc, &honest_pack.meta), Ok(()));
+    assert_eq!(
+        check_counts(&after_gc, &pack.meta),
+        Err(CheckpointError::Invalidated(victim.device_id()))
+    );
+    assert_eq!(
+        fold_from_checkpoint(&after_ctx, &pack, [&honest0, &forged0, &honest1]),
+        Err(CheckpointError::Invalidated(victim.device_id()))
+    );
+    let full = fold_from_scratch(&after_ctx, [&honest0, &forged0, &honest1]);
+    let peer = fold_from_scratch(&after_ctx, [&honest0, &honest1]);
+    assert_eq!(full, peer);
+    assert!(
+        full.items
+            .contains_key(&crate::id::ItemId::from_bytes([1; 16]))
+    );
+    assert!(
+        full.items
+            .contains_key(&crate::id::ItemId::from_bytes([2; 16]))
+    );
+    assert!(
+        !full
+            .items
+            .contains_key(&crate::id::ItemId::from_bytes([3; 16]))
+    );
+}
+
+#[test]
 fn pre_removal_fork_pinned_twin_survives_unpinned_dropped() {
     let p = pool();
     let (r0, r0_sk) = (&p.roots[0], &p.root_sks[0]);

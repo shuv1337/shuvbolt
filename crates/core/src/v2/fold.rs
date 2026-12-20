@@ -494,7 +494,15 @@ pub fn check_counts(
         if membership
             .pinned_data
             .get(author)
-            .is_some_and(|(pin_seq, pin_id)| seq == pin_seq && id != pin_id)
+            .is_some_and(|(pin_seq, pin_id)| {
+                (seq == pin_seq && id != pin_id)
+                    || (seq < pin_seq
+                        && membership
+                            .pinned_data_chain
+                            .get(author)
+                            .and_then(|chain| chain.get(seq))
+                            != Some(id))
+            })
         {
             return Err(CheckpointError::Invalidated(*author));
         }

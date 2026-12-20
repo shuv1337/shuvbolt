@@ -48,6 +48,9 @@ pub struct ResolvedMembership {
     /// Pinned `Data` frame tips `(seq, id)` from chosen non-self `MemberOp::Remove` frames.
     /// Fraud proofs at `seq <= pin_seq` cannot clamp `removed[device]` below `pin_seq`.
     pub pinned_data: BTreeMap<DeviceId, (u64, FrameId)>,
+    /// Signed `Data` prefix ending at each pinned tip, for judging checkpoint frontiers.
+    /// A signed successor still identifies a collected frontier frame by its `prev` ID.
+    pub(crate) pinned_data_chain: BTreeMap<DeviceId, BTreeMap<u64, FrameId>>,
     /// Highest pinned `Member` frame `(seq, id)` per author (from chosen non-self `Remove`s,
     /// unforked `RotateRecovery`s, and unambiguously admittee-adopted `Add`s).
     pub pinned_member: BTreeMap<DeviceId, (u64, FrameId)>,
@@ -266,7 +269,7 @@ fn resolve_checked<'a>(
     }
 
     let mut by_id: BTreeMap<FrameId, &'a Frame> = BTreeMap::new();
-    for frame in all_frames {
+    for frame in all_frames.iter().copied() {
         if frame.header().kind == FrameKind::Member {
             by_id.insert(frame.id(), frame);
         }
@@ -370,6 +373,39 @@ fn resolve_checked<'a>(
         })
         .collect();
 
+    let data_by_id: BTreeMap<FrameId, &Frame> = all_frames
+        .iter()
+        .copied()
+        .filter(|f| f.header().kind.log_kind() == LogKind::Data)
+        .map(|f| (f.id(), f))
+        .collect();
+    let pinned_data_chain = pinned_data
+        .iter()
+        .map(|(&author, &(pin_seq, pin_id))| {
+            let mut chain = BTreeMap::new();
+            let (mut seq, mut id) = (pin_seq, pin_id);
+            loop {
+                let Some(frame) = data_by_id.get(&id) else {
+                    // The preceding signed frame names this ID, so a checkpoint ending
+                    // here can still be judged after its covered frame was collected.
+                    chain.insert(seq, id);
+                    break;
+                };
+                let header = frame.header();
+                if header.author != author || header.seq != seq {
+                    break;
+                }
+                chain.insert(seq, id);
+                if seq == 0 {
+                    break;
+                }
+                seq -= 1;
+                id = header.prev;
+            }
+            (author, chain)
+        })
+        .collect();
+
     let genesis_creator_forked = nodes.iter().any(|n| {
         n.frame.header().seq == 0
             && matches!(
@@ -469,6 +505,7 @@ fn resolve_checked<'a>(
         member_fork_seq,
         data_fork_seq,
         pinned_data,
+        pinned_data_chain,
         pinned_member,
         pinned_member_chain: pins,
         dag_frames,
