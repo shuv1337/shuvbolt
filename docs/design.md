@@ -413,15 +413,25 @@ new$ deadbolt join violin-garden-tiger-lamp
   `MobilePendingJoin`): a fresh key pairs on a node that refuses all sync
   (four words or a `dbjoin1:` invite), and `finish` creates the store on that
   key once the passphrase is chosen. So does the browser extension (`Fresh`).
-  The extension and the daemon keep a joiner's key in memory across attempts
-  (`JoinKey`) until it is set up, erased, or refused as removed, so a retry
-  finishes the admission a failed attempt left rather than adding another
-  member; restarting the worker or the daemon starts over with a new key. They
-  differ from the phone on purpose: `MobilePendingJoin` keeps its key only
-  across failed attempts, and iOS drops it on Cancel or Back, while these keep
-  it through a cancel (a cancelled attempt may already have been admitted, and
-  a new key would leave that member behind) and drop it when the inviter
-  refuses it as removed (it could never join again).
+  The extension, the daemon and iOS keep a joiner's key in memory across
+  attempts (`JoinKey`; `MobilePendingJoin`, held by iOS's `FirstJoinKey`)
+  until it is set up, erased, or refused as removed, so a retry finishes the
+  admission a failed attempt left rather than adding another member;
+  restarting the worker, the daemon or the app starts over with a new key, and
+  iOS also drops it when the iPhone locks, or when the app's background lock
+  watch runs out first (no unwrapped key behind the lock screen). All three keep it through Cancel and Back (a cancelled attempt may
+  already have been admitted, and a new key would leave that member behind)
+  and drop it when a four-word inviter refuses it as removed
+  (`application::RemovedKey`, matched by the exact `application::REMOVED`
+  words), since it could never join again: `MobilePendingJoin` replaces its
+  own key, so the next attempt from the same onboarding joins as a new
+  device. A `dbjoin1:` QR inviter refuses a removed key only on its own side
+  (the invite's store carries no refusal), so that joiner times out and keeps
+  its key until the iPhone locks, the app restarts or it is set up.
+  `MobilePendingJoin` names every try (`begin_attempt`): beginning one ends
+  the one before, and `cancel_attempt` ends only the attempt it names, so a
+  cancel that lands late never ends a retry, and only the live attempt can
+  leave a vault waiting or replace the key.
 
 ## Removing a device
 

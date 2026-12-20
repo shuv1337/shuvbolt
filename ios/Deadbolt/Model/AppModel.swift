@@ -172,11 +172,12 @@ final class AppModel {
     /// First run's join, paired before this device is set up: what arrived
     /// and waits in memory for the passphrase. Nothing is on disk until
     /// `finishFirstJoin`; Cancel and every lock discard it.
-    private(set) var firstJoin: MobilePendingJoinInfo?
+    var firstJoin: MobilePendingJoinInfo? // Set by startFirstJoin (tests set it).
     /// "Join cancelled. Nothing was saved.", as the desktop says it, under
     /// the code a cancelled join went back to.
     var firstJoinNotice: String?
-    private var pendingJoin: MobilePendingJoin?
+    /// First run's joining key, kept through Cancel and Back until `setUp`.
+    let joinKey = FirstJoinKey()
 
     private(set) var session: MobileSession?
     private let dataDir: URL?
@@ -351,6 +352,7 @@ final class AppModel {
                     privateDir: dir, sharedDir: shared, passphrase: passphrase, deviceName: deviceName
                 )
             }
+            setUp()
             if let enableFaceID { preferences.faceIDOptedOut = !enableFaceID }
             await didUnlock(session, epoch: epoch, enrollFaceID: enableFaceID == true)
             // Set up but discarded (the app left, or the iPhone locked): unlock next.
@@ -377,6 +379,7 @@ final class AppModel {
                     privateDir: dir, sharedDir: shared, passphrase: passphrase, deviceName: deviceName
                 )
             }
+            setUp()
             var created: MobileVaultCreated?
             var failure: Error?
             do {
@@ -402,25 +405,24 @@ final class AppModel {
 
     /// First run's join, step one: pairs with the device showing `code`
     /// on a fresh key, before anything is saved. The vault waits in memory
-    /// (`firstJoin`) for `finishFirstJoin`. A failed join keeps its key,
-    /// so trying again never adds this device twice.
+    /// (`firstJoin`) for `finishFirstJoin`. A failed or cancelled join keeps
+    /// its key, so trying again never adds this device twice.
     func startFirstJoin(_ code: JoinCode, deviceName: String) async throws {
-        let pending = try pendingJoin ?? MobilePendingJoin(deviceName: deviceName)
-        pendingJoin = pending
+        let (pending, attempt) = try joinKey.begin(deviceName: deviceName)
         isJoining = true
-        defer { isJoining = false }
+        defer { if joinKey.isLatest(pending, attempt) { isJoining = false } }
         let arrived: MobilePendingJoinInfo = try await LongCall.run {
             switch code {
             case let .words(words):
-                return try pending.joinIroh(code: words)
+                return try pending.joinIroh(attempt: attempt, code: words)
             case let .invite(payload):
-                let preview = try pending.inspectQrInvite(qrPayload: payload, nowUnix: 0)
+                let preview = try pending.inspectQrInvite(attempt: attempt, qrPayload: payload, nowUnix: 0)
                 return try pending.acceptQrInvite(
-                    qrPayload: payload, selectedVaultIds: preview.vaults.map(\.vaultId), nowUnix: 0
+                    attempt: attempt, qrPayload: payload, selectedVaultIds: preview.vaults.map(\.vaultId), nowUnix: 0
                 )
             }
         }
-        guard pendingJoin === pending else { throw CancellationError() }
+        guard joinKey.isCurrent(pending, attempt) else { throw CancellationError() }
         firstJoin = arrived
     }
 
@@ -428,7 +430,7 @@ final class AppModel {
     /// joined, stores what arrived and opens it. A weak passphrase is
     /// refused and the vault keeps waiting.
     func finishFirstJoin(passphrase: String, enableFaceID: Bool? = nil) async -> Bool {
-        guard let pending = pendingJoin, let arrived = firstJoin else { return false }
+        guard let pending = joinKey.pending, let arrived = firstJoin else { return false }
         guard !migrationPending || ensureSplitMigrated() else { return false }
         let dir = dataPath
         let shared = sharedPath
@@ -437,8 +439,7 @@ final class AppModel {
             let session = try await Self.background {
                 try pending.finishSplit(privateDir: dir, sharedDir: shared, passphrase: passphrase)
             }
-            pendingJoin = nil
-            firstJoin = nil
+            setUp()
             endPairing()
             if let enableFaceID { preferences.faceIDOptedOut = !enableFaceID }
             if await didUnlock(session, epoch: epoch, enrollFaceID: enableFaceID == true) {
@@ -453,17 +454,21 @@ final class AppModel {
         }
     }
 
-    /// Back or Cancel on first run's join: ends a running pairing and
-    /// discards what arrived. Nothing was saved; `saying` puts that under
-    /// the code, as the desktop does after Cancel.
+    /// Back, Cancel or a lock on first run's join: ends a running pairing and
+    /// discards what arrived, keeping the key. Nothing was saved; `saying`
+    /// puts that under the code, as the desktop does after Cancel.
     func cancelFirstJoin(saying: Bool = false) {
         if firstJoin != nil {
             firstJoinNotice = saying ? String(localized: "Join cancelled. Nothing was saved.") : nil
         }
         firstJoin = nil
-        guard let pending = pendingJoin else { return }
-        pendingJoin = nil
-        BlockingWork.enqueue(.userInitiated) { pending.cancel() }
+        joinKey.cancel()
+    }
+
+    /// This iPhone is set up (Create, Recover or a join): its join key goes.
+    private func setUp() {
+        cancelFirstJoin()
+        joinKey.drop()
     }
 
     /// `offerFaceID` is the unlock screen's "Turn on Face ID" box, or nil when not shown.
@@ -730,8 +735,8 @@ final class AppModel {
         let events: [(Notification.Name, @MainActor @Sendable (AppModel) -> Void)] = [
             (UIApplication.didEnterBackgroundNotification, { $0.didEnterBackground() }),
             (UIApplication.willEnterForegroundNotification, { $0.willEnterForeground() }),
-            // The iPhone itself locked: never hold unwrapped keys behind its lock screen.
-            (UIApplication.protectedDataWillBecomeUnavailableNotification, { $0.lock(animated: false) }),
+            // The iPhone itself locked: never hold unwrapped keys (a join's too) behind its lock screen.
+            (UIApplication.protectedDataWillBecomeUnavailableNotification, { $0.lock(animated: false); $0.joinKey.drop() }),
             (UIApplication.willTerminateNotification, { $0.lock(animated: false) }),
         ]
         for (name, action) in events {
@@ -769,9 +774,19 @@ final class AppModel {
         backgroundedAt = clock()
         if autoLock == .immediately {
             lock(animated: false)
-        } else if session != nil, lockWatch == nil {
-            lockWatch = BackgroundTask(name: "Watch for iPhone lock")
+            joinKey.drop()
+        } else if session != nil || joinKey.pending != nil, lockWatch == nil {
+            lockWatch = BackgroundTask(name: "Watch for iPhone lock") { [weak self] in self?.lockWatchExpired() }
         }
+    }
+
+    var watchesForLock: Bool { lockWatch != nil }
+
+    /// The watch ran out: iOS may suspend the app before the iPhone locks,
+    /// so no join key waits through that unseen.
+    func lockWatchExpired() {
+        cancelFirstJoin()
+        joinKey.drop()
     }
 
     private func endLockWatch() {
@@ -1428,35 +1443,6 @@ final class AppModel {
         if case Biometrics.Failure.interrupted = error { return }
         if case Biometrics.Failure.notInteractive = error { return }
         alert = ErrorText.describe(error)
-    }
-}
-
-/// A UIKit background task that ends exactly once: when the work finishes or
-/// when iOS says time is up.
-@MainActor
-final class BackgroundTask {
-    /// Read in `deinit`, which runs off the main actor.
-    nonisolated(unsafe) private var id: UIBackgroundTaskIdentifier = .invalid
-
-    init(name: String) {
-        id = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
-            self?.end()
-        }
-    }
-
-    /// Dropped without `end()`: end it anyway, so iOS never kills the app
-    /// for a task left running.
-    deinit {
-        let task = id
-        guard task != .invalid else { return }
-        Task { @MainActor in UIApplication.shared.endBackgroundTask(task) }
-    }
-
-    func end() {
-        let task = id
-        guard task != .invalid else { return }
-        id = .invalid
-        UIApplication.shared.endBackgroundTask(task)
     }
 }
 
