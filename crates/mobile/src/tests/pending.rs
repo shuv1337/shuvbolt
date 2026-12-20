@@ -1,6 +1,7 @@
 //! A device that isn't set up joins first and chooses its passphrase after
 //! (the daemon's "Welcome & passphrase last"): nothing is on disk until
-//! `finish`, cancelling saves nothing, and a failed join can be retried.
+//! `finish`, cancelling saves nothing, a failed or cancelled join is retried
+//! on the same key, and a key refused as removed is replaced.
 
 use std::path::Path;
 use std::time::Duration;
@@ -190,6 +191,107 @@ fn cancelling_a_running_join_ends_it_and_saves_nothing() {
     assert!(!crate::mobile_is_initialized(
         b_dir.path().to_string_lossy().into()
     ));
+    // Cancel ended that attempt, not the object: the next one runs.
+    let quick = PairingOptions {
+        find_timeout: Duration::from_secs(2),
+        ..PAIR_OPTIONS
+    };
+    let retried = pending.join_iroh_with_options(
+        "violin-garden-tiger-lamp".into(),
+        quick,
+        local(rendezvous.path()),
+    );
+    assert!(
+        matches!(&retried, Err(MobileError::InvalidInput { message }) if message == "No device is showing that code."),
+        "{retried:?}"
+    );
+}
+
+/// Joins `pending` to `a`'s `personal` with a new code, returning the
+/// inviter's outcome and the joiner's.
+fn join_once(
+    a: &MobileSession,
+    pending: &MobilePendingJoin,
+    rendezvous: &Path,
+) -> (
+    crate::Result<crate::MobileDeviceInfo>,
+    crate::Result<crate::MobilePendingJoinInfo>,
+) {
+    let handle = a
+        .start_iroh_add_with_options(Some("personal".into()), PAIR_OPTIONS)
+        .unwrap();
+    let code = handle.code();
+    let added = std::thread::spawn(move || handle.wait_for_device());
+    let joined = pending.join_iroh_with_options(code, PAIR_OPTIONS, local(rendezvous));
+    (added.join().unwrap(), joined)
+}
+
+/// Cancel (iOS Back or Cancel) keeps the key: the inviter may already have
+/// added it, so the retry finishes that admission and adds no one else.
+#[test]
+fn a_cancelled_join_keeps_its_key_for_the_retry() {
+    let rendezvous = tempfile::tempdir().unwrap();
+    let a_dir = tempfile::tempdir().unwrap();
+    let b_dir = tempfile::tempdir().unwrap();
+    let a = test_session(a_dir.path(), "Alpha Mac");
+    start_network(&a, rendezvous.path());
+    a.create_vault("personal".into()).unwrap();
+    let pending = MobilePendingJoin::new("Beta iPhone".into()).unwrap();
+
+    let (added, joined) = join_once(&a, &pending, rendezvous.path());
+    let added = added.unwrap();
+    joined.unwrap();
+    assert_eq!(a.list_vaults().unwrap()[0].members, 2);
+    pending.cancel();
+    assert!(!pending.has_arrived());
+
+    let (again, joined) = join_once(&a, &pending, rendezvous.path());
+    joined.unwrap();
+    assert_eq!(again.unwrap().id, added.id, "the retry used the same key");
+    assert_eq!(
+        a.list_vaults().unwrap()[0].members,
+        2,
+        "the retry added no one"
+    );
+    let b = finish(&pending, b_dir.path()).unwrap();
+    assert_eq!(b.device_id().unwrap(), added.id);
+    a.stop_network();
+}
+
+/// Once the half-joined device is removed, the inviter refuses its key, and
+/// the next attempt joins on a new one without a new `MobilePendingJoin`.
+#[test]
+fn a_removed_key_is_refused_once_and_the_retry_joins_on_a_new_key() {
+    let rendezvous = tempfile::tempdir().unwrap();
+    let a_dir = tempfile::tempdir().unwrap();
+    let b_dir = tempfile::tempdir().unwrap();
+    let a = test_session(a_dir.path(), "Alpha Mac");
+    start_network(&a, rendezvous.path());
+    let vault_id = a.create_vault("personal".into()).unwrap().vault.id;
+    let pending = MobilePendingJoin::new("Beta iPhone".into()).unwrap();
+
+    let (ghost, joined) = join_once(&a, &pending, rendezvous.path());
+    let ghost = ghost.unwrap();
+    joined.unwrap();
+    pending.cancel();
+    a.remove_device(Some(vault_id.clone()), ghost.id.clone(), false, None)
+        .unwrap();
+
+    let (_, refused) = join_once(&a, &pending, rendezvous.path());
+    assert!(
+        matches!(&refused, Err(MobileError::Forbidden { message })
+            if message.ends_with("that device was removed from personal and can't rejoin it")),
+        "{refused:?}"
+    );
+    assert!(!pending.has_arrived());
+
+    let (added, joined) = join_once(&a, &pending, rendezvous.path());
+    joined.unwrap();
+    let added = added.unwrap();
+    assert_ne!(added.id, ghost.id, "the retry joined on a new key");
+    let b = finish(&pending, b_dir.path()).unwrap();
+    assert_eq!(b.device_id().unwrap(), added.id);
+    a.stop_network();
 }
 
 #[test]

@@ -176,7 +176,11 @@ final class AppModel {
     /// "Join cancelled. Nothing was saved.", as the desktop says it, under
     /// the code a cancelled join went back to.
     var firstJoinNotice: String?
-    private var pendingJoin: MobilePendingJoin?
+    /// First run's joining key (the desktop's `JoinKey`): kept through Cancel,
+    /// Back and locks (a cancelled attempt may already be a member) until
+    /// `setUp`; Rust replaces it when the inviter refuses it as removed.
+    private(set) var pendingJoin: MobilePendingJoin?
+    private var firstJoinAttempt: UInt64 = 0 // Moves on every cancelFirstJoin.
 
     private(set) var session: MobileSession?
     private let dataDir: URL?
@@ -351,6 +355,7 @@ final class AppModel {
                     privateDir: dir, sharedDir: shared, passphrase: passphrase, deviceName: deviceName
                 )
             }
+            setUp()
             if let enableFaceID { preferences.faceIDOptedOut = !enableFaceID }
             await didUnlock(session, epoch: epoch, enrollFaceID: enableFaceID == true)
             // Set up but discarded (the app left, or the iPhone locked): unlock next.
@@ -377,6 +382,7 @@ final class AppModel {
                     privateDir: dir, sharedDir: shared, passphrase: passphrase, deviceName: deviceName
                 )
             }
+            setUp()
             var created: MobileVaultCreated?
             var failure: Error?
             do {
@@ -402,11 +408,12 @@ final class AppModel {
 
     /// First run's join, step one: pairs with the device showing `code`
     /// on a fresh key, before anything is saved. The vault waits in memory
-    /// (`firstJoin`) for `finishFirstJoin`. A failed join keeps its key,
-    /// so trying again never adds this device twice.
+    /// (`firstJoin`) for `finishFirstJoin`. A failed or cancelled join keeps
+    /// its key, so trying again never adds this device twice.
     func startFirstJoin(_ code: JoinCode, deviceName: String) async throws {
         let pending = try pendingJoin ?? MobilePendingJoin(deviceName: deviceName)
         pendingJoin = pending
+        let attempt = firstJoinAttempt
         isJoining = true
         defer { isJoining = false }
         let arrived: MobilePendingJoinInfo = try await LongCall.run {
@@ -420,7 +427,7 @@ final class AppModel {
                 )
             }
         }
-        guard pendingJoin === pending else { throw CancellationError() }
+        guard pendingJoin === pending, firstJoinAttempt == attempt else { throw CancellationError() }
         firstJoin = arrived
     }
 
@@ -437,8 +444,7 @@ final class AppModel {
             let session = try await Self.background {
                 try pending.finishSplit(privateDir: dir, sharedDir: shared, passphrase: passphrase)
             }
-            pendingJoin = nil
-            firstJoin = nil
+            setUp()
             endPairing()
             if let enableFaceID { preferences.faceIDOptedOut = !enableFaceID }
             if await didUnlock(session, epoch: epoch, enrollFaceID: enableFaceID == true) {
@@ -453,17 +459,23 @@ final class AppModel {
         }
     }
 
-    /// Back or Cancel on first run's join: ends a running pairing and
-    /// discards what arrived. Nothing was saved; `saying` puts that under
-    /// the code, as the desktop does after Cancel.
+    /// Back, Cancel or a lock on first run's join: ends a running pairing and
+    /// discards what arrived, keeping the key. Nothing was saved; `saying`
+    /// puts that under the code, as the desktop does after Cancel.
     func cancelFirstJoin(saying: Bool = false) {
         if firstJoin != nil {
             firstJoinNotice = saying ? String(localized: "Join cancelled. Nothing was saved.") : nil
         }
         firstJoin = nil
+        firstJoinAttempt &+= 1
         guard let pending = pendingJoin else { return }
-        pendingJoin = nil
         BlockingWork.enqueue(.userInitiated) { pending.cancel() }
+    }
+
+    /// This iPhone is set up (Create, Recover or a join): its join key goes.
+    private func setUp() {
+        cancelFirstJoin()
+        pendingJoin = nil
     }
 
     /// `offerFaceID` is the unlock screen's "Turn on Face ID" box, or nil when not shown.

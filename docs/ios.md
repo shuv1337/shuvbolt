@@ -104,7 +104,10 @@ approval. This device can be either side.
   saved." under the code, as the desktop says it); the inviter shows this
   iPhone as never seen until it's removed. A failed join stays on the
   code, its words kept, with one line saying why in the desktop's words, and **Try again** reuses the same
-  key, so the inviter never adds it twice. A joining iPhone is named
+  key, so the inviter never adds it twice. Cancel, Back and locks keep that
+  key too, until this iPhone is set up (Create, Recover or the join's
+  passphrase) or the app quits; an inviter that refuses it as removed makes
+  the next try start over on a new key. A joining iPhone is named
   `UIDevice.current.name`. Join's "Get a code from" is the desktop's App,
   Mobile and CLI tabs. **Recover** sets the device up with the same form, then opens Recover a vault. With the device set up and no vault
   (the last one left), **Add your first vault** offers Create, Join and

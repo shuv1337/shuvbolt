@@ -138,6 +138,39 @@ final class PairingTests: XCTestCase {
         XCTAssertNil(model.pairingLink)
     }
 
+    /// First run's join keeps its key through Cancel, Back and locks (a
+    /// cancelled attempt may already have been added), as the extension and
+    /// the desktop do, and drops it once this iPhone is set up.
+    @MainActor
+    func testFirstJoinKeepsItsKeyUntilThisIPhoneIsSetUp() async throws {
+        let model = AppModel(dataDir: dir)
+        XCTAssertNil(model.pendingJoin)
+        // A malformed invite fails at once, after the key is made.
+        let broken = JoinCode.invite("dbjoin1:a.b")
+        do {
+            try await model.startFirstJoin(broken, deviceName: "Test iPhone")
+            XCTFail("a malformed invite can't join")
+        } catch {}
+        let key = try XCTUnwrap(model.pendingJoin, "a failed join keeps its key")
+
+        model.cancelFirstJoin(saying: true)
+        XCTAssertTrue(model.pendingJoin === key, "Cancel keeps the key")
+        model.cancelFirstJoin()
+        XCTAssertTrue(model.pendingJoin === key, "so does Back")
+        model.lock()
+        XCTAssertTrue(model.pendingJoin === key, "so does a lock")
+
+        do {
+            try await model.startFirstJoin(broken, deviceName: "Test iPhone")
+            XCTFail("a malformed invite can't join")
+        } catch {}
+        XCTAssertTrue(model.pendingJoin === key, "the retry joins on the same key")
+
+        let created = await model.createDevice(passphrase: "correct horse battery staple joined", deviceName: "Test iPhone")
+        XCTAssertTrue(created)
+        XCTAssertNil(model.pendingJoin, "setting up drops the key")
+    }
+
     @MainActor
     func testLinksAreIgnoredWhileAJoinIsInFlight() throws {
         let model = AppModel(dataDir: dir)
