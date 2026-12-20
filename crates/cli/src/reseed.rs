@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 use deadbolt_client::Paths;
 use deadbolt_core::v2::MemberOp;
-use deadbolt_os::fs::{open_no_follow, sync_dir, sync_file};
+use deadbolt_os::fs::{open_no_follow, open_read_no_follow, sync_dir, sync_file};
 
 use crate::config::Environment;
 use crate::daemon::session::{Loaded, clean_name};
@@ -89,8 +89,9 @@ pub fn run(command: Command, vaults: Vec<String>, from_stdin: bool) -> Result<()
 // Match the normal daemon's lock even when --home differs from our environment.
 // The pack also holds the device LOCK while open.
 fn offline(home: &Path) -> Result<File> {
+    let home = std::path::absolute(home)?;
     let current = Paths::get();
-    let paths = if current.data == home {
+    let paths = if std::path::absolute(&current.data)? == home {
         current
     } else {
         Paths::from_vars(|key| match key {
@@ -163,6 +164,15 @@ fn open(bytes: &[u8], pass: &[u8]) -> Result<Snapshot> {
     Snapshot::decode(name, &plain)
 }
 
+// A dangling symlink occupies an output path too. Only absence is safe.
+fn entry(path: &Path) -> io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn import(
     bundle: &Path,
     home: &Path,
@@ -171,17 +181,23 @@ fn import(
     wipe: bool,
     pass: &[u8],
 ) -> Result<Snapshot> {
+    let device = clean_name(device);
+    ensure!(!device.is_empty(), "the device name cannot be empty");
     let _lock = offline(home)?;
-    if home.try_exists()? {
+    if let Some(meta) = entry(home)? {
         ensure!(
-            fs::symlink_metadata(home)?.is_dir() && fs::read_dir(home)?.next().is_none(),
+            meta.is_dir() && fs::read_dir(home)?.next().is_none(),
             "target home must be empty or absent"
         );
     }
     if let Some(path) = recovery {
-        ensure!(!path.try_exists()?, "recovery output already exists");
+        ensure!(entry(path)?.is_none(), "recovery output already exists");
     }
-    let mut file = open_no_follow(File::options().read(true).write(wipe), bundle)?;
+    let mut file = if wipe {
+        open_no_follow(File::options().read(true).write(true), bundle)?
+    } else {
+        open_read_no_follow(bundle)?
+    };
     let meta = file.metadata()?;
     ensure!(meta.is_file(), "expected a regular bundle file");
     #[cfg(unix)]
@@ -194,7 +210,6 @@ fn import(
     let snapshot = open(&bytes, pass).context("cannot authenticate or decode bundle")?;
     drop(bytes);
 
-    let device = clean_name(device);
     let mut loaded = Loaded::setup(home, pass, &device, Environment::load().kdf)
         .context("cannot initialize target device")?;
     let (id, kit) = loaded
@@ -235,11 +250,24 @@ fn import(
         let written = io::copy(&mut io::repeat(0).take(meta.len()), &mut file)?;
         ensure!(written == meta.len(), "short bundle wipe");
         sync_file(&file)?;
-        drop(file);
-        fs::remove_file(bundle)?;
-        sync_dir(parent(bundle))?;
+        unlink_wiped(bundle, &meta)?;
     }
     Ok(snapshot)
+}
+
+fn unlink_wiped(bundle: &Path, _opened: &fs::Metadata) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let current = fs::symlink_metadata(bundle)?;
+        ensure!(
+            (current.dev(), current.ino()) == (_opened.dev(), _opened.ino()),
+            "bundle path changed, refusing to unlink"
+        );
+    }
+    fs::remove_file(bundle)?;
+    sync_dir(parent(bundle))?;
+    Ok(())
 }
 
 fn parent(path: &Path) -> &Path {
@@ -248,11 +276,27 @@ fn parent(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
+#[cfg(windows)]
+fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
+    use deadbolt_os::fs::{create_private_temp_file, delete_posix, persist_file_noclobber};
+    let dir = parent(path);
+    let (mut file, tmp) = create_private_temp_file(dir, ".reseed-")?;
+    let result = (|| -> Result<()> {
+        file.write_all(bytes)?;
+        sync_file(&file)?;
+        drop(file);
+        persist_file_noclobber(&tmp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        drop(delete_posix(&tmp));
+    }
+    result
+}
+
+#[cfg(not(windows))]
 fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = parent(path);
-    #[cfg(windows)]
-    let mut tmp = tempfile::Builder::new().make_in(dir, deadbolt_os::fs::create_private_file)?;
-    #[cfg(not(windows))]
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(bytes)?;
     sync_file(tmp.as_file())?;

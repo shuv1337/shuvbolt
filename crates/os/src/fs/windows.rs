@@ -608,16 +608,20 @@ pub fn create_private_temp_file(dir: &Path, prefix: &str) -> io::Result<(File, P
 /// `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`,
 /// preserving `from`'s protected NTFS DACL and `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED`.
 pub fn replace_file_atomic(from: &Path, to: &Path) -> io::Result<()> {
+    move_file(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+}
+
+/// Publishes a private sibling file without replacing an existing entry or
+/// resetting the file attributes (including NOT_CONTENT_INDEXED).
+pub fn persist_file_noclobber(from: &Path, to: &Path) -> io::Result<()> {
+    move_file(from, to, MOVEFILE_WRITE_THROUGH)
+}
+
+fn move_file(from: &Path, to: &Path, flags: u32) -> io::Result<()> {
     let from_wide = to_wide_nul(from.as_os_str())?;
     let to_wide = to_wide_nul(to.as_os_str())?;
     // SAFETY: both pointers are NUL-terminated UTF-16 paths outliving the call.
-    let ok = unsafe {
-        MoveFileExW(
-            from_wide.as_ptr(),
-            to_wide.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
+    let ok = unsafe { MoveFileExW(from_wide.as_ptr(), to_wide.as_ptr(), flags) };
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }

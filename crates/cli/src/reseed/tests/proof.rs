@@ -43,13 +43,16 @@ impl Drop for Daemon {
     }
 }
 
-fn stock(root: &Path, pass: &str, original: &Original) -> Result<()> {
-    let socket = Paths::from_vars(|key| match key {
-        "DEADBOLT_HOME" => Some(root.join("target").into()),
+fn daemon_paths(root: &Path, home: &str) -> Paths {
+    Paths::from_vars(|key| match key {
+        "DEADBOLT_HOME" => Some(root.join(home).into()),
         "XDG_RUNTIME_DIR" | "HOME" => Some(root.into()),
         _ => None,
     })
-    .socket;
+}
+
+fn stock(root: &Path, pass: &str, original: &Original) -> Result<()> {
+    let socket = daemon_paths(root, "target").socket;
     let mut child = Daemon(
         binary("RESEED_STOCK", root)
             .arg("daemon")
@@ -149,6 +152,15 @@ fn across_builds() -> Result<()> {
     let args = [
         "export", "--home", "source", "--vault", "sample", "--out", "bundle",
     ];
+    // The daemon was started with an absolute home, the CLI uses a relative one.
+    let paths = daemon_paths(root, "source");
+    fs::create_dir_all(paths.lock.parent().unwrap())?;
+    let lock = File::create_new(&paths.lock)?;
+    lock.try_lock()?;
+    let busy = run_cli(binary("RESEED_PRE", root), &args, &pass)?;
+    assert!(!busy.status.success() && !root.join("bundle").exists());
+    assert!(busy.stderr.starts_with(b"error: daemon lock busy"));
+    drop(lock);
     let refused = run_cli(binary("RESEED_POST", root), &args, &pass)?;
     assert!(!refused.status.success() && !root.join("bundle").exists());
     assert!(

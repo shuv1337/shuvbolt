@@ -109,7 +109,7 @@ fn fixture(home: &Path, pass: &[u8]) -> Result<Original> {
             iid,
             DataOp::create_with(
                 schema.kind,
-                Some(schema.kind.into()),
+                (schema.kind != "note").then(|| schema.kind.into()),
                 fields.into_iter().map(|(n, f)| (n.into(), f)),
                 Some(Source {
                     id: iid.to_string(),
@@ -195,6 +195,7 @@ fn verify(home: &Path, pass: &[u8], original: &Original, recovery_path: &Path) -
         }
         assert!(&expected == new);
     }
+    assert!(items.iter().any(|i| i.kind == "note" && i.name.is_none()));
     let key = items.iter().find(|i| i.kind == "passkey").unwrap();
     let login = items.iter().find(|i| i.kind == "login").unwrap();
     assert!(accounts::linked_login(key) == Some(login.id));
@@ -330,5 +331,92 @@ fn failed_parity_never_publishes_words_or_wipes_bundle() -> Result<()> {
         .unwrap();
     assert!(error.to_string() == "live item verification failed");
     assert!(!kit.exists() && fs::read(bundle)? == bytes);
+    Ok(())
+}
+
+#[test]
+fn empty_device_name_fails_before_setup() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pass = password();
+    let bundle = dir.path().join("bundle");
+    let home = dir.path().join("new");
+    let bytes = seal(&Snapshot::decode(b"sample", b"[]")?, pass.as_bytes())?;
+    publish(&bundle, &bytes)?;
+    for device in ["", " \t\n", "\u{1b}"] {
+        let error = import(&bundle, &home, device, None, true, pass.as_bytes())
+            .err()
+            .unwrap();
+        assert!(error.to_string() == "the device name cannot be empty");
+        assert!(!home.exists() && fs::read(&bundle)? == bytes);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_links_are_never_followed_or_replaced() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir()?;
+    let path = |name: &str| dir.path().join(name);
+    let dangling = path("dangling");
+    let missing = path("missing");
+    symlink(&missing, &dangling)?;
+    let pass = password();
+    let bytes = seal(&Snapshot::decode(b"sample", b"[]")?, pass.as_bytes())?;
+    assert!(publish(&dangling, &bytes).is_err());
+    let bundle = path("bundle");
+    publish(&bundle, &bytes)?;
+    let home = path("new");
+    let restore = |input: &Path, target: &Path, kit, wipe| {
+        import(input, target, "new", kit, wipe, pass.as_bytes())
+    };
+    assert!(restore(&bundle, &dangling, None, true).is_err());
+    assert!(restore(&bundle, &home, Some(&dangling), true).is_err());
+    assert!(!home.exists());
+    for wipe in [false, true] {
+        assert!(restore(&dangling, &home, None, wipe).is_err());
+    }
+    assert!(!home.exists() && !missing.exists());
+    assert!(fs::read_link(dangling)? == missing);
+    assert!(fs::read(bundle)? == bytes);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn wipe_does_not_unlink_a_replacement() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("bundle");
+    let original = File::create_new(&path)?;
+    fs::rename(&path, dir.path().join("moved"))?;
+    fs::write(&path, b"replacement")?;
+    assert!(unlink_wiped(&path, &original.metadata()?).is_err());
+    assert!(fs::read(&path)? == b"replacement");
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn published_bundle_and_recovery_keep_private_ntfs_attributes() -> Result<()> {
+    use deadbolt_os::fs::{has_protected_private_dacl, is_not_content_indexed};
+    let dir = tempfile::tempdir()?;
+    let pass = password();
+    let bundle = dir.path().join("bundle");
+    let kit = dir.path().join("kit");
+    let bytes = seal(&Snapshot::decode(b"sample", b"[]")?, pass.as_bytes())?;
+    publish(&bundle, &bytes)?;
+    import(
+        &bundle,
+        &dir.path().join("new"),
+        "new",
+        Some(&kit),
+        false,
+        pass.as_bytes(),
+    )?;
+    for path in [&bundle, &kit] {
+        assert!(has_protected_private_dacl(path)?);
+        assert!(is_not_content_indexed(path)?);
+        assert!(publish(path, b"").is_err());
+    }
     Ok(())
 }
