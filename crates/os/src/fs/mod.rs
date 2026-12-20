@@ -41,8 +41,8 @@ pub use meta::{
 pub use windows::{
     computer_name, create_private_dir, create_private_dir_all, create_private_file,
     create_private_temp_file, delete_posix, has_protected_private_dacl, is_filesystem_loop,
-    is_not_content_indexed, local_app_data_dir, open_private_append_file, replace_file_atomic,
-    secure_dir, set_not_content_indexed,
+    is_not_content_indexed, local_app_data_dir, open_private_append_file, persist_file_noclobber,
+    replace_file_atomic, secure_dir, set_not_content_indexed,
 };
 
 /// Makes `file`'s bytes and metadata durable before returning.

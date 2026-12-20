@@ -25,6 +25,7 @@ mod receive;
 mod recovery;
 mod remote;
 mod reply;
+mod reseed;
 mod secrets;
 mod send;
 mod streaming;
@@ -94,6 +95,9 @@ const EXIT_DENIED: u8 = 4;
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Move one vault's live items offline into a fresh vault and device.
+    #[command(subcommand)]
+    Reseed(reseed::Command),
     /// Set up this device (first run) and create a vault.
     Init {
         /// Vault name.
@@ -612,19 +616,6 @@ fn install_subscriber(default: &'static str) {
 }
 
 fn run_main() -> ExitCode {
-    // Traces to a local OpenTelemetry collector, only when asked for: the
-    // environment, else `config.toml`'s `telemetry = true` (so the app's
-    // Finder-launched daemon needs no terminal).
-    let paths = Paths::get();
-    let (setting, config) = (
-        config::env("OTEL_EXPORTER_OTLP_ENDPOINT").ok(),
-        config::Config::load(&paths.config).unwrap_or_default(),
-    );
-    telemetry::start(
-        "shuvbolt",
-        &client::version(),
-        config::telemetry_endpoint(&config, setting.as_deref()),
-    );
     let mut args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     // `shuvbolt ui [flags]` is `shuvbolt-ui [flags]`, the app's own program.
     if args.get(1).is_some_and(|a| a == app::UI) {
@@ -659,6 +650,29 @@ fn run_main() -> ExitCode {
     }
     let json = args.iter().any(|a| a == "--json");
     let cli = Cli::parse_from(args);
+    // Reseeding has explicit homes. Skip config, telemetry, tracing and daemon startup.
+    if let Commands::Reseed(command) = cli.command {
+        return match reseed::run(command, cli.vault, cli.passphrase_stdin) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("error: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    // Traces to a local OpenTelemetry collector, only when asked for: the
+    // environment, else `config.toml`'s `telemetry = true` (so the app's
+    // Finder-launched daemon needs no terminal).
+    let paths = Paths::get();
+    let (setting, config) = (
+        config::env("OTEL_EXPORTER_OTLP_ENDPOINT").ok(),
+        config::Config::load(&paths.config).unwrap_or_default(),
+    );
+    telemetry::start(
+        "shuvbolt",
+        &client::version(),
+        config::telemetry_endpoint(&config, setting.as_deref()),
+    );
     let daemon = matches!(cli.command, Commands::Daemon | Commands::OldDaemon);
     // The daemon's update notice: only to a person at a terminal.
     let notice = cfg!(feature = "upstream-update-fixtures")
@@ -846,6 +860,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
     let vault = vaults.pop();
     caller::install();
     match cli.command {
+        Commands::Reseed(_) => bail!("reseed requires offline dispatch"),
         // DELETABLE(v1-migrate)
         #[cfg(feature = "v1-migrate")]
         Commands::Migrate { json } => migrate::run(&paths, json, from_stdin).await?,
