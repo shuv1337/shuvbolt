@@ -418,8 +418,8 @@ new$ deadbolt join violin-garden-tiger-lamp
   until it is set up, erased, or refused as removed, so a retry finishes the
   admission a failed attempt left rather than adding another member;
   restarting the worker, the daemon or the app starts over with a new key, and
-  iOS also drops it when the iPhone locks (no unwrapped key behind the lock
-  screen). All three keep it through Cancel and Back (a cancelled attempt may
+  iOS also drops it when the iPhone locks, or when the app's background lock
+  watch runs out first (no unwrapped key behind the lock screen). All three keep it through Cancel and Back (a cancelled attempt may
   already have been admitted, and a new key would leave that member behind)
   and drop it when a four-word inviter refuses it as removed
   (`application::RemovedKey`, matched by the exact `application::REMOVED`

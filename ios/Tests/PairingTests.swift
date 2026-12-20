@@ -190,6 +190,41 @@ final class PairingTests: XCTestCase {
         XCTAssertNil(key, "the join key was freed")
     }
 
+    /// In the background with no session, a join key is still watched: iOS
+    /// may suspend the app before the iPhone locks, so the key goes when the
+    /// watch runs out, or at once for Immediately. Back in time, it stays.
+    @MainActor
+    func testBackgroundingDropsTheJoinKeyWhenTheWatchEndsOrAtOnce() async throws {
+        let suite = "deadbolt-pair-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let model = AppModel(dataDir: dir, preferences: SecurityPreferences(defaults: defaults), clock: { 1_000 })
+        model.setAutoLock(.fifteenMinutes)
+
+        weak var key = try model.joinKey.begin(deviceName: "Test iPhone").0
+        model.didEnterBackground()
+        XCTAssertTrue(model.watchesForLock, "a join key alone is watched")
+        model.willEnterForeground()
+        XCTAssertFalse(model.watchesForLock)
+        XCTAssertTrue(model.joinKey.pending === key, "back before the watch ran out, the key stays")
+
+        model.didEnterBackground()
+        model.lockWatchExpired()
+        XCTAssertNil(model.joinKey.pending, "the watch ran out")
+        model.willEnterForeground()
+        try await Self.waitUntil { key == nil }
+        XCTAssertNil(key, "the join key was freed")
+
+        model.setAutoLock(.immediately)
+        weak var next = try model.joinKey.begin(deviceName: "Test iPhone").0
+        model.didEnterBackground()
+        XCTAssertNil(model.joinKey.pending, "Immediately drops it on the way out")
+        XCTAssertFalse(model.watchesForLock)
+        model.willEnterForeground()
+        try await Self.waitUntil { next == nil }
+        XCTAssertNil(next, "the join key was freed")
+    }
+
     /// A completion from a cancelled or superseded attempt is stale: Swift
     /// doesn't show it, and Rust refuses its next call, so it can't leave a
     /// vault waiting where no screen shows it.

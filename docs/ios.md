@@ -106,8 +106,9 @@ approval. This device can be either side.
   code, its words kept, with one line saying why in the desktop's words, and **Try again** reuses the same
   key, so the inviter never adds it twice. Cancel, Back and the app's own
   locks keep that key too (`FirstJoinKey`), until this iPhone is set up
-  (Create, Recover or the join's passphrase), the iPhone itself locks, or
-  the app quits. A four-word inviter that refuses it as removed makes the
+  (Create, Recover or the join's passphrase), the iPhone itself locks, the
+  app's background lock watch runs out (or it leaves with auto-lock set to
+  Immediately: iOS may suspend it before the iPhone locks), or the app quits. A four-word inviter that refuses it as removed makes the
   next try start over on a new key; a Mac's QR invite can't say so (its
   store carries no refusal), so that join times out and the key stays until
   one of those. A joining iPhone is named

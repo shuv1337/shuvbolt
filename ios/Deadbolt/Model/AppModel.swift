@@ -774,10 +774,17 @@ final class AppModel {
         backgroundedAt = clock()
         if autoLock == .immediately {
             lock(animated: false)
-        } else if session != nil, lockWatch == nil {
-            lockWatch = BackgroundTask(name: "Watch for iPhone lock")
+            joinKey.drop()
+        } else if session != nil || joinKey.pending != nil, lockWatch == nil {
+            lockWatch = BackgroundTask(name: "Watch for iPhone lock") { [weak self] in self?.lockWatchExpired() }
         }
     }
+
+    var watchesForLock: Bool { lockWatch != nil }
+
+    /// The watch ran out: iOS may suspend the app before the iPhone locks,
+    /// so no join key waits through that unseen.
+    func lockWatchExpired() { joinKey.drop() }
 
     private func endLockWatch() {
         lockWatch?.end()
@@ -1433,35 +1440,6 @@ final class AppModel {
         if case Biometrics.Failure.interrupted = error { return }
         if case Biometrics.Failure.notInteractive = error { return }
         alert = ErrorText.describe(error)
-    }
-}
-
-/// A UIKit background task that ends exactly once: when the work finishes or
-/// when iOS says time is up.
-@MainActor
-final class BackgroundTask {
-    /// Read in `deinit`, which runs off the main actor.
-    nonisolated(unsafe) private var id: UIBackgroundTaskIdentifier = .invalid
-
-    init(name: String) {
-        id = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
-            self?.end()
-        }
-    }
-
-    /// Dropped without `end()`: end it anyway, so iOS never kills the app
-    /// for a task left running.
-    deinit {
-        let task = id
-        guard task != .invalid else { return }
-        Task { @MainActor in UIApplication.shared.endBackgroundTask(task) }
-    }
-
-    func end() {
-        let task = id
-        guard task != .invalid else { return }
-        id = .invalid
-        UIApplication.shared.endBackgroundTask(task)
     }
 }
 
