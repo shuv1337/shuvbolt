@@ -208,9 +208,12 @@ final class PairingTests: XCTestCase {
         XCTAssertFalse(model.watchesForLock)
         XCTAssertTrue(model.joinKey.pending === key, "back before the watch ran out, the key stays")
 
+        // A vault arrived and waits on Create a passphrase when the watch runs out.
+        model.firstJoin = MobilePendingJoinInfo(vaults: ["personal"], inviterName: "Alpha Mac")
         model.didEnterBackground()
         model.lockWatchExpired()
         XCTAssertNil(model.joinKey.pending, "the watch ran out")
+        XCTAssertNil(model.firstJoin, "and the vault waiting for its passphrase went with it")
         model.willEnterForeground()
         try await Self.waitUntil { key == nil }
         XCTAssertNil(key, "the join key was freed")

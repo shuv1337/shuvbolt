@@ -172,7 +172,7 @@ final class AppModel {
     /// First run's join, paired before this device is set up: what arrived
     /// and waits in memory for the passphrase. Nothing is on disk until
     /// `finishFirstJoin`; Cancel and every lock discard it.
-    private(set) var firstJoin: MobilePendingJoinInfo?
+    var firstJoin: MobilePendingJoinInfo? // Set by startFirstJoin (tests set it).
     /// "Join cancelled. Nothing was saved.", as the desktop says it, under
     /// the code a cancelled join went back to.
     var firstJoinNotice: String?
@@ -784,7 +784,10 @@ final class AppModel {
 
     /// The watch ran out: iOS may suspend the app before the iPhone locks,
     /// so no join key waits through that unseen.
-    func lockWatchExpired() { joinKey.drop() }
+    func lockWatchExpired() {
+        cancelFirstJoin()
+        joinKey.drop()
+    }
 
     private func endLockWatch() {
         lockWatch?.end()
