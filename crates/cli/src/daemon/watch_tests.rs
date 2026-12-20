@@ -483,9 +483,10 @@ async fn system_events_clear_passkey_grace_even_with_lock_on_sleep_off() {
 }
 
 /// What Linux's logind tracker reports takes the same screen-lock path as
-/// macOS and Windows: a `Lock` request locks the vault, a hinted unlock
-/// reaches watchers, a locker without `LockedHint` resyncs `screen_locked`
-/// without broadcasting an unlock, and a logged-out session locks.
+/// macOS and Windows, failing closed: a `Lock` request locks the vault and
+/// holds `screen_locked` however long the locker stays silent; only an
+/// `Unlock`, a cleared `LockedHint` or a passphrase unlock ends it; a
+/// confirmed lock ignores `Unlock`; and a logged-out session locks.
 #[tokio::test]
 async fn logind_screen_lock_takes_the_shared_screen_lock_path() {
     use super::system::logind::{Input, Tracker};
@@ -508,48 +509,90 @@ async fn logind_screen_lock_takes_the_shared_screen_lock_path() {
     daemon.setup(passphrase(), "device".into()).await.unwrap();
     assert_eq!(next(&mut lines).await, Some(Change::Unlocked));
 
-    // A locker that keeps `LockedHint` (GNOME, KDE).
+    // A locker that keeps `LockedHint` (GNOME, KDE): `Unlock` is only a
+    // request until the hint clears.
     let mut tracker = Tracker::default();
     feed(&daemon, &mut tracker, &[Input::Snapshot(false)]).await;
     assert!(unlocked() && !daemon.is_screen_locked());
+    feed(&daemon, &mut tracker, &[Input::LockRequested]).await;
+    assert!(!unlocked(), "a Lock request locks the vault");
+    assert!(daemon.is_screen_locked());
+    assert_eq!(next(&mut lines).await, Some(Change::Locked));
     feed(
         &daemon,
         &mut tracker,
-        &[Input::LockRequested, Input::Hint(true)],
+        &[Input::Hint(true), Input::UnlockRequested],
     )
     .await;
-    assert!(!unlocked(), "a Lock request locks the vault");
-    assert!(daemon.is_screen_locked());
+    assert!(
+        daemon.is_screen_locked(),
+        "Unlock can't end a confirmed lock"
+    );
+    daemon.unlock(passphrase(), None).await.unwrap();
+    assert_eq!(next(&mut lines).await, Some(Change::Unlocked));
+    assert!(
+        daemon.is_screen_locked(),
+        "a passphrase unlock can't end a confirmed lock either"
+    );
+    daemon.lock().await;
     assert_eq!(next(&mut lines).await, Some(Change::Locked));
     feed(&daemon, &mut tracker, &[Input::Hint(false)]).await;
     assert!(!daemon.is_screen_locked());
     assert_eq!(next(&mut lines).await, Some(Change::ScreenUnlocked));
 
-    // A locker without `LockedHint`: still locks, then resyncs quietly.
+    // A locker without `LockedHint`: the lock holds, with no timer to end it.
     daemon.unlock(passphrase(), None).await.unwrap();
     assert_eq!(next(&mut lines).await, Some(Change::Unlocked));
     feed(&daemon, &mut tracker, &[Input::LockRequested]).await;
     assert!(!unlocked() && daemon.is_screen_locked());
     assert_eq!(next(&mut lines).await, Some(Change::Locked));
-    feed(&daemon, &mut tracker, &[Input::HintGraceExpired]).await;
+    tokio::time::sleep(QUIET).await;
+    feed(&daemon, &mut tracker, &[Input::Hint(false)]).await;
+    assert!(daemon.is_screen_locked(), "a hint still false is no unlock");
     assert!(
-        !daemon.is_screen_locked(),
-        "an unconfirmed lock can't hold screen_locked forever"
+        daemon
+            .unlock(Zeroizing::new("wrong".into()), None)
+            .await
+            .is_err(),
+        "a wrong passphrase"
     );
-    assert!(!unlocked(), "the vault stays locked");
-    if let Ok(line) = tokio::time::timeout(QUIET, lines.next_line()).await {
-        panic!("the grace resync must not broadcast an unlock, got {line:?}");
-    }
+    assert!(
+        daemon.is_screen_locked(),
+        "a wrong passphrase clears nothing"
+    );
+    // Typing the passphrase is the unlock evidence such a locker never gives.
+    daemon.unlock(passphrase(), None).await.unwrap();
+    assert_eq!(next(&mut lines).await, Some(Change::Unlocked));
+    assert!(!daemon.is_screen_locked());
+    // The next request locks again, and an `Unlock` signal ends it too.
+    feed(&daemon, &mut tracker, &[Input::LockRequested]).await;
+    assert!(!unlocked() && daemon.is_screen_locked());
+    assert_eq!(next(&mut lines).await, Some(Change::Locked));
+    feed(&daemon, &mut tracker, &[Input::UnlockRequested]).await;
+    assert!(!daemon.is_screen_locked());
+    assert_eq!(next(&mut lines).await, Some(Change::ScreenUnlocked));
 
-    // With lock_on_screen_lock off the vault stays open, but the screen
-    // still counts as locked; a logged-out session locks like a lock screen.
+    // With lock_on_screen_lock off the vault stays open behind an
+    // unconfirmed lock, which still holds until the passphrase is checked,
+    // even with the idle timeout loosening nothing.
     std::fs::write(&daemon.paths.config, "lock_on_screen_lock = false\n").unwrap();
     daemon.unlock(passphrase(), None).await.unwrap();
     assert_eq!(next(&mut lines).await, Some(Change::Unlocked));
-    feed(&daemon, &mut tracker, &[Input::Hint(true)]).await;
+    feed(&daemon, &mut tracker, &[Input::LockRequested]).await;
+    tokio::time::sleep(QUIET).await;
     assert!(unlocked() && daemon.is_screen_locked());
-    feed(&daemon, &mut tracker, &[Input::UnlockRequested]).await;
-    assert_eq!(next(&mut lines).await, Some(Change::ScreenUnlocked));
+    assert!(
+        daemon
+            .unlock(Zeroizing::new("wrong".into()), Some(60))
+            .await
+            .is_err(),
+        "an unconfirmed lock makes even a tightening unlock check the passphrase"
+    );
+    assert!(daemon.is_screen_locked());
+    daemon.unlock(passphrase(), Some(60)).await.unwrap();
+    assert!(unlocked() && !daemon.is_screen_locked());
+
+    // A logged-out session locks like a confirmed lock screen.
     std::fs::write(&daemon.paths.config, "").unwrap();
     let mut tracker = Tracker::default();
     feed(

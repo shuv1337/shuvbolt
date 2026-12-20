@@ -12,8 +12,8 @@
 //! - Windows: `deadbolt_os::system`'s WTS session and power notifications.
 //! - Linux: `systemd-logind`'s session `Lock` / `Unlock` signals and
 //!   `LockedHint` over the system bus, from logind's verified unique owner
-//!   only (`system/linux.rs`, `system/logind.rs`). Without a system bus,
-//!   logind or a session (containers, CI), only the clock runs.
+//!   only, failing closed (`system/linux.rs`, `system/logind.rs`). Without a
+//!   system bus, logind or a session (containers, CI), only the clock runs.
 
 use std::time::Duration;
 
@@ -38,6 +38,15 @@ pub enum SystemEvent {
         )
     )]
     ScreenLocked,
+    /// A screen-lock request the screen locker hasn't confirmed (Linux: a
+    /// logind `Lock` without `LockedHint`). Locks like `ScreenLocked`, but
+    /// since such a locker may never report its unlock either, an interactive
+    /// passphrase unlock clears it.
+    #[cfg_attr(
+        not(any(target_os = "linux", test)),
+        expect(dead_code, reason = "only the Linux observer reports it")
+    )]
+    ScreenLockRequested,
     /// The screen unlocked, so a focused locked app window can prompt or
     /// auto-unseal quick unlock.
     #[cfg_attr(

@@ -1,31 +1,38 @@
 //! Linux: `systemd-logind` screen lock over the system bus.
 //!
-//! Watches one session: the user's `Display` (primary graphical) session,
-//! found from the daemon's own PID (`GetUserByPID`, which works from a user
-//! service in `user-<uid>.slice` as well as a session scope), else the session
-//! the daemon itself runs in (`GetSessionByPID`). `SessionNew` re-resolves it,
-//! and `SessionRemoved` for the watched one counts as a lock.
+//! Watches one session owned by the daemon's effective UID: that user's
+//! `Display` (primary graphical) session (`GetUser(euid)`), else the session
+//! the daemon itself runs in (`GetSessionByPID`), each checked against the
+//! session's own `User`. `SessionNew` re-resolves it; a removed or replaced
+//! watched session is a lock boundary.
 //!
-//! Every signal comes through a `zbus::Proxy` bound to the well-known name
-//! `org.freedesktop.login1`, whose streams keep only messages from that
-//! name's current unique owner (tracked through `NameOwnerChanged`), so an
-//! unprivileged bus peer can't fake a lock or an unlock.
+//! Trust: release builds connect only to the system bus socket itself
+//! (`/run/dbus/system_bus_socket`), never to a `DBUS_SYSTEM_BUS_ADDRESS` from
+//! whoever started the daemon. Every signal must come from the unique name
+//! that owned `org.freedesktop.login1` when the watch began: the manager's
+//! through a `zbus::Proxy` bound to the name, the session's through one
+//! ordered match-rule stream checked against that owner, and any owner change
+//! ends the watch. So an unprivileged bus peer can't fake a lock or unlock.
 //!
-//! No system bus, no logind, or no session (containers, CI, a bare TTY) leaves
-//! only the clock source: logged at debug, retried quietly, never an error.
+//! Failing closed: once a session is watched, a lost bus, a new logind owner,
+//! or a call that fails or times out ends the watch with `WatcherLost`, and the
+//! next watch starts from a fresh `LockedHint` snapshot. No system bus, no
+//! logind, or no session (containers, CI, a bare TTY) before that leaves only
+//! the clock source: logged at debug, retried quietly, never an error.
 
 use std::collections::HashMap;
 use std::future::poll_fn;
 use std::pin::Pin;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use zbus::export::futures_core::Stream;
-use zbus::proxy::{CacheProperties, SignalStream};
+use zbus::message::Type;
+use zbus::names::{BusName, UniqueName};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue};
-use zbus::{Connection, Message, Proxy};
+use zbus::{Connection, MatchRule, Message, MessageStream, Proxy, proxy::CacheProperties};
 
 use super::SystemEvent;
 use super::logind::{HintUpdate, Input, SESSION_INTERFACE, Tracker, display_session, hint_update};
@@ -36,10 +43,16 @@ const MANAGER_INTERFACE: &str = "org.freedesktop.login1.Manager";
 const USER_INTERFACE: &str = "org.freedesktop.login1.User";
 const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 const LOCKED_HINT: &str = "LockedHint";
-/// How long after a `Lock` request the locker has to set `LockedHint`.
-const HINT_GRACE: Duration = Duration::from_secs(10);
+/// The system bus, by its well-known socket (`/var/run` for systems that
+/// don't link it to `/run`).
+const SYSTEM_BUS: [&str; 2] = [
+    "unix:path=/run/dbus/system_bus_socket",
+    "unix:path=/var/run/dbus/system_bus_socket",
+];
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Every method call, including zbus's own `AddMatch` and `GetNameOwner`.
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
+const SIGNAL_QUEUE: usize = 64;
 const RETRY: Duration = Duration::from_secs(5);
 const RETRY_MAX: Duration = Duration::from_secs(300);
 
@@ -47,10 +60,22 @@ pub async fn run(events: mpsc::Sender<SystemEvent>) {
     if crate::config::test_env("DEADBOLT_TEST_CONSOLE_UNLOCKED").as_deref() == Some("1") {
         return;
     }
+    run_at(&events, &system_bus()).await;
+}
+
+/// Where the system bus is. Only debug builds honor `DBUS_SYSTEM_BUS_ADDRESS`.
+fn system_bus() -> Vec<String> {
+    match crate::config::test_env("DBUS_SYSTEM_BUS_ADDRESS") {
+        Some(address) => vec![address],
+        None => SYSTEM_BUS.iter().map(|a| (*a).to_owned()).collect(),
+    }
+}
+
+async fn run_at(events: &mpsc::Sender<SystemEvent>, addresses: &[String]) {
     let mut retry = RETRY;
     loop {
         let mut was_ready = false;
-        match watch(&events, &mut retry, &mut was_ready).await {
+        match watch(events, addresses, &mut retry, &mut was_ready).await {
             Ok(()) => return,
             Err(error) if was_ready => {
                 warn!("logind screen-lock watcher stopped: {error:#}");
@@ -68,35 +93,63 @@ pub async fn run(events: mpsc::Sender<SystemEvent>) {
     }
 }
 
+async fn connect(addresses: &[String]) -> Result<Connection> {
+    let mut last = anyhow!("no system bus address");
+    for address in addresses {
+        let attempt = async {
+            zbus::connection::Builder::address(address.as_str())?
+                .method_timeout(RPC_TIMEOUT)
+                .build()
+                .await
+        };
+        last = match tokio::time::timeout(CONNECT_TIMEOUT, attempt).await {
+            Ok(Ok(conn)) => return Ok(conn),
+            Ok(Err(error)) => {
+                anyhow::Error::from(error).context(format!("connecting to {address}"))
+            }
+            Err(_) => anyhow!("connecting to {address} timed out"),
+        };
+    }
+    Err(last)
+}
+
 /// Watches logind until `events` closes (`Ok`) or the bus fails.
 async fn watch(
     events: &mpsc::Sender<SystemEvent>,
+    addresses: &[String],
     retry: &mut Duration,
     was_ready: &mut bool,
 ) -> Result<()> {
-    let conn = tokio::time::timeout(CONNECT_TIMEOUT, Connection::system())
-        .await
-        .context("connecting to the system bus timed out")?
-        .context("connecting to the system bus")?;
+    let conn = connect(addresses).await?;
     let manager = proxy(&conn, MANAGER_PATH, MANAGER_INTERFACE).await?;
-    // Subscribed before resolving, so a session that appears meanwhile isn't missed.
+    // Subscribed before resolving, so a session or owner change meanwhile isn't missed.
+    let mut owners = manager.receive_owner_changed().await?;
     let mut sessions = manager.receive_all_signals().await?;
+    let euid = rustix::process::geteuid().as_raw();
     loop {
-        let Some(session) = resolve(&manager).await else {
+        let Some(session) = resolve(&manager, euid).await else {
             debug!("no logind session to watch for screen lock");
             tokio::select! {
                 () = events.closed() => return Ok(()),
                 () = tokio::time::sleep(RETRY_MAX) => {}
+                owner = next(&mut owners) => {
+                    owner.context("logind's owner changes ended")?;
+                }
                 signal = next(&mut sessions) => {
                     signal.context("logind's signals ended")?;
                 }
             }
             continue;
         };
-        if !follow(
-            &conn,
-            &manager,
-            &session,
+        let watched = Watched {
+            conn: &conn,
+            manager: &manager,
+            path: &session,
+            euid,
+        };
+        match follow(
+            watched,
+            &mut owners,
             &mut sessions,
             events,
             retry,
@@ -104,30 +157,50 @@ async fn watch(
         )
         .await?
         {
-            return Ok(());
+            Followed::EventsClosed => return Ok(()),
+            Followed::Resolve => {}
         }
     }
 }
 
-/// Follows one session's lock state. `Ok(true)` asks for the session to be
-/// resolved again (it was removed, or another one became the display session);
-/// `Ok(false)` means `events` closed.
+struct Watched<'a> {
+    conn: &'a Connection,
+    manager: &'a Proxy<'static>,
+    path: &'a OwnedObjectPath,
+    euid: u32,
+}
+
+enum Followed {
+    EventsClosed,
+    /// The session was removed or replaced: find the one to watch now.
+    Resolve,
+}
+
+/// Follows one session's lock state, every session signal in bus order.
 async fn follow(
-    conn: &Connection,
-    manager: &Proxy<'static>,
-    path: &OwnedObjectPath,
-    sessions: &mut SignalStream<'static>,
+    watched: Watched<'_>,
+    owners: &mut (impl Stream<Item = Option<UniqueName<'static>>> + Unpin),
+    sessions: &mut (impl Stream<Item = Message> + Unpin),
     events: &mpsc::Sender<SystemEvent>,
     retry: &mut Duration,
     was_ready: &mut bool,
-) -> Result<bool> {
+) -> Result<Followed> {
+    let Watched {
+        conn,
+        manager,
+        path,
+        euid,
+    } = watched;
     let session = proxy(conn, path.as_str(), SESSION_INTERFACE).await?;
-    let properties = proxy(conn, path.as_str(), PROPERTIES_INTERFACE).await?;
-    let mut lock = session.receive_signal("Lock").await?;
-    let mut unlock = session.receive_signal("Unlock").await?;
-    let mut changed = properties
-        .receive_signal_with_args("PropertiesChanged", &[(0, SESSION_INTERFACE)])
-        .await?;
+    let rule = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .sender(LOGIN1)?
+        .path(path.as_str())?
+        .build();
+    let mut signals = MessageStream::for_match_rule(rule, conn, Some(SIGNAL_QUEUE)).await?;
+    // The owner every signal must come from, read after subscribing: a
+    // change before this read is still in `owners` and ends the watch.
+    let owner = login1_owner(conn).await?;
     // Read after subscribing, so a change in between still arrives.
     let hint = locked_hint(&session)
         .await
@@ -140,45 +213,42 @@ async fn follow(
     *retry = RETRY;
     *was_ready = true;
     let mut tracker = Tracker::default();
-    let grace = tokio::time::sleep(HINT_GRACE);
-    tokio::pin!(grace);
     let mut input = Some(Input::Snapshot(hint));
     loop {
         if let Some(input) = input.take() {
-            let was_awaiting = tracker.awaiting_hint();
             if let Some(event) = tracker.step(input) {
                 debug!(?input, ?event, "logind screen-lock event");
                 if events.send(event).await.is_err() {
-                    return Ok(false);
+                    return Ok(Followed::EventsClosed);
                 }
             }
             if input == Input::SessionGone {
-                return Ok(true);
-            }
-            if !was_awaiting && tracker.awaiting_hint() {
-                grace
-                    .as_mut()
-                    .reset(tokio::time::Instant::now() + HINT_GRACE);
+                return Ok(Followed::Resolve);
             }
         }
         input = tokio::select! {
-            () = events.closed() => return Ok(false),
-            signal = next(&mut lock) => {
-                signal.context("logind's Lock signals ended")?;
-                Some(Input::LockRequested)
-            }
-            signal = next(&mut unlock) => {
-                signal.context("logind's Unlock signals ended")?;
-                Some(Input::UnlockRequested)
-            }
-            signal = next(&mut changed) => {
-                let signal = signal.context("logind's PropertiesChanged signals ended")?;
-                match parse_changed(&signal) {
-                    HintUpdate::Unchanged => None,
-                    HintUpdate::Value(value) => Some(Input::Hint(value)),
-                    // Unreadable now: the session is likely going, which
-                    // `SessionRemoved` reports.
-                    HintUpdate::Refetch => locked_hint(&session).await.ok().map(Input::Hint),
+            () = events.closed() => return Ok(Followed::EventsClosed),
+            changed = next(owners) => match changed {
+                Some(now) => bail!("org.freedesktop.login1 changed owner to {now:?}"),
+                None => bail!("logind's owner changes ended"),
+            },
+            signal = next(&mut signals) => {
+                let signal = signal
+                    .context("logind's session signals ended")?
+                    .context("reading a logind session signal")?;
+                if !from_owner(&signal, &owner) {
+                    continue;
+                }
+                match session_update(&signal) {
+                    SessionUpdate::Lock => Some(Input::LockRequested),
+                    SessionUpdate::Unlock => Some(Input::UnlockRequested),
+                    SessionUpdate::Hint(HintUpdate::Value(value)) => Some(Input::Hint(value)),
+                    SessionUpdate::Hint(HintUpdate::Refetch) => Some(Input::Hint(
+                        locked_hint(&session)
+                            .await
+                            .context("re-reading the session's LockedHint")?,
+                    )),
+                    SessionUpdate::Hint(HintUpdate::Unchanged) | SessionUpdate::Other => None,
                 }
             }
             signal = next(sessions) => {
@@ -187,46 +257,60 @@ async fn follow(
                     Some(SessionSignal::Removed(removed)) if removed == *path => {
                         Some(Input::SessionGone)
                     }
-                    Some(SessionSignal::New) => {
-                        if resolve(manager).await.is_some_and(|now| now != *path) {
-                            return Ok(true);
-                        }
-                        None
-                    }
+                    // Replaced (say, a new graphical login): a lock boundary
+                    // before the new session's snapshot.
+                    Some(SessionSignal::New) => resolve(manager, euid)
+                        .await
+                        .is_some_and(|now| now != *path)
+                        .then_some(Input::SessionGone),
                     _ => None,
                 }
-            }
-            () = &mut grace, if tracker.awaiting_hint() => {
-                // One last read in case the hint changed without a signal.
-                Some(match locked_hint(&session).await {
-                    Ok(true) => Input::Hint(true),
-                    Ok(false) | Err(_) => Input::HintGraceExpired,
-                })
             }
         };
     }
 }
 
-/// The user's display session, else the daemon's own.
-async fn resolve(manager: &Proxy<'static>) -> Option<OwnedObjectPath> {
-    if let Some(display) = display(manager).await {
+/// `euid`'s display session, else the daemon's own, as long as `euid` owns it.
+async fn resolve(manager: &Proxy<'static>, euid: u32) -> Option<OwnedObjectPath> {
+    let conn = manager.connection();
+    if let Some(display) = display(manager, euid).await
+        && session_uid(conn, &display).await == Some(euid)
+    {
         return Some(display);
     }
-    rpc(manager.call("GetSessionByPID", &(std::process::id(),)))
-        .await
-        .ok()
-}
-
-async fn display(manager: &Proxy<'static>) -> Option<OwnedObjectPath> {
-    let user: OwnedObjectPath = rpc(manager.call("GetUserByPID", &(std::process::id(),)))
+    let own: OwnedObjectPath = rpc(manager.call("GetSessionByPID", &(std::process::id(),)))
         .await
         .ok()?;
+    (session_uid(conn, &own).await == Some(euid)).then_some(own)
+}
+
+async fn display(manager: &Proxy<'static>, euid: u32) -> Option<OwnedObjectPath> {
+    let user: OwnedObjectPath = rpc(manager.call("GetUser", &(euid,))).await.ok()?;
     let user = proxy(manager.connection(), user.as_str(), USER_INTERFACE)
         .await
         .ok()?;
     let (id, path): (String, OwnedObjectPath) = rpc(user.get_property("Display")).await.ok()?;
     display_session(&id, path.as_str())?;
     Some(path)
+}
+
+/// The UID that owns a session (its `User` property).
+async fn session_uid(conn: &Connection, path: &OwnedObjectPath) -> Option<u32> {
+    let session = proxy(conn, path.as_str(), SESSION_INTERFACE).await.ok()?;
+    let (uid, _user): (u32, OwnedObjectPath) = rpc(session.get_property("User")).await.ok()?;
+    Some(uid)
+}
+
+async fn login1_owner(conn: &Connection) -> Result<UniqueName<'static>> {
+    let dbus = zbus::fdo::DBusProxy::new(conn).await?;
+    let owner = rpc(async {
+        dbus.get_name_owner(BusName::try_from(LOGIN1)?)
+            .await
+            .map_err(zbus::Error::from)
+    })
+    .await
+    .context("finding org.freedesktop.login1's owner")?;
+    Ok(owner.into_inner())
 }
 
 async fn locked_hint(session: &Proxy<'static>) -> Result<bool> {
@@ -251,8 +335,36 @@ async fn rpc<T>(call: impl Future<Output = zbus::Result<T>>) -> Result<T> {
         .context("logind didn't answer in time")??)
 }
 
-async fn next(signals: &mut SignalStream<'static>) -> Option<Message> {
-    poll_fn(|cx| Pin::new(&mut *signals).poll_next(cx)).await
+async fn next<S: Stream + Unpin>(stream: &mut S) -> Option<S::Item> {
+    poll_fn(|cx| Pin::new(&mut *stream).poll_next(cx)).await
+}
+
+/// Whether a signal came from logind's unique owner.
+fn from_owner(signal: &Message, owner: &UniqueName<'_>) -> bool {
+    signal.header().sender() == Some(owner)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SessionUpdate {
+    Lock,
+    Unlock,
+    Hint(HintUpdate),
+    Other,
+}
+
+/// A session object's signal: `Lock`, `Unlock`, or `PropertiesChanged`.
+fn session_update(signal: &Message) -> SessionUpdate {
+    let header = signal.header();
+    let interface = header.interface().map(|i| i.as_str());
+    let member = header.member().map(|m| m.as_str());
+    match (interface, member) {
+        (Some(SESSION_INTERFACE), Some("Lock")) => SessionUpdate::Lock,
+        (Some(SESSION_INTERFACE), Some("Unlock")) => SessionUpdate::Unlock,
+        (Some(PROPERTIES_INTERFACE), Some("PropertiesChanged")) => {
+            SessionUpdate::Hint(parse_changed(signal))
+        }
+        _ => SessionUpdate::Other,
+    }
 }
 
 fn parse_changed(signal: &Message) -> HintUpdate {
@@ -261,7 +373,8 @@ fn parse_changed(signal: &Message) -> HintUpdate {
             .body()
             .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
     else {
-        return HintUpdate::Unchanged;
+        // From logind itself but unreadable: read the hint directly.
+        return HintUpdate::Refetch;
     };
     let hint = changed
         .get(LOCKED_HINT)
@@ -273,6 +386,7 @@ fn parse_changed(signal: &Message) -> HintUpdate {
     )
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum SessionSignal {
     New,
     Removed(OwnedObjectPath),
@@ -281,8 +395,7 @@ enum SessionSignal {
 /// A manager `SessionNew` / `SessionRemoved(id, path)` signal.
 fn session_signal(signal: &Message) -> Option<SessionSignal> {
     let header = signal.header();
-    let member = header.member()?;
-    let removed = match member.as_str() {
+    let removed = match header.member()?.as_str() {
         "SessionNew" => false,
         "SessionRemoved" => true,
         _ => return None,
@@ -297,3 +410,7 @@ fn session_signal(signal: &Message) -> Option<SessionSignal> {
         SessionSignal::New
     })
 }
+
+#[cfg(test)]
+#[path = "linux_tests.rs"]
+mod tests;

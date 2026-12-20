@@ -6,17 +6,21 @@
 //! logind reports a lock two ways, and lockers differ in which they drive:
 //!
 //! - `Lock` / `Unlock` signals are *requests* (`loginctl lock-session`, an
-//!   idle daemon) asking the screen locker to act. Unlocking by typing a
-//!   password at the locker usually sends no `Unlock`.
+//!   idle daemon) asking the screen locker to act.
 //! - `LockedHint` is set by lockers that report their state (GNOME, KDE and
-//!   others call `SetLockedHint`), true while locked and false once unlocked.
+//!   others call `SetLockedHint`): true while locked, false once unlocked.
 //!
-//! So a `Lock` request locks at once, and the hint, when the locker keeps it,
-//! says when the screen unlocks. A locker that never sets the hint within a
-//! short grace after a `Lock` request (the worker's `HINT_GRACE`) leaves no way to see the unlock; rather
-//! than hold `screen_locked` forever (refusing every later unlock prompt,
-//! passkey and approval), the tracker resyncs it to unlocked without
-//! broadcasting `ScreenUnlocked`. The vault itself stays locked.
+//! Everything fails closed. A `Lock` request locks at once
+//! ([`SystemEvent::ScreenLockRequested`]); `LockedHint` turning true confirms
+//! it ([`SystemEvent::ScreenLocked`]). Only positive
+//! unlock evidence unlocks:
+//!
+//! - a confirmed lock (`LockedHint` true) only when `LockedHint` clears: an
+//!   `Unlock` signal then is merely a request the locker may refuse;
+//! - an unconfirmed lock (a locker that never sets `LockedHint`, such as
+//!   swaylock) on an `Unlock` signal, or, in the daemon, an interactive
+//!   passphrase unlock. Unlocking at such a locker by typing a password sends
+//!   neither, so without the passphrase path `screen_locked` would hold.
 
 use super::SystemEvent;
 
@@ -31,73 +35,56 @@ pub(in crate::daemon) enum Input {
     UnlockRequested,
     /// `LockedHint` changed (or was re-read) to this value.
     Hint(bool),
-    /// The grace after a `Lock` request passed without `LockedHint`.
-    HintGraceExpired,
-    /// The session was removed (logged out): the person left.
+    /// The session was removed or replaced (logged out): the person left.
     SessionGone,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum State {
+    #[default]
+    Unlocked,
+    /// Locked by a `Lock` request the locker hasn't confirmed.
+    Requested,
+    /// `LockedHint` is true (or the session went away).
+    Confirmed,
 }
 
 /// Screen-lock state of one watched logind session.
 #[derive(Debug, Default)]
 pub(in crate::daemon) struct Tracker {
-    locked: bool,
-    /// Locked by a `Lock` request the locker hasn't confirmed with `LockedHint`.
-    awaiting_hint: bool,
+    state: State,
 }
 
 impl Tracker {
-    /// Whether a `Lock` request is waiting on the locker's `LockedHint`, so
-    /// the worker should arm its grace timer.
-    pub(in crate::daemon) fn awaiting_hint(&self) -> bool {
-        self.awaiting_hint
-    }
-
     /// Applies one input, returning the event to send, if any.
     pub(in crate::daemon) fn step(&mut self, input: Input) -> Option<SystemEvent> {
-        match input {
-            Input::Snapshot(locked) => {
-                self.locked = locked;
-                self.awaiting_hint = false;
-                Some(SystemEvent::ScreenState { locked })
+        let (next, event) = match (self.state, input) {
+            (_, Input::Snapshot(locked)) => (
+                if locked {
+                    State::Confirmed
+                } else {
+                    State::Unlocked
+                },
+                Some(SystemEvent::ScreenState { locked }),
+            ),
+            // Repeated while unconfirmed: the daemon may have cleared the
+            // unconfirmed lock after a passphrase unlock, and this one is new.
+            (State::Unlocked | State::Requested, Input::LockRequested) => {
+                (State::Requested, Some(SystemEvent::ScreenLockRequested))
             }
-            Input::LockRequested => self.lock(true),
-            Input::Hint(true) => {
-                self.awaiting_hint = false;
-                self.lock(false)
+            // Confirming a requested lock takes the whole lock path again: a
+            // passphrase unlock may have cleared the request meanwhile, and the
+            // daemon now holds the lock as confirmed.
+            (State::Unlocked | State::Requested, Input::Hint(true) | Input::SessionGone) => {
+                (State::Confirmed, Some(SystemEvent::ScreenLocked))
             }
-            // While a `Lock` request waits on the hint, a hint still false
-            // says only that the locker hasn't caught up yet.
-            Input::Hint(false) if self.awaiting_hint => None,
-            Input::Hint(false) | Input::UnlockRequested => self.unlock(),
-            Input::HintGraceExpired if self.awaiting_hint => {
-                self.awaiting_hint = false;
-                self.locked = false;
-                Some(SystemEvent::ScreenState { locked: false })
+            (State::Confirmed, Input::Hint(false)) | (State::Requested, Input::UnlockRequested) => {
+                (State::Unlocked, Some(SystemEvent::ScreenUnlocked))
             }
-            Input::HintGraceExpired => None,
-            Input::SessionGone => {
-                self.awaiting_hint = false;
-                self.lock(false)
-            }
-        }
-    }
-
-    fn lock(&mut self, requested: bool) -> Option<SystemEvent> {
-        if self.locked {
-            return None;
-        }
-        self.locked = true;
-        self.awaiting_hint = requested;
-        Some(SystemEvent::ScreenLocked)
-    }
-
-    fn unlock(&mut self) -> Option<SystemEvent> {
-        if !self.locked {
-            return None;
-        }
-        self.locked = false;
-        self.awaiting_hint = false;
-        Some(SystemEvent::ScreenUnlocked)
+            (state, _) => (state, None),
+        };
+        self.state = next;
+        event
     }
 }
 
@@ -107,7 +94,7 @@ pub(in crate::daemon) enum HintUpdate {
     /// Another interface or property changed.
     Unchanged,
     Value(bool),
-    /// Invalidated or not a boolean: read it again.
+    /// Invalidated, unreadable or not a boolean: read it again.
     Refetch,
 }
 
@@ -148,7 +135,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hinting_locker_locks_on_request_and_unlocks_on_the_hint() {
+    fn a_hinting_locker_locks_on_request_and_unlocks_only_on_the_hint() {
         let mut t = Tracker::default();
         assert_eq!(
             run(
@@ -157,56 +144,44 @@ mod tests {
                     Input::Snapshot(false),
                     Input::LockRequested,
                     Input::Hint(true),
-                    Input::HintGraceExpired,
+                    Input::UnlockRequested,
+                    Input::LockRequested,
                     Input::Hint(false),
                 ]
             ),
             [
                 SystemEvent::ScreenState { locked: false },
+                SystemEvent::ScreenLockRequested,
                 SystemEvent::ScreenLocked,
                 SystemEvent::ScreenUnlocked,
-            ]
+            ],
+            "an Unlock request can't unlock a confirmed lock; only the hint can"
         );
-        assert!(!t.awaiting_hint());
     }
 
     #[test]
-    fn a_locker_without_the_hint_resyncs_without_broadcasting_an_unlock() {
+    fn a_locker_without_the_hint_stays_locked_until_an_unlock_request() {
         let mut t = Tracker::default();
         assert_eq!(
-            t.step(Input::Snapshot(false)),
-            Some(SystemEvent::ScreenState { locked: false })
+            run(
+                &mut t,
+                &[
+                    Input::Snapshot(false),
+                    Input::LockRequested,
+                    Input::Hint(false),
+                    Input::LockRequested,
+                    Input::UnlockRequested,
+                    Input::UnlockRequested,
+                ]
+            ),
+            [
+                SystemEvent::ScreenState { locked: false },
+                SystemEvent::ScreenLockRequested,
+                SystemEvent::ScreenLockRequested,
+                SystemEvent::ScreenUnlocked,
+            ],
+            "a hint still false is no unlock, and repeated requests re-lock"
         );
-        assert_eq!(
-            t.step(Input::LockRequested),
-            Some(SystemEvent::ScreenLocked)
-        );
-        assert!(t.awaiting_hint());
-        assert_eq!(
-            t.step(Input::LockRequested),
-            None,
-            "a repeated request is one lock"
-        );
-        assert_eq!(
-            t.step(Input::Hint(false)),
-            None,
-            "the locker hasn't caught up"
-        );
-        assert_eq!(
-            t.step(Input::HintGraceExpired),
-            Some(SystemEvent::ScreenState { locked: false })
-        );
-        assert!(!t.awaiting_hint());
-        assert_eq!(
-            t.step(Input::LockRequested),
-            Some(SystemEvent::ScreenLocked),
-            "the next lock request still locks"
-        );
-        assert_eq!(
-            t.step(Input::UnlockRequested),
-            Some(SystemEvent::ScreenUnlocked)
-        );
-        assert_eq!(t.step(Input::HintGraceExpired), None);
     }
 
     #[test]
@@ -220,7 +195,7 @@ mod tests {
                     Input::LockRequested,
                     Input::Hint(true),
                     Input::UnlockRequested,
-                    Input::UnlockRequested,
+                    Input::Hint(false),
                     Input::Hint(false),
                 ]
             ),
@@ -229,10 +204,17 @@ mod tests {
     }
 
     #[test]
-    fn a_locked_snapshot_unlocks_on_the_hint() {
+    fn a_locked_snapshot_unlocks_only_on_the_hint() {
         let mut t = Tracker::default();
         assert_eq!(
-            run(&mut t, &[Input::Snapshot(true), Input::Hint(false)]),
+            run(
+                &mut t,
+                &[
+                    Input::Snapshot(true),
+                    Input::UnlockRequested,
+                    Input::Hint(false)
+                ]
+            ),
             [
                 SystemEvent::ScreenState { locked: true },
                 SystemEvent::ScreenUnlocked,
@@ -241,16 +223,19 @@ mod tests {
     }
 
     #[test]
-    fn a_removed_session_counts_as_a_lock_once() {
+    fn a_removed_session_is_a_confirmed_lock() {
         let mut t = Tracker::default();
         assert_eq!(t.step(Input::SessionGone), Some(SystemEvent::ScreenLocked));
         assert_eq!(t.step(Input::SessionGone), None);
-        assert!(!t.awaiting_hint());
+        assert_eq!(t.step(Input::UnlockRequested), None);
 
         let mut t = Tracker::default();
         t.step(Input::LockRequested);
-        assert_eq!(t.step(Input::SessionGone), None, "already locked");
-        assert!(!t.awaiting_hint(), "a gone session has no hint to wait on");
+        assert_eq!(
+            t.step(Input::SessionGone),
+            Some(SystemEvent::ScreenLocked),
+            "a requested lock becomes one a passphrase unlock can't clear"
+        );
     }
 
     #[test]

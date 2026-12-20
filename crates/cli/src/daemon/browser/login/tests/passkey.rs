@@ -768,7 +768,8 @@ async fn local_answer_withdraws_the_desktop_passkey_card() {
 
 /// A Linux logind `Lock` request ends a pending browser passkey flight as
 /// `locked`, like a macOS or Windows screen lock, even with
-/// `lock_on_screen_lock = false` keeping the vault open.
+/// `lock_on_screen_lock = false` keeping the vault open, and refuses new ones
+/// until there is unlock evidence: no timer lets them through.
 #[tokio::test]
 async fn logind_screen_lock_cancels_a_pending_browser_passkey() {
     use crate::daemon::system::logind::{Input, Tracker};
@@ -812,9 +813,42 @@ async fn logind_screen_lock_cancels_a_pending_browser_passkey() {
         .expect("a screen lock ends the flight before its TTL")
         .unwrap();
     assert_eq!(status.reason, Some(Refusal::Locked));
+    assert!(matches!(
+        next_login(&browser).await,
+        BrowserLogin::Cancel { .. }
+    ));
     assert!(d.is_screen_locked());
     assert!(
         d.with(|s| Ok(s.epoch)).is_ok(),
         "lock_on_screen_lock = false keeps the vault open"
     );
+
+    // The locker never confirms nor reports an unlock: well past any grace,
+    // a fresh request is still refused rather than failing open.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::time::resume();
+    let fresh = tokio::time::timeout(Duration::from_secs(1), start(d))
+        .await
+        .expect("refused at once")
+        .unwrap();
+    assert_eq!(fresh.reason, Some(Refusal::Locked));
+    assert!(d.is_screen_locked());
+
+    // Checking the passphrase ends the unconfirmed lock, and requests flow.
+    d.unlock(zeroize::Zeroizing::new("test".into()), None)
+        .await
+        .unwrap();
+    assert!(!d.is_screen_locked());
+    let run = start(d);
+    offer(
+        d,
+        &browser,
+        &profile,
+        &candidate(made.credential_id.clone(), Verify::Preferred),
+    )
+    .await;
+    next_card(&app).await;
+    d.passkey_flights.on_lock();
+    assert_eq!(run.await.unwrap().reason, Some(Refusal::Locked));
 }

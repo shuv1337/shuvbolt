@@ -57,6 +57,9 @@ tracing = "0.1.44"
 url = "2.5.8"
 windows-sys = "0.61.2"
 x25519-dalek = { version = "3.0.0", default-features = false }
+# Linux D-Bus for the app's approval notifications and the daemon's logind screen
+# lock: async-io, like the zbus Rune links, so both run it on zbus's own executor.
+zbus = { version = "5.19", default-features = false, features = ["async-io"] }
 zeroize = "1.9"
 
 # Rune is pinned to a rev and bumped deliberately; procwatch comes from the same rev.
