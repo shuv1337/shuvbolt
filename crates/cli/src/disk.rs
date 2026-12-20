@@ -32,7 +32,7 @@
 //! pages of their own, locked in RAM and wiped before they're freed.
 
 mod activity;
-mod kdf;
+pub(crate) mod kdf;
 mod packs;
 
 use std::cell::Cell;
