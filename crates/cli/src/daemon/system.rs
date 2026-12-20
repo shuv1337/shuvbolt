@@ -3,12 +3,17 @@
 //!
 //! - Every platform: the wall clock running ahead of the monotonic clock,
 //!   which stops while the computer sleeps. Seen on wake, so it backs up the
-//!   sources below and is all Linux has for now.
+//!   sources below and is Linux's only sleep source.
 //! - macOS: `deadbolt-enclave watch` (pinned by SHA-256) observes NSWorkspace's
 //!   sleep and session-resign notifications, `com.apple.screenIsLocked` /
 //!   `com.apple.screenIsUnlocked`, `CGSessionCopyCurrentDictionary`, and
 //!   macOS HID idle time on its own run loop. Bare dev builds without the
 //!   compiled helper fall back to `osascript`.
+//! - Windows: `deadbolt_os::system`'s WTS session and power notifications.
+//! - Linux: `systemd-logind`'s session `Lock` / `Unlock` signals and
+//!   `LockedHint` over the system bus, from logind's verified unique owner
+//!   only (`system/linux.rs`, `system/logind.rs`). Without a system bus,
+//!   logind or a session (containers, CI), only the clock runs.
 
 use std::time::Duration;
 
@@ -26,22 +31,31 @@ pub enum SystemEvent {
     /// The computer slept, seen on wake: for how long.
     Slept(Duration),
     #[cfg_attr(
-        not(any(target_os = "macos", target_os = "windows", test)),
-        expect(dead_code, reason = "only the macOS and Windows observers report it")
+        not(any(target_os = "macos", target_os = "windows", target_os = "linux", test)),
+        expect(
+            dead_code,
+            reason = "only the macOS, Windows and Linux observers report it"
+        )
     )]
     ScreenLocked,
     /// The screen unlocked, so a focused locked app window can prompt or
     /// auto-unseal quick unlock.
     #[cfg_attr(
-        not(any(target_os = "macos", target_os = "windows", test)),
-        expect(dead_code, reason = "only the macOS and Windows observers report it")
+        not(any(target_os = "macos", target_os = "windows", target_os = "linux", test)),
+        expect(
+            dead_code,
+            reason = "only the macOS, Windows and Linux observers report it"
+        )
     )]
     ScreenUnlocked,
     /// Initial screen-lock snapshot emitted when the watcher connects or
     /// reconnects: syncs `screen_locked` without broadcasting `ScreenUnlocked`.
     #[cfg_attr(
-        not(any(target_os = "macos", target_os = "windows", test)),
-        expect(dead_code, reason = "only the macOS and Windows observers report it")
+        not(any(target_os = "macos", target_os = "windows", target_os = "linux", test)),
+        expect(
+            dead_code,
+            reason = "only the macOS, Windows and Linux observers report it"
+        )
     )]
     ScreenState { locked: bool },
     /// Duration since the last keyboard/mouse/trackpad input event.
@@ -53,8 +67,11 @@ pub enum SystemEvent {
     /// The sleep/screen-lock observer exited unexpectedly; the daemon
     /// fails closed (locks) while `lock_on_sleep` is on rather than running blind.
     #[cfg_attr(
-        not(any(target_os = "macos", target_os = "windows", test)),
-        expect(dead_code, reason = "only the macOS and Windows observers report it")
+        not(any(target_os = "macos", target_os = "windows", target_os = "linux", test)),
+        expect(
+            dead_code,
+            reason = "only the macOS, Windows and Linux observers report it"
+        )
     )]
     WatcherLost,
 }
@@ -65,6 +82,11 @@ const CLOCK_TICK: Duration = Duration::from_secs(2);
 /// above clock corrections.
 const SLEEP_GAP: Duration = Duration::from_secs(10);
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(any(target_os = "linux", test))]
+pub(super) mod logind;
+
 /// Starts every source this platform has, sending into `events`. Dropping
 /// the set stops them.
 pub fn spawn(events: mpsc::Sender<SystemEvent>) -> JoinSet<()> {
@@ -73,6 +95,8 @@ pub fn spawn(events: mpsc::Sender<SystemEvent>) -> JoinSet<()> {
     sources.spawn(macos::run(events.clone()));
     #[cfg(windows)]
     sources.spawn(windows::run(events.clone()));
+    #[cfg(target_os = "linux")]
+    sources.spawn(linux::run(events.clone()));
     sources.spawn(clock(events));
     sources
 }

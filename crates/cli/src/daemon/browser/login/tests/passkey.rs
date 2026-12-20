@@ -765,3 +765,56 @@ async fn local_answer_withdraws_the_desktop_passkey_card() {
     .unwrap();
     assert_eq!(counter(d, &made.passkey), "41");
 }
+
+/// A Linux logind `Lock` request ends a pending browser passkey flight as
+/// `locked`, like a macOS or Windows screen lock, even with
+/// `lock_on_screen_lock = false` keeping the vault open.
+#[tokio::test]
+async fn logind_screen_lock_cancels_a_pending_browser_passkey() {
+    use crate::daemon::system::logind::{Input, Tracker};
+
+    let fixture = unlocked().await;
+    let d = &fixture.daemon;
+    let made = create(d);
+    let profile = enrolled(&fixture, 14).await;
+    let previous = std::fs::read_to_string(&d.paths.config).unwrap();
+    std::fs::write(
+        &d.paths.config,
+        format!("{previous}\nlock_on_screen_lock = false\n"),
+    )
+    .unwrap();
+    let browser = d
+        .watchers
+        .subscribe_browser(ProfileId::of(&profile).unwrap().0);
+    let app = d.watchers.subscribe(true);
+    let run = start(d);
+    offer(
+        d,
+        &browser,
+        &profile,
+        &candidate(made.credential_id.clone(), Verify::Preferred),
+    )
+    .await;
+    next_card(&app).await;
+
+    let mut tracker = Tracker::default();
+    let (tx, rx) = tokio::sync::mpsc::channel(2);
+    for input in [Input::Snapshot(false), Input::LockRequested] {
+        if let Some(event) = tracker.step(input) {
+            tx.try_send(event).unwrap();
+        }
+    }
+    drop(tx);
+    d.clone().follow_system(rx).await;
+
+    let status = tokio::time::timeout(Duration::from_secs(1), run)
+        .await
+        .expect("a screen lock ends the flight before its TTL")
+        .unwrap();
+    assert_eq!(status.reason, Some(Refusal::Locked));
+    assert!(d.is_screen_locked());
+    assert!(
+        d.with(|s| Ok(s.epoch)).is_ok(),
+        "lock_on_screen_lock = false keeps the vault open"
+    );
+}

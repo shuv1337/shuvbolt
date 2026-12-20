@@ -482,6 +482,86 @@ async fn system_events_clear_passkey_grace_even_with_lock_on_sleep_off() {
     daemon.lock().await;
 }
 
+/// What Linux's logind tracker reports takes the same screen-lock path as
+/// macOS and Windows: a `Lock` request locks the vault, a hinted unlock
+/// reaches watchers, a locker without `LockedHint` resyncs `screen_locked`
+/// without broadcasting an unlock, and a logged-out session locks.
+#[tokio::test]
+async fn logind_screen_lock_takes_the_shared_screen_lock_path() {
+    use super::system::logind::{Input, Tracker};
+
+    async fn feed(daemon: &Arc<Daemon>, tracker: &mut Tracker, inputs: &[Input]) {
+        let events: Vec<SystemEvent> = inputs.iter().filter_map(|i| tracker.step(*i)).collect();
+        let (tx, rx) = mpsc::channel(events.len().max(1));
+        for event in events {
+            tx.try_send(event).unwrap();
+        }
+        drop(tx);
+        daemon.clone().follow_system(rx).await;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = daemon(dir.path());
+    let unlocked = || daemon.session.lock().unwrap().is_some();
+    let mut connections = JoinSet::new();
+    let (mut lines, _write) = subscribe(&daemon, &mut connections).await;
+    daemon.setup(passphrase(), "device".into()).await.unwrap();
+    assert_eq!(next(&mut lines).await, Some(Change::Unlocked));
+
+    // A locker that keeps `LockedHint` (GNOME, KDE).
+    let mut tracker = Tracker::default();
+    feed(&daemon, &mut tracker, &[Input::Snapshot(false)]).await;
+    assert!(unlocked() && !daemon.is_screen_locked());
+    feed(
+        &daemon,
+        &mut tracker,
+        &[Input::LockRequested, Input::Hint(true)],
+    )
+    .await;
+    assert!(!unlocked(), "a Lock request locks the vault");
+    assert!(daemon.is_screen_locked());
+    assert_eq!(next(&mut lines).await, Some(Change::Locked));
+    feed(&daemon, &mut tracker, &[Input::Hint(false)]).await;
+    assert!(!daemon.is_screen_locked());
+    assert_eq!(next(&mut lines).await, Some(Change::ScreenUnlocked));
+
+    // A locker without `LockedHint`: still locks, then resyncs quietly.
+    daemon.unlock(passphrase(), None).await.unwrap();
+    assert_eq!(next(&mut lines).await, Some(Change::Unlocked));
+    feed(&daemon, &mut tracker, &[Input::LockRequested]).await;
+    assert!(!unlocked() && daemon.is_screen_locked());
+    assert_eq!(next(&mut lines).await, Some(Change::Locked));
+    feed(&daemon, &mut tracker, &[Input::HintGraceExpired]).await;
+    assert!(
+        !daemon.is_screen_locked(),
+        "an unconfirmed lock can't hold screen_locked forever"
+    );
+    assert!(!unlocked(), "the vault stays locked");
+    if let Ok(line) = tokio::time::timeout(QUIET, lines.next_line()).await {
+        panic!("the grace resync must not broadcast an unlock, got {line:?}");
+    }
+
+    // With lock_on_screen_lock off the vault stays open, but the screen
+    // still counts as locked; a logged-out session locks like a lock screen.
+    std::fs::write(&daemon.paths.config, "lock_on_screen_lock = false\n").unwrap();
+    daemon.unlock(passphrase(), None).await.unwrap();
+    assert_eq!(next(&mut lines).await, Some(Change::Unlocked));
+    feed(&daemon, &mut tracker, &[Input::Hint(true)]).await;
+    assert!(unlocked() && daemon.is_screen_locked());
+    feed(&daemon, &mut tracker, &[Input::UnlockRequested]).await;
+    assert_eq!(next(&mut lines).await, Some(Change::ScreenUnlocked));
+    std::fs::write(&daemon.paths.config, "").unwrap();
+    let mut tracker = Tracker::default();
+    feed(
+        &daemon,
+        &mut tracker,
+        &[Input::Snapshot(false), Input::SessionGone],
+    )
+    .await;
+    assert!(!unlocked(), "logging out of the watched session locks");
+    assert!(daemon.is_screen_locked());
+}
+
 /// One request over a socket pair, and its reply.
 async fn ask(daemon: &Arc<Daemon>, command: Command) -> Reply {
     let (server, client) = UnixStream::pair().unwrap();
