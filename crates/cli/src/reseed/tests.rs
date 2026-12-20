@@ -304,3 +304,31 @@ fn lock_authentication_and_empty_vault() -> Result<()> {
     assert!(fs::read(bundle)? == bytes);
     Ok(())
 }
+
+#[test]
+fn failed_parity_never_publishes_words_or_wipes_bundle() -> Result<()> {
+    // A well-authenticated record that writes successfully, but claims a
+    // password frame that a note without a password cannot have on reopen.
+    let snapshot = Snapshot::decode(
+        b"sample",
+        br#"[{
+        "id":[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+        "kind":"note","name":"sample","fields":{},"source":null,
+        "favorite":false,"tags":[],"has_password_entry":true,
+        "password_changed":null,"ignored":{}
+    }]"#,
+    )?;
+    let dir = tempfile::tempdir()?;
+    let pass = password();
+    let bundle = dir.path().join("bundle");
+    let kit = dir.path().join("kit");
+    let home = dir.path().join("new");
+    let bytes = seal(&snapshot, pass.as_bytes())?;
+    publish(&bundle, &bytes)?;
+    let error = import(&bundle, &home, "new", Some(&kit), true, pass.as_bytes())
+        .err()
+        .unwrap();
+    assert!(error.to_string() == "live item verification failed");
+    assert!(!kit.exists() && fs::read(bundle)? == bytes);
+    Ok(())
+}
