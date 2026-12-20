@@ -5,5 +5,7 @@
 
 mod support;
 
+#[cfg(feature = "application")]
+mod lineage;
 mod pair;
 mod sync;
