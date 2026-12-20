@@ -78,22 +78,41 @@ impl Arrived {
 /// paired, the vault it received, all in memory. The key lasts across failed
 /// and cancelled attempts until a removed-key refusal replaces it; dropping
 /// the object discards everything.
+///
+/// Each try is an attempt ([`Self::begin_attempt`]) that every call names:
+/// beginning one ends the one before it, and [`Self::cancel_attempt`] ends
+/// only the attempt it names, so a cancel that lands late never ends a newer
+/// try, and only the live attempt can leave a vault or replace the key.
 #[cfg_attr(feature = "ffi", derive(uniffi::Object))]
 pub struct MobilePendingJoin {
-    seed: Mutex<Zeroizing<[u8; 32]>>,
     name: String,
-    arrived: Mutex<Option<Arrived>>,
-    /// Held for the length of an attempt, so attempts run one at a time.
-    attempt: Mutex<()>,
-    /// How many times [`Self::cancel`] ran: an attempt ends when it moves.
-    cancel: watch::Sender<u64>,
+    gate: Mutex<Gate>,
+    /// What arrived, with the attempt that brought it. Taken before `gate`.
+    arrived: Mutex<Option<(u64, Arrived)>>,
+    /// Held for the length of a pairing, so they run one at a time.
+    pairing: Mutex<()>,
+    /// `Gate::live`, for attempts waiting on the network.
+    live: watch::Sender<u64>,
 }
 
-/// One join attempt: it runs alone, and is cancelled once [`MobilePendingJoin::cancel`]
-/// moves past `generation`.
-struct Attempt<'a> {
-    _running: MutexGuard<'a, ()>,
-    generation: u64,
+struct Gate {
+    seed: Zeroizing<[u8; 32]>,
+    /// The last attempt begun.
+    last: u64,
+    /// The attempt that may run and arrive: 0 once it's cancelled.
+    live: u64,
+}
+
+/// Resolves once `attempt` is no longer the live one.
+async fn superseded(mut live: watch::Receiver<u64>, attempt: u64) {
+    loop {
+        if *live.borrow_and_update() != attempt {
+            return;
+        }
+        if live.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 #[cfg_attr(feature = "ffi", uniffi::export)]
@@ -102,43 +121,63 @@ impl MobilePendingJoin {
     /// written anywhere.
     #[cfg_attr(feature = "ffi", uniffi::constructor)]
     pub fn new(device_name: String) -> Result<Arc<Self>> {
-        let (cancel, _) = watch::channel(0);
+        let (live, _) = watch::channel(0);
         Ok(Arc::new(Self {
-            seed: Mutex::new(random_key()?),
             name: device_label(&device_name),
+            gate: Mutex::new(Gate {
+                seed: random_key()?,
+                last: 0,
+                live: 0,
+            }),
             arrived: Mutex::new(None),
-            attempt: Mutex::new(()),
-            cancel,
+            pairing: Mutex::new(()),
+            live,
         }))
+    }
+
+    /// Begins a try at joining and returns its attempt, for every call that
+    /// try makes. The attempt before it ends, and what it brought is
+    /// discarded. Never blocks.
+    pub fn begin_attempt(&self) -> u64 {
+        let mut gate = self.lock_gate();
+        gate.last += 1;
+        gate.live = gate.last;
+        self.live.send_replace(gate.live);
+        gate.live
     }
 
     /// Joins the vault of the device showing the four-word `code`, holding
     /// it in memory. Blocks until the vault arrives or the join fails; a
     /// failed or cancelled join can be tried again on this same object, with
     /// the same key unless the other device refused it as removed.
-    pub fn join_iroh(&self, code: String) -> Result<MobilePendingJoinInfo> {
-        self.join_iroh_with_options(code, PairingOptions::default(), NodeConfig::new)
+    pub fn join_iroh(&self, attempt: u64, code: String) -> Result<MobilePendingJoinInfo> {
+        self.join_iroh_with_options(attempt, code, PairingOptions::default(), NodeConfig::new)
     }
 
     /// Checks a `dbjoin1:` invite and lists the vaults it offers, without
-    /// sending anything.
+    /// sending anything. Ends early, cancelled, once `attempt` does.
     pub fn inspect_qr_invite(
         &self,
+        attempt: u64,
         qr_payload: String,
         now_unix: u64,
     ) -> Result<MobilePairPreview> {
+        self.check_live(attempt)?;
         let qr_payload = Zeroizing::new(qr_payload);
         let now = resolve_now(now_unix);
         let held = HashSet::new();
+        let live = self.live.subscribe();
         run_async(async move {
-            tokio::time::timeout(
+            let inspect = tokio::time::timeout(
                 DECIDE_PASS_BUDGET,
                 pair::inspect_invite(&qr_payload, &held, now),
-            )
-            .await
-            .map_err(|_| MobileError::Network {
-                message: "network request timed out".into(),
-            })?
+            );
+            tokio::select! {
+                result = inspect => result.map_err(|_| MobileError::Network {
+                    message: "network request timed out".into(),
+                })?,
+                () = superseded(live, attempt) => Err(cancelled()),
+            }
         })
     }
 
@@ -146,6 +185,7 @@ impl MobilePendingJoin {
     /// memory. Blocks like [`Self::join_iroh`].
     pub fn accept_qr_invite(
         &self,
+        attempt: u64,
         qr_payload: String,
         selected_vault_ids: Vec<String>,
         now_unix: u64,
@@ -154,13 +194,12 @@ impl MobilePendingJoin {
         let now = resolve_now(now_unix);
         let selected = pair::parse_selected_vaults(&selected_vault_ids)?;
         let invite = QrInvite::decode(&qr_payload)?;
-        let mut cancel = self.cancel.subscribe();
-        let attempt = self.start(&mut cancel)?;
-        let keys = DeviceKeys::from_seed(&self.lock_seed());
+        let (_pairing, keys) = self.start(attempt)?;
         let name = self.name.clone();
         let cleanup = Arc::new(JoinCleanupState::from_invite(&invite));
         let budget = pair_pass_budget();
         let task_cleanup = cleanup.clone();
+        let live = self.live.subscribe();
         let result = run_async(async move {
             let prepare =
                 pair::prepare_accept_invite(invite, selected, keys, name, now, task_cleanup);
@@ -170,16 +209,19 @@ impl MobilePendingJoin {
                         message: "the join timed out".into(),
                     })?
                 }
-                _ = cancel.changed() => Err(cancelled()),
+                () = superseded(live, attempt) => Err(cancelled()),
             }
         });
         cleanup.run_if_needed();
-        self.arrive(&attempt, Arrived::Invite(Box::new(result?)))
+        self.arrive(attempt, Arrived::Invite(Box::new(result?)))
     }
 
-    /// Whether a vault has arrived and waits for this device's passphrase.
+    /// Whether the live attempt's vault has arrived and waits for this
+    /// device's passphrase.
     pub fn has_arrived(&self) -> bool {
-        self.lock_arrived().is_some()
+        let slot = self.lock_arrived();
+        let live = self.lock_gate().live;
+        slot.as_ref().is_some_and(|(by, _)| *by == live)
     }
 
     /// Sets this device up with `passphrase` on the key that joined, stores
@@ -206,68 +248,109 @@ impl MobilePendingJoin {
         )
     }
 
-    /// Ends a running join and discards what arrived; nothing was saved. The
-    /// key stays, since the other device may already have added it: a join
-    /// tried again on this object finishes that admission instead of adding
-    /// this device twice. Drop the object to give up on joining.
+    /// Ends `attempt` if it's still the live one, and discards what it
+    /// brought; nothing was saved. A newer attempt and its vault stay. The
+    /// key stays too, since the other device may already have added it: the
+    /// next attempt finishes that admission instead of adding this device
+    /// twice.
+    pub fn cancel_attempt(&self, attempt: u64) {
+        let mut gate = self.lock_gate();
+        if gate.live == attempt {
+            gate.live = 0;
+            self.live.send_replace(0);
+        }
+        drop(gate);
+        self.drop_stale_arrival();
+    }
+
+    /// Ends whichever attempt is live and discards what arrived, to give up
+    /// on joining; drop the object after it.
     pub fn cancel(&self) {
-        self.cancel
-            .send_modify(|generation| *generation = generation.wrapping_add(1));
-        self.lock_arrived().take();
+        self.lock_gate().live = 0;
+        self.live.send_replace(0);
+        self.drop_stale_arrival();
     }
 }
 
 impl MobilePendingJoin {
-    fn lock_arrived(&self) -> std::sync::MutexGuard<'_, Option<Arrived>> {
+    fn lock_arrived(&self) -> MutexGuard<'_, Option<(u64, Arrived)>> {
         self.arrived.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn lock_seed(&self) -> MutexGuard<'_, Zeroizing<[u8; 32]>> {
-        self.seed.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock_gate(&self) -> MutexGuard<'_, Gate> {
+        self.gate.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Starts an attempt once the one before it (a cancelled one winding
-    /// down) has ended. A cancel from before this call doesn't count, one
-    /// while it waits does; `cancel` is marked seen at the generation the
-    /// attempt runs under, so `cancel.changed()` fires on the next cancel.
-    fn start(&self, cancel: &mut watch::Receiver<u64>) -> Result<Attempt<'_>> {
-        let generation = *cancel.borrow_and_update();
-        let running = self.attempt.lock().unwrap_or_else(PoisonError::into_inner);
-        if *cancel.borrow_and_update() != generation {
+    fn check_live(&self, attempt: u64) -> Result<()> {
+        if self.lock_gate().live == attempt {
+            Ok(())
+        } else {
+            Err(cancelled())
+        }
+    }
+
+    /// Discards a vault no live attempt brought.
+    fn drop_stale_arrival(&self) {
+        let mut slot = self.lock_arrived();
+        let live = self.lock_gate().live;
+        if slot.as_ref().is_some_and(|(by, _)| *by != live) {
+            slot.take();
+        }
+    }
+
+    /// Starts pairing for `attempt` once the pairing before it (a cancelled
+    /// one winding down) has ended, with the key as it is now.
+    fn start(&self, attempt: u64) -> Result<(MutexGuard<'_, ()>, DeviceKeys)> {
+        let pairing = self.pairing.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut slot = self.lock_arrived();
+        let gate = self.lock_gate();
+        if gate.live != attempt {
             return Err(cancelled());
         }
-        if self.lock_arrived().is_some() {
+        if slot.as_ref().is_some_and(|(by, _)| *by == attempt) {
             return Err(MobileError::Conflict {
                 message: "a vault already arrived; choose this device's passphrase".into(),
             });
         }
-        Ok(Attempt {
-            _running: running,
-            generation,
-        })
+        slot.take();
+        Ok((pairing, DeviceKeys::from_seed(&gate.seed)))
     }
 
-    fn arrive(&self, attempt: &Attempt<'_>, arrived: Arrived) -> Result<MobilePendingJoinInfo> {
+    /// Keeps what `attempt` brought, unless it's no longer live.
+    fn arrive(&self, attempt: u64, arrived: Arrived) -> Result<MobilePendingJoinInfo> {
         let mut slot = self.lock_arrived();
-        if *self.cancel.borrow() != attempt.generation {
+        if self.lock_gate().live != attempt {
             return Err(cancelled());
         }
         let info = arrived.info();
-        *slot = Some(arrived);
+        *slot = Some((attempt, arrived));
         Ok(info)
     }
 
     /// The other device refused this key as removed: it can never join that
-    /// vault again, so the next attempt starts over on a new key.
-    fn forget_removed_key(&self, _attempt: &Attempt<'_>) -> Result<()> {
-        *self.lock_seed() = random_key()?;
-        Ok(())
+    /// vault again, so the next attempt starts over on a new key. Only the
+    /// live attempt replaces it; a refusal that lands after a cancel doesn't.
+    pub(crate) fn forget_removed_key(&self, attempt: u64) -> Result<bool> {
+        let fresh = random_key()?;
+        let mut gate = self.lock_gate();
+        if gate.live != attempt {
+            return Ok(false);
+        }
+        gate.seed = fresh;
+        Ok(true)
+    }
+
+    /// The device this object would join as now.
+    #[cfg(test)]
+    pub(crate) fn device_id(&self) -> deadbolt_core::DeviceId {
+        DeviceKeys::from_seed(&self.lock_gate().seed).device_id()
     }
 
     /// Rust-only: [`Self::join_iroh`] with test timeouts and a node built by
     /// `config` from this device's transport key (`NodeConfig::local_only`).
     pub fn join_iroh_with_options(
         &self,
+        attempt: u64,
         code: String,
         options: PairingOptions,
         config: impl FnOnce([u8; 32]) -> NodeConfig,
@@ -277,11 +360,10 @@ impl MobilePendingJoin {
                 message: error.to_string(),
             }
         })?;
-        let mut cancel = self.cancel.subscribe();
-        let attempt = self.start(&mut cancel)?;
-        let keys = DeviceKeys::from_seed(&self.lock_seed());
+        let (_pairing, keys) = self.start(attempt)?;
         let config = config(*keys.net_key().to_bytes());
         let name = self.name.clone();
+        let live = self.live.subscribe();
         let mut removed = false;
         let refused = &mut removed;
         let welcomed = run_async(async move {
@@ -301,7 +383,7 @@ impl MobilePendingJoin {
                     *refused = RemovedKey::from_refusal(&error).is_some();
                     join_error(error)
                 }),
-                _ = cancel.changed() => Err(cancelled()),
+                () = superseded(live, attempt) => Err(cancelled()),
             };
             // A device that isn't set up needs its node only to pair.
             node.shutdown().await;
@@ -315,9 +397,9 @@ impl MobilePendingJoin {
                 })
         });
         if removed {
-            self.forget_removed_key(&attempt)?;
+            self.forget_removed_key(attempt)?;
         }
-        self.arrive(&attempt, Arrived::Code(Box::new(welcomed?)))
+        self.arrive(attempt, Arrived::Code(Box::new(welcomed?)))
     }
 
     /// Rust-only: [`Self::finish`] with explicit `KdfParams`.
@@ -330,12 +412,17 @@ impl MobilePendingJoin {
     ) -> Result<Arc<MobileSession>> {
         check_new_passphrase(passphrase)?;
         let mut slot = self.lock_arrived();
-        if slot.is_none() {
-            return Err(MobileError::InvalidInput {
-                message: "no vault has arrived yet".into(),
-            });
-        }
-        let seed = self.lock_seed().clone();
+        let seed = {
+            let gate = self.lock_gate();
+            match &*slot {
+                Some((by, _)) if *by == gate.live => gate.seed.clone(),
+                _ => {
+                    return Err(MobileError::InvalidInput {
+                        message: "no vault has arrived yet".into(),
+                    });
+                }
+            }
+        };
         let session = MobileSession::create_with_seed(
             private_dir,
             shared_dir,
@@ -344,7 +431,7 @@ impl MobilePendingJoin {
             params,
             &seed,
         )?;
-        let arrived = slot.take().ok_or_else(cancelled)?;
+        let (_, arrived) = slot.take().ok_or_else(cancelled)?;
         drop(slot);
         session.adopt(arrived)?;
         Ok(session)

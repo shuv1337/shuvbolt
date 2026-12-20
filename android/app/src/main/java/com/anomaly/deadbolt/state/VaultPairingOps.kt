@@ -45,12 +45,13 @@ internal class VaultPairingOps(private val c: VaultController) {
                     }
                     pendingJoin = pending
                 }
+                val attempt = pending.beginAttempt()
                 val info = withContext(Dispatchers.IO) {
                     when (parsed) {
-                        is JoinCode.Words -> pending.joinIroh(parsed.code)
+                        is JoinCode.Words -> pending.joinIroh(attempt, parsed.code)
                         is JoinCode.Invite -> {
-                            val preview = pending.inspectQrInvite(parsed.payload, 0uL)
-                            pending.acceptQrInvite(parsed.payload, preview.vaults.map { it.vaultId }, 0uL)
+                            val preview = pending.inspectQrInvite(attempt, parsed.payload, 0uL)
+                            pending.acceptQrInvite(attempt, parsed.payload, preview.vaults.map { it.vaultId }, 0uL)
                         }
                     }
                 }

@@ -176,11 +176,8 @@ final class AppModel {
     /// "Join cancelled. Nothing was saved.", as the desktop says it, under
     /// the code a cancelled join went back to.
     var firstJoinNotice: String?
-    /// First run's joining key (the desktop's `JoinKey`): kept through Cancel,
-    /// Back and locks (a cancelled attempt may already be a member) until
-    /// `setUp`; Rust replaces it when the inviter refuses it as removed.
-    private(set) var pendingJoin: MobilePendingJoin?
-    private var firstJoinAttempt: UInt64 = 0 // Moves on every cancelFirstJoin.
+    /// First run's joining key, kept through Cancel and Back until `setUp`.
+    let joinKey = FirstJoinKey()
 
     private(set) var session: MobileSession?
     private let dataDir: URL?
@@ -411,23 +408,21 @@ final class AppModel {
     /// (`firstJoin`) for `finishFirstJoin`. A failed or cancelled join keeps
     /// its key, so trying again never adds this device twice.
     func startFirstJoin(_ code: JoinCode, deviceName: String) async throws {
-        let pending = try pendingJoin ?? MobilePendingJoin(deviceName: deviceName)
-        pendingJoin = pending
-        let attempt = firstJoinAttempt
+        let (pending, attempt) = try joinKey.begin(deviceName: deviceName)
         isJoining = true
-        defer { isJoining = false }
+        defer { if joinKey.isLatest(pending, attempt) { isJoining = false } }
         let arrived: MobilePendingJoinInfo = try await LongCall.run {
             switch code {
             case let .words(words):
-                return try pending.joinIroh(code: words)
+                return try pending.joinIroh(attempt: attempt, code: words)
             case let .invite(payload):
-                let preview = try pending.inspectQrInvite(qrPayload: payload, nowUnix: 0)
+                let preview = try pending.inspectQrInvite(attempt: attempt, qrPayload: payload, nowUnix: 0)
                 return try pending.acceptQrInvite(
-                    qrPayload: payload, selectedVaultIds: preview.vaults.map(\.vaultId), nowUnix: 0
+                    attempt: attempt, qrPayload: payload, selectedVaultIds: preview.vaults.map(\.vaultId), nowUnix: 0
                 )
             }
         }
-        guard pendingJoin === pending, firstJoinAttempt == attempt else { throw CancellationError() }
+        guard joinKey.isCurrent(pending, attempt) else { throw CancellationError() }
         firstJoin = arrived
     }
 
@@ -435,7 +430,7 @@ final class AppModel {
     /// joined, stores what arrived and opens it. A weak passphrase is
     /// refused and the vault keeps waiting.
     func finishFirstJoin(passphrase: String, enableFaceID: Bool? = nil) async -> Bool {
-        guard let pending = pendingJoin, let arrived = firstJoin else { return false }
+        guard let pending = joinKey.pending, let arrived = firstJoin else { return false }
         guard !migrationPending || ensureSplitMigrated() else { return false }
         let dir = dataPath
         let shared = sharedPath
@@ -467,15 +462,13 @@ final class AppModel {
             firstJoinNotice = saying ? String(localized: "Join cancelled. Nothing was saved.") : nil
         }
         firstJoin = nil
-        firstJoinAttempt &+= 1
-        guard let pending = pendingJoin else { return }
-        BlockingWork.enqueue(.userInitiated) { pending.cancel() }
+        joinKey.cancel()
     }
 
     /// This iPhone is set up (Create, Recover or a join): its join key goes.
     private func setUp() {
         cancelFirstJoin()
-        pendingJoin = nil
+        joinKey.drop()
     }
 
     /// `offerFaceID` is the unlock screen's "Turn on Face ID" box, or nil when not shown.
@@ -742,8 +735,8 @@ final class AppModel {
         let events: [(Notification.Name, @MainActor @Sendable (AppModel) -> Void)] = [
             (UIApplication.didEnterBackgroundNotification, { $0.didEnterBackground() }),
             (UIApplication.willEnterForegroundNotification, { $0.willEnterForeground() }),
-            // The iPhone itself locked: never hold unwrapped keys behind its lock screen.
-            (UIApplication.protectedDataWillBecomeUnavailableNotification, { $0.lock(animated: false) }),
+            // The iPhone itself locked: never hold unwrapped keys (a join's too) behind its lock screen.
+            (UIApplication.protectedDataWillBecomeUnavailableNotification, { $0.lock(animated: false); $0.joinKey.drop() }),
             (UIApplication.willTerminateNotification, { $0.lock(animated: false) }),
         ]
         for (name, action) in events {

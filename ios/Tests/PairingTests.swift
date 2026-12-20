@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 @testable import Deadbolt
 
@@ -138,37 +139,87 @@ final class PairingTests: XCTestCase {
         XCTAssertNil(model.pairingLink)
     }
 
-    /// First run's join keeps its key through Cancel, Back and locks (a
-    /// cancelled attempt may already have been added), as the extension and
-    /// the desktop do, and drops it once this iPhone is set up.
+    /// First run's join keeps its key through Cancel, Back and an app lock
+    /// (a cancelled attempt may already have been added), as the extension
+    /// and the desktop do, and lets it go once this iPhone is set up.
     @MainActor
     func testFirstJoinKeepsItsKeyUntilThisIPhoneIsSetUp() async throws {
         let model = AppModel(dataDir: dir)
-        XCTAssertNil(model.pendingJoin)
+        XCTAssertNil(model.joinKey.pending)
         // A malformed invite fails at once, after the key is made.
         let broken = JoinCode.invite("dbjoin1:a.b")
         do {
             try await model.startFirstJoin(broken, deviceName: "Test iPhone")
             XCTFail("a malformed invite can't join")
         } catch {}
-        let key = try XCTUnwrap(model.pendingJoin, "a failed join keeps its key")
+        XCTAssertFalse(model.isJoining)
+        weak var key = model.joinKey.pending
+        XCTAssertNotNil(key, "a failed join keeps its key")
 
         model.cancelFirstJoin(saying: true)
-        XCTAssertTrue(model.pendingJoin === key, "Cancel keeps the key")
+        XCTAssertTrue(model.joinKey.pending === key, "Cancel keeps the key")
         model.cancelFirstJoin()
-        XCTAssertTrue(model.pendingJoin === key, "so does Back")
+        XCTAssertTrue(model.joinKey.pending === key, "so does Back")
         model.lock()
-        XCTAssertTrue(model.pendingJoin === key, "so does a lock")
+        XCTAssertTrue(model.joinKey.pending === key, "so does locking the app")
 
         do {
             try await model.startFirstJoin(broken, deviceName: "Test iPhone")
             XCTFail("a malformed invite can't join")
         } catch {}
-        XCTAssertTrue(model.pendingJoin === key, "the retry joins on the same key")
+        XCTAssertTrue(model.joinKey.pending === key, "the retry joins on the same key")
 
         let created = await model.createDevice(passphrase: "correct horse battery staple joined", deviceName: "Test iPhone")
         XCTAssertTrue(created)
-        XCTAssertNil(model.pendingJoin, "setting up drops the key")
+        XCTAssertNil(model.joinKey.pending, "setting up drops the key")
+        try await Self.waitUntil { key == nil }
+        XCTAssertNil(key, "and nothing else holds it")
+    }
+
+    /// The iPhone locking (protected data going away) drops the join key:
+    /// no unwrapped key waits behind the lock screen.
+    @MainActor
+    func testTheIPhoneLockingDropsTheJoinKey() async throws {
+        let model = AppModel(dataDir: dir)
+        weak var key = try model.joinKey.begin(deviceName: "Test iPhone").0
+        XCTAssertNotNil(key)
+        NotificationCenter.default.post(name: UIApplication.protectedDataWillBecomeUnavailableNotification, object: nil)
+        XCTAssertNil(model.joinKey.pending)
+        XCTAssertNil(model.joinKey.attempt)
+        try await Self.waitUntil { key == nil }
+        XCTAssertNil(key, "the join key was freed")
+    }
+
+    /// A completion from a cancelled or superseded attempt is stale: Swift
+    /// doesn't show it, and Rust refuses its next call, so it can't leave a
+    /// vault waiting where no screen shows it.
+    @MainActor
+    func testAStaleJoinAttemptIsRefused() throws {
+        let joinKey = FirstJoinKey()
+        let (pending, first) = try joinKey.begin(deviceName: "Test iPhone")
+        XCTAssertTrue(joinKey.isCurrent(pending, first))
+        joinKey.cancel()
+        XCTAssertFalse(joinKey.isCurrent(pending, first), "Back made it stale")
+        XCTAssertTrue(joinKey.isLatest(pending, first), "nothing newer runs yet")
+
+        let (again, second) = try joinKey.begin(deviceName: "Test iPhone")
+        XCTAssertTrue(again === pending, "the retry keeps the key")
+        XCTAssertNotEqual(second, first)
+        XCTAssertFalse(joinKey.isLatest(pending, first), "an older attempt never clears a newer one's state")
+        XCTAssertThrowsError(
+            try pending.inspectQrInvite(attempt: first, qrPayload: Self.invite(mode: "lan-http"), nowUnix: 0)
+        ) { error in
+            XCTAssertTrue("\(error)".contains("cancelled"), "\(error)")
+        }
+        XCTAssertFalse(pending.hasArrived())
+    }
+
+    /// Polls `done` on the main actor for up to two seconds.
+    @MainActor
+    private static func waitUntil(_ done: () -> Bool) async throws {
+        for _ in 0..<200 where !done() {
+            try await Task.sleep(for: .milliseconds(10))
+        }
     }
 
     @MainActor
