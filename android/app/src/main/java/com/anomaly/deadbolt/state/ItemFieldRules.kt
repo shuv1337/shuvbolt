@@ -44,7 +44,7 @@ object ItemFieldRules {
         val visible = fields.filter { field ->
             field.value.isNotEmpty() &&
                 field.kind != "otp" && field.kind != "file" &&
-                field.name !in HIDDEN_DETAIL_FIELDS &&
+                field.name !in HIDDEN_DETAIL_FIELDS && !LinkedPasskeyRules.isLink(kind, field.name) &&
                 !(field.name == "notes" && field.kind == "note" && kind != "note")
         }
         val first = when (kind) {

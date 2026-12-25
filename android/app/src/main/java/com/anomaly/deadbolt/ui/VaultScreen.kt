@@ -398,10 +398,7 @@ private fun ItemRow(
             }
         }
         val badge = Modifier.padding(start = 6.dp).size(15.dp)
-        if (item.passkeys.isNotEmpty()) {
-            val count = item.passkeys.size
-            Icon(kindIcon("passkey"), if (count == 1) "1 passkey" else "$count passkeys", tint = TextMuted, modifier = badge)
-        }
+        if (item.passkeys.isNotEmpty()) PasskeyBadge(item.passkeys.size, badge)
         if (item.hasTotp) Icon(Icons.Rounded.Schedule, "Has a code", tint = TextMuted, modifier = badge)
         if (item.favorite && !inFavorites) Icon(Icons.Rounded.Star, "Favorite", tint = Accent, modifier = badge)
         Box {

@@ -17,10 +17,13 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.anomaly.deadbolt.state.LinkedPasskeyRules
 import com.anomaly.deadbolt.ui.theme.Danger
 import com.anomaly.deadbolt.ui.theme.Hairline
 import com.anomaly.deadbolt.ui.theme.SurfaceDark
@@ -36,7 +39,7 @@ internal fun LinkedItems(item: MobileItemDetail, onOpen: (String) -> Unit) {
     if (item.passkeys.isNotEmpty()) {
         Label("Passkeys", modifier = Modifier.padding(top = 6.dp))
         item.passkeys.forEach { key ->
-            LinkRow(key.rpId.ifEmpty { key.label }, passkeyDetail(key)) { onOpen(key.id) }
+            LinkRow(key.rpId.ifEmpty { key.label }, LinkedPasskeyRules.detail(key)) { onOpen(key.id) }
         }
     }
     item.linkedLogin?.let { login ->
@@ -45,12 +48,15 @@ internal fun LinkedItems(item: MobileItemDetail, onOpen: (String) -> Unit) {
     }
 }
 
-/** What tells one passkey from another for the same site. */
-private fun passkeyDetail(key: MobileLinkedPasskey): String = listOfNotNull(
-    key.username,
-    key.created?.let { "Created $it" },
-    key.credentialShort.ifEmpty { key.shortId },
-).joinToString(" · ")
+/** A login row's marker: a passkey, and how many when there are several. */
+@Composable
+internal fun PasskeyBadge(count: Int, icon: Modifier) {
+    val spoken = if (count == 1) "1 passkey" else "$count passkeys"
+    Row(Modifier.clearAndSetSemantics { contentDescription = spoken }, verticalAlignment = Alignment.CenterVertically) {
+        Icon(kindIcon("passkey"), null, tint = TextMuted, modifier = icon)
+        if (count > 1) Text(count.toString(), color = TextMuted, fontSize = 11.sp, modifier = Modifier.padding(start = 2.dp))
+    }
+}
 
 @Composable
 private fun LinkRow(title: String, detail: String?, onClick: () -> Unit) {

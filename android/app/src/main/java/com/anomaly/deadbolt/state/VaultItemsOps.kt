@@ -242,7 +242,13 @@ internal class VaultItemsOps(private val c: VaultController) {
     /** [passkeyIds] go with their login: every one it has linked, or none to keep and unlink them. */
     fun deleteItem(itemId: String, passkeyIds: List<String>) = c.launchAction {
         val s = c.session ?: return@launchAction
-        withContextIO { s.deleteItem(c.current.selectedVaultId, itemId, passkeyIds) }
+        val refresh: suspend () -> Unit = {
+            refreshNow()
+            refreshOpenDetail()
+        }
+        LinkedPasskeyRules.deleting(passkeyIds, refresh) {
+            withContextIO { s.deleteItem(c.current.selectedVaultId, itemId, passkeyIds) }
+        }
         if (c.detailFlow.value?.id == itemId) closeDetail()
         c.update { it.copy(message = "Moved to Recently Deleted") }
         refreshNow()

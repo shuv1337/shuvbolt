@@ -91,6 +91,8 @@ struct ItemCommands {
             return true
         } catch {
             model.report(error)
+            // Rust refuses when they changed meanwhile: show the ones linked now.
+            if !passkeyIds.isEmpty { model.itemsChanged() }
             return false
         }
     }

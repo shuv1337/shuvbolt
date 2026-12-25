@@ -323,13 +323,7 @@ struct ItemDetailView: View {
         let commands = ItemCommands(model: model, openURL: openURL)
         leaving = true
         Task {
-            if await commands.delete(id: itemId, vault: vaultId, passkeyIds: passkeyIds) {
-                close()
-            } else {
-                leaving = false
-                // Rust refuses when they changed meanwhile: show the ones linked now.
-                if !passkeyIds.isEmpty { await load() }
-            }
+            if await commands.delete(id: itemId, vault: vaultId, passkeyIds: passkeyIds) { close() } else { leaving = false }
         }
     }
 
