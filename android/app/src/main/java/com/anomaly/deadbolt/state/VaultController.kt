@@ -366,8 +366,7 @@ class VaultController(internal val app: Application) {
         onSaved: () -> Unit = {},
     ) = itemsOps.updateItem(itemId, name, setFields, unsetFields, favorite, addTags, removeTags, onSaved)
 
-    fun deleteItem(itemId: String) = itemsOps.deleteItem(itemId)
-    fun deleteItem(item: MobileItemDetail) = itemsOps.deleteItem(item.id)
+    fun deleteItem(itemId: String, passkeyIds: List<String> = emptyList()) = itemsOps.deleteItem(itemId, passkeyIds)
     fun saveItem(existing: MobileItemDetail?, kind: String, name: String, fields: Map<String, String>) =
         itemsOps.saveItem(existing, kind, name, fields)
     /** Every live login, whatever the list's search and kind filters hide. */

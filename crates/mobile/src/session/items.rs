@@ -4,10 +4,12 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use deadbolt_core::accounts::{is_link, linked_login};
 use deadbolt_core::health::{FindingKind, IGNORE_ALWAYS, build_memo, evaluate};
-use deadbolt_core::{DataOp, FieldType, Item, ItemId, site, webauthn};
+use deadbolt_core::{DataOp, FieldType, Item, ItemId, Vault, site, webauthn};
 use deadbolt_engine::items;
 use deadbolt_proto::daemon::FieldInput;
+use deadbolt_proto::daemon::accounts::LinkedPasskey;
 use zeroize::Zeroizing;
 
 use super::{MobileSession, SessionInner};
@@ -26,6 +28,9 @@ fn to_field_inputs(fields: Vec<MobileFieldInput>) -> Vec<FieldInput> {
 
 #[cfg_attr(feature = "ffi", uniffi::export)]
 impl MobileSession {
+    /// Live items with each login's linked passkeys grouped under it: a
+    /// search that only matches a passkey finds its login. Asking for
+    /// passkeys, or for deleted items, lists every match on its own.
     pub fn list_items(
         &self,
         vault: Option<String>,
@@ -50,16 +55,26 @@ impl MobileSession {
         } else {
             BTreeMap::new()
         };
-        let list = items::list_filtered(
-            &s.engine,
-            Some(&vhex),
-            &query,
-            kind.as_deref(),
-            deleted,
-            &tags,
-            favorites_only,
-        )
-        .map_err(MobileError::from_anyhow)?;
+        let (list, mut linked) = if deleted || kind.as_deref() == Some("passkey") {
+            let list = items::list_filtered(
+                &s.engine,
+                Some(&vhex),
+                &query,
+                kind.as_deref(),
+                deleted,
+                &tags,
+                favorites_only,
+            )
+            .map_err(MobileError::from_anyhow)?;
+            (list, BTreeMap::new())
+        } else {
+            let accounts =
+                items::accounts::list(&s.engine, Some(&vhex), &query, &tags, favorites_only)
+                    .map_err(MobileError::from_anyhow)?;
+            let mut heads = accounts.heads;
+            heads.retain(|i| kind.as_ref().is_none_or(|k| i.kind == *k));
+            (heads, accounts.children)
+        };
         Ok(list
             .into_iter()
             .map(|i| {
@@ -70,7 +85,8 @@ impl MobileSession {
                         v.item_without_files(&iid)
                     }
                 });
-                summary_of(&vhex, i, raw.as_ref())
+                let passkeys = linked.remove(&i.id).unwrap_or_default();
+                summary_of(&vhex, i, raw.as_ref(), passkeys)
             })
             .collect())
     }
@@ -195,18 +211,27 @@ impl MobileSession {
         detail_of(&s, Some(&vhex), &updated.id, false)
     }
 
-    pub fn delete_item(&self, vault: Option<String>, item_id: String) -> Result<MobileItemSummary> {
+    /// Deletes an item. A login's linked passkeys are kept and unlinked
+    /// when `delete_passkey_ids` is empty; otherwise it must name exactly
+    /// the ones linked now, and they're deleted with the login.
+    pub fn delete_item(
+        &self,
+        vault: Option<String>,
+        item_id: String,
+        delete_passkey_ids: Vec<String>,
+    ) -> Result<MobileItemSummary> {
         let mut s = self.lock_inner()?;
         let vid = s
             .engine
             .resolve(vault.as_deref())
             .map_err(MobileError::from_anyhow)?;
         let vhex = vid.to_string();
-        let pre = items::find_live(s.engine.vault(&vid), std::slice::from_ref(&item_id)).ok();
-        let removed = items::remove(&mut s.engine, Some(&vhex), std::slice::from_ref(&item_id))
+        let item = items::find_live(s.engine.vault(&vid), std::slice::from_ref(&item_id))
+            .map_err(MobileError::from_anyhow)?;
+        let removed = items::remove_id(&mut s.engine, vid, item.id, &delete_passkey_ids)
             .map_err(MobileError::from_anyhow)?;
         self.state.push_changes();
-        Ok(summary_of(&vhex, removed, pre.as_ref()))
+        Ok(summary_of(&vhex, removed, Some(&item), Vec::new()))
     }
 
     pub fn restore_item(&self, vault: Option<String>, item_id: String) -> Result<MobileItemDetail> {
@@ -388,6 +413,7 @@ fn summary_of(
     vault_id: &str,
     i: deadbolt_proto::daemon::ItemInfo,
     raw: Option<&Item>,
+    passkeys: Vec<LinkedPasskey>,
 ) -> MobileItemSummary {
     let (has_totp, unconfirmed, rp_unknown) = summary_flags(raw);
     MobileItemSummary {
@@ -403,7 +429,56 @@ fn summary_of(
         has_totp,
         unconfirmed,
         rp_unknown,
+        passkeys: passkeys.into_iter().map(linked_passkey).collect(),
     }
+}
+
+fn linked_passkey(key: LinkedPasskey) -> MobileLinkedPasskey {
+    MobileLinkedPasskey {
+        id: key.item.id,
+        short_id: key.item.short,
+        label: key.item.label,
+        username: key.item.detail,
+        rp_id: key.rp_id,
+        created: key.created,
+        credential_short: key.credential_short,
+    }
+}
+
+/// A live login's passkeys, or a live passkey's login. The whole vault is
+/// listed only for an item that has a link: an import reads back every item
+/// it creates.
+fn links_of(
+    s: &SessionInner,
+    vault: &Vault,
+    vhex: &str,
+    item: &Item,
+) -> Result<(Vec<MobileLinkedPasskey>, Option<MobileLinkedLogin>)> {
+    let linked = if item.kind == "login" {
+        vault
+            .iter_items_of_kind("passkey")
+            .any(|key| linked_login(&key) == Some(item.id))
+    } else {
+        linked_login(item).is_some()
+    };
+    if !linked {
+        return Ok((Vec::new(), None));
+    }
+    // A whole id matches one item, whose head is itself or its login.
+    let id = item.id.to_string();
+    let mut accounts =
+        items::accounts::list(&s.engine, Some(vhex), std::slice::from_ref(&id), &[], false)
+            .map_err(MobileError::from_anyhow)?;
+    let passkeys = accounts.children.remove(&id).unwrap_or_default();
+    let login = accounts.heads.into_iter().find(|head| head.id != id);
+    Ok((
+        passkeys.into_iter().map(linked_passkey).collect(),
+        login.map(|i| MobileLinkedLogin {
+            id: i.id,
+            short_id: i.short,
+            label: i.label,
+        }),
+    ))
 }
 
 fn detail_of(
@@ -438,6 +513,10 @@ fn detail_of(
     } else {
         s.engine.vault(&vid).item_without_files(&iid)
     };
+    let (passkeys, linked_login) = match &raw_item {
+        Some(item) if !deleted => links_of(s, s.engine.vault(&vid), &vhex, item)?,
+        _ => (Vec::new(), None),
+    };
     let is_passkey = info.kind == "passkey";
     let has_totp = info
         .fields
@@ -447,7 +526,7 @@ fn detail_of(
         .fields
         .iter()
         .filter(|f| !(is_passkey && f.name == "private-key"))
-        .filter(|f| !deadbolt_core::accounts::is_link(&info.kind, &f.name))
+        .filter(|f| !is_link(&info.kind, &f.name))
         .map(|f| MobileField {
             name: f.name.clone(),
             kind: f.kind.clone(),
@@ -468,6 +547,8 @@ fn detail_of(
         has_totp,
         password_changed: raw_item.and_then(|r| r.password_changed),
         deleted_at: info.deleted_at,
+        passkeys,
+        linked_login,
     })
 }
 

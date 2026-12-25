@@ -215,7 +215,7 @@ struct ItemsView: View {
                 let deleted = try session.listItems(vault: vaultId, query: [], kind: nil, tags: [], favoritesOnly: false, deleted: true)
                 return ItemListing(
                     items: shown,
-                    kinds: ItemSchemas.all.map(\.kind).filter { kind in all.contains { $0.kind == kind } },
+                    kinds: ItemListing.kinds(of: all),
                     tags: try session.listTags(vault: vaultId),
                     deleted: deleted.count
                 )
@@ -224,7 +224,7 @@ struct ItemsView: View {
             listing = loaded
             // The open item left (deleted here or elsewhere): close it, which
             // a split view's detail column can't do by itself.
-            if case let .item(id, _) = selection, kind == nil, tags.isEmpty, !loaded.items.contains(where: { $0.id == id }) {
+            if case let .item(id, _) = selection, kind == nil, tags.isEmpty, !loaded.holds(id) {
                 selection = nil
             }
             // A filter for what's gone (the last login deleted, a tag removed) lets go.
@@ -277,4 +277,17 @@ struct ItemListing: Sendable {
     var kinds: [String]
     var tags: [MobileTagCount]
     var deleted: Int
+
+    /// The kinds in `items`, in schema order. Passkeys count even when every
+    /// one sits under its login: the filter is where each has its own row.
+    static func kinds(of items: [MobileItemSummary]) -> [String] {
+        var present = Set(items.map(\.kind))
+        if items.contains(where: { !$0.passkeys.isEmpty }) { present.insert("passkey") }
+        return ItemSchemas.all.map(\.kind).filter(present.contains)
+    }
+
+    /// Whether an item is listed, on a row of its own or under its login.
+    func holds(_ id: String) -> Bool {
+        items.contains { $0.id == id || $0.passkeys.contains { $0.id == id } }
+    }
 }

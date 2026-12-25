@@ -244,6 +244,33 @@ pub struct MobileItemSummary {
     pub has_totp: bool,
     pub unconfirmed: bool,
     pub rp_unknown: bool,
+    /// The passkeys grouped under this login. Always empty in the raw
+    /// passkey and deleted lists.
+    pub passkeys: Vec<MobileLinkedPasskey>,
+}
+
+/// A live passkey linked to a login in the same vault: enough to tell it
+/// from its siblings, never its key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct MobileLinkedPasskey {
+    pub id: String,
+    pub short_id: String,
+    pub label: String,
+    pub username: Option<String>,
+    pub rp_id: String,
+    pub created: Option<String>,
+    /// The shortest credential id prefix that tells it from its siblings.
+    pub credential_short: String,
+}
+
+/// The live login a passkey is linked to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "ffi", derive(uniffi::Record))]
+pub struct MobileLinkedLogin {
+    pub id: String,
+    pub short_id: String,
+    pub label: String,
 }
 
 /// Public-only AutoFill identity metadata for `ASCredentialIdentityStore`
@@ -283,6 +310,10 @@ pub struct MobileItemDetail {
     pub has_totp: bool,
     pub password_changed: Option<String>,
     pub deleted_at: Option<u64>,
+    /// A live login's linked passkeys.
+    pub passkeys: Vec<MobileLinkedPasskey>,
+    /// A live passkey's login, once that login is in the vault.
+    pub linked_login: Option<MobileLinkedLogin>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

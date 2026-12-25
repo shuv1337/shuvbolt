@@ -566,7 +566,8 @@ final class DeadboltIOSTests: XCTestCase {
             id: String(repeating: "b", count: 32), shortId: "bbbbbbbb", vaultId: "v", kind: kind, name: nil,
             label: "Label", detail: nil,
             fields: fields.map { MobileField(name: $0.0, kind: $0.1, value: $0.2) },
-            favorite: false, tags: [], hasTotp: hasTotp, passwordChanged: nil, deletedAt: nil
+            favorite: false, tags: [], hasTotp: hasTotp, passwordChanged: nil, deletedAt: nil,
+            passkeys: [], linkedLogin: nil
         )
     }
 }

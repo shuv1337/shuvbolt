@@ -204,7 +204,7 @@ fn valid_key_survives_a_failed_or_deleted_bitwarden_parent() {
         if deleted {
             assert_eq!(plan.duplicates(), [0]);
             let id = find(&session, "login", "username", "sam").id;
-            session.delete_item(None, id.to_string()).unwrap();
+            session.delete_item(None, id.to_string(), vec![]).unwrap();
         } else {
             assert!(
                 session

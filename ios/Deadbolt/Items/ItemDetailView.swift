@@ -2,7 +2,8 @@ import SwiftUI
 
 /// One item: its fields in the schema's order as rows (tap one to copy
 /// it), secrets masked until revealed, a live one-time code, notes, health
-/// findings and tags. A passkey is read-only: sites make and change it. A
+/// findings and tags. A login lists its linked passkeys, and each leads
+/// back to its login. A passkey is read-only: sites make and change it. A
 /// deleted item opens read-only too, with Restore.
 struct ItemDetailView: View {
     @Environment(AppModel.self) private var model
@@ -22,6 +23,7 @@ struct ItemDetailView: View {
     @State private var revealed: Set<String> = []
     @State private var editing = false
     @State private var confirmDelete = false
+    @State private var linkedDeletion: LinkedDeletion?
     @State private var openedEditor = false
     /// Deleted or restored from here: on its way out, not missing.
     @State private var leaving = false
@@ -48,6 +50,7 @@ struct ItemDetailView: View {
         let passkeyOnly: Set<String> = ["private-key", "unconfirmed", "rp-unknown"]
         return item.fields.filter { field in
             !(item.kind == "passkey" && passkeyOnly.contains(field.name))
+                && !ItemFields.isLink(field.name, kind: item.kind)
                 && field.kind != "otp" && field.kind != "file" && !field.value.isEmpty
                 && !isPlainNote(field)
         }
@@ -82,9 +85,12 @@ struct ItemDetailView: View {
         .toolbar(removing: .title)
         .toolbar { toolbar }
         .confirmationDialog("Delete \(item?.label ?? "this item")?", isPresented: $confirmDelete, titleVisibility: .visible) {
-            Button("Delete", role: .destructive) { delete() }
+            Button("Delete", role: .destructive) { delete(passkeyIds: []) }
         } message: {
             Text("It moves to Recently Deleted on every device in this vault.")
+        }
+        .linkedDeletionDialog($linkedDeletion) { pending, choice in
+            delete(passkeyIds: pending.deletePasskeyIds(choice))
         }
         .sheet(isPresented: $editing) {
             if let item {
@@ -129,6 +135,25 @@ struct ItemDetailView: View {
             }
         }
 
+        // Destination links, not values: this screen is also pushed from
+        // code, where value links don't resolve.
+        if !item.passkeys.isEmpty {
+            Section("Passkeys") {
+                ForEach(item.passkeys, id: \.id) { passkey in
+                    NavigationLink {
+                        ItemDetailView(itemId: passkey.id, vaultId: vaultId)
+                    } label: {
+                        LinkedPasskeyRow(passkey: passkey)
+                    }
+                }
+            }
+        }
+        if let login = item.linkedLogin {
+            Section(ItemSchemas.singular("login")) {
+                NavigationLink(login.label) { ItemDetailView(itemId: login.id, vaultId: vaultId) }
+            }
+        }
+
         if let notes = item.fields.first(where: { Self.isPlainNote($0) && !$0.value.isEmpty })?.value {
             Section("Notes") {
                 Text(notes)
@@ -158,7 +183,10 @@ struct ItemDetailView: View {
 
         Section {
             if !deleted {
-                Button("Delete item", role: .destructive) { confirmDelete = true }
+                Button("Delete item", role: .destructive) {
+                    linkedDeletion = LinkedDeletion(item)
+                    confirmDelete = linkedDeletion == nil
+                }
             }
         } footer: {
             VStack(alignment: .leading, spacing: 2) {
@@ -291,11 +319,17 @@ struct ItemDetailView: View {
         }
     }
 
-    private func delete() {
+    private func delete(passkeyIds: [String]) {
         let commands = ItemCommands(model: model, openURL: openURL)
         leaving = true
         Task {
-            if await commands.delete(id: itemId, vault: vaultId) { close() } else { leaving = false }
+            if await commands.delete(id: itemId, vault: vaultId, passkeyIds: passkeyIds) {
+                close()
+            } else {
+                leaving = false
+                // Rust refuses when they changed meanwhile: show the ones linked now.
+                if !passkeyIds.isEmpty { await load() }
+            }
         }
     }
 

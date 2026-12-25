@@ -231,7 +231,7 @@ or wrong-kind targets leave standalone keys; sync never repairs them. A
 delayed or restored login can therefore reconnect. `rm` normally unlinks
 the live keys and deletes the login together. Confirming deletion of the
 listed keys instead keeps their references in trash; restoring both sides
-reconnects them.
+reconnects them. The desktop and phone apps ask the same question.
 
 - **Ceremony rules:** ES256 (COSE `-7`), `none` attestation, fixed AAGUID, sign
   counter `0` with `BE` and `BS` set, and daemon-built `clientDataJSON` from

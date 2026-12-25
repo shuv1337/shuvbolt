@@ -253,7 +253,7 @@ fn cross_device_approvals_enforce_uv_irreversible_invalidation_eviction_and_fuzz
     let orig_item_id = poll1[0].exact_items[0].item_id.clone();
 
     // Swap `OpenAI Eval Key` to a different item!
-    phone.delete_item(None, orig_item_id).unwrap();
+    phone.delete_item(None, orig_item_id, vec![]).unwrap();
     let swapped_item = phone
         .create_item(
             None,
@@ -384,7 +384,7 @@ fn cross_device_approvals_enforce_uv_irreversible_invalidation_eviction_and_fuzz
     drop(phone.poll_pending_approvals(NOW + 43).unwrap());
 
     // Now swap `OpenAI Eval Key` (`req4`'s target) AND delete `req5` from the mailbox, then repoll!
-    phone.delete_item(None, swapped_item.id).unwrap();
+    phone.delete_item(None, swapped_item.id, vec![]).unwrap();
     phone
         .create_item(
             None,

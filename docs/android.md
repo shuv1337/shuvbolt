@@ -64,6 +64,8 @@ Inside the app:
   paused or stopped (`onAppBackgrounded` bumps `secretsHideTick`), so the
   app switcher never shows one. A TOTP code counts down on a ring; passkeys
   are read-only.
+- **Linked passkeys** show under their login, as on [iOS](ios.md): a badge
+  on its row, rows in its detail, and a choice to keep or delete them with it.
 - **Recently Deleted** lists deleted items with **Restore**.
 - **Generator** (item editor): a random password (length, symbols) or a
   pronounceable passphrase.

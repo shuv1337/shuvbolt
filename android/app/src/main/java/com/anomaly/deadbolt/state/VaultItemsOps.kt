@@ -73,6 +73,8 @@ internal class VaultItemsOps(private val c: VaultController) {
 
     private fun kindsOf(items: List<MobileItemSummary>): List<String> {
         val present = items.mapTo(LinkedHashSet()) { it.kind }
+        // Rust groups linked passkeys under their login; only this filter gives each a row.
+        if (items.any { it.passkeys.isNotEmpty() }) present += "passkey"
         val schemaOrder = c.itemSchemas().map { it.kind }.filter { it in present }
         return schemaOrder + present.filterNot { it in schemaOrder }.sorted()
     }
@@ -237,9 +239,10 @@ internal class VaultItemsOps(private val c: VaultController) {
         c.backgroundPush()
     }
 
-    fun deleteItem(itemId: String) = c.launchAction {
+    /** [passkeyIds] go with their login: every one it has linked, or none to keep and unlink them. */
+    fun deleteItem(itemId: String, passkeyIds: List<String>) = c.launchAction {
         val s = c.session ?: return@launchAction
-        withContextIO { s.deleteItem(c.current.selectedVaultId, itemId) }
+        withContextIO { s.deleteItem(c.current.selectedVaultId, itemId, passkeyIds) }
         if (c.detailFlow.value?.id == itemId) closeDetail()
         c.update { it.copy(message = "Moved to Recently Deleted") }
         refreshNow()

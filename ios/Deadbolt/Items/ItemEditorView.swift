@@ -66,7 +66,7 @@ struct ItemEditorView: View {
         let custom = (editing?.fields ?? [])
             .filter { !known.contains($0.name) }
             .map { MobileFieldSchema(name: $0.name, kind: $0.kind, required: false, multiline: $0.kind == "note" || $0.value.contains("\n")) }
-        let all = (schema + custom).filter { $0.kind != "file" && !ItemFields.editorLinks.contains($0.name) }
+        let all = (schema + custom).filter { $0.kind != "file" && !ItemFields.editorLinks.contains($0.name) && !ItemFields.isLink($0.name, kind: kind) }
         return ItemFields.order(all.map(\.name), kind: kind).compactMap { name in all.first { $0.name == name } }
     }
 

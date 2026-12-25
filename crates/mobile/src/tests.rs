@@ -15,6 +15,7 @@ mod hardening;
 mod iroh;
 mod leave;
 mod lifecycle;
+mod linked_passkeys;
 mod pair;
 mod pending;
 mod qr_guards;

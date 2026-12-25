@@ -98,7 +98,7 @@ fn imported_passkeys_validate_before_writing_and_sign_from_the_viewer() {
         )
         .unwrap();
 
-    session.delete_item(None, id).unwrap();
+    session.delete_item(None, id, vec![]).unwrap();
     assert!(matches!(
         import("example.com", handle, credential, der),
         Err(MobileError::InvalidInput { .. })
@@ -506,7 +506,7 @@ fn save_login_updates_only_its_live_login_target() {
         session.get_item(None, note.id, false).unwrap().fields,
         note.fields
     );
-    session.delete_item(None, login.id.clone()).unwrap();
+    session.delete_item(None, login.id.clone(), vec![]).unwrap();
     assert_eq!(
         save(Some(&login.id), "example.com", "", "replacement").item_count,
         5
@@ -658,7 +658,9 @@ fn outbox_core_url_validation_tombstone_passkey_dedup_and_monotonic_touch_used()
         )
         .unwrap();
     assert_eq!(created_pk.len(), 1);
-    session.delete_item(None, created_pk[0].id.clone()).unwrap();
+    session
+        .delete_item(None, created_pk[0].id.clone(), vec![])
+        .unwrap();
     assert!(
         session
             .list_items(
