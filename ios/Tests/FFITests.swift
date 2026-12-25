@@ -68,7 +68,7 @@ final class FFITests: XCTestCase {
         XCTAssertFalse(updated.favorite)
         XCTAssertEqual(updated.tags, ["code"])
 
-        _ = try session.deleteItem(vault: vault, itemId: item.id)
+        _ = try session.deleteItem(vault: vault, itemId: item.id, deletePasskeyIds: [])
         XCTAssertTrue(try session.listItems(vault: vault, query: [], kind: nil, tags: [], favoritesOnly: false, deleted: false).isEmpty)
         XCTAssertEqual(try session.restoreItem(vault: vault, itemId: item.id).id, item.id)
 

@@ -28,6 +28,7 @@ class OtpLinkHelperTest {
         hasTotp = false,
         unconfirmed = false,
         rpUnknown = false,
+        passkeys = emptyList(),
     )
 
     @Test

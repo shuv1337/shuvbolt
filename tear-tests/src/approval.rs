@@ -709,7 +709,7 @@ impl App {
         let secret = format!("pw-{}", self.issued.saturating_add(20));
         mobile(
             self.approver
-                .delete_item(Some(self.vault.clone()), self.target.clone()),
+                .delete_item(Some(self.vault.clone()), self.target.clone(), vec![]),
         )?;
         let detail = mobile(self.approver.create_item(
             Some(self.vault.clone()),

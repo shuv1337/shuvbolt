@@ -75,6 +75,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.fragment.app.FragmentActivity
 import com.anomaly.deadbolt.state.ItemFieldRules
+import com.anomaly.deadbolt.state.LinkedPasskeyRules
 import com.anomaly.deadbolt.state.VaultController
 import com.anomaly.deadbolt.state.VaultUiState
 import com.anomaly.deadbolt.ui.theme.Accent
@@ -100,7 +101,7 @@ private val EDITOR_HIDDEN = setOf("sign-in-with", "sign-in-account", "autofill-r
 private val COMMON_KINDS = listOf("login", "note", "card", "api", "ssh", "identity")
 private const val BAD_OTP = "That isn't a verification code link."
 
-private data class EditorField(
+internal data class EditorField(
     val name: String,
     val kind: String,
     val multiline: Boolean,
@@ -111,13 +112,14 @@ private data class EditorField(
 }
 
 /** The kind's schema fields (username first on logins), then any extra fields the item already has. */
-private fun editorFields(kind: String, schema: MobileItemSchema?, existing: MobileItemDetail?): List<EditorField> {
+internal fun editorFields(kind: String, schema: MobileItemSchema?, existing: MobileItemDetail?): List<EditorField> {
     val known = schema?.fields.orEmpty()
-        .filter { it.name !in EDITOR_HIDDEN && it.kind != "file" }
+        .filter { it.name !in EDITOR_HIDDEN && it.kind != "file" && !LinkedPasskeyRules.isLink(kind, it.name) }
         .sortedBy { if (kind == "login" && it.name == "username") 0 else 1 }
         .map { EditorField(it.name, it.kind, it.multiline, it.required, known = true) }
     val extras = existing?.fields.orEmpty()
         .filter { f -> f.name !in EDITOR_HIDDEN && f.kind != "file" && known.none { it.name == f.name } }
+        .filterNot { LinkedPasskeyRules.isLink(kind, it.name) }
         .map { EditorField(it.name, it.kind, it.kind == "note" || '\n' in it.value, required = false, known = false) }
     return known + extras
 }

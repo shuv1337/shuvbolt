@@ -527,7 +527,7 @@ impl App {
         };
         match self.devs[dev]
             .session
-            .delete_item(Some(self.vault.clone()), id)
+            .delete_item(Some(self.vault.clone()), id, vec![])
         {
             Ok(_) => {}
             Err(_) if !self.devs[dev].active => return self.skipped(dev),

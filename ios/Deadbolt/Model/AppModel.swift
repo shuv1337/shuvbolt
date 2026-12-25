@@ -850,6 +850,9 @@ final class AppModel {
 
     func devicesChanged() { devicesRevision += 1 }
 
+    /// What's on screen is out of date: reload items without an edit.
+    func itemsChanged() { revision += 1 }
+
     /// After this device left or deleted a vault: select another, and let
     /// AutoFill drop its pack and bundle.
     func vaultLeft(_ vaultId: String) async {

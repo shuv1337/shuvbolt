@@ -360,6 +360,13 @@ vault-list change. Anything that fails undoes what came before it.
   renders one, and passkeys are read-only. Multiline secrets (secure notes,
   SSH keys, recovery phrases) stay masked until revealed, in the item view
   and the editor.
+- Linked passkeys (docs/autofill.md, "Passkeys") show under their login:
+  `listItems` returns one row per account, whose `passkeys` draw its badge,
+  and lists each passkey on its own only for the `passkey` kind or deleted
+  items. The login's detail opens each passkey, and the passkey's its login.
+  Deleting such a login asks first: **Delete login only** keeps and unlinks
+  them; deleting both sends `deleteItem` the ids the dialog showed, and Rust
+  refuses, deleting nothing, if they've changed since.
 
 ## AutoFill
 

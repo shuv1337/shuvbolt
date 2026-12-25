@@ -167,7 +167,7 @@ fn setup_biometric_lock_zeroization_and_item_crud_roundtrip() {
     assert_eq!(updated.tags, vec!["infra"]);
     assert_eq!(session.list_tags(None).unwrap().len(), 1);
 
-    session.delete_item(None, login.id.clone()).unwrap();
+    session.delete_item(None, login.id.clone(), vec![]).unwrap();
     assert_eq!(
         session
             .list_items(None, Vec::new(), None, Vec::new(), false, true)

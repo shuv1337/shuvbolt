@@ -43,6 +43,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -75,6 +76,7 @@ import com.anomaly.deadbolt.ui.theme.Warn
 import kotlinx.coroutines.delay
 import uniffi.deadbolt_mobile.MobileField
 import uniffi.deadbolt_mobile.MobileItemDetail
+import uniffi.deadbolt_mobile.MobileLinkedPasskey
 import uniffi.deadbolt_mobile.MobileTotp
 
 /** One item, read-only once deleted or when it's a passkey. Every row copies on tap. */
@@ -96,7 +98,9 @@ fun ItemDetailSheet(
     val notes = remember(item) { ItemFieldRules.plainNotes(item.kind, item.fields) }
     val revealed = remember(item.id) { mutableStateListOf<String>() }
     LaunchedEffect(state.secretsHideTick) { revealed.clear() }
-    var confirmDelete by remember { mutableStateOf(false) }
+    var confirmDelete by remember(item.id) { mutableStateOf(false) }
+    // The passkeys shown when the dialog opened: a sync behind it never widens the consent.
+    var linkedDelete by remember(item.id) { mutableStateOf(emptyList<MobileLinkedPasskey>()) }
 
     val deletedAt = item.deletedAt
     val summary = state.items.firstOrNull { it.id == item.id }
@@ -112,7 +116,8 @@ fun ItemDetailSheet(
     ) {
         Column(
             modifier = Modifier
-                .verticalScroll(rememberScrollState())
+                // A linked item opens in this same sheet: it starts at its own top.
+                .verticalScroll(key(item.id) { rememberScrollState() })
                 .padding(start = 20.dp, end = 20.dp, bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -165,6 +170,8 @@ fun ItemDetailSheet(
                 )
             }
 
+            LinkedItems(item) { controller.openItem(it) }
+
             notes?.let { body ->
                 Label("Notes", modifier = Modifier.padding(top = 6.dp))
                 Surface(
@@ -199,12 +206,21 @@ fun ItemDetailSheet(
                     if (item.kind != "passkey") {
                         SecondaryButton("Edit", Modifier.weight(1f), icon = Icons.Rounded.Edit, onClick = onEdit)
                     }
-                    DangerButton("Delete item", Modifier.weight(1f), icon = Icons.Rounded.Delete) { confirmDelete = true }
+                    DangerButton("Delete item", Modifier.weight(1f), icon = Icons.Rounded.Delete) {
+                        linkedDelete = item.passkeys
+                        confirmDelete = linkedDelete.isEmpty()
+                    }
                 }
             }
         }
     }
 
+    if (linkedDelete.isNotEmpty()) {
+        LinkedDeleteDialog(item.label, linkedDelete, onDismiss = { linkedDelete = emptyList() }) { passkeyIds ->
+            linkedDelete = emptyList()
+            controller.deleteItem(item.id, passkeyIds)
+        }
+    }
     if (confirmDelete) {
         AlertDialog(
             onDismissRequest = { confirmDelete = false },

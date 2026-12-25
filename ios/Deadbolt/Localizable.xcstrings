@@ -443,6 +443,28 @@
         }
       }
     },
+    "%lld passkeys" : {
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld passkey"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "%lld passkeys"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "%lld passkeys that aren't ECDSA P-256" : {
       "localizations" : {
         "en" : {
@@ -827,6 +849,9 @@
     "Create vault" : {
 
     },
+    "Created %@" : {
+
+    },
     "Creating" : {
 
     },
@@ -870,6 +895,31 @@
 
     },
     "Delete item" : {
+
+    },
+    "Delete login and %lld passkeys" : {
+      "localizations" : {
+        "en" : {
+          "variations" : {
+            "plural" : {
+              "one" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Delete login and passkey"
+                }
+              },
+              "other" : {
+                "stringUnit" : {
+                  "state" : "translated",
+                  "value" : "Delete login and %lld passkeys"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "Delete login only" : {
 
     },
     "Delete vault…" : {
@@ -1625,6 +1675,9 @@
 
     },
     "The site no longer lists this passkey, so it can't be used to sign in." : {
+
+    },
+    "This applies to every device in this vault. Passkeys you keep appear as separate items." : {
 
     },
     "This %@" : {

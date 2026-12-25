@@ -75,18 +75,24 @@ struct ItemCommands {
     }
 
     /// Soft delete: the item moves to Recently Deleted on every device.
+    /// A login's linked passkeys stay, unlinked.
     func delete(_ item: MobileItemSummary) async {
-        await delete(id: item.id, vault: item.vaultId)
+        await delete(id: item.id, vault: item.vaultId, passkeyIds: [])
     }
 
+    /// `passkeyIds` go with their login: all it has linked, or none.
     @discardableResult
-    func delete(id: String, vault: String) async -> Bool {
+    func delete(id: String, vault: String, passkeyIds: [String]) async -> Bool {
         do {
-            _ = try await model.mutate(vault: vault) { try $0.deleteItem(vault: vault, itemId: id) }
+            _ = try await model.mutate(vault: vault) {
+                try $0.deleteItem(vault: vault, itemId: id, deletePasskeyIds: passkeyIds)
+            }
             model.show("Moved to Recently Deleted", symbol: "trash.fill")
             return true
         } catch {
             model.report(error)
+            // Rust refuses when they changed meanwhile: show the ones linked now.
+            if !passkeyIds.isEmpty { model.itemsChanged() }
             return false
         }
     }
@@ -109,6 +115,7 @@ struct ItemRowActions: ViewModifier {
     let item: MobileItemSummary
     @Environment(AppModel.self) private var model
     @Environment(\.openURL) private var openURL
+    @State private var deletion: LinkedDeletion?
 
     private var commands: ItemCommands { ItemCommands(model: model, openURL: openURL) }
     private var primary: String? { ItemCommands.primaryField(item.kind) }
@@ -119,7 +126,9 @@ struct ItemRowActions: ViewModifier {
                 favoriteButton.tint(.yellow)
             }
             .swipeActions(edge: .trailing) {
-                deleteButton
+                // A destructive swipe takes the row away at once, before the
+                // user has chosen: one that asks first only looks the part.
+                deleteButton(role: item.passkeys.isEmpty ? .destructive : nil).tint(.red)
                 if let primary {
                     Button("Copy \(ItemFields.title(primary).lowercased())", systemImage: "doc.on.doc") {
                         Task { await commands.copy(primary, of: item) }
@@ -150,7 +159,14 @@ struct ItemRowActions: ViewModifier {
                 }
                 Divider()
                 favoriteButton
-                deleteButton
+                deleteButton(role: .destructive)
+            }
+            .linkedDeletionDialog($deletion) { pending, choice in
+                Task {
+                    await commands.delete(
+                        id: pending.itemId, vault: pending.vaultId, passkeyIds: pending.deletePasskeyIds(choice)
+                    )
+                }
             }
     }
 
@@ -163,9 +179,13 @@ struct ItemRowActions: ViewModifier {
         }
     }
 
-    private var deleteButton: some View {
-        Button("Delete", systemImage: "trash", role: .destructive) {
-            Task { await commands.delete(item) }
+    private func deleteButton(role: ButtonRole?) -> some View {
+        Button("Delete", systemImage: "trash", role: role) {
+            if let linked = LinkedDeletion(item) {
+                deletion = linked
+            } else {
+                Task { await commands.delete(item) }
+            }
         }
     }
 }

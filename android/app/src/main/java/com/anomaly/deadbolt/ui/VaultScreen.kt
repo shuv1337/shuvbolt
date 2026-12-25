@@ -98,6 +98,7 @@ import com.anomaly.deadbolt.ui.theme.TextPrimary
 import uniffi.deadbolt_mobile.MobileItemDetail
 import uniffi.deadbolt_mobile.MobileItemSchema
 import uniffi.deadbolt_mobile.MobileItemSummary
+import uniffi.deadbolt_mobile.MobileLinkedPasskey
 
 fun kindIcon(kind: String): ImageVector = when (kind) {
     "login" -> Icons.Rounded.Key
@@ -372,6 +373,8 @@ private fun ItemRow(
     inFavorites: Boolean,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
+    // The passkeys listed when Delete was tapped, while its dialog asks about them.
+    var linkedDelete by remember { mutableStateOf(emptyList<MobileLinkedPasskey>()) }
     val shape = RoundedCornerShape(14.dp)
     Row(
         modifier = Modifier.fillMaxWidth().clip(shape).background(SurfaceDark).border(1.dp, Hairline, shape)
@@ -395,6 +398,7 @@ private fun ItemRow(
             }
         }
         val badge = Modifier.padding(start = 6.dp).size(15.dp)
+        if (item.passkeys.isNotEmpty()) PasskeyBadge(item.passkeys.size, badge)
         if (item.hasTotp) Icon(Icons.Rounded.Schedule, "Has a code", tint = TextMuted, modifier = badge)
         if (item.favorite && !inFavorites) Icon(Icons.Rounded.Star, "Favorite", tint = Accent, modifier = badge)
         Box {
@@ -403,8 +407,17 @@ private fun ItemRow(
             }
             DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }, containerColor = SurfaceRaised) {
                 val primary = schemas.firstOrNull { it.kind == item.kind }?.primaryField?.takeIf { it != "file" }
-                QuickActions(item, primary, controller) { menuOpen = false }
+                val delete = {
+                    if (item.passkeys.isEmpty()) controller.deleteItem(item.id) else linkedDelete = item.passkeys
+                }
+                QuickActions(item, primary, controller, delete) { menuOpen = false }
             }
+        }
+    }
+    if (linkedDelete.isNotEmpty()) {
+        LinkedDeleteDialog(item.label, linkedDelete, onDismiss = { linkedDelete = emptyList() }) { passkeyIds ->
+            linkedDelete = emptyList()
+            controller.deleteItem(item.id, passkeyIds)
         }
     }
 }
@@ -416,7 +429,13 @@ private fun lowerTitle(field: String): String {
 }
 
 @Composable
-private fun QuickActions(item: MobileItemSummary, primary: String?, controller: VaultController, close: () -> Unit) {
+private fun QuickActions(
+    item: MobileItemSummary,
+    primary: String?,
+    controller: VaultController,
+    delete: () -> Unit,
+    close: () -> Unit,
+) {
     @Composable
     fun action(text: String, color: Color = TextPrimary, run: () -> Unit) = DropdownMenuItem(
         text = { Text(text, color = color) },
@@ -430,7 +449,7 @@ private fun QuickActions(item: MobileItemSummary, primary: String?, controller: 
     if (item.hasTotp) action("Copy code") { controller.copyTotpCode(item) }
     action(if (item.favorite) "Remove favorite" else "Add favorite") { controller.toggleFavorite(item) }
     HorizontalDivider(color = Hairline)
-    action("Delete", Danger) { controller.deleteItem(item.id) }
+    action("Delete", Danger, delete)
 }
 
 @Composable

@@ -274,6 +274,7 @@ class ImportModelsTest {
         hasTotp = false,
         unconfirmed = false,
         rpUnknown = false,
+        passkeys = emptyList(),
     )
 
     private fun item(kind: String, name: String?, fields: List<MobileFieldInput>) = MobileImportItem(

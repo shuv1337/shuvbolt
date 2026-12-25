@@ -62,6 +62,9 @@ struct ItemRow: View {
             }
             Spacer(minLength: 8)
             HStack(spacing: 6) {
+                if !item.passkeys.isEmpty {
+                    PasskeyBadge(count: item.passkeys.count)
+                }
                 if item.hasTotp {
                     Image(systemName: "clock.arrow.circlepath")
                         .accessibilityLabel("One-time code")
@@ -87,6 +90,10 @@ enum ItemFields {
     /// every edit (the desktop's `LINKS`).
     static let links: Set<String> = ["sign-in-account", "autofill-recipe", "billing"]
     static let editorLinks: Set<String> = links.union(["sign-in-with"])
+
+    /// A passkey's reference to its login (`deadbolt_core::accounts::is_link`):
+    /// Rust leaves it out of what it sends, and it never becomes a text field.
+    static func isLink(_ name: String, kind: String) -> Bool { kind == "passkey" && name == "linked-login" }
 
     static func isSecret(_ kind: String) -> Bool { kind == "secret" || kind == "otp" }
 
