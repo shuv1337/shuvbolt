@@ -72,6 +72,36 @@ describe("what repaints the popup", () => {
     }
   })
 
+  test("a load's answer shows when it lands, though status pushes came after it was asked", async () => {
+    fake.tabs = { 1: { active: true, windowId: 7 } }
+    reply = loaded({ site: "before.example" })
+    await push()
+    const site = () => root.querySelector(".top-site")?.textContent
+    expect(site()).toBe("before.example")
+    // A sync says the items changed for each batch it applies, faster than a busy vault answers a load.
+    const answers: Array<(reply: PopupReply) => void> = []
+    const answer = fake.runtimeAnswer
+    fake.runtimeAnswer = (message) => ((message as { type: string }).type === "db:popup-load" ? new Promise<PopupReply>((resolve) => answers.push(resolve)) : answer(message))
+    try {
+      await push()
+      await push()
+      await push()
+      expect(answers).toHaveLength(3)
+      answers[0](loaded({ site: "first.example" }))
+      await settle()
+      expect(site()).toBe("first.example")
+      // Answered out of turn: the older word never replaces the newer one.
+      answers[2](loaded({ site: "third.example" }))
+      await settle()
+      expect(site()).toBe("third.example")
+      answers[1](loaded({ site: "second.example" }))
+      await settle()
+      expect(site()).toBe("third.example")
+    } finally {
+      fake.runtimeAnswer = answer
+    }
+  })
+
   test("a long site list filters locally, retaining the query and action on refresh", async () => {
     const accounts = Array.from({ length: 6 }, (_, i) => ({ ...ACCOUNTS[0], ref: String(i), username: `reader${i}@example.test` }))
     reply = loaded({ site: "example.test", accounts, signsIn: ["4"] })
@@ -483,6 +513,29 @@ describe("the extension's own vault", () => {
       await paintStatus({ state: "not-set-up", device: true })
       expect(root.textContent).toContain("Set up Shuvbolt")
       expect(root.textContent).not.toContain("deadbolt ")
+    } finally {
+      flags.DEADBOLT_NATIVE = true
+    }
+  })
+
+  test("a background that doesn't answer is said, with a way to ask again, never an empty popup", async () => {
+    try {
+      await paintStatus({ state: "locked", device: true })
+      // The service worker stopped mid-load, or its load failed: no reply.
+      reply = null
+      await push()
+      expect(texts(".state h2")).toEqual(["Shuvbolt didn't answer"])
+      expect(texts(".state .btn")).toEqual(["Try again"])
+      expect(root.textContent).not.toContain("shuvbolt browser install")
+      const before = sentOf("db:popup-load").length
+      // Still nothing: said again, and it can be asked again.
+      await click(root.querySelector(".state .btn"))
+      expect(sentOf("db:popup-load")).toHaveLength(before + 1)
+      expect(root.querySelector<HTMLButtonElement>(".state .btn")?.disabled).toBe(false)
+      reply = { status: { state: "locked", device: true }, accounts: [] }
+      await click(root.querySelector(".state .btn"))
+      expect(sentOf("db:popup-load")).toHaveLength(before + 2)
+      expect(root.querySelector("input[type=password]")).not.toBeNull()
     } finally {
       flags.DEADBOLT_NATIVE = true
     }

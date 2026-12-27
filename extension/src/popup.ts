@@ -205,7 +205,18 @@ function statusBody(status: Status): HTMLElement | null {
   if (DEADBOLT_NATIVE && !ownVault(status)) return nativeStatusBody(status)
   // This extension's own vault: set up and unlocked here.
   if (status.state === "connecting") return h("div", { role: "status", "aria-label": "Loading vault", "aria-busy": "true" })
+  // No reply to the load (see paint): the service worker stopped, or its load failed. Asking again starts it.
+  if (status.state === "disconnected") return state("Shuvbolt didn't answer", para("Its background worker stopped or took too long."), retryButton())
   return deviceBody(status) ?? null
+}
+
+function retryButton(): HTMLElement {
+  const b = h("button", { class: "btn primary", type: "button", "data-focus": "retry" }, "Try again")
+  b.addEventListener("click", () => {
+    b.setAttribute("disabled", "")
+    void render(true)
+  })
+  return b
 }
 
 /** The fake-host e2e build's screens: a vault behind `shuvbolt browser-host`. */
@@ -500,15 +511,19 @@ function settingsButton(): HTMLElement {
 }
 
 // A local Settings switch must not cancel the initial vault load or
-// trigger another one. Only a newer load supersedes its reply.
+// trigger another one. A load's reply shows unless a newer load's already
+// has: a sync pushes a status for each batch it applies, and a reply dropped
+// for every push after it would keep the popup loading until the sync ends.
 let generation = 0
+let shown = 0
 async function render(changed = false, snapshot?: PopupReply) {
   const request = ++generation
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
   if (request !== generation) return
   const id = tab?.id
   const reply = snapshot ?? (id === undefined ? null : await send<PopupReply>({ type: "db:popup-load", tabId: id }))
-  if (request !== generation) return
+  if (request < shown) return
+  shown = request
   tabId = id
   void record.refresh()
   painted = reply
