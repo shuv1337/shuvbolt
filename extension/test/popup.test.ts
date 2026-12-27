@@ -54,6 +54,19 @@ async function push() {
 }
 
 const loaded = (over: Partial<PopupReply> = {}): PopupReply => ({ status: { state: "ready", version: "0.4.0+7" }, accounts: [], ...over })
+/** The background's own status push, as it says one (`push` only asks for a load). */
+async function say(status: PopupReply["status"]) {
+  for (const listener of fake.listeners) listener({ type: "db:status", status }, { id: chrome.runtime.id }, () => {})
+  await settle()
+}
+/** Holds every popup load from here on: `loads[n]` answers the nth, and `restore` lets them answer at once again. */
+function deferLoads() {
+  const loads: Array<(reply: PopupReply | null) => void> = []
+  const answer = fake.runtimeAnswer
+  fake.runtimeAnswer = (message) => ((message as { type: string }).type === "db:popup-load" ? new Promise<PopupReply | null>((resolve) => loads.push(resolve)) : answer(message))
+  return { loads, restore: () => void (fake.runtimeAnswer = answer) }
+}
+const site = () => root.querySelector(".top-site")?.textContent
 /** The footer's "Open Shuvbolt": only where the host can be asked to open it. */
 const openLink = () => root.querySelector(".bottom .link")
 
@@ -69,6 +82,122 @@ describe("what repaints the popup", () => {
       expect(root.querySelector(".command code")?.textContent).toBe("shuvbolt browser install")
       expect(root.querySelectorAll(".account")).toHaveLength(0)
       expect(sentOf("db:popup-load")).toHaveLength(before)
+    }
+  })
+
+  test("a load's answer shows when it lands, though status pushes came after it was asked", async () => {
+    fake.tabs = { 1: { active: true, windowId: 7 } }
+    reply = loaded({ site: "before.example" })
+    await push()
+    expect(site()).toBe("before.example")
+    // A sync says the items changed for each batch it applies, faster than a busy vault answers a load.
+    const { loads, restore } = deferLoads()
+    try {
+      await push()
+      await push()
+      await push()
+      expect(loads).toHaveLength(3)
+      loads[0](loaded({ site: "first.example" }))
+      await settle()
+      expect(site()).toBe("first.example")
+      // Answered out of turn: the older word never replaces the newer one.
+      loads[2](loaded({ site: "third.example" }))
+      await settle()
+      expect(site()).toBe("third.example")
+      loads[1](loaded({ site: "second.example" }))
+      await settle()
+      expect(site()).toBe("third.example")
+    } finally {
+      restore()
+    }
+  })
+
+  test.each([
+    ["locked", { state: "locked", detail: "Unlock Shuvbolt" }, "Shuvbolt is locked"],
+    ["stopped", { state: "stopped" }, "Shuvbolt isn't running"],
+  ] as const)("a reply from before a %s push never lists the vault's logins under it", async (_, status, title) => {
+    fake.tabs = { 1: { active: true, windowId: 7 } }
+    answers = { "db:popup-record": { state: "off" } }
+    reply = loaded({ site: "before.example" })
+    await push()
+    const { loads, restore } = deferLoads()
+    try {
+      // Asked while the vault was open, and still on its way when the vault says it isn't.
+      await push()
+      await say(status)
+      expect(loads).toHaveLength(2)
+      loads[0](loaded({ site: "secret.example", accounts: ACCOUNTS }))
+      await settle()
+      expect(root.querySelectorAll(".account")).toHaveLength(0)
+      expect(site()).not.toBe("secret.example")
+      loads[1](loaded({ status }))
+      await settle()
+      expect(texts(".state h2")).toEqual([title])
+      expect(root.querySelectorAll(".account")).toHaveLength(0)
+    } finally {
+      restore()
+    }
+  })
+
+  test("a reply for the tab before never shows once the load is for another tab", async () => {
+    fake.tabs = { 1: { active: true, windowId: 7 } }
+    answers = { "db:popup-record": { state: "off" } }
+    reply = loaded({ site: "before.example" })
+    await push()
+    const { loads, restore } = deferLoads()
+    try {
+      await push()
+      fake.tabs = { 2: { active: true, windowId: 7 } }
+      await push()
+      expect(sentOf("db:popup-load").slice(-2)).toMatchObject([{ tabId: 1 }, { tabId: 2 }])
+      const records = sentOf("db:popup-record").length
+      loads[0](loaded({ site: "one.example", accounts: ACCOUNTS }))
+      await settle()
+      expect(site()).toBe("before.example")
+      expect(root.querySelectorAll(".account")).toHaveLength(0)
+      // Nor is Record asked about a tab the popup is no longer over.
+      expect(sentOf("db:popup-record")).toHaveLength(records)
+      loads[1](loaded({ site: "two.example" }))
+      await settle()
+      expect(site()).toBe("two.example")
+      expect(sentOf("db:popup-record").at(-1)).toMatchObject({ tabId: 2 })
+    } finally {
+      restore()
+      fake.tabs = { 1: { active: true, windowId: 7 } }
+    }
+  })
+
+  test.each([
+    ["locked", { state: "locked", detail: "Unlock Shuvbolt" }, "Shuvbolt is locked"],
+    ["stopped", { state: "stopped" }, "Shuvbolt isn't running"],
+  ] as const)("leaving Settings after a %s push shows no logins kept from before it, while the load that follows is still out", async (_, status, title) => {
+    fake.tabs = { 1: { active: true, windowId: 7 } }
+    answers = { "db:popup-record": { state: "off" } }
+    reply = loaded({ site: "before.example" })
+    await push()
+    const done = () => [...root.querySelectorAll(".settings .btn")].find((b) => b.textContent === "Done")
+    const { loads, restore } = deferLoads()
+    try {
+      // Settings is open as the vault's logins arrive: they're kept for when it closes, not painted.
+      await click(root.querySelector('.top button[aria-label="Settings"]'))
+      await push()
+      loads[0](loaded({ site: "secret.example", accounts: ACCOUNTS }))
+      await settle()
+      expect(done()).not.toBeUndefined()
+      await say(status)
+      expect(loads).toHaveLength(2)
+      await click(done())
+      expect(root.querySelector(".settings")).toBeNull()
+      expect(root.querySelectorAll(".account")).toHaveLength(0)
+      expect(site()).not.toBe("secret.example")
+      expect(texts(".state h2")).toEqual([title])
+      loads[1](loaded({ status }))
+      await settle()
+      expect(texts(".state h2")).toEqual([title])
+      expect(root.querySelectorAll(".account")).toHaveLength(0)
+    } finally {
+      restore()
+      if (done()) await click(done())
     }
   })
 
@@ -483,6 +612,69 @@ describe("the extension's own vault", () => {
       await paintStatus({ state: "not-set-up", device: true })
       expect(root.textContent).toContain("Set up Shuvbolt")
       expect(root.textContent).not.toContain("deadbolt ")
+    } finally {
+      flags.DEADBOLT_NATIVE = true
+    }
+  })
+
+  test("a background that doesn't answer is said, with a way to ask again, never an empty popup", async () => {
+    try {
+      await paintStatus({ state: "locked", device: true })
+      // The service worker stopped mid-load, or its load failed: no reply.
+      reply = null
+      await push()
+      expect(texts(".state h2")).toEqual(["Shuvbolt didn't answer"])
+      expect(texts(".state .btn")).toEqual(["Try again"])
+      expect(root.textContent).not.toContain("shuvbolt browser install")
+      const before = sentOf("db:popup-load").length
+      // Still nothing: said again, and it can be asked again.
+      await click(root.querySelector(".state .btn"))
+      expect(sentOf("db:popup-load")).toHaveLength(before + 1)
+      expect(root.querySelector<HTMLButtonElement>(".state .btn")?.disabled).toBe(false)
+      reply = { status: { state: "locked", device: true }, accounts: [] }
+      await click(root.querySelector(".state .btn"))
+      expect(sentOf("db:popup-load")).toHaveLength(before + 2)
+      expect(root.querySelector("input[type=password]")).not.toBeNull()
+    } finally {
+      flags.DEADBOLT_NATIVE = true
+    }
+  })
+
+  test("Try again stays usable, and keeps the caret, when another load's failure lands ahead of its own", async () => {
+    try {
+      await paintStatus({ state: "locked", device: true })
+      reply = null
+      await push()
+      const retry = () => root.querySelector<HTMLButtonElement>(".state .btn")!
+      expect(retry().textContent).toBe("Try again")
+      const { loads, restore } = deferLoads()
+      try {
+        // A status push asks for a load while Try again's is out, and is told nothing first.
+        retry().focus()
+        retry().click()
+        await settle()
+        await push()
+        expect(loads).toHaveLength(2)
+        expect(retry().disabled).toBe(true)
+        loads[1](null)
+        await settle()
+        expect(retry().disabled).toBe(false)
+        expect(document.activeElement).toBe(retry())
+        loads[0](null)
+        await settle()
+        expect(retry().disabled).toBe(false)
+        // A push in the click's own turn: Try again's load is never asked, and the push's says nothing.
+        retry().click()
+        await push()
+        expect(loads).toHaveLength(3)
+        expect(retry().disabled).toBe(true)
+        loads[2](null)
+        await settle()
+        expect(retry().disabled).toBe(false)
+        expect(document.activeElement).toBe(retry())
+      } finally {
+        restore()
+      }
     } finally {
       flags.DEADBOLT_NATIVE = true
     }
