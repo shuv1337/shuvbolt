@@ -213,6 +213,8 @@ function statusBody(status: Status): HTMLElement | null {
 function retryButton(): HTMLElement {
   const b = h("button", { class: "btn primary", type: "button", "data-focus": "retry" }, "Try again")
   b.addEventListener("click", () => {
+    // The answer repaints the body: the caret stays on Try again if this is said again.
+    refocus = "retry"
     b.setAttribute("disabled", "")
     void render(true)
   })
@@ -515,19 +517,36 @@ function settingsButton(): HTMLElement {
 // has: a sync pushes a status for each batch it applies, and a reply dropped
 // for every push after it would keep the popup loading until the sync ends.
 let generation = 0
+/** The newest load shown, or (see `supersede`) the oldest one that still may be. */
 let shown = 0
+/** The tab the newest load is for: a reply for another tab is the last tab's rows. */
+let activeTab: number | undefined
+/** A repaint asked for (`changed`) by a load that another's reply got ahead of: the next reply shown owes it. */
+let forced = false
 async function render(changed = false, snapshot?: PopupReply) {
   const request = ++generation
+  forced ||= changed
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
   if (request !== generation) return
-  const id = tab?.id
+  const id = (activeTab = tab?.id)
   const reply = snapshot ?? (id === undefined ? null : await send<PopupReply>({ type: "db:popup-load", tabId: id }))
-  if (request < shown) return
+  if (request < shown || id !== activeTab) return
   shown = request
   tabId = id
   void record.refresh()
   painted = reply
-  await showView(changed)
+  const repaint = forced
+  forced = false
+  await showView(repaint)
+}
+
+/**
+ * Every load already asked is void, landed or not: the vault locked or went
+ * away since, and a reply from before would list its logins under that news.
+ * Call before the `render` that asks again.
+ */
+function supersede() {
+  shown = generation + 1
 }
 
 async function showView(changed: boolean) {
@@ -706,6 +725,7 @@ chrome.runtime.onMessage.addListener((message: StatusChanged | FormsChanged | { 
   if (message?.type === "pk:changed" && message.tabId === tabId && document.querySelector(".passkey-prompt")) return window.close()
   if (message?.type === "db:status") {
     const { status } = message
+    if (status.state !== "ready" && status.state !== "connecting") supersede()
     // A popup load asks the native helper to reconnect. A failed connection
     // broadcasts this very status before the load returns; use it directly.
     if (DEADBOLT_NATIVE && (status.state === "not-installed" || status.state === "disconnected"))
