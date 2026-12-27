@@ -34,6 +34,37 @@ const setAccounts = (list: Account[]) => {
   host.host.send = (async (req: RequestBody) => (req.type === "list" ? { type: "list", site: "apple.com", accounts: list } : send(req))) as typeof host.host.send
 }
 
+/** How long a recheck that was told "retry" waits before its next try (UniversalSignIn.recheck). */
+const RECHECK_WAIT_MS = 400
+
+/** What gives a test's held timers back (holdTimers), run after it however it ended, a timeout included. */
+let releaseTimers: (() => void) | undefined
+
+/**
+ * Holds the timers of exactly `ms` for `release`, instead of the clock:
+ * what's looked at meanwhile can't be overtaken by one on a busy machine.
+ * Every other timer (settle's rounds, a hash's deadline) runs as ever.
+ */
+function holdTimers(ms: number) {
+  const real = globalThis.setTimeout
+  const held: Array<() => void> = []
+  let released = false
+  globalThis.setTimeout = ((run: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) =>
+    delay === ms ? (held.push(() => run(...args)), real(() => {}, 0)) : real(run, delay, ...args)) as typeof setTimeout
+  const release = () => {
+    if (released) return
+    released = true
+    globalThis.setTimeout = real
+    for (const run of held.splice(0)) run()
+  }
+  releaseTimers = release
+  return {
+    held: () => held.length,
+    /** Gives the clock back, and runs what was held: once, whoever asks again. */
+    release,
+  }
+}
+
 beforeEach(() => {
   fake = installChrome()
   Object.assign(chrome.storage, { onChanged: { addListener: () => {} } })
@@ -64,6 +95,9 @@ beforeEach(() => {
 afterEach(() => {
   universal.forgetTab(1)
   autofill.forgetTab(1)
+  // After the tab is forgotten: a held retry that runs now finds nothing to do.
+  releaseTimers?.()
+  releaseTimers = undefined
 })
 
 test("qualifying framed corner offer omits fillsOnly, auto-submits email, and continues to password in the same frame", async () => {
@@ -276,15 +310,25 @@ test("deferred recheck fires once when an inline menu closes unfilled, ignores E
   // Non-menu busy state (e.g. saver.pending) does NOT poison pendingRecheck.
   await universal.navigated(1)
   busy = true
-  const rechecking = universal.recheck(1)
-  await settle()
-  busy = false
-  // Without an open inline menu, menuClosed(1) must NOT trigger an offer (still sleeping on non-menu retry).
-  universal.menuClosed(1)
-  await settle()
-  expect(offers()).toHaveLength(1)
-  universal.clearPendingRecheck(1)
-  await rechecking
+  // The recheck's wait before its next try is held, not timed: however slow the machine, that try can't come in under the look below.
+  const waits = holdTimers(RECHECK_WAIT_MS)
+  let rechecking: Promise<void> | undefined
+  try {
+    rechecking = universal.recheck(1)
+    await settle()
+    // It is waiting on that timer: a wait of another length would not be held, and says so here.
+    expect(waits.held()).toBe(1)
+    busy = false
+    // Without an open inline menu, menuClosed(1) must NOT trigger an offer (still sleeping on non-menu retry).
+    universal.menuClosed(1)
+    await settle()
+    expect(offers()).toHaveLength(1)
+  } finally {
+    // Called off first, so the retry let go next gives up at once, whatever was found above.
+    universal.clearPendingRecheck(1)
+    waits.release()
+    await rechecking
+  }
 })
 
 test("framedSignInHost enforces same-origin, provider, dual-host non-provider, and monotonic ancestor chains", async () => {
@@ -421,25 +465,35 @@ test("stopAutomatic broadcasts onAutomatic(false) immediately while db:signin-su
   setAccounts([singleStep])
   const events: Array<[number, boolean]> = []
   autofill.onAutomatic = (tabId, on) => events.push([tabId, on])
-  let releaseSubmit!: (v: boolean) => void
+  let releaseSubmit: ((v: boolean) => void) | undefined
+  let asked!: () => void
+  const submitAsked = new Promise<void>((r) => (asked = r))
   const baseAnswer = fake.answer
   fake.fillAck = () => ({ filled: ["email", "password"], box: BOX })
   fake.answer = (m, doc) => {
     if (m.type === "db:approve") return { approval: "both", roles: ["email", "password"], boxes: [BOX] }
-    if (m.type === "db:signin-submit") return new Promise<boolean>((r) => { releaseSubmit = r })
+    if (m.type === "db:signin-submit") return new Promise<boolean>((r) => { releaseSubmit = r; asked() })
     return baseAnswer(m, doc)
   }
   await autofill.page(frame(), "login", ["email", "password"], 1)
   await settle()
   expect(await universal.load(token(), menuSender(), TOP)).not.toBeNull()
   const picking = universal.pick(token(), singleStep.ref, menuSender())
-  for (let i = 0; i < 50 && !releaseSubmit; i++) await Bun.sleep(5)
-  expect(events).toEqual([[1, true]])
-  // Cancel while serial is still blocked inside db:signin-submit!
-  const stopping = autofill.stopAutomatic(1)
-  // onAutomatic(1, false) fires synchronously before db:signin-submit resolves.
-  expect(events).toEqual([[1, true], [1, false]])
-  releaseSubmit(false)
+  let stopping: Promise<void> | undefined
+  try {
+    // Until the pick asks the frame to submit, however long that takes; a pick that ends without asking fails here.
+    await Promise.race([submitAsked, picking])
+    expect(releaseSubmit).toBeDefined()
+    expect(events).toEqual([[1, true]])
+    // Cancel while serial is still blocked inside db:signin-submit!
+    stopping = autofill.stopAutomatic(1)
+    // onAutomatic(1, false) fires synchronously before db:signin-submit resolves.
+    expect(events).toEqual([[1, true], [1, false]])
+  } finally {
+    // Whatever failed above, the submit is answered and both are waited out: no sign-in is left running into the next test.
+    releaseSubmit?.(false)
+    await Promise.allSettled([picking, stopping])
+  }
   await Promise.all([picking, stopping])
   expect(fake.session["session:1"]).toBeUndefined()
 })

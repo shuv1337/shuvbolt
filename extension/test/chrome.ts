@@ -81,12 +81,71 @@ export function deliver(fake: FakeChrome, message: unknown, sender: chrome.runti
   })
 }
 
-/** Lets pending promises and zero-delay timers run. */
+/**
+ * Hashes under way. crypto.subtle answers from a thread pool, whenever that
+ * gets to it: on a busy machine, later than any number of timer rounds. It is
+ * the only work the background does off the event loop (bg/salted-key.ts,
+ * learn.ts).
+ *
+ * Kept on the counting `digest` itself: this file loaded twice wraps it once,
+ * and both copies count into the one set.
+ */
+const HASHING = Symbol.for("test.chrome.hashing")
+type CountedDigest = SubtleCrypto["digest"] & { [HASHING]?: Set<Promise<void>> }
+const hashing = (crypto.subtle.digest as CountedDigest)[HASHING] ?? countDigests()
+
+function countDigests(): Set<Promise<void>> {
+  const under = new Set<Promise<void>>()
+  const digest = crypto.subtle.digest.bind(crypto.subtle)
+  const counted: CountedDigest = (...args: Parameters<SubtleCrypto["digest"]>) => {
+    const hash = digest(...args)
+    // What's counted never rejects: a failed hash is its caller's to hear of, from `hash`.
+    const done: Promise<void> = hash.then(() => {}).catch(() => {}).finally(() => under.delete(done))
+    under.add(done)
+    return hash
+  }
+  counted[HASHING] = under
+  crypto.subtle.digest = counted
+  return under
+}
+
+/** The most one settle waits on hashes: under Bun's five-second test timeout, so a hash that never answers is named as that. */
+const HASH_WAIT_MS = 4000
+
+/**
+ * Waits for the hashes under way, until `until` at the latest. Ones still out
+ * by then are forgotten, so only this settle fails for them and none after it.
+ */
+async function hashed(until: number) {
+  const pending = [...hashing]
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const late = new Promise<true>((resolve) => { timer = setTimeout(() => resolve(true), Math.max(0, until - performance.now())) })
+  try {
+    if (!await Promise.race([Promise.all(pending).then(() => false), late])) return
+    const stuck = pending.filter((p) => hashing.delete(p)).length
+    throw new Error(`settle: ${stuck} crypto.subtle.digest call(s) had not answered after ${HASH_WAIT_MS}ms`)
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/**
+ * Lets pending promises and zero-delay timers run. A round that finds a hash
+ * still under way waits for it and doesn't count: what waits on it has yet to
+ * go on, however long the hash takes.
+ */
 export async function settle(rounds = 10) {
-  for (let i = 0; i < rounds; i++) await new Promise((r) => setTimeout(r, 0))
+  const until = performance.now() + HASH_WAIT_MS
+  for (let i = 0; i < rounds; ) {
+    await new Promise((r) => setTimeout(r, 0))
+    if (hashing.size) await hashed(until)
+    else i++
+  }
 }
 
 export function installChrome(): FakeChrome {
+  // A hash an earlier test left unanswered isn't this one's to wait for.
+  hashing.clear()
   const fake: FakeChrome = {
     frames: { "1:0": { url: "https://www.example.com/login", documentId: "top-doc", parentFrameId: -1 } },
     delivered: [],
