@@ -81,9 +81,33 @@ export function deliver(fake: FakeChrome, message: unknown, sender: chrome.runti
   })
 }
 
-/** Lets pending promises and zero-delay timers run. */
+/**
+ * Hashes under way. crypto.subtle answers from a thread pool, whenever that
+ * gets to it: on a busy machine, later than any number of timer rounds. It is
+ * the only work the background does off the event loop (bg/salted-key.ts,
+ * learn.ts).
+ */
+let hashing = 0
+const digest = crypto.subtle.digest.bind(crypto.subtle)
+crypto.subtle.digest = async (...args: Parameters<SubtleCrypto["digest"]>) => {
+  hashing++
+  try {
+    return await digest(...args)
+  } finally {
+    hashing--
+  }
+}
+
+/**
+ * Lets pending promises and zero-delay timers run. A round that finds a hash
+ * still under way doesn't count: what waits on it has yet to go on, however
+ * long the hash takes.
+ */
 export async function settle(rounds = 10) {
-  for (let i = 0; i < rounds; i++) await new Promise((r) => setTimeout(r, 0))
+  for (let i = 0; i < rounds; ) {
+    await new Promise((r) => setTimeout(r, 0))
+    if (!hashing) i++
+  }
 }
 
 export function installChrome(): FakeChrome {

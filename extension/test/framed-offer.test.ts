@@ -34,6 +34,26 @@ const setAccounts = (list: Account[]) => {
   host.host.send = (async (req: RequestBody) => (req.type === "list" ? { type: "list", site: "apple.com", accounts: list } : send(req))) as typeof host.host.send
 }
 
+/**
+ * Holds every timer of `ms` or longer for `release`, instead of the clock:
+ * what's looked at meanwhile can't be overtaken by one on a busy machine.
+ * Zero-delay timers (settle's rounds) run as ever.
+ */
+function holdTimers(ms = 100) {
+  const real = globalThis.setTimeout
+  const held: Array<() => void> = []
+  globalThis.setTimeout = ((run: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) =>
+    (delay ?? 0) >= ms ? (held.push(() => run(...args)), real(() => {}, 0)) : real(run, delay, ...args)) as typeof setTimeout
+  return {
+    held: () => held.length,
+    /** Gives the clock back, and runs what was held. */
+    release() {
+      globalThis.setTimeout = real
+      for (const run of held.splice(0)) run()
+    },
+  }
+}
+
 beforeEach(() => {
   fake = installChrome()
   Object.assign(chrome.storage, { onChanged: { addListener: () => {} } })
@@ -276,15 +296,23 @@ test("deferred recheck fires once when an inline menu closes unfilled, ignores E
   // Non-menu busy state (e.g. saver.pending) does NOT poison pendingRecheck.
   await universal.navigated(1)
   busy = true
-  const rechecking = universal.recheck(1)
-  await settle()
-  busy = false
-  // Without an open inline menu, menuClosed(1) must NOT trigger an offer (still sleeping on non-menu retry).
-  universal.menuClosed(1)
-  await settle()
-  expect(offers()).toHaveLength(1)
-  universal.clearPendingRecheck(1)
-  await rechecking
+  // The recheck's wait before its next try is held, not timed: however slow the machine, that try can't come in under the look below.
+  const waits = holdTimers()
+  try {
+    const rechecking = universal.recheck(1)
+    await settle()
+    expect(waits.held()).toBe(1)
+    busy = false
+    // Without an open inline menu, menuClosed(1) must NOT trigger an offer (still sleeping on non-menu retry).
+    universal.menuClosed(1)
+    await settle()
+    expect(offers()).toHaveLength(1)
+    universal.clearPendingRecheck(1)
+    waits.release()
+    await rechecking
+  } finally {
+    waits.release()
+  }
 })
 
 test("framedSignInHost enforces same-origin, provider, dual-host non-provider, and monotonic ancestor chains", async () => {
@@ -422,18 +450,21 @@ test("stopAutomatic broadcasts onAutomatic(false) immediately while db:signin-su
   const events: Array<[number, boolean]> = []
   autofill.onAutomatic = (tabId, on) => events.push([tabId, on])
   let releaseSubmit!: (v: boolean) => void
+  let asked!: () => void
+  const submitAsked = new Promise<void>((r) => (asked = r))
   const baseAnswer = fake.answer
   fake.fillAck = () => ({ filled: ["email", "password"], box: BOX })
   fake.answer = (m, doc) => {
     if (m.type === "db:approve") return { approval: "both", roles: ["email", "password"], boxes: [BOX] }
-    if (m.type === "db:signin-submit") return new Promise<boolean>((r) => { releaseSubmit = r })
+    if (m.type === "db:signin-submit") return new Promise<boolean>((r) => { releaseSubmit = r; asked() })
     return baseAnswer(m, doc)
   }
   await autofill.page(frame(), "login", ["email", "password"], 1)
   await settle()
   expect(await universal.load(token(), menuSender(), TOP)).not.toBeNull()
   const picking = universal.pick(token(), singleStep.ref, menuSender())
-  for (let i = 0; i < 50 && !releaseSubmit; i++) await Bun.sleep(5)
+  // Until the pick asks the frame to submit, however long that takes; a pick that ends without asking fails below.
+  await Promise.race([submitAsked, picking])
   expect(events).toEqual([[1, true]])
   // Cancel while serial is still blocked inside db:signin-submit!
   const stopping = autofill.stopAutomatic(1)
