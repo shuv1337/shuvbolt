@@ -167,6 +167,40 @@ describe("what repaints the popup", () => {
     }
   })
 
+  test.each([
+    ["locked", { state: "locked", detail: "Unlock Shuvbolt" }, "Shuvbolt is locked"],
+    ["stopped", { state: "stopped" }, "Shuvbolt isn't running"],
+  ] as const)("leaving Settings after a %s push shows no logins kept from before it, while the load that follows is still out", async (_, status, title) => {
+    fake.tabs = { 1: { active: true, windowId: 7 } }
+    answers = { "db:popup-record": { state: "off" } }
+    reply = loaded({ site: "before.example" })
+    await push()
+    const done = () => [...root.querySelectorAll(".settings .btn")].find((b) => b.textContent === "Done")
+    const { loads, restore } = deferLoads()
+    try {
+      // Settings is open as the vault's logins arrive: they're kept for when it closes, not painted.
+      await click(root.querySelector('.top button[aria-label="Settings"]'))
+      await push()
+      loads[0](loaded({ site: "secret.example", accounts: ACCOUNTS }))
+      await settle()
+      expect(done()).not.toBeUndefined()
+      await say(status)
+      expect(loads).toHaveLength(2)
+      await click(done())
+      expect(root.querySelector(".settings")).toBeNull()
+      expect(root.querySelectorAll(".account")).toHaveLength(0)
+      expect(site()).not.toBe("secret.example")
+      expect(texts(".state h2")).toEqual([title])
+      loads[1](loaded({ status }))
+      await settle()
+      expect(texts(".state h2")).toEqual([title])
+      expect(root.querySelectorAll(".account")).toHaveLength(0)
+    } finally {
+      restore()
+      if (done()) await click(done())
+    }
+  })
+
   test("a long site list filters locally, retaining the query and action on refresh", async () => {
     const accounts = Array.from({ length: 6 }, (_, i) => ({ ...ACCOUNTS[0], ref: String(i), username: `reader${i}@example.test` }))
     reply = loaded({ site: "example.test", accounts, signsIn: ["4"] })

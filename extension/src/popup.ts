@@ -543,10 +543,13 @@ async function render(changed = false, snapshot?: PopupReply) {
 /**
  * Every load already asked is void, landed or not: the vault locked or went
  * away since, and a reply from before would list its logins under that news.
+ * So is the reply already kept: a repaint that asks nothing (closing
+ * Settings) would show its logins while the load that follows is still out.
  * Call before the `render` that asks again.
  */
-function supersede() {
+function supersede(status: Status) {
   shown = generation + 1
+  painted = { status, accounts: [] }
 }
 
 async function showView(changed: boolean) {
@@ -725,7 +728,7 @@ chrome.runtime.onMessage.addListener((message: StatusChanged | FormsChanged | { 
   if (message?.type === "pk:changed" && message.tabId === tabId && document.querySelector(".passkey-prompt")) return window.close()
   if (message?.type === "db:status") {
     const { status } = message
-    if (status.state !== "ready" && status.state !== "connecting") supersede()
+    if (status.state !== "ready" && status.state !== "connecting") supersede(status)
     // A popup load asks the native helper to reconnect. A failed connection
     // broadcasts this very status before the load returns; use it directly.
     if (DEADBOLT_NATIVE && (status.state === "not-installed" || status.state === "disconnected"))
