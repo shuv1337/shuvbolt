@@ -807,23 +807,14 @@ impl Unlocked {
         })
     }
 
-    /// The daemon serializes changes with its transition lock. Run both KDFs
-    /// outside the store mutex, then commit with the latest vault anchors.
-    pub fn change_passphrase(
-        &self,
-        current: &[u8],
-        new_passphrase: &[u8],
-        params: KdfParams,
-    ) -> Result<()> {
-        let slots = self.inner().local.slots.clone();
-        if *open_slot(&slots, current)? != *self.root {
+    /// Publish only a replacement prepared from the current slot. Preserve
+    /// the latest vault anchors and the separate biometric enrollment.
+    pub fn commit_passphrase_change(&self, change: PassphraseChange) -> Result<()> {
+        let mut inner = self.inner();
+        if inner.local.slots != change.slots {
             return Err(Error::WrongPassphrase);
         }
-        let replacement =
-            passphrase_slot(&KdfHeader::generate(params)?, new_passphrase, &self.root)?;
-        // Biometric unlock wraps the same root in a separate file. Future
-        // passphrase checks take their snapshot from the committed local state.
-        self.commit_device(&mut self.inner(), &replacement)
+        self.commit_device(&mut inner, &change.replacement)
     }
 
     /// Wraps the root under `key`, beside the opaque platform `token`,
@@ -914,7 +905,30 @@ pub struct PassphraseCheck {
     root: SecretKey,
 }
 
+/// Sealed slots only. Preparing a change cannot modify the open device.
+pub struct PassphraseChange {
+    slots: Vec<u8>,
+    replacement: Vec<u8>,
+}
+
 impl PassphraseCheck {
+    pub fn prepare_change(
+        self,
+        current: &[u8],
+        new_passphrase: &[u8],
+        params: KdfParams,
+    ) -> Result<PassphraseChange> {
+        if *open_slot(&self.slots, current)? != *self.root {
+            return Err(Error::WrongPassphrase);
+        }
+        let replacement =
+            passphrase_slot(&KdfHeader::generate(params)?, new_passphrase, &self.root)?;
+        Ok(PassphraseChange {
+            slots: self.slots,
+            replacement,
+        })
+    }
+
     /// Whether `passphrase` opens the open device's slot. Runs the KDF.
     pub fn matches(&self, passphrase: &[u8]) -> bool {
         open_slot(&self.slots, passphrase).is_ok_and(|root| *root == *self.root)

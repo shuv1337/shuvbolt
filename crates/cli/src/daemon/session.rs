@@ -254,6 +254,8 @@ pub struct Session {
     pub(super) health_task: Option<super::AbortOnDrop>,
     /// Passwords made for web forms, until saved; locking drops them.
     pub generated: deadbolt_engine::generate::Pending,
+    /// Rotating the passphrase invalidates in-flight proofs without ending the session.
+    pub(super) passphrase_generation: u64,
     /// The last real user verification and its grace duration per vault.
     pub(super) passkey_verified_at: BTreeMap<VaultId, (Instant, Duration)>,
     /// When this session began: the epoch of [`Session::elapsed`].
@@ -282,6 +284,7 @@ impl Session {
             sync_task: None,
             health_task: None,
             generated: Default::default(),
+            passphrase_generation: 0,
             passkey_verified_at: BTreeMap::new(),
             started: Instant::now(),
         }

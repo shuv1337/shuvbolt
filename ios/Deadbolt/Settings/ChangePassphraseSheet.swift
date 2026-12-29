@@ -66,6 +66,7 @@ struct ChangePassphraseSheet: View {
         .trackedSheet(yieldsToLinks: false, busy: busy)
         .onChange(of: draft.current) { failure = nil }
         .onChange(of: draft.replacement) { failure = nil }
+        .onChange(of: draft.confirmation) { failure = nil }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { draft = ChangePassphraseDraft() }
         }
@@ -86,8 +87,10 @@ struct ChangePassphraseSheet: View {
                 }
                 draft = ChangePassphraseDraft()
                 dismiss()
+            } catch MobileError.Locked {
+                // AppModel.run already returned to the unlock screen.
             } catch {
-                failure = ErrorText.describe(error)
+                failure = Sentence.of(error)
             }
         }
     }

@@ -42,6 +42,51 @@ fn mobile_stays_free_of_desktop_gui_deps() {
 }
 
 #[test]
+fn locking_before_passphrase_commit_keeps_the_old_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().display().to_string();
+    let session = test_session(dir.path(), "iPhone");
+    let change = session
+        .prepare_passphrase_change(
+            PASS,
+            "violet crystal glacier lemon 478",
+            crate::KdfParams::FAST_TEST,
+        )
+        .unwrap();
+    session.lock();
+    assert_eq!(
+        session.commit_passphrase_change(change),
+        Err(MobileError::Locked)
+    );
+    assert_eq!(
+        session.change_passphrase(PASS.into(), "weak".into()),
+        Err(MobileError::Locked)
+    );
+    MobileSession::unlock_passphrase(path, PASS.into())
+        .unwrap()
+        .lock();
+}
+
+#[test]
+fn concurrent_passphrase_changes_cannot_overwrite_the_winner() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = test_session(dir.path(), "iPhone");
+    let fast = crate::KdfParams::FAST_TEST;
+    let stale = session
+        .prepare_passphrase_change(PASS, "violet crystal glacier lemon 478", fast)
+        .unwrap();
+    let winner = "otter coral twilight horizon 785";
+    session
+        .change_passphrase_with_params(PASS, winner, fast)
+        .unwrap();
+    assert!(matches!(
+        session.commit_passphrase_change(stale),
+        Err(MobileError::Conflict { .. })
+    ));
+    assert!(session.check_passphrase(winner.into()).unwrap());
+}
+
+#[test]
 fn passphrase_change_preserves_items_and_biometric_enrollment() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().display().to_string();

@@ -315,6 +315,12 @@ pub(super) struct StoreInner {
     self_rolled_back: BTreeSet<VaultId>,
 }
 
+/// A replacement is valid only for the exact slot authenticated by the caller.
+pub(crate) struct PassphraseChange {
+    slots: Vec<u8>,
+    replacement: Vec<u8>,
+}
+
 /// Unlocked mobile store holding `root` and `seed` in `Zeroizing` memory.
 pub struct MobileStore {
     dir: PathBuf,
@@ -559,26 +565,42 @@ impl MobileStore {
             .map_err(MobileError::from_anyhow)
     }
 
-    /// Only the device header changes. Biometric slots wrap the same root
-    /// independently, and the sealed body retains the vault anchors.
-    pub(crate) fn change_passphrase(
+    pub(crate) fn passphrase_slots(&self) -> Vec<u8> {
+        lock(&self.inner).local.slots.clone()
+    }
+
+    /// Run both KDFs without either mutex, checking for lock between them.
+    pub(crate) fn prepare_passphrase_change(
         &self,
+        slots: Vec<u8>,
         current: &[u8],
         new_passphrase: &[u8],
         params: KdfParams,
-    ) -> Result<()> {
-        let mut inner = lock(&self.inner);
-        if *open_passphrase_slot(&inner.local.slots, current)? != *self.root {
+        check_session: impl FnOnce() -> Result<()>,
+    ) -> Result<PassphraseChange> {
+        let root = open_passphrase_slot(&slots, current);
+        check_session()?;
+        if *root? != *self.root {
             return Err(MobileError::WrongPassphrase);
         }
-        let slots =
+        let replacement =
             make_passphrase_slot(&KdfHeader::generate(params)?, new_passphrase, &self.root)?;
-        self.commit_device(&mut inner, &slots)
+        Ok(PassphraseChange { slots, replacement })
+    }
+
+    /// Keep the current vault anchors and independent biometric slots intact.
+    pub(crate) fn commit_passphrase_change(&self, change: PassphraseChange) -> Result<()> {
+        let mut inner = lock(&self.inner);
+        if inner.local.slots != change.slots {
+            return Err(MobileError::Conflict {
+                message: "the device passphrase changed during verification".into(),
+            });
+        }
+        self.commit_device(&mut inner, &change.replacement)
     }
 
     pub fn verify_passphrase(&self, passphrase: &[u8]) -> bool {
-        let slots = lock(&self.inner).local.slots.clone();
-        open_passphrase_slot(&slots, passphrase).is_ok_and(|r| *r == *self.root)
+        open_passphrase_slot(&self.passphrase_slots(), passphrase).is_ok_and(|r| *r == *self.root)
     }
 
     #[cfg(test)]

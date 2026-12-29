@@ -1286,6 +1286,22 @@ async fn change_passphrase_requires_unlock_and_shares_the_guess_limit() {
     assert_eq!(commands::reply_code(&err), ErrorCode::Locked);
     daemon.unlock(pass("old"), Some(60)).await.unwrap();
     assert!(change("old", "").await.is_err());
+    // Even a valid replacement must be discarded when the caller has gone.
+    let (abandoned, closed) = passkeys::tests::daemon::conversation();
+    closed.send_replace(true);
+    let cancelled = daemon
+        .clone()
+        .run(
+            Command::ChangePassphrase {
+                current: crate::protocol::Secret::new("old"),
+                new_passphrase: crate::protocol::Secret::new("abandoned"),
+            },
+            &ReqCtx::for_tests(&abandoned),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(commands::reply_code(&cancelled), ErrorCode::Cancelled);
+    let generation = daemon.with(|s| Ok(s.passphrase_generation)).unwrap();
     daemon.screen_locked.set(ScreenLockState::Unconfirmed);
     *lock(&daemon.biometric_cooldown_until) = Some(Instant::now() + BIOMETRIC_CANCEL_COOLDOWN);
     daemon
@@ -1308,6 +1324,19 @@ async fn change_passphrase_requires_unlock_and_shares_the_guess_limit() {
     assert!(!daemon.is_screen_locked());
     assert!(!has_grace());
     assert!(lock(&daemon.biometric_cooldown_until).is_none());
+    // A passkey that checked the old passphrase just before rotation
+    // cannot restore its grace when the ceremony resumes.
+    let stale = daemon
+        .with(|s| {
+            s.finish_passkey_verification(
+                VaultId::from_bytes([1; 32]),
+                generation,
+                Duration::from_secs(60),
+            )
+        })
+        .unwrap_err();
+    assert_eq!(commands::reply_code(&stale), ErrorCode::Cancelled);
+    assert!(!has_grace());
     // Extending the idle timeout takes a fresh passphrase check while open.
     assert!(wrong_passphrase(
         &daemon.unlock(pass("old"), Some(0)).await.unwrap_err()

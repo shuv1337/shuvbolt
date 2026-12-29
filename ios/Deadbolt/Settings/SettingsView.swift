@@ -61,7 +61,7 @@ struct SettingsView: View {
             deviceSection
         }
         .navigationTitle("Settings")
-        .sheet(isPresented: $changingPassphrase) { ChangePassphraseSheet() }
+        .sheet(isPresented: $changingPassphrase) { ChangePassphraseSheet().environment(model) }
         .toolbar { ToolbarItem(placement: .topBarLeading) { VaultMenu() } }
         .task(id: model.revision) { await load() }
         .onChange(of: model.selectedVault?.name, initial: true) { _, name in

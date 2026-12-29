@@ -60,7 +60,10 @@ fn changing_passphrase_rewraps_only_the_device_root() {
     let before = store.inner().local.token;
     let slots = store.inner().local.slots.clone();
     assert!(matches!(
-        store.change_passphrase(b"wrong", b"new", FAST),
+        store
+            .passphrase_check()
+            .unwrap()
+            .prepare_change(b"wrong", b"new", FAST),
         Err(Error::WrongPassphrase)
     ));
     assert_eq!(store.inner().local.token, before);
@@ -68,7 +71,21 @@ fn changing_passphrase_rewraps_only_the_device_root() {
     drop(store);
 
     let store = unlock(path, b"old").unwrap();
-    store.change_passphrase(b"old", b"new", FAST).unwrap();
+    let prepare = |new: &[u8]| {
+        store
+            .passphrase_check()
+            .unwrap()
+            .prepare_change(b"old", new, FAST)
+            .unwrap()
+    };
+    let stale = prepare(b"loser");
+    let change = prepare(b"new");
+    assert_eq!(store.inner().local.token, before);
+    store.commit_passphrase_change(change).unwrap();
+    assert!(matches!(
+        store.commit_passphrase_change(stale),
+        Err(Error::WrongPassphrase)
+    ));
     let after = store.inner().local.token;
     assert_eq!(after.seq, before.seq + 1);
     assert_eq!(after.prev_mac, before.cur_mac);
