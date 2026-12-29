@@ -359,8 +359,9 @@ impl Daemon {
                 }
                 return Ok(false);
             };
-            let check = self.with(|s| Ok(s.store.passphrase_check()?))?;
             let turn = self.guesses.turn()?;
+            // Snapshot the slot only after taking the turn shared with passphrase changes.
+            let check = self.with(|s| Ok(s.store.passphrase_check()?))?;
             // The KDF runs to completion under this turn: dropping it midway
             // would refund a guess the backoff has already counted.
             let right =

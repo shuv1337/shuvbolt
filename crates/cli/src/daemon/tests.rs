@@ -1258,6 +1258,73 @@ async fn touch_id_coalesces_overlapping_requests_and_cancels_on_passphrase_unloc
     );
 }
 
+#[tokio::test]
+async fn change_passphrase_requires_unlock_and_shares_the_guess_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let fast = crate::disk::KdfParams {
+        m_cost_kib: 64,
+        t_cost: 1,
+        p_cost: 1,
+    };
+    let daemon = Daemon::new(test_paths(dir.path()), true, fast);
+    let pass = |s: &str| Zeroizing::new(s.to_owned());
+    daemon.setup(pass("old"), "laptop".into()).await.unwrap();
+    let (conv, _closed) = passkeys::tests::daemon::conversation();
+    let ctx = ReqCtx::for_tests(&conv);
+    let change = |current: &str, new: &str| {
+        daemon.clone().run(
+            Command::ChangePassphrase {
+                current: crate::protocol::Secret::new(current),
+                new_passphrase: crate::protocol::Secret::new(new),
+            },
+            &ctx,
+        )
+    };
+
+    daemon.lock().await;
+    let err = change("old", "new").await.unwrap_err();
+    assert_eq!(commands::reply_code(&err), ErrorCode::Locked);
+    daemon.unlock(pass("old"), Some(60)).await.unwrap();
+    assert!(change("old", "").await.is_err());
+    daemon.screen_locked.set(ScreenLockState::Unconfirmed);
+    *lock(&daemon.biometric_cooldown_until) = Some(Instant::now() + BIOMETRIC_CANCEL_COOLDOWN);
+    daemon
+        .with(|s| {
+            s.record_passkey_verification(VaultId::from_bytes([1; 32]), Duration::from_secs(60));
+            Ok(())
+        })
+        .unwrap();
+    let has_grace = || {
+        daemon
+            .with(|s| Ok(!s.passkey_verified_at.is_empty()))
+            .unwrap()
+    };
+    let err = change("wrong", "new").await.unwrap_err();
+    assert_eq!(commands::reply_code(&err), ErrorCode::WrongPassphrase);
+    assert!(daemon.is_screen_locked());
+    assert!(has_grace());
+    assert!(lock(&daemon.biometric_cooldown_until).is_some());
+    assert!(matches!(change("old", "new").await.unwrap(), Reply::Done));
+    assert!(!daemon.is_screen_locked());
+    assert!(!has_grace());
+    assert!(lock(&daemon.biometric_cooldown_until).is_none());
+    // Extending the idle timeout takes a fresh passphrase check while open.
+    assert!(wrong_passphrase(
+        &daemon.unlock(pass("old"), Some(0)).await.unwrap_err()
+    ));
+    daemon.unlock(pass("new"), Some(0)).await.unwrap();
+
+    for _ in 0..guesses::FREE_FAILURES {
+        let err = change("old", "other").await.unwrap_err();
+        assert_eq!(commands::reply_code(&err), ErrorCode::WrongPassphrase);
+    }
+    let err = change("new", "other").await.unwrap_err();
+    assert_eq!(commands::reply_code(&err), ErrorCode::RateLimited);
+    daemon.lock().await;
+    let err = daemon.unlock(pass("new"), None).await.unwrap_err();
+    assert_eq!(commands::reply_code(&err), ErrorCode::RateLimited);
+}
+
 /// Unlocking (locked or not) and the proof for pairing share one backoff:
 /// past five wrong passphrases even the right one waits, `rate-limited`.
 #[tokio::test]

@@ -559,6 +559,23 @@ impl MobileStore {
             .map_err(MobileError::from_anyhow)
     }
 
+    /// Only the device header changes. Biometric slots wrap the same root
+    /// independently, and the sealed body retains the vault anchors.
+    pub(crate) fn change_passphrase(
+        &self,
+        current: &[u8],
+        new_passphrase: &[u8],
+        params: KdfParams,
+    ) -> Result<()> {
+        let mut inner = lock(&self.inner);
+        if *open_passphrase_slot(&inner.local.slots, current)? != *self.root {
+            return Err(MobileError::WrongPassphrase);
+        }
+        let slots =
+            make_passphrase_slot(&KdfHeader::generate(params)?, new_passphrase, &self.root)?;
+        self.commit_device(&mut inner, &slots)
+    }
+
     pub fn verify_passphrase(&self, passphrase: &[u8]) -> bool {
         let slots = lock(&self.inner).local.slots.clone();
         open_passphrase_slot(&slots, passphrase).is_ok_and(|r| *r == *self.root)

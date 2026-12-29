@@ -76,6 +76,13 @@ passkeys = {
     },
 }
 
+# Only the complete daemon command, its secret policy arm and wire name.
+passphrase_hunks = {
+    "ChangePassphrase { current: Secret, new_passphrase: Secret, },",
+    "| Self::ChangePassphrase { .. }",
+    'Self::ChangePassphrase { .. } => "change-passphrase",',
+}
+
 # Reviewed standalone passkey wire schema, including serialization attributes.
 passkey_schema = "f170dd9915b66157f5aa4eb329ca89185b242f38fd5f43df81399cff3d2dd4ba"
 
@@ -110,7 +117,10 @@ def unexpected(path, removed, added):
             return
     if " ".join(line for line in code if line and not line.startswith("#[")) in passkeys.get(path, ()):
         return
-    if not removed and " ".join(filter(None, code)) in accounts.get(path, ()):
+    addition = " ".join(filter(None, code))
+    if not removed and path == "daemon/command.rs" and addition in passphrase_hunks:
+        return
+    if not removed and addition in accounts.get(path, ()):
         return
     del_words = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", "\n".join(removed)))
     for line in code:

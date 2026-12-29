@@ -600,6 +600,30 @@ impl MobileSession {
         self.run_net_until(expected_gen, Instant::now() + budget, fut)
     }
 
+    fn replace_passphrase(
+        &self,
+        current: &str,
+        new_passphrase: &str,
+        params: KdfParams,
+    ) -> Result<()> {
+        check_new_passphrase(new_passphrase)?;
+        self.lock_inner()?.store.change_passphrase(
+            current.as_bytes(),
+            new_passphrase.as_bytes(),
+            params,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn change_passphrase_with_params(
+        &self,
+        current: &str,
+        new_passphrase: &str,
+        params: KdfParams,
+    ) -> Result<()> {
+        self.replace_passphrase(current, new_passphrase, params)
+    }
+
     /// Setup helper taking explicit `KdfParams` (used by fast Rust unit tests).
     pub fn setup_with_params(
         data_dir: &Path,
@@ -803,6 +827,13 @@ impl MobileSession {
 
     pub fn device_name(&self) -> Result<String> {
         Ok(self.lock_inner()?.engine.meta.device_name.clone())
+    }
+
+    /// Changes only this device's passphrase, retaining biometric enrollment.
+    pub fn change_passphrase(&self, current: String, new_passphrase: String) -> Result<()> {
+        let current = Zeroizing::new(current);
+        let new_passphrase = Zeroizing::new(new_passphrase);
+        self.replace_passphrase(&current, &new_passphrase, KdfParams::DEFAULT)
     }
 
     pub fn check_passphrase(&self, passphrase: String) -> Result<bool> {

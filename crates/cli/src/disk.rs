@@ -807,6 +807,25 @@ impl Unlocked {
         })
     }
 
+    /// The daemon serializes changes with its transition lock. Run both KDFs
+    /// outside the store mutex, then commit with the latest vault anchors.
+    pub fn change_passphrase(
+        &self,
+        current: &[u8],
+        new_passphrase: &[u8],
+        params: KdfParams,
+    ) -> Result<()> {
+        let slots = self.inner().local.slots.clone();
+        if *open_slot(&slots, current)? != *self.root {
+            return Err(Error::WrongPassphrase);
+        }
+        let replacement =
+            passphrase_slot(&KdfHeader::generate(params)?, new_passphrase, &self.root)?;
+        // Biometric unlock wraps the same root in a separate file. Future
+        // passphrase checks take their snapshot from the committed local state.
+        self.commit_device(&mut self.inner(), &replacement)
+    }
+
     /// Wraps the root under `key`, beside the opaque platform `token`,
     /// replacing any earlier biometric slot.
     pub fn set_biometric(&self, key: &[u8; KEY_LEN], token: &[u8]) -> Result<()> {

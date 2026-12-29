@@ -20,7 +20,9 @@ and support for `SiteLink` without a provider account. Browser 1,000,008
 adds diagnostic notices, the password exchange and an optional `EntrySignIn`
 account. Daemon 1,000,050 and browser 1,000,009 add the enrolled native
 `browser-passkey` approval flow, including pending-ceremony discovery,
-single-use redemption and a terminal browser report. Run
+single-use redemption and a terminal browser report.
+Daemon 1,000,051 adds `ChangePassphrase` for the unlocked device only.
+The browser protocol stays at 1,000,009. Run
 `python3 scripts/test-proto-drift.py` when changing the allowlist.
 
 Start with the pre-flight, which fetches, checks the `dev` mirror can

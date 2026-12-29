@@ -1425,6 +1425,49 @@ fn passphrase_from_stdin_or_env_only() {
     assert_eq!(a.state(), "unlocked");
 }
 
+#[test]
+fn change_passphrase_from_stdin_only_changes_the_unlocked_device() {
+    let device = Device::new();
+    device.run(&["init", "--device-name", "alpha"]);
+    let item = new(&device, &["login", "url=github.com", "password=kept"]);
+    let change = &["passphrase", "--passphrase-stdin"];
+    assert!(device.fail(&["passphrase"]).contains("--passphrase-stdin"));
+    assert!(
+        !device
+            .try_run(&["passwd", "unexpected-argument"])
+            .status
+            .success()
+    );
+    for input in ["", "\nnew\n", "old\n", "old\n\n", "  \nnew\n", "old\n  \n"] {
+        let (ok, _, err) = piped(&device, change, input);
+        assert!(!ok && err.contains("passphrase") && !err.contains("wrong passphrase"));
+    }
+    let (ok, out, err) = piped(&device, change, "wrong-current\nreplacement value\n");
+    assert!(!ok && err.contains("wrong passphrase"));
+    assert!(!err.contains("wrong-current") && !err.contains("replacement value") && out.is_empty());
+    device.run(&["lock"]);
+    let input = format!("{PASSPHRASE}\r\n replacement value \r\n");
+    assert_eq!(piped_code(&device, change, &input).0, 3);
+    device.run(&["unlock"]);
+    let (ok, out, err) = piped(&device, &["passwd", "--passphrase-stdin"], &input);
+    assert!(ok && out.contains("passphrase changed") && err.is_empty());
+    let activity = device.run(&["activity", "--json"]);
+    for secret in [PASSPHRASE, "wrong-current", "replacement value"] {
+        assert!(!out.contains(secret) && !activity.contains(secret));
+    }
+    device.run(&["lock"]);
+    assert!(device.fail(&["unlock"]).contains("wrong passphrase"));
+    assert!(
+        piped(
+            &device,
+            &["unlock", "--passphrase-stdin"],
+            " replacement value \n"
+        )
+        .0
+    );
+    assert_eq!(device.run(&["get", &item]), "kept\n");
+}
+
 /// The short id `new` prints.
 fn new(device: &Device, args: &[&str]) -> String {
     let out = device.run(&[&["new"], args].concat());

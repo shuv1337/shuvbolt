@@ -38,3 +38,12 @@ assert not check(command, passkey_cmd)
 assert check(command, passkey_cmd + "\n+vault: Option<String>,")
 assert check("daemon/wire.rs", passkey_cmd)
 assert check(command, passkey_cmd.replace("purpose: String", "item: String"))
+
+change = "+ChangePassphrase {\n+ current: Secret,\n+ new_passphrase: Secret,\n+},"
+assert not check(command, change)
+assert not check(command, "+| Self::ChangePassphrase { .. }")
+assert not check(command, '+Self::ChangePassphrase { .. } => "change-passphrase",')
+assert check(command, change.replace("Secret", "String", 1))
+assert check(command, change.replace("new_passphrase: Secret", "new_passphrase: String"))
+assert check(command, change + "\n+unrelated: bool,")
+assert check("browser.rs", change)

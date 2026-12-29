@@ -151,6 +151,42 @@ impl Daemon {
         result
     }
 
+    async fn change_passphrase(
+        &self,
+        current: crate::protocol::Secret,
+        new_passphrase: crate::protocol::Secret,
+    ) -> Result<()> {
+        let _transition = self.transition.lock().await;
+        let store = self.with(|s| Ok(s.store.clone()))?;
+        if new_passphrase.expose().is_empty() {
+            bail!("the passphrase cannot be empty");
+        }
+        let params = self.kdf;
+        let turn = self.guesses.turn()?;
+        let changed = tokio::task::spawn_blocking(move || {
+            store.change_passphrase(
+                current.expose().as_bytes(),
+                new_passphrase.expose().as_bytes(),
+                params,
+            )
+        })
+        .await?;
+        match &changed {
+            Ok(()) => turn.settle(true),
+            Err(crate::disk::Error::WrongPassphrase) => turn.settle(false),
+            Err(_) => drop(turn),
+        }
+        changed?;
+        // A previous passkey verification must not carry over to the new
+        // passphrase. Keep the biometric token and its authenticated age.
+        if let Some(session) = crate::lock(&self.session).as_mut() {
+            session.passkey_verified_at.clear();
+        }
+        *crate::lock(&self.biometric_cooldown_until) = None;
+        self.clear_unconfirmed_screen_lock();
+        Ok(())
+    }
+
     pub(super) async fn run(self: Arc<Self>, command: Command, ctx: &ReqCtx<'_>) -> Result<Reply> {
         match command {
             Command::Status => Ok(Reply::Status(Box::new(self.status()))),
@@ -178,6 +214,13 @@ impl Daemon {
                 } else {
                     Reply::Unlocked { migrated }
                 })
+            }
+            Command::ChangePassphrase {
+                current,
+                new_passphrase,
+            } => {
+                self.change_passphrase(current, new_passphrase).await?;
+                Ok(Reply::Done)
             }
             Command::UnlockBiometric { timeout_secs } => {
                 let caller_pid = (ctx.caller.pid != 0).then_some(ctx.caller.pid);

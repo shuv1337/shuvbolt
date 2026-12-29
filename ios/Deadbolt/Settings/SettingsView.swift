@@ -32,6 +32,7 @@ struct SettingsView: View {
     /// snap back under the Face ID prompt.
     @State private var faceIDPending: Bool?
     @State private var faceIDError: String?
+    @State private var changingPassphrase = false
     @State private var autofill: Bool?
     @State private var autofillBusy = false
     /// iOS declined (or rate-limited) the in-app prompt: offer Settings instead.
@@ -60,6 +61,7 @@ struct SettingsView: View {
             deviceSection
         }
         .navigationTitle("Settings")
+        .sheet(isPresented: $changingPassphrase) { ChangePassphraseSheet() }
         .toolbar { ToolbarItem(placement: .topBarLeading) { VaultMenu() } }
         .task(id: model.revision) { await load() }
         .onChange(of: model.selectedVault?.name, initial: true) { _, name in
@@ -296,6 +298,7 @@ struct SettingsView: View {
             Picker("Auto-lock", selection: Binding(get: { model.autoLock }, set: { model.setAutoLock($0) })) {
                 ForEach(AutoLockTimeout.allCases) { Text($0.title).tag($0) }
             }
+            Button("Change passphrase…") { changingPassphrase = true }
             Button("Lock now") { model.lock() }
         } header: {
             Text("Locking")

@@ -753,6 +753,12 @@
     "Cancel" : {
 
     },
+    "Change passphrase" : {
+
+    },
+    "Change passphrase…" : {
+
+    },
     "Change password" : {
 
     },
@@ -793,6 +799,9 @@
 
     },
     "Code: %@" : {
+
+    },
+    "Confirm new passphrase" : {
 
     },
     "Connect" : {
@@ -883,6 +892,9 @@
 
     },
     "Shuvbolt supports time-based codes only. This one counts up each time it's used (HOTP)." : {
+
+    },
+    "Current passphrase" : {
 
     },
     "Delete" : {
@@ -1235,6 +1247,9 @@
 
     },
     "New login" : {
+
+    },
+    "New passphrase" : {
 
     },
     "New vault" : {
@@ -1677,7 +1692,13 @@
     "The site no longer lists this passkey, so it can't be used to sign in." : {
 
     },
+    "The new passphrases don’t match." : {
+
+    },
     "This applies to every device in this vault. Passkeys you keep appear as separate items." : {
+
+    },
+    "This changes the passphrase on this device only. Use at least 8 characters." : {
 
     },
     "This %@" : {
