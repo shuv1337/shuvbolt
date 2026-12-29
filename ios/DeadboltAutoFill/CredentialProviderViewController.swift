@@ -8,6 +8,8 @@ final class CredentialProviderViewController: ASCredentialProviderViewController
     private var hosted: UIViewController?
     private var requestToken: UInt64 = 0
     private var completedToken: UInt64 = 0
+    // iOS can call prepare before the sheet appears. Defer Face ID until
+    // viewDidAppear so LAContext.evaluatePolicy can present its prompt.
     private var presentationGate = AutoFillPresentationGate()
     private var autoUnlockAction: (token: UInt64, run: @MainActor () async -> Void)?
     private var autoUnlockTask: Task<Void, Never>?

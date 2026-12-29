@@ -109,6 +109,7 @@ final class AutoLockTests: XCTestCase {
         XCTAssertEqual(Biometrics.failure(code: .userCancel, message: nil), .cancelled)
         XCTAssertEqual(Biometrics.failure(code: .systemCancel, message: nil), .interrupted)
         XCTAssertEqual(Biometrics.failure(code: .appCancel, message: nil), .interrupted)
+        XCTAssertEqual(Biometrics.failure(code: .notInteractive, message: nil), .notInteractive)
         XCTAssertEqual(Biometrics.failure(code: .notInteractive, message: "User interaction required."), .notInteractive)
         XCTAssertEqual(Biometrics.failure(code: .biometryLockout, message: "Locked out."), .failed("Locked out."))
         XCTAssertEqual(Biometrics.failure(code: .biometryNotEnrolled, message: "Not enrolled."), .failed("Not enrolled."))
