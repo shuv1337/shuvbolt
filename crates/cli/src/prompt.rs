@@ -71,6 +71,29 @@ pub fn passphrase(from_stdin: bool, confirm: bool) -> Result<Zeroizing<String>> 
     Ok(passphrase)
 }
 
+/// Passphrase changes always take both values explicitly, ignoring the
+/// single-passphrase environment variable even on a terminal.
+pub fn passphrase_change(from_stdin: bool) -> Result<(Zeroizing<String>, Zeroizing<String>)> {
+    if from_stdin {
+        let current =
+            passphrase(true, false).context("expected the current passphrase on line 1")?;
+        let new = passphrase(true, false).context("expected the new passphrase on line 2")?;
+        if current.trim().is_empty() || new.trim().is_empty() {
+            bail!("the current and new passphrases cannot be blank");
+        }
+        return Ok((current, new));
+    }
+    if !interactive() {
+        bail!("use --passphrase-stdin with the current and new passphrases on separate lines");
+    }
+    let current = prompt_password("Current passphrase: ")?;
+    if current.is_empty() {
+        bail!("the current passphrase cannot be empty");
+    }
+    let new = new_passphrase("New passphrase", "Confirm new passphrase")?;
+    Ok((current, new))
+}
+
 fn prompt_password(prompt: impl std::fmt::Display) -> Result<Zeroizing<String>> {
     #[cfg(windows)]
     let _guard = deadbolt_os::console::ConsoleModeGuard::acquire();

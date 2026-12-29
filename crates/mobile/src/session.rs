@@ -34,7 +34,7 @@ use crate::approve::ApprovalState;
 use crate::net::MobileNet;
 use crate::pair::{self, JoinCleanupState, QrInvite};
 use crate::remote::run_async;
-use crate::store::{KdfParams, MobileStore, random_key};
+use crate::store::{KdfParams, MobileStore, PassphraseChange, random_key};
 use crate::types::*;
 
 /// AutoFill `ViewerKeyBundle` TTL: 30 days, refreshed on every foreground repack.
@@ -600,6 +600,60 @@ impl MobileSession {
         self.run_net_until(expected_gen, Instant::now() + budget, fut)
     }
 
+    pub(crate) fn prepare_passphrase_change(
+        &self,
+        current: &str,
+        new_passphrase: &str,
+        params: KdfParams,
+    ) -> Result<(u64, PassphraseChange)> {
+        let (store, slots, g) = {
+            let (s, g) = self.lock_gen()?;
+            (s.store.clone(), s.store.passphrase_slots(), g)
+        };
+        check_new_passphrase(new_passphrase)?;
+        let change = store.prepare_passphrase_change(
+            slots,
+            current.as_bytes(),
+            new_passphrase.as_bytes(),
+            params,
+            || {
+                if *self.state.cancel.borrow() || self.state.generation.load(Ordering::SeqCst) != g
+                {
+                    return Err(MobileError::Locked);
+                }
+                Ok(())
+            },
+        )?;
+        Ok((g, change))
+    }
+
+    pub(crate) fn commit_passphrase_change(
+        &self,
+        (g, change): (u64, PassphraseChange),
+    ) -> Result<()> {
+        self.commit_gen(g)?.store.commit_passphrase_change(change)
+    }
+
+    fn replace_passphrase(
+        &self,
+        current: &str,
+        new_passphrase: &str,
+        params: KdfParams,
+    ) -> Result<()> {
+        let change = self.prepare_passphrase_change(current, new_passphrase, params)?;
+        self.commit_passphrase_change(change)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn change_passphrase_with_params(
+        &self,
+        current: &str,
+        new_passphrase: &str,
+        params: KdfParams,
+    ) -> Result<()> {
+        self.replace_passphrase(current, new_passphrase, params)
+    }
+
     /// Setup helper taking explicit `KdfParams` (used by fast Rust unit tests).
     pub fn setup_with_params(
         data_dir: &Path,
@@ -803,6 +857,13 @@ impl MobileSession {
 
     pub fn device_name(&self) -> Result<String> {
         Ok(self.lock_inner()?.engine.meta.device_name.clone())
+    }
+
+    /// Changes only this device's passphrase, retaining biometric enrollment.
+    pub fn change_passphrase(&self, current: String, new_passphrase: String) -> Result<()> {
+        let current = Zeroizing::new(current);
+        let new_passphrase = Zeroizing::new(new_passphrase);
+        self.replace_passphrase(&current, &new_passphrase, KdfParams::DEFAULT)
     }
 
     pub fn check_passphrase(&self, passphrase: String) -> Result<bool> {

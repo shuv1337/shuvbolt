@@ -151,6 +151,57 @@ impl Daemon {
         result
     }
 
+    async fn change_passphrase(
+        &self,
+        conv: &Conversation,
+        current: crate::protocol::Secret,
+        new_passphrase: crate::protocol::Secret,
+    ) -> Result<()> {
+        let _transition = self.transition.lock().await;
+        let check = self.with(|s| Ok(s.store.passphrase_check()?))?;
+        if new_passphrase.expose().is_empty() {
+            bail!("the passphrase cannot be empty");
+        }
+        let params = self.kdf;
+        let turn = self.guesses.turn()?;
+        // A blocking task can outlive an aborted connection. Give it only
+        // the snapshot, never the store that can commit the replacement.
+        let prepared = tokio::task::spawn_blocking(move || {
+            check.prepare_change(
+                current.expose().as_bytes(),
+                new_passphrase.expose().as_bytes(),
+                params,
+            )
+        })
+        .await?;
+        let change = match prepared {
+            Ok(change) => change,
+            Err(error) => {
+                if matches!(error, crate::disk::Error::WrongPassphrase) {
+                    turn.settle(false);
+                }
+                return Err(error.into());
+            }
+        };
+        if *conv.closed.borrow() {
+            return Err(super::fail(
+                ErrorCode::Cancelled,
+                "the request was cancelled",
+            ));
+        }
+        // No await between publication and invalidating old verification.
+        self.with(|s| {
+            s.store.commit_passphrase_change(change)?;
+            s.passphrase_generation += 1;
+            s.passkey_verified_at.clear();
+            Ok(())
+        })?;
+        turn.settle(true);
+        *crate::lock(&self.biometric_cooldown_until) = None;
+        self.clear_unconfirmed_screen_lock();
+        Ok(())
+    }
+
     pub(super) async fn run(self: Arc<Self>, command: Command, ctx: &ReqCtx<'_>) -> Result<Reply> {
         match command {
             Command::Status => Ok(Reply::Status(Box::new(self.status()))),
@@ -178,6 +229,14 @@ impl Daemon {
                 } else {
                     Reply::Unlocked { migrated }
                 })
+            }
+            Command::ChangePassphrase {
+                current,
+                new_passphrase,
+            } => {
+                self.change_passphrase(ctx.conv, current, new_passphrase)
+                    .await?;
+                Ok(Reply::Done)
             }
             Command::UnlockBiometric { timeout_secs } => {
                 let caller_pid = (ctx.caller.pid != 0).then_some(ctx.caller.pid);

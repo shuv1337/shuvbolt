@@ -42,6 +42,118 @@ fn mobile_stays_free_of_desktop_gui_deps() {
 }
 
 #[test]
+fn locking_before_passphrase_commit_keeps_the_old_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().display().to_string();
+    let session = test_session(dir.path(), "iPhone");
+    let change = session
+        .prepare_passphrase_change(
+            PASS,
+            "violet crystal glacier lemon 478",
+            crate::KdfParams::FAST_TEST,
+        )
+        .unwrap();
+    session.lock();
+    assert_eq!(
+        session.commit_passphrase_change(change),
+        Err(MobileError::Locked)
+    );
+    assert_eq!(
+        session.change_passphrase(PASS.into(), "weak".into()),
+        Err(MobileError::Locked)
+    );
+    MobileSession::unlock_passphrase(path, PASS.into())
+        .unwrap()
+        .lock();
+}
+
+#[test]
+fn concurrent_passphrase_changes_cannot_overwrite_the_winner() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = test_session(dir.path(), "iPhone");
+    let fast = crate::KdfParams::FAST_TEST;
+    let stale = session
+        .prepare_passphrase_change(PASS, "violet crystal glacier lemon 478", fast)
+        .unwrap();
+    let winner = "otter coral twilight horizon 785";
+    session
+        .change_passphrase_with_params(PASS, winner, fast)
+        .unwrap();
+    assert!(matches!(
+        session.commit_passphrase_change(stale),
+        Err(MobileError::Conflict { .. })
+    ));
+    assert!(session.check_passphrase(winner.into()).unwrap());
+}
+
+#[test]
+fn passphrase_change_preserves_items_and_biometric_enrollment() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().display().to_string();
+    let session = test_session(dir.path(), "iPhone");
+    session.create_vault("personal".into()).unwrap();
+    let login = session
+        .create_item(
+            None,
+            "login".into(),
+            Some("Example".into()),
+            vec![field("password", "retained")],
+            false,
+            vec![],
+        )
+        .unwrap();
+    let enrolled = session.enroll_biometric(b"face-id".to_vec()).unwrap();
+    session.commit_biometric(enrolled.slot_id).unwrap();
+    let blocks = FsBlocks::open(dir.path().join("device")).unwrap();
+    let slots = || deadbolt_pack::local::peek_slots(&blocks).unwrap().unwrap();
+    let before = slots();
+    let new = "otter coral twilight horizon 785";
+    let fast = crate::KdfParams::FAST_TEST;
+    assert!(matches!(
+        session.change_passphrase(PASS.into(), "short".into()),
+        Err(MobileError::InvalidInput { .. })
+    ));
+    assert_eq!(
+        session.change_passphrase("wrong".into(), new.into()),
+        Err(MobileError::WrongPassphrase)
+    );
+    assert_eq!(slots(), before);
+    session.lock();
+    assert_eq!(
+        session.change_passphrase(PASS.into(), new.into()),
+        Err(MobileError::Locked)
+    );
+    let session = MobileSession::unlock_passphrase(path.clone(), PASS.into()).unwrap();
+    session
+        .change_passphrase_with_params(PASS, new, fast)
+        .unwrap();
+    assert_ne!(slots(), before);
+    assert!(!session.check_passphrase(PASS.into()).unwrap());
+    assert!(session.check_passphrase(new.into()).unwrap());
+    session.lock();
+
+    assert!(matches!(
+        MobileSession::unlock_passphrase(path.clone(), PASS.into()),
+        Err(MobileError::WrongPassphrase)
+    ));
+    let session = MobileSession::unlock_passphrase(path.clone(), new.into()).unwrap();
+    let reopened = session.get_item(None, login.id.clone(), false).unwrap();
+    assert!(
+        reopened
+            .fields
+            .iter()
+            .any(|f| f.name == "password" && f.value == "retained")
+    );
+    session.lock();
+    let session = MobileSession::unlock_biometric(path, enrolled.wrapping_key).unwrap();
+    assert!(session.check_passphrase(new.into()).unwrap());
+    assert_eq!(
+        session.get_item(None, login.id, false).unwrap().label,
+        "Example"
+    );
+}
+
+#[test]
 fn setup_biometric_lock_zeroization_and_item_crud_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().display().to_string();

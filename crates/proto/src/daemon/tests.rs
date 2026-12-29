@@ -565,6 +565,13 @@ fn every_command_has_a_policy() {
     };
     assert!(setup.carries_client_secret());
     assert!(!format!("{setup:?}").contains("hunter22"));
+
+    let change = Command::ChangePassphrase {
+        current: Secret::new("old-test-value"),
+        new_passphrase: Secret::new("new-test-value"),
+    };
+    assert!(change.carries_client_secret());
+    assert!(!format!("{change:?}").contains("test-value"));
 }
 
 /// A client's span joins the daemon's trace through `Request.trace`: the

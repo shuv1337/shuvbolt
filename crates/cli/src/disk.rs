@@ -807,6 +807,16 @@ impl Unlocked {
         })
     }
 
+    /// Publish only a replacement prepared from the current slot. Preserve
+    /// the latest vault anchors and the separate biometric enrollment.
+    pub fn commit_passphrase_change(&self, change: PassphraseChange) -> Result<()> {
+        let mut inner = self.inner();
+        if inner.local.slots != change.slots {
+            return Err(Error::WrongPassphrase);
+        }
+        self.commit_device(&mut inner, &change.replacement)
+    }
+
     /// Wraps the root under `key`, beside the opaque platform `token`,
     /// replacing any earlier biometric slot.
     pub fn set_biometric(&self, key: &[u8; KEY_LEN], token: &[u8]) -> Result<()> {
@@ -895,7 +905,30 @@ pub struct PassphraseCheck {
     root: SecretKey,
 }
 
+/// Sealed slots only. Preparing a change cannot modify the open device.
+pub struct PassphraseChange {
+    slots: Vec<u8>,
+    replacement: Vec<u8>,
+}
+
 impl PassphraseCheck {
+    pub fn prepare_change(
+        self,
+        current: &[u8],
+        new_passphrase: &[u8],
+        params: KdfParams,
+    ) -> Result<PassphraseChange> {
+        if *open_slot(&self.slots, current)? != *self.root {
+            return Err(Error::WrongPassphrase);
+        }
+        let replacement =
+            passphrase_slot(&KdfHeader::generate(params)?, new_passphrase, &self.root)?;
+        Ok(PassphraseChange {
+            slots: self.slots,
+            replacement,
+        })
+    }
+
     /// Whether `passphrase` opens the open device's slot. Runs the KDF.
     pub fn matches(&self, passphrase: &[u8]) -> bool {
         open_slot(&self.slots, passphrase).is_ok_and(|root| *root == *self.root)

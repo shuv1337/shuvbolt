@@ -83,6 +83,28 @@ final class FFITests: XCTestCase {
         XCTAssertEqual(try again.listVaults().map(\.id), [vault])
     }
 
+    func testChangePassphraseKeepsBiometricUnlock() throws {
+        let session = try MobileSession.setup(dataDir: path, passphrase: Self.passphrase, deviceName: "Test iPhone")
+        let device = try session.deviceId()
+        let enrollment = try session.enrollBiometric(token: Data("test-biometry".utf8))
+        try session.commitBiometric(slotId: enrollment.slotId)
+        let replacement = "lighthouse apricot voyage zephyr 378"
+        XCTAssertThrowsError(try session.changePassphrase(current: "wrong", newPassphrase: replacement)) {
+            XCTAssertEqual($0 as? MobileError, .WrongPassphrase)
+        }
+        try session.changePassphrase(current: Self.passphrase, newPassphrase: replacement)
+        session.lock()
+        XCTAssertThrowsError(try MobileSession.unlockPassphrase(dataDir: path, passphrase: Self.passphrase)) {
+            XCTAssertEqual($0 as? MobileError, .WrongPassphrase)
+        }
+        let reopened = try MobileSession.unlockPassphrase(dataDir: path, passphrase: replacement)
+        XCTAssertEqual(try reopened.deviceId(), device)
+        reopened.lock()
+        let biometric = try MobileSession.unlockBiometric(dataDir: path, wrappingKey: enrollment.wrappingKey)
+        XCTAssertEqual(try biometric.deviceId(), device)
+        biometric.lock()
+    }
+
     func testASoleVaultIsDeletedOnlyWhenAsked() throws {
         let session = try MobileSession.setup(dataDir: path, passphrase: Self.passphrase, deviceName: "Test iPhone")
         let vault = try session.createVault(name: "personal").vault

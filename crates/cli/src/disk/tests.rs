@@ -50,6 +50,65 @@ fn the_passphrase_opens_the_device_and_nothing_else_does() {
 }
 
 #[test]
+fn changing_passphrase_rewraps_only_the_device_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let store = init_with_params(path, b"old", &[7; 32], FAST).unwrap();
+    store.meta_set("cli/name", b"laptop").unwrap();
+    let key = generate_biometric_key().unwrap();
+    store.set_biometric(&key, b"token").unwrap();
+    let before = store.inner().local.token;
+    let slots = store.inner().local.slots.clone();
+    assert!(matches!(
+        store
+            .passphrase_check()
+            .unwrap()
+            .prepare_change(b"wrong", b"new", FAST),
+        Err(Error::WrongPassphrase)
+    ));
+    assert_eq!(store.inner().local.token, before);
+    assert_eq!(store.inner().local.slots, slots);
+    drop(store);
+
+    let store = unlock(path, b"old").unwrap();
+    let prepare = |new: &[u8]| {
+        store
+            .passphrase_check()
+            .unwrap()
+            .prepare_change(b"old", new, FAST)
+            .unwrap()
+    };
+    let stale = prepare(b"loser");
+    let change = prepare(b"new");
+    assert_eq!(store.inner().local.token, before);
+    store.commit_passphrase_change(change).unwrap();
+    assert!(matches!(
+        store.commit_passphrase_change(stale),
+        Err(Error::WrongPassphrase)
+    ));
+    let after = store.inner().local.token;
+    assert_eq!(after.seq, before.seq + 1);
+    assert_eq!(after.prev_mac, before.cur_mac);
+    let check = store.passphrase_check().unwrap();
+    assert!(read_slot(&slots).unwrap().0 != read_slot(&check.slots).unwrap().0);
+    assert!(!check.matches(b"old"));
+    assert!(check.matches(b"new"));
+    drop(store);
+    assert!(matches!(unlock(path, b"old"), Err(Error::WrongPassphrase)));
+    let store = unlock(path, b"new").unwrap();
+    assert_eq!(store.device_seed(), &[7; 32]);
+    assert_eq!(&**store.meta_get("cli/name").unwrap().unwrap(), b"laptop");
+    assert_eq!(
+        store.biometric_token().unwrap().as_deref(),
+        Some(b"token".as_slice())
+    );
+    drop(store);
+    let store = unlock_biometric(path, &key).unwrap();
+    assert_eq!(store.device_seed(), &[7; 32]);
+    assert!(store.passphrase_check().unwrap().matches(b"new"));
+}
+
+#[test]
 fn frames_and_vault_state_persist_per_vault() {
     let dir = tempfile::tempdir().unwrap();
     let store = init_with_params(dir.path(), b"pass", &[7; 32], FAST).unwrap();

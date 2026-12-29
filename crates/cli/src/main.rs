@@ -20,6 +20,7 @@ mod mcp;
 // DELETABLE(v1-migrate): remove once existing v1 users have migrated to v2.
 mod migrate;
 mod mobile_pair;
+mod passphrase;
 mod prompt;
 mod receive;
 mod recovery;
@@ -71,7 +72,8 @@ if the daemon refused the request."
 )]
 struct Cli {
     /// Read the passphrase from the first line of stdin instead of
-    /// DEADBOLT_PASSPHRASE (init, join, unlock).
+    /// DEADBOLT_PASSPHRASE (init, join, unlock). For passphrase, read two
+    /// lines (current, then new).
     #[arg(long, global = true)]
     passphrase_stdin: bool,
     /// Vault to act on (default: this device's default vault).
@@ -130,6 +132,10 @@ enum Commands {
     /// Manage vaults.
     #[command(subcommand)]
     Vault(VaultCommand),
+    /// Change this device's passphrase while unlocked. With --passphrase-stdin,
+    /// supply the current passphrase on line 1 and the new one on line 2.
+    #[command(visible_alias = "passwd")]
+    Passphrase,
     /// Unlock the store.
     Unlock {
         /// Lock again after this long without a shuvbolt command (30s, 15m,
@@ -1035,7 +1041,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             // Refuse a bad name before setting up the device or asking to unlock it.
             deadbolt_engine::state::check_vault_name(&name)?;
             if !status.initialized {
-                setup(&paths, device_name, from_stdin).await?;
+                passphrase::setup(&paths, device_name, from_stdin).await?;
             }
             let (vault, recovery_kit) = request(&paths, Command::VaultCreate { name }, from_stdin)
                 .await?
@@ -1163,6 +1169,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 }
             }
         }
+        Commands::Passphrase => passphrase::change(&paths, from_stdin).await?,
         Commands::Unlock { timeout } => {
             let timeout_secs = match timeout {
                 Some(text) => Some(config::parse_timeout(&text)?.map_or(0, |d| d.as_secs().max(1))),
@@ -1234,20 +1241,6 @@ async fn run(cli: Cli) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
-}
-
-async fn setup(paths: &Paths, device_name: Option<String>, from_stdin: bool) -> Result<()> {
-    let passphrase = prompt::passphrase(from_stdin, true)?;
-    let device_name = prompt::device_name(device_name);
-    client::simple(
-        paths,
-        Command::Setup {
-            passphrase: passphrase.into(),
-            device_name,
-        },
-    )
-    .await?;
-    Ok(())
 }
 
 /// Unlocks, returning the vaults it moved from a v1 store first

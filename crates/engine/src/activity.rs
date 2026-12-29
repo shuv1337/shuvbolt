@@ -45,6 +45,7 @@ pub fn tier(command: &Command) -> Tier {
         | C::BrowserWatch => Tier::Always,
         C::Setup { .. }
         | C::Unlock { .. }
+        | C::ChangePassphrase { .. }
         | C::UnlockBiometric { .. }
         | C::TouchIdSet { .. }
         | C::TouchIdWatchEnable

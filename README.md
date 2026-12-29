@@ -63,6 +63,12 @@ To pair another device, run `shuvbolt devices add` or open **Devices › Add dev
 on an enrolled device. Enter the code in **Join** or run `shuvbolt join <code>`
 on the new device. A code works once, for five minutes.
 
+To change the passphrase on this device, unlock it and run
+`shuvbolt passphrase` (alias `passwd`). For automation, use
+`shuvbolt passphrase --passphrase-stdin` with the current passphrase on the
+first line and the new one on the second. On iOS, choose **Settings › Locking ›
+Change passphrase…**. Biometric enrollment and other devices stay unchanged.
+
 ## Browser extension
 
 Build with Bun, the `wasm32-unknown-unknown` Rust target, and the version of

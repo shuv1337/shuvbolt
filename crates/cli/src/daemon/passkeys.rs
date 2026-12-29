@@ -75,6 +75,24 @@ impl Session {
         }
     }
 
+    /// The KDF releases its guess turn before the ceremony records grace.
+    /// Check for rotation under the same session lock as the cache write.
+    pub(super) fn finish_passkey_verification(
+        &mut self,
+        vault: VaultId,
+        generation: u64,
+        grace: Duration,
+    ) -> Result<()> {
+        if generation != self.passphrase_generation {
+            return Err(fail(
+                ErrorCode::Cancelled,
+                "the passphrase changed during verification",
+            ));
+        }
+        self.record_passkey_verification(vault, grace);
+        Ok(())
+    }
+
     pub(super) fn check_passkey_epoch(&self, epoch: u64) -> Result<()> {
         if self.epoch != epoch {
             return Err(fail(
@@ -151,7 +169,7 @@ impl Daemon {
                         &user_name,
                         &exclude,
                     )?;
-                    Ok((new, (s.epoch, s.resolve(None)?)))
+                    Ok((new, (s.epoch, s.resolve(None)?, s.passphrase_generation)))
                 })?;
                 new.display_name = user_text(&user_display_name);
                 let reason = format!("save a passkey for {}", new.rp_id);
@@ -195,7 +213,8 @@ impl Daemon {
             } => {
                 let rp = self::rp_id(&origin, rp_id.as_deref())?;
                 webauthn::challenge(&challenge)?;
-                let target = self.with(|s| Ok((s.epoch, find(s, &passkey, &rp)?.0)))?;
+                let target = self
+                    .with(|s| Ok((s.epoch, find(s, &passkey, &rp)?.0, s.passphrase_generation)))?;
                 let reason = format!("sign in to {rp} with a passkey");
                 let verified = self
                     .verify_passkey(ctx, verify, &reason, passphrase, target, fresh_verification)
@@ -240,7 +259,7 @@ impl Daemon {
         verify: Verify,
         reason: &str,
         passphrase: Option<Secret>,
-        (epoch, vault): (u64, VaultId),
+        (epoch, vault, generation): (u64, VaultId, u64),
         fresh_verification: bool,
     ) -> Result<bool> {
         if verify == Verify::Discouraged {
@@ -270,8 +289,7 @@ impl Daemon {
         if verified {
             self.with(|s| {
                 s.check_passkey_epoch(epoch)?;
-                s.record_passkey_verification(vault, self.passkey_verify_grace());
-                Ok(())
+                s.finish_passkey_verification(vault, generation, self.passkey_verify_grace())
             })?;
         }
         Ok(verified)
@@ -359,8 +377,9 @@ impl Daemon {
                 }
                 return Ok(false);
             };
-            let check = self.with(|s| Ok(s.store.passphrase_check()?))?;
             let turn = self.guesses.turn()?;
+            // Snapshot the slot only after taking the turn shared with passphrase changes.
+            let check = self.with(|s| Ok(s.store.passphrase_check()?))?;
             // The KDF runs to completion under this turn: dropping it midway
             // would refund a guess the backoff has already counted.
             let right =
