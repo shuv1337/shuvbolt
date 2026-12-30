@@ -1,9 +1,8 @@
 # Private Shuvbolt iOS releases
 
-Run from the repository root on `shuvbot` at the clean, reviewed `shuv/dev`
-revision used to build the artifact. The helper records `HEAD`. This manual
-ad hoc channel at https://ota.shuv.app costs $0 in NoMac time. Xcode Cloud
-and automated fork publishing stay disabled.
+Build from the repository root on `shuvbot` at a clean, reviewed `shuv/dev`
+revision. This manual ad hoc channel at https://ota.shuv.app costs $0 in
+NoMac time. Xcode Cloud and automated fork publishing stay disabled.
 
 ## Prepare signing and access
 
@@ -55,31 +54,54 @@ ios-ota-release export-options "$manifest" "$profiles" >/dev/null
 
 ## Archive locally
 
-Use stable Rust with the `aarch64-apple-ios` target, Bun, XcodeGen and
-locally installed signing assets for each target. Set `previous` to the
-highest published Shuvbolt ad hoc build (0 only for the first release).
-Choose an unused higher integer for all targets. Never pass
-`-allowProvisioningUpdates`. The build script adds Rust and Homebrew tools for generation. Keep Xcode's archive and export
-PATH system-only so it uses Apple's rsync.
+Run signing, archiving and export in the logged-in Aqua GUI session on
+`shuvbot`. An unattached headless SSH session can leave `codesign` unable
+to access the Apple Distribution private key in the login keychain.
+
+The project uses automatic signing. Before archiving, verify the Apple
+Development identity and matching local development profiles for all four
+targets in Xcode, or configure manual signing per target. Export uses the
+explicit ad hoc profiles and Apple Distribution certificate. Never pass
+`-allowProvisioningUpdates`.
+
+Use stable Rust with the `aarch64-apple-ios` target, Bun and XcodeGen. Set
+`previous` to the highest published Shuvbolt ad hoc build (0 only for the
+first release). Choose an unused higher integer for all targets. Hold one
+lock through generation and archive. Keep Bun available for generation and
+use the system PATH for Xcode and the release helper's OTA subprocesses.
 
 ```bash
 previous=0  # first release only
 build=4     # example
 archive="$HOME/Library/Developer/Xcode/Archives/Shuvbolt-$build.xcarchive"
 export DEVELOPER_DIR=/Applications/Xcode-27.1.0.app/Contents/Developer
-lock="$HOME/.local/bin/shuvbot-build-lock"
-"$lock" -- env PATH=/usr/bin:/bin:/usr/sbin:/sbin ios/scripts/build.sh --device
-"$lock" -- env PATH=/usr/bin:/bin:/usr/sbin:/sbin /usr/bin/xcodebuild archive \
-  -project ios/Deadbolt.xcodeproj -scheme Deadbolt -configuration Release \
-  -destination 'generic/platform=iOS' -archivePath "$archive" CURRENT_PROJECT_VERSION="$build"
+"$HOME/.local/bin/shuvbot-build-lock" -- /bin/bash -eu -c '
+  export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+  changes=$(git status --porcelain)
+  [[ -z $changes ]] || { echo "Build requires a clean checkout" >&2; exit 1; }
+  sha=$(git rev-parse --verify HEAD)
+  PATH="$HOME/.bun/bin:$PATH" ios/scripts/build.sh --device
+  /usr/bin/xcodebuild archive -project ios/Deadbolt.xcodeproj \
+    -scheme Deadbolt -configuration Release -destination generic/platform=iOS \
+    -archivePath "$1" CURRENT_PROJECT_VERSION="$2"
+  echo "$sha" > "$1.git-sha"
+' shuvbolt-archive "$archive" "$build"
 ```
 
 ## Verify and publish
 
 ```bash
-release=(--devices "$devices" --previous-build "$previous" --archive "$archive" --profiles "$profiles")
+sha=$(cat "$archive.git-sha")
+release=(--devices "$devices" --previous-build "$previous" --git-sha "$sha"
+         --archive "$archive" --profiles "$profiles")
 ios/scripts/ota-release.sh "${release[@]}" --dry-run
 ```
+
+Keep the recorded 40-digit commit SHA with the archive and any exported
+IPA. Pass that SHA for an earlier build, even if the current checkout is
+clean. The helper checks the SHA's format and trusts the supplied value.
+Omit `--git-sha` only for a build of the current `HEAD`. The helper refuses
+that fallback when `git status --porcelain` reports any changes.
 
 The archive dry run checks signatures, device coverage, build numbers and
 the export plan without exporting or uploading. A development-signed archive
