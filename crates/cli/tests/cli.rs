@@ -308,18 +308,70 @@ fn wait(child: &mut Child, timeout: Duration) -> std::process::ExitStatus {
 /// Python relaying stdin to the Unix socket `argv[1]` and its replies to
 /// stdout; stdin's end shuts the socket's write side, as a client hanging up.
 const SOCKET_BRIDGE: &str = r#"
-import socket, sys, threading
+import os, select, socket, sys
 s = socket.socket(socket.AF_UNIX)
 s.connect(sys.argv[1])
-def send():
-    for line in iter(sys.stdin.buffer.readline, b""):
-        s.sendall(line)
-    s.shutdown(socket.SHUT_WR)
-threading.Thread(target=send, daemon=True).start()
-for chunk in iter(lambda: s.recv(65536), b""):
-    sys.stdout.buffer.write(chunk)
-    sys.stdout.buffer.flush()
+readers = [s, 0]
+try:
+    while True:
+        ready, _, _ = select.select(readers, [], [])
+        if s in ready:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            while chunk:
+                chunk = chunk[os.write(1, chunk):]
+        if 0 in ready:
+            chunk = os.read(0, 65536)
+            if chunk:
+                s.sendall(chunk)
+            else:
+                readers.remove(0)
+                s.shutdown(socket.SHUT_WR)
+except OSError:
+    # Either peer can disconnect while the other end is still open.
+    pass
+finally:
+    s.close()
 "#;
+
+#[cfg(unix)]
+#[test]
+fn socket_bridge_exits_quietly_on_disconnect() {
+    for close_stdout in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bridge.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let mut bridge = Command::new("python3")
+            .args(["-c", SOCKET_BRIDGE])
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut connection = None;
+        eventually("the bridge to connect", || {
+            connection = listener.accept().ok();
+            connection.is_some() || bridge.try_wait().unwrap().is_some()
+        });
+        let (mut peer, _) = connection.expect("bridge exited before connecting");
+        if close_stdout {
+            drop(bridge.stdout.take());
+            peer.write_all(b"reply").unwrap();
+        } else {
+            drop(peer);
+        }
+        // try_wait leaves stdin open, so EOF cannot rescue a stuck bridge.
+        let status = wait(&mut bridge, Duration::from_secs(10));
+        let stderr = std::io::read_to_string(bridge.stderr.take().unwrap()).unwrap();
+        assert!(
+            status.success() && stderr.is_empty(),
+            "close_stdout={close_stdout}, {status}: {stderr}"
+        );
+    }
+}
 
 /// Starts `deadbolt devices add` on `inviter` (into `vault`): the process,
 /// its stdout lines after the code, and the code.
@@ -753,7 +805,7 @@ fn a_new_device_asks_for_its_passphrase_last() {
             assert_eq!(reply["type"], "ok", "{reply}");
             assert_eq!(reply["reply"]["vault"]["name"], "personal");
             drop(socket);
-            wait(&mut bridge, Duration::from_secs(30));
+            assert!(wait(&mut bridge, Duration::from_secs(30)).success());
             assert_eq!(b.devices(), ["alpha", "beta"]);
             b.run(&["lock"]);
             let out = b.try_run_stdin(&["unlock", "--passphrase-stdin"], "chosen late\n");
@@ -766,8 +818,7 @@ fn a_new_device_asks_for_its_passphrase_last() {
         } else {
             drop(lines);
             drop(socket);
-            // It may die writing to the reader dropped above: only gone.
-            wait(&mut bridge, Duration::from_secs(30));
+            assert!(wait(&mut bridge, Duration::from_secs(30)).success());
             std::thread::sleep(Duration::from_millis(500));
             assert_eq!(b.state(), "not set up");
             assert!(!b.path("home").join("device").exists());
