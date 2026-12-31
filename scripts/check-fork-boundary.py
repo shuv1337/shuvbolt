@@ -93,10 +93,94 @@ def parse_toml_fallback(text):
             else:
                 break
 
+    escapes = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", '"': '"', "\\": "\\"}
+
+    def append_escape(out):
+        advance()
+        if pos >= length:
+            error("unterminated escape")
+        esc = text[pos]
+        if esc in escapes:
+            out.append(escapes[esc])
+            advance()
+        elif esc in ("u", "U"):
+            digits = 4 if esc == "u" else 8
+            advance()
+            chunk = text[pos:pos + digits]
+            if len(chunk) != digits or any(c not in "0123456789abcdefABCDEF" for c in chunk):
+                error("invalid unicode escape")
+            codepoint = int(chunk, 16)
+            if codepoint > 0x10FFFF or 0xD800 <= codepoint <= 0xDFFF:
+                error("invalid unicode scalar")
+            out.append(chr(codepoint))
+            advance(digits)
+        else:
+            error(f"invalid escape \\{esc}")
+
     def parse_basic_string():
+        if text.startswith('"""', pos):
+            advance(3)
+            if text.startswith("\r\n", pos):
+                advance(2)
+            elif peek() == "\n":
+                advance()
+            out = []
+            while pos < length:
+                ch = text[pos]
+                if ch == '"':
+                    run = 1
+                    while pos + run < length and text[pos + run] == '"':
+                        run += 1
+                    if run >= 3:
+                        if run > 5:
+                            error("too many quotation marks")
+                        out.append('"' * (run - 3))
+                        advance(run)
+                        return "".join(out)
+                    out.append('"' * run)
+                    advance(run)
+                    continue
+                if ch == "\\":
+                    scan = pos + 1
+                    while scan < length and text[scan] in " \t":
+                        scan += 1
+                    if scan < length and text[scan] in "\r\n":
+                        advance(scan - pos)
+                        if peek() == "\r":
+                            if pos + 1 < length and text[pos + 1] == "\n":
+                                advance(2)
+                            else:
+                                error("bare carriage return")
+                        else:
+                            advance()
+                        while pos < length and text[pos] in " \t\r\n":
+                            if text[pos] == "\r":
+                                if pos + 1 < length and text[pos + 1] == "\n":
+                                    advance(2)
+                                else:
+                                    error("bare carriage return")
+                            else:
+                                advance()
+                        continue
+                    append_escape(out)
+                    continue
+                if ch == "\r":
+                    if pos + 1 < length and text[pos + 1] == "\n":
+                        out.append("\n")
+                        advance(2)
+                        continue
+                    error("bare carriage return")
+                if ch == "\n":
+                    out.append("\n")
+                    advance()
+                    continue
+                if forbidden_control(ch):
+                    error("control character in string")
+                out.append(ch)
+                advance()
+            error("unterminated string")
         advance()
         out = []
-        escapes = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", '"': '"', "\\": "\\"}
         while pos < length:
             ch = text[pos]
             if ch == '"':
@@ -105,26 +189,7 @@ def parse_toml_fallback(text):
             if ch in "\r\n":
                 error("newline in single-line string")
             if ch == "\\":
-                advance()
-                if pos >= length:
-                    error("unterminated escape")
-                esc = text[pos]
-                if esc in escapes:
-                    out.append(escapes[esc])
-                    advance()
-                elif esc in ("u", "U"):
-                    digits = 4 if esc == "u" else 8
-                    advance()
-                    chunk = text[pos:pos + digits]
-                    if len(chunk) != digits or any(c not in "0123456789abcdefABCDEF" for c in chunk):
-                        error("invalid unicode escape")
-                    codepoint = int(chunk, 16)
-                    if codepoint > 0x10FFFF or 0xD800 <= codepoint <= 0xDFFF:
-                        error("invalid unicode scalar")
-                    out.append(chr(codepoint))
-                    advance(digits)
-                else:
-                    error(f"invalid escape \\{esc}")
+                append_escape(out)
             else:
                 if forbidden_control(ch):
                     error("control character in string")
@@ -133,6 +198,43 @@ def parse_toml_fallback(text):
         error("unterminated string")
 
     def parse_literal_string():
+        if text.startswith("'''", pos):
+            advance(3)
+            if text.startswith("\r\n", pos):
+                advance(2)
+            elif peek() == "\n":
+                advance()
+            out = []
+            while pos < length:
+                ch = text[pos]
+                if ch == "'":
+                    run = 1
+                    while pos + run < length and text[pos + run] == "'":
+                        run += 1
+                    if run >= 3:
+                        if run > 5:
+                            error("too many quotation marks")
+                        out.append("'" * (run - 3))
+                        advance(run)
+                        return "".join(out)
+                    out.append("'" * run)
+                    advance(run)
+                    continue
+                if ch == "\r":
+                    if pos + 1 < length and text[pos + 1] == "\n":
+                        out.append("\n")
+                        advance(2)
+                        continue
+                    error("bare carriage return")
+                if ch == "\n":
+                    out.append("\n")
+                    advance()
+                    continue
+                if forbidden_control(ch):
+                    error("control character in string")
+                out.append(ch)
+                advance()
+            error("unterminated string")
         advance()
         out = []
         while pos < length:
@@ -151,8 +253,12 @@ def parse_toml_fallback(text):
     def parse_key_part():
         ch = peek()
         if ch == '"':
+            if text.startswith('"""', pos):
+                error("multiline string in key")
             return parse_basic_string()
         if ch == "'":
+            if text.startswith("'''", pos):
+                error("multiline string in key")
             return parse_literal_string()
         start = pos
         while pos < length and (text[pos].isascii() and (text[pos].isalnum() or text[pos] in "_-")):

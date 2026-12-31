@@ -114,6 +114,32 @@ assert parse(control_valid) == expected_control_valid
 if tomllib is not None:
     assert parse(control_valid) == tomllib.loads(control_valid)
 
+multiline_strings = (
+    'basic = """\nhello\nworld"""\n'
+    'escaped = """a\\tb\\nc\\u0041"""\n'
+    'quotes = """a " b "" c""""\n'
+    'continued = """a\\\n    b\\\n\n   c"""\n'
+    "literal = '''\nhello\\nworld'''\n"
+    "literal_quotes = '''a ' b '' c''''\n"
+)
+expected_multiline_strings = {
+    "basic": "hello\nworld",
+    "escaped": "a\tb\ncA",
+    "quotes": 'a " b "" c"',
+    "continued": "abc",
+    "literal": "hello\\nworld",
+    "literal_quotes": "a ' b '' c'",
+}
+assert parse(multiline_strings) == expected_multiline_strings
+if tomllib is not None:
+    assert parse(multiline_strings) == tomllib.loads(multiline_strings)
+
+multiline_crlf = 'basic = """a\r\nb"""\r\nliteral = \'\'\'a\r\nb\'\'\'\r\n'
+expected_multiline_crlf = {"basic": "a\nb", "literal": "a\nb"}
+assert parse(multiline_crlf) == expected_multiline_crlf
+if tomllib is not None:
+    assert parse(multiline_crlf) == tomllib.loads(multiline_crlf)
+
 malformed = [
     '[package]\nname = "unterminated',
     '[package]\nname = \'unterminated',
@@ -126,7 +152,10 @@ malformed = [
     '[features]\ndefault = ["a",,]\n',
     '[package]\nname = @\n',
     '[[bin]]\nname = "a"\n[[bin]\nname = "b"\n',
-    '[dependencies]\nfoo = { bar = 1, }\n',
+    '[dependencies]\nfoo = { bar = 1\n',
+    '[dependencies]\nfoo = { bar = }\n',
+    '[package]\nname = """unterminated\n',
+    "[package]\nname = '''unterminated\n",
     '[package]\nname = "a"\n[package]\nname = "b"\n',
     '[features]\ndefault = []\n[features]\nother = []\n',
     'bin = []\n[[bin]]\nname = "a"\n',
@@ -140,6 +169,8 @@ for codepoint in (*range(0x00, 0x09), 0x0B, 0x0C, *range(0x0E, 0x20), 0x7F):
     malformed.extend([
         f'[package]\nname = "bad{ch}"\n',
         f"[package]\nname = 'bad{ch}'\n",
+        f'[package]\nname = """bad{ch}"""\n',
+        f"[package]\nname = '''bad{ch}'''\n",
         f'# bad{ch}\n[package]\nname = "a"\n',
     ])
 for case in malformed:
