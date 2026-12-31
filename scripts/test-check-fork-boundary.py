@@ -73,6 +73,47 @@ assert parse(edge_cases) == expected_edge_cases
 if tomllib is not None:
     assert parse(edge_cases) == tomllib.loads(edge_cases)
 
+valid_redeclarations = """
+[a.b]
+x = 1
+[a]
+y = 2
+[a.c]
+z = 3
+[[bin]]
+name = "one"
+[bin.meta]
+value = 1
+[[bin]]
+name = "two"
+[bin.meta]
+value = 2
+[features]
+default = ["alpha"]
+nested.one = ["beta"]
+nested.two = ["gamma"]
+"""
+expected_redeclarations = {
+    "a": {"b": {"x": 1}, "y": 2, "c": {"z": 3}},
+    "bin": [
+        {"name": "one", "meta": {"value": 1}},
+        {"name": "two", "meta": {"value": 2}},
+    ],
+    "features": {
+        "default": ["alpha"],
+        "nested": {"one": ["beta"], "two": ["gamma"]},
+    },
+}
+assert parse(valid_redeclarations) == expected_redeclarations
+if tomllib is not None:
+    assert parse(valid_redeclarations) == tomllib.loads(valid_redeclarations)
+
+control_valid = '# tab\tcomment\n[package]\nname = "tab\tok"\nliteral = \'tab\tok\'\nescaped = "\\u007f"\n'
+expected_control_valid = {"package": {"name": "tab\tok", "literal": "tab\tok", "escaped": "\x7f"}}
+assert parse(control_valid) == expected_control_valid
+if tomllib is not None:
+    assert parse(control_valid) == tomllib.loads(control_valid)
+
 malformed = [
     '[package]\nname = "unterminated',
     '[package]\nname = \'unterminated',
@@ -86,7 +127,21 @@ malformed = [
     '[package]\nname = @\n',
     '[[bin]]\nname = "a"\n[[bin]\nname = "b"\n',
     '[dependencies]\nfoo = { bar = 1, }\n',
+    '[package]\nname = "a"\n[package]\nname = "b"\n',
+    '[features]\ndefault = []\n[features]\nother = []\n',
+    'bin = []\n[[bin]]\nname = "a"\n',
+    '[dependencies]\nanyhow = { workspace = true }\n[dependencies.anyhow]\nversion = "1"\n',
+    '[a.b]\nx = 1\n[a.b]\ny = 2\n',
+    '[a]\nb.c = 1\n[a.b]\ny = 2\n',
+    '[[bin]]\nname = "a"\n[bin]\nx = 1\n',
 ]
+for codepoint in (*range(0x00, 0x09), 0x0B, 0x0C, *range(0x0E, 0x20), 0x7F):
+    ch = chr(codepoint)
+    malformed.extend([
+        f'[package]\nname = "bad{ch}"\n',
+        f"[package]\nname = 'bad{ch}'\n",
+        f'# bad{ch}\n[package]\nname = "a"\n',
+    ])
 for case in malformed:
     for parser, label in [(parse, "fallback")] + ([(tomllib.loads, "tomllib")] if tomllib is not None else []):
         try:

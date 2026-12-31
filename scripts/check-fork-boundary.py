@@ -45,9 +45,18 @@ def parse_toml_fallback(text):
         while pos < length and text[pos] in " \t":
             advance()
 
+    def forbidden_control(ch):
+        return (ord(ch) < 0x20 and ch != "\t") or ord(ch) == 0x7F
+
     def skip_comment():
         if peek() == "#":
-            while pos < length and text[pos] != "\n":
+            advance()
+            while pos < length:
+                ch = text[pos]
+                if ch in "\r\n":
+                    break
+                if forbidden_control(ch):
+                    error("control character in comment")
                 advance()
 
     def skip_line_break():
@@ -117,7 +126,7 @@ def parse_toml_fallback(text):
                 else:
                     error(f"invalid escape \\{esc}")
             else:
-                if ord(ch) < 0x20 and ch != "\t":
+                if forbidden_control(ch):
                     error("control character in string")
                 out.append(ch)
                 advance()
@@ -133,7 +142,7 @@ def parse_toml_fallback(text):
                 return "".join(out)
             if ch in "\r\n":
                 error("newline in single-line string")
-            if ord(ch) < 0x20 and ch != "\t":
+            if forbidden_control(ch):
                 error("control character in string")
             out.append(ch)
             advance()
@@ -162,13 +171,30 @@ def parse_toml_fallback(text):
             skip_inline_space()
             parts.append(parse_key_part())
 
+    table_kinds = {}
+    array_kinds = {}
+
+    def new_table(kind):
+        table = {}
+        table_kinds[id(table)] = kind
+        return table
+
+    def new_array(kind):
+        items = []
+        array_kinds[id(items)] = kind
+        return items
+
     def assign(target, key_path, value):
         table = target
         for key in key_path[:-1]:
             if key not in table:
-                table[key] = {}
-            elif not isinstance(table[key], dict):
-                error(f"key {key!r} is not a table")
+                table[key] = new_table("dotted")
+            else:
+                existing = table[key]
+                if not isinstance(existing, dict):
+                    error(f"key {key!r} is not a table")
+                if table_kinds.get(id(existing)) != "dotted":
+                    error(f"cannot redefine namespace {key!r}")
             table = table[key]
         last = key_path[-1]
         if last in table:
@@ -184,7 +210,7 @@ def parse_toml_fallback(text):
             return parse_literal_string()
         if ch == "[":
             advance()
-            items = []
+            items = new_array("static")
             while True:
                 skip_array_space()
                 if peek() == "]":
@@ -203,7 +229,7 @@ def parse_toml_fallback(text):
                 error("expected ',' or ']' in array")
         if ch == "{":
             advance()
-            table = {}
+            table = new_table("inline")
             skip_inline_space()
             if peek() == "}":
                 advance()
@@ -254,34 +280,60 @@ def parse_toml_fallback(text):
             if not skip_line_break():
                 error("unexpected trailing characters")
 
-    def open_table(root, path):
+    def descend_header(root, path):
         table = root
         for key in path:
             if key not in table:
-                table[key] = {}
-            elif not isinstance(table[key], dict):
+                table[key] = new_table("implicit")
+            value = table[key]
+            if isinstance(value, dict):
+                if table_kinds.get(id(value)) == "inline":
+                    error(f"cannot declare table through inline table {key!r}")
+                table = value
+            elif isinstance(value, list):
+                if array_kinds.get(id(value)) != "tables":
+                    error(f"key {key!r} is not a table")
+                if not value:
+                    error(f"array table {key!r} has no entry")
+                table = value[-1]
+            else:
                 error(f"key {key!r} is not a table")
-            table = table[key]
         return table
 
-    def open_array_table(root, path):
-        table = root
-        for key in path[:-1]:
-            if key not in table:
-                table[key] = {}
-            elif not isinstance(table[key], dict):
-                error(f"key {key!r} is not a table")
-            table = table[key]
+    def open_table(root, path):
+        table = descend_header(root, path[:-1])
         key = path[-1]
         if key not in table:
-            table[key] = []
-        elif not isinstance(table[key], list):
-            error(f"key {key!r} is not an array of tables")
-        entry = {}
+            table[key] = new_table("explicit")
+            return table[key]
+        value = table[key]
+        if isinstance(value, dict):
+            if table_kinds.get(id(value)) == "implicit":
+                table_kinds[id(value)] = "explicit"
+                return value
+            error(f"cannot declare table {key!r} twice")
+        if isinstance(value, list):
+            if array_kinds.get(id(value)) == "tables":
+                error(f"cannot declare table {key!r} twice")
+            error(f"cannot overwrite static array {key!r} with a table")
+        error(f"cannot overwrite value {key!r} with a table")
+
+    def open_array_table(root, path):
+        table = descend_header(root, path[:-1])
+        key = path[-1]
+        if key not in table:
+            table[key] = new_array("tables")
+        else:
+            value = table[key]
+            if not isinstance(value, list):
+                error(f"cannot overwrite non-array {key!r} with an array of tables")
+            if array_kinds.get(id(value)) != "tables":
+                error(f"cannot mutate static array {key!r} as an array of tables")
+        entry = new_table("explicit")
         table[key].append(entry)
         return entry
 
-    root = {}
+    root = new_table("root")
     current = root
     while True:
         skip_document_space()
