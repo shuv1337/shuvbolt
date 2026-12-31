@@ -7,14 +7,478 @@ import hashlib
 import json
 import re
 import sys
-import tomllib
 from pathlib import Path
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.9/3.10 on release machines.
+    tomllib = None
 
 ROOT = Path(__file__).resolve().parents[1]
 APP_ID = "dev.shuv.shuvbolt"
 EXTENSION_ID = "jhocodkhpifjndffenppfmdkmiolngal"
 REPOSITORY_GUARD = ["github.repository", "==", "'anomalyco/deadbolt'"]
 STATUS_FUNCTIONS = {"always", "cancelled", "failure", "success"}
+
+
+def parse_toml_fallback(text):
+    """Parse the small TOML subset Cargo manifests use without tomllib."""
+    length = len(text)
+    pos = 0
+    line = 1
+
+    def error(message):
+        raise ValueError(f"TOML parse error at line {line}: {message}")
+
+    def peek():
+        return text[pos] if pos < length else ""
+
+    def advance(count=1):
+        nonlocal pos, line
+        for _ in range(count):
+            if pos < length:
+                if text[pos] == "\n":
+                    line += 1
+                pos += 1
+
+    def skip_inline_space():
+        while pos < length and text[pos] in " \t":
+            advance()
+
+    def forbidden_control(ch):
+        return (ord(ch) < 0x20 and ch != "\t") or ord(ch) == 0x7F
+
+    def skip_comment():
+        if peek() == "#":
+            advance()
+            while pos < length:
+                ch = text[pos]
+                if ch in "\r\n":
+                    break
+                if forbidden_control(ch):
+                    error("control character in comment")
+                advance()
+
+    def skip_line_break():
+        nonlocal pos, line
+        if peek() == "\r":
+            if pos + 1 < length and text[pos + 1] == "\n":
+                advance(2)
+                return True
+            error("bare carriage return")
+        if peek() == "\n":
+            advance()
+            return True
+        return False
+
+    def skip_document_space():
+        while pos < length:
+            if text[pos] in " \t":
+                advance()
+            elif text[pos] in "\r\n":
+                skip_line_break()
+            elif text[pos] == "#":
+                skip_comment()
+            else:
+                break
+
+    def skip_array_space():
+        while pos < length:
+            if text[pos] in " \t":
+                advance()
+            elif text[pos] in "\r\n":
+                skip_line_break()
+            elif text[pos] == "#":
+                skip_comment()
+            else:
+                break
+
+    escapes = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", '"': '"', "\\": "\\"}
+
+    def append_escape(out):
+        advance()
+        if pos >= length:
+            error("unterminated escape")
+        esc = text[pos]
+        if esc in escapes:
+            out.append(escapes[esc])
+            advance()
+        elif esc in ("u", "U"):
+            digits = 4 if esc == "u" else 8
+            advance()
+            chunk = text[pos:pos + digits]
+            if len(chunk) != digits or any(c not in "0123456789abcdefABCDEF" for c in chunk):
+                error("invalid unicode escape")
+            codepoint = int(chunk, 16)
+            if codepoint > 0x10FFFF or 0xD800 <= codepoint <= 0xDFFF:
+                error("invalid unicode scalar")
+            out.append(chr(codepoint))
+            advance(digits)
+        else:
+            error(f"invalid escape \\{esc}")
+
+    def parse_basic_string():
+        if text.startswith('"""', pos):
+            advance(3)
+            if text.startswith("\r\n", pos):
+                advance(2)
+            elif peek() == "\n":
+                advance()
+            out = []
+            while pos < length:
+                ch = text[pos]
+                if ch == '"':
+                    run = 1
+                    while pos + run < length and text[pos + run] == '"':
+                        run += 1
+                    if run >= 3:
+                        if run > 5:
+                            error("too many quotation marks")
+                        out.append('"' * (run - 3))
+                        advance(run)
+                        return "".join(out)
+                    out.append('"' * run)
+                    advance(run)
+                    continue
+                if ch == "\\":
+                    scan = pos + 1
+                    while scan < length and text[scan] in " \t":
+                        scan += 1
+                    if scan < length and text[scan] in "\r\n":
+                        advance(scan - pos)
+                        if peek() == "\r":
+                            if pos + 1 < length and text[pos + 1] == "\n":
+                                advance(2)
+                            else:
+                                error("bare carriage return")
+                        else:
+                            advance()
+                        while pos < length and text[pos] in " \t\r\n":
+                            if text[pos] == "\r":
+                                if pos + 1 < length and text[pos + 1] == "\n":
+                                    advance(2)
+                                else:
+                                    error("bare carriage return")
+                            else:
+                                advance()
+                        continue
+                    append_escape(out)
+                    continue
+                if ch == "\r":
+                    if pos + 1 < length and text[pos + 1] == "\n":
+                        out.append("\n")
+                        advance(2)
+                        continue
+                    error("bare carriage return")
+                if ch == "\n":
+                    out.append("\n")
+                    advance()
+                    continue
+                if forbidden_control(ch):
+                    error("control character in string")
+                out.append(ch)
+                advance()
+            error("unterminated string")
+        advance()
+        out = []
+        while pos < length:
+            ch = text[pos]
+            if ch == '"':
+                advance()
+                return "".join(out)
+            if ch in "\r\n":
+                error("newline in single-line string")
+            if ch == "\\":
+                append_escape(out)
+            else:
+                if forbidden_control(ch):
+                    error("control character in string")
+                out.append(ch)
+                advance()
+        error("unterminated string")
+
+    def parse_literal_string():
+        if text.startswith("'''", pos):
+            advance(3)
+            if text.startswith("\r\n", pos):
+                advance(2)
+            elif peek() == "\n":
+                advance()
+            out = []
+            while pos < length:
+                ch = text[pos]
+                if ch == "'":
+                    run = 1
+                    while pos + run < length and text[pos + run] == "'":
+                        run += 1
+                    if run >= 3:
+                        if run > 5:
+                            error("too many quotation marks")
+                        out.append("'" * (run - 3))
+                        advance(run)
+                        return "".join(out)
+                    out.append("'" * run)
+                    advance(run)
+                    continue
+                if ch == "\r":
+                    if pos + 1 < length and text[pos + 1] == "\n":
+                        out.append("\n")
+                        advance(2)
+                        continue
+                    error("bare carriage return")
+                if ch == "\n":
+                    out.append("\n")
+                    advance()
+                    continue
+                if forbidden_control(ch):
+                    error("control character in string")
+                out.append(ch)
+                advance()
+            error("unterminated string")
+        advance()
+        out = []
+        while pos < length:
+            ch = text[pos]
+            if ch == "'":
+                advance()
+                return "".join(out)
+            if ch in "\r\n":
+                error("newline in single-line string")
+            if forbidden_control(ch):
+                error("control character in string")
+            out.append(ch)
+            advance()
+        error("unterminated string")
+
+    def parse_key_part():
+        ch = peek()
+        if ch == '"':
+            if text.startswith('"""', pos):
+                error("multiline string in key")
+            return parse_basic_string()
+        if ch == "'":
+            if text.startswith("'''", pos):
+                error("multiline string in key")
+            return parse_literal_string()
+        start = pos
+        while pos < length and (text[pos].isascii() and (text[pos].isalnum() or text[pos] in "_-")):
+            advance()
+        if pos == start:
+            error("expected key")
+        return text[start:pos]
+
+    def parse_key_path():
+        parts = [parse_key_part()]
+        while True:
+            skip_inline_space()
+            if peek() != ".":
+                return parts
+            advance()
+            skip_inline_space()
+            parts.append(parse_key_part())
+
+    table_kinds = {}
+    array_kinds = {}
+
+    def new_table(kind):
+        table = {}
+        table_kinds[id(table)] = kind
+        return table
+
+    def new_array(kind):
+        items = []
+        array_kinds[id(items)] = kind
+        return items
+
+    def assign(target, key_path, value):
+        table = target
+        for key in key_path[:-1]:
+            if key not in table:
+                table[key] = new_table("dotted")
+            else:
+                existing = table[key]
+                if not isinstance(existing, dict):
+                    error(f"key {key!r} is not a table")
+                if table_kinds.get(id(existing)) != "dotted":
+                    error(f"cannot redefine namespace {key!r}")
+            table = table[key]
+        last = key_path[-1]
+        if last in table:
+            error(f"duplicate key {last!r}")
+        table[last] = value
+
+    def parse_value():
+        skip_inline_space()
+        ch = peek()
+        if ch == '"':
+            return parse_basic_string()
+        if ch == "'":
+            return parse_literal_string()
+        if ch == "[":
+            advance()
+            items = new_array("static")
+            while True:
+                skip_array_space()
+                if peek() == "]":
+                    advance()
+                    return items
+                if pos >= length:
+                    error("unterminated array")
+                items.append(parse_value())
+                skip_array_space()
+                if peek() == ",":
+                    advance()
+                    continue
+                if peek() == "]":
+                    advance()
+                    return items
+                error("expected ',' or ']' in array")
+        if ch == "{":
+            advance()
+            table = new_table("inline")
+            skip_inline_space()
+            if peek() == "}":
+                advance()
+                return table
+            while True:
+                skip_inline_space()
+                key_path = parse_key_path()
+                skip_inline_space()
+                if peek() != "=":
+                    error("expected '=' in inline table")
+                advance()
+                value = parse_value()
+                assign(table, key_path, value)
+                skip_inline_space()
+                if peek() == ",":
+                    advance()
+                    skip_inline_space()
+                    if peek() == "}":
+                        error("trailing comma in inline table")
+                    continue
+                if peek() == "}":
+                    advance()
+                    return table
+                error("expected ',' or '}' in inline table")
+        if text.startswith("true", pos):
+            advance(4)
+            return True
+        if text.startswith("false", pos):
+            advance(5)
+            return False
+        match = re.match(r"[+-]?(?:0|[1-9](?:_?[0-9])*)(?:\.[0-9](?:_?[0-9])*)?(?:[eE][+-]?[0-9](?:_?[0-9])*)?", text[pos:])
+        if match:
+            token = match.group(0)
+            end = pos + len(token)
+            if end < length and (text[end].isalnum() or text[end] in "_"):
+                error("invalid value")
+            advance(len(token))
+            if "." in token or "e" in token.lower():
+                return float(token.replace("_", ""))
+            return int(token.replace("_", ""))
+        error("invalid value")
+
+    def finish_line():
+        skip_inline_space()
+        if peek() == "#":
+            skip_comment()
+        if pos < length:
+            if not skip_line_break():
+                error("unexpected trailing characters")
+
+    def descend_header(root, path):
+        table = root
+        for key in path:
+            if key not in table:
+                table[key] = new_table("implicit")
+            value = table[key]
+            if isinstance(value, dict):
+                if table_kinds.get(id(value)) == "inline":
+                    error(f"cannot declare table through inline table {key!r}")
+                table = value
+            elif isinstance(value, list):
+                if array_kinds.get(id(value)) != "tables":
+                    error(f"key {key!r} is not a table")
+                if not value:
+                    error(f"array table {key!r} has no entry")
+                table = value[-1]
+            else:
+                error(f"key {key!r} is not a table")
+        return table
+
+    def open_table(root, path):
+        table = descend_header(root, path[:-1])
+        key = path[-1]
+        if key not in table:
+            table[key] = new_table("explicit")
+            return table[key]
+        value = table[key]
+        if isinstance(value, dict):
+            if table_kinds.get(id(value)) == "implicit":
+                table_kinds[id(value)] = "explicit"
+                return value
+            error(f"cannot declare table {key!r} twice")
+        if isinstance(value, list):
+            if array_kinds.get(id(value)) == "tables":
+                error(f"cannot declare table {key!r} twice")
+            error(f"cannot overwrite static array {key!r} with a table")
+        error(f"cannot overwrite value {key!r} with a table")
+
+    def open_array_table(root, path):
+        table = descend_header(root, path[:-1])
+        key = path[-1]
+        if key not in table:
+            table[key] = new_array("tables")
+        else:
+            value = table[key]
+            if not isinstance(value, list):
+                error(f"cannot overwrite non-array {key!r} with an array of tables")
+            if array_kinds.get(id(value)) != "tables":
+                error(f"cannot mutate static array {key!r} as an array of tables")
+        entry = new_table("explicit")
+        table[key].append(entry)
+        return entry
+
+    root = new_table("root")
+    current = root
+    while True:
+        skip_document_space()
+        if pos >= length:
+            return root
+        if peek() == "[":
+            if text.startswith("[[", pos):
+                advance(2)
+                skip_inline_space()
+                path = parse_key_path()
+                skip_inline_space()
+                if not text.startswith("]]", pos):
+                    error("unterminated array table header")
+                advance(2)
+                current = open_array_table(root, path)
+            else:
+                advance()
+                skip_inline_space()
+                path = parse_key_path()
+                skip_inline_space()
+                if peek() != "]":
+                    error("unterminated table header")
+                advance()
+                current = open_table(root, path)
+            finish_line()
+        else:
+            key_path = parse_key_path()
+            skip_inline_space()
+            if peek() != "=":
+                error("expected '='")
+            advance()
+            assign(current, key_path, parse_value())
+            finish_line()
+
+
+def load_toml(text):
+    if tomllib is not None:
+        return tomllib.loads(text)
+    return parse_toml_fallback(text)
 
 
 def job_field(body, key):
@@ -80,7 +544,7 @@ class Check:
         self.require(re.search(pattern, (ROOT / path).read_text()) is not None, path, message)
 
     def binary(self, path, package, expected):
-        manifest = tomllib.loads((ROOT / path).read_text())
+        manifest = load_toml((ROOT / path).read_text())
         self.require(manifest["package"]["name"] == package, path, f"keep package {package}")
         self.require(
             [target["name"] for target in manifest["bin"]] == [expected],
@@ -248,7 +712,7 @@ def compatibility(c):
 def release_boundary(c):
     feature = "upstream-update-fixtures"
     cargo = "crates/cli/Cargo.toml"
-    features = tomllib.loads((ROOT / cargo).read_text())["features"]
+    features = load_toml((ROOT / cargo).read_text())["features"]
     c.require(feature in features and feature not in features["default"], cargo, "fixture must be opt-in")
     c.tokens(
         "crates/cli/src/main.rs",

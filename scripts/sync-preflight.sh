@@ -64,6 +64,7 @@ if [[ $mode == check ]]; then
     crates/cli/src crates/app/src ':!crates/cli/src/update*' ':!*/tests/*' ':!*tests.rs' |
     grep -vE '^[^:]+:[0-9]+:\s*(//|///|#\[)' || true)
   [[ -z $copy ]] && ok "no Deadbolt copy in CLI and app strings" || bad "Deadbolt copy: $copy"
+  python3 scripts/test-check-fork-boundary.py >/dev/null && ok "fork boundary Python fixtures" || bad "fork boundary Python fixtures"
   python3 scripts/check-fork-boundary.py >/dev/null && ok "fork boundary" || bad "fork boundary (run bun run check:fork)"
   if command -v gh >/dev/null; then
     states=$(gh workflow list --all --repo shuv1337/shuvbolt 2>/dev/null | awk -F'\t' '$1 ~ /^(Release|Deploy site)/ {print $1": "$2}')
