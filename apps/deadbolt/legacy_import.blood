@@ -91,6 +91,8 @@ pub fn lgi_field_name(old_type: str, name: str) -> str {
         if name == "rp-id" { return "rp_id" }
         if name == "credential-id" { return "cred_id" }
         if name == "private-key" { return "passkey_key" }
+        if name == "sign-count" { return "sign_count" }
+        if name == "linked-login" { return "linked_login" }
     } else if old_type == "api" {
         if name == "credential" { return "api_secret" }
         if name == "url" { return "endpoint" }
@@ -130,11 +132,132 @@ priv fn lgi_find_field(fields: [db_vault.SecretField], name: str) -> u64 {
     fields.len()
 }
 
+priv fn lgi_unb64url(s: str) -> Vec<u8> fails { CliError } {
+    let t: str = aks_trim_ws(s)
+    let end: u64 = t.len()
+    while end > 0u64 && t.byte(end - 1u64) == '=' { end -= 1u64 }
+    let trimmed: str = t[0u64..end].clone()
+    let .Some(raw) = db_crypto.base64url_decode(trimmed) else { fail .Corrupt }
+    raw
+}
+
+priv fn lgi_parse_u64(s: str) -> Option<u64> {
+    if s.len() == 0u64 || s.len() > 20u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..s.len() {
+        let c: u8 = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+        let d: u64 = (c - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn lgi_hex_nibble(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10u8) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10u8) }
+    .None
+}
+
+priv fn lgi_decode_hex16(s: str) -> [u8; 16] fails { CliError } {
+    let t: str = aks_trim_ws(s)
+    if t.len() != 32u64 { fail .Corrupt }
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        let .Some(hi) = lgi_hex_nibble(t.byte(2u64 * i)) else { fail .Corrupt }
+        let .Some(lo) = lgi_hex_nibble(t.byte(2u64 * i + 1u64)) else { fail .Corrupt }
+        out[i] = hi * 16u8 + lo
+    }
+    out
+}
+
+priv fn lgi_remap_linked_login(old_vault: [u8; 32], raw: [u8]) -> Vec<u8> fails { CliError } {
+    let text: str = try { std.text.from_utf8_slice(raw)? } catch { _ => fail .Corrupt }
+    let trimmed: str = aks_trim_ws(text)
+    if trimmed.len() == 0u64 { return [] }
+    let old_target: [u8; 16] = lgi_decode_hex16(trimmed)?
+    let new_target: [u8; 16] = lgi_item_id(old_vault, old_target)?
+    hx_str_to_vec(hx_encode(new_target))
+}
+
+priv fn lgi_passkey_sign_count(item: db_legacy.LgItem) -> u32 fails { CliError } {
+    let best: u32 = 0u32
+    for i in 0u64..item.fields.len() {
+        let f = item.fields[i]
+        if f.name != "sign-count" { continue }
+        for k in 0u64..f.values.len() {
+            let text: str = try { std.text.from_utf8_slice(f.values[k].value.view_of())? } catch { _ => fail .Corrupt }
+            let trimmed: str = aks_trim_ws(text)
+            if trimmed.len() == 0u64 { continue }
+            let .Some(v) = db_vault.pk_parse_sign_count(trimmed) else { fail .Corrupt }
+            if v > best { best = v }
+        }
+    }
+    best
+}
+
+priv fn lgi_build_passkey_key(item: db_legacy.LgItem, sign_count: u32) -> (str, str) fails { CliError } {
+    let rp_id: str = std.text.ascii_lower_str(aks_trim_ws(lgi_first_text(item, "rp-id")))
+    if rp_id.len() == 0u64 { fail .Corrupt }
+    let rp_name0: str = lgi_first_text(item, "rp-name")
+    let rp_name: str = if rp_name0.len() > 0u64 { rp_name0 } else if item.name.len() > 0u64 { item.name.clone() } else { rp_id.clone() }
+    let cred_b64: str = lgi_first_text(item, "credential-id")
+    if cred_b64.len() == 0u64 { fail .Corrupt }
+    let cred_id: Vec<u8> = lgi_unb64url(cred_b64)?
+    if cred_id.len() == 0u64 || cred_id.len() > 1023u64 { fail .Corrupt }
+    let user_name: str = lgi_first_text(item, "username")
+    let disp0: str = lgi_first_text(item, "display-name")
+    let user_display: str = if disp0.len() > 0u64 { disp0 } else { user_name.clone() }
+    let uh_b64: str = lgi_first_text(item, "user-handle")
+    let user_id: Vec<u8> = if uh_b64.len() > 0u64 {
+        lgi_unb64url(uh_b64)?
+    } else if user_name.len() > 0u64 {
+        hx_str_to_vec(user_name)
+    } else {
+        fail .Corrupt
+    }
+    if user_id.len() == 0u64 || user_id.len() > 64u64 { fail .Corrupt }
+    let pk_b64: str = lgi_first_text(item, "private-key")
+    if pk_b64.len() == 0u64 { fail .Corrupt }
+    let der: Vec<u8> = lgi_unb64url(pk_b64)?
+    defer hx_wipe_vec_mut(mut der)
+    let (priv_key, pub_key) = try { db_vault.pk_parse_pkcs8_p256(der.view_of())? } catch { _ => fail .Corrupt }
+    defer db_crypto.wipe_bytes(mut priv_key)
+    let created_at: u64 = lgi_parse_u64(aks_trim_ws(lgi_first_text(item, "created"))) ?? 0u64
+    let rec = db_vault.PasskeyRecord {
+        cred_id: cred_id,
+        rp_id: rp_id,
+        rp_name: rp_name,
+        user_id: user_id,
+        user_name: user_name,
+        user_display: user_display,
+        priv_key: priv_key,
+        pub_key: pub_key,
+        sign_count: sign_count,
+        created_at: created_at,
+        backup_eligible: false,
+        backup_state: false,
+    }
+    defer db_vault.pk_wipe_record(mut rec)
+    let raw: Vec<u8> = db_vault.pk_encode_record(rec)
+    defer hx_wipe_vec_mut(mut raw)
+    try {
+        let check = db_vault.pk_decode_record(raw.view_of())?
+        db_vault.pk_wipe_record(mut check)
+    } catch { _ => fail .Corrupt }
+    (db_crypto.base64url_encode(raw.view_of()), db_crypto.base64url_encode(rec.cred_id.view_of()))
+}
+
 /// Deterministic new `(overview, detail)` for one old item.
 pub fn lgi_build_item(old_vault: [u8; 32], item: db_legacy.LgItem) -> (db_vault.ItemOverview, db_vault.ItemDetail) fails { CliError } {
     let item_id = lgi_item_id(old_vault, item.id)?
     let tpl = lgi_template(item.item_type)
     let kind = lgi_kind(tpl)
+    let is_passkey: bool = item.item_type == "passkey"
+    let pk_sc: u32 = if is_passkey { lgi_passkey_sign_count(item)? } else { 0u32 }
+    let (pk_dbpk_b64, pk_cred_b64): (str, str) = if is_passkey { lgi_build_passkey_key(item, pk_sc)? } else { ("", "") }
     let notes = try { db_vault.mvr_new()? } catch { _ => fail .Vault }
     let detail = db_vault.ItemDetail { fields: [], notes: notes, blobs: [] }
     errdefer io_wipe_detail(mut detail)
@@ -142,7 +265,19 @@ pub fn lgi_build_item(old_vault: [u8; 32], item: db_legacy.LgItem) -> (db_vault.
         let f = item.fields[i]
         let name = lgi_field_name(item.item_type, f.name)
         let vals: Vec<Vec<u8>> = []
-        for k in 0u64..f.values.len() { vals.push(std.slice.to_vec(f.values[k].value.view_of())) }
+        if is_passkey && f.name == "private-key" {
+            vals.push(hx_str_to_vec(pk_dbpk_b64))
+        } else if is_passkey && f.name == "credential-id" {
+            vals.push(hx_str_to_vec(pk_cred_b64))
+        } else if is_passkey && f.name == "sign-count" {
+            vals.push(hx_str_to_vec("$pk_sc"))
+        } else if is_passkey && f.name == "linked-login" {
+            for k in 0u64..f.values.len() {
+                vals.push(lgi_remap_linked_login(old_vault, f.values[k].value.view_of())?)
+            }
+        } else {
+            for k in 0u64..f.values.len() { vals.push(std.slice.to_vec(f.values[k].value.view_of())) }
+        }
         defer { for k in 0u64..vals.len() { hx_wipe_vec_mut(mut vals[k]) } }
         if name.len() == 0u64 {
             io_wipe_mvr(mut detail.notes)
@@ -150,6 +285,10 @@ pub fn lgi_build_item(old_vault: [u8; 32], item: db_legacy.LgItem) -> (db_vault.
         } else if lgi_find_field(detail.fields.view_of(), name) == detail.fields.len() {
             detail.fields.push(db_vault.SecretField { name: name.clone(), value: lgi_mvr(old_vault, item_id, name, vals.view_of())? })
         }
+    }
+    if is_passkey && lgi_find_field(detail.fields.view_of(), "sign_count") == detail.fields.len() {
+        let sc_v: Vec<Vec<u8>> = [hx_str_to_vec("$pk_sc")]
+        detail.fields.push(db_vault.SecretField { name: "sign_count", value: lgi_mvr(old_vault, item_id, "sign_count", sc_v.view_of())? })
     }
     if item.password_changed.len() > 0u64 && lgi_find_field(detail.fields.view_of(), "password_changed") == detail.fields.len() {
         let pc: Vec<Vec<u8>> = [hx_str_to_vec(item.password_changed)]
@@ -164,12 +303,17 @@ pub fn lgi_build_item(old_vault: [u8; 32], item: db_legacy.LgItem) -> (db_vault.
     let username = lgi_first_text(item, "username")
     let url = lgi_first_text(item, "url")
     let origins: Vec<str> = []
-    if url.len() > 0u64 && !la_totp_uri(url) && (url.starts_with("https://") || url.starts_with("http://")) { origins.push(url.clone()) }
+    if url.len() > 0u64 && !la_totp_uri(url) && (url.starts_with("https://") || url.starts_with("http://")) {
+        origins.push(url.clone())
+    } else if is_passkey {
+        let rp = std.text.ascii_lower_str(aks_trim_ws(lgi_first_text(item, "rp-id")))
+        if rp.len() > 0u64 { origins.push("https://$rp") }
+    }
     let title = if item.name.len() > 0u64 { item.name.clone() } else { item.label.clone() }
     let subtitle = if kind == db_vault.ItemKind.Note && tpl != "secure_note" { "template:$tpl" } else { username.clone() }
     let overview = db_vault.ItemOverview {
         item_id: item_id, kind: kind, title: title, subtitle: subtitle, origins: origins,
-        favorite: item.favorite, trashed: false, deleted: false, tags: tags, updated_at: LGI_IMPORT_UPDATED_AT,
+        favorite: item.favorite, trashed: item.deleted, deleted: false, tags: tags, updated_at: LGI_IMPORT_UPDATED_AT,
     }
     (overview, detail)
 }
@@ -183,8 +327,8 @@ priv fn lgi_cmp_str(a: str, b: str) -> Ordering {
     if a.len() < b.len() { Ordering.Less } else if a.len() > b.len() { Ordering.Greater } else { Ordering.Equal }
 }
 
-/// Writes every live item of `v` into the unlocked new vault `sess` (an existing item id is
-/// skipped, so importing twice adds nothing). Returns the number of items written.
+/// Writes every item of `v` (active and trashed) into the unlocked new vault `sess` (an existing
+/// item id is skipped, so importing twice adds nothing). Returns the number of items written.
 pub fn la_legacy_import(sess: LaSession, v: db_legacy.LgVault) -> u64 needs { crypto.Crypto, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { CliError } {
     let sh = vo_store_handle(sess.vault_dir)?
     let u = sess.unlocked
@@ -198,7 +342,6 @@ pub fn la_legacy_import(sess: LaSession, v: db_legacy.LgVault) -> u64 needs { cr
         la_check_current_epoch(sh, u)?
         for i in 0u64..v.items.len() {
             let it = v.items[i]
-            if it.deleted { continue }
             let head = vo_load_head_in_epoch(sh, u.bootstrap, u.manifest)?
             let replay: rp_Replay = rp_replay_overviews(sh, u, head)?
             let item_id = lgi_item_id(v.id, it.id)?

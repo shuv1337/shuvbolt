@@ -44,7 +44,7 @@ test "pk_create_sign_verify_and_tamper" {
     assert rec.sign_count == 0u32
     assert rec.pub_key[0] == 0x04u8
     assert db_crypto.p256_scalar_valid(rec.priv_key)
-    assert db_crypto.ct_eq(rec.cred_id, rand64[32..64])
+    assert db_crypto.ct_eq(rec.cred_id.view_of(), rand64[32..64])
     // 32 rpIdHash + 1 flags + 4 signCount + 16 aaguid + 2 credIdLen + 32 credId + 77 cose = 164
     assert reg_auth.len() == 164u64
     let rp_raw = std.bytes.of_str("github.com")
@@ -52,7 +52,7 @@ test "pk_create_sign_verify_and_tamper" {
     assert db_crypto.ct_eq(reg_auth[0..32], expected_rp)
     assert reg_auth[32] == 0x45u8
     assert reg_auth[53] == 0x00u8 && reg_auth[54] == 0x20u8
-    assert db_crypto.ct_eq(reg_auth[55..87], rec.cred_id)
+    assert db_crypto.ct_eq(reg_auth[55..87], rec.cred_id.view_of())
 
     let cd: [u8] = b"{\"type\":\"webauthn.get\",\"challenge\":\"abc\",\"origin\":\"https://github.com\"}"
     let (auth1, sig1) = pk_sign_assertion(mut rec, cd, true)?
@@ -152,7 +152,7 @@ test "pk_record_roundtrip_and_corruption" {
     assert wire[4] == 1u8
     let dec = pk_decode_record(wire.view_of())?
     defer pk_wipe_record(mut dec)
-    assert db_crypto.ct_eq(dec.cred_id, rec.cred_id)
+    assert db_crypto.ct_eq(dec.cred_id.view_of(), rec.cred_id.view_of())
     assert dec.rp_id == "app.example.org"
     assert dec.rp_name == "Example App"
     assert db_crypto.ct_eq(dec.user_id.view_of(), b"user-42")
@@ -176,7 +176,7 @@ test "pk_record_roundtrip_and_corruption" {
     assert pk_t_decode_err(trailing.view_of())
 
     let zero_priv = PasskeyRecord {
-        cred_id: rec.cred_id,
+        cred_id: rec.cred_id.clone(),
         rp_id: "example.org",
         rp_name: "Ex",
         user_id: std.bytes.of_str("u"),
@@ -285,7 +285,7 @@ test "pk_p256_wrapper_direct_and_invalid_key" {
     assert !db_crypto.p256_verify_digest(pk, bad_d, sig.view_of())
 
     let bad_rec = PasskeyRecord {
-        cred_id: [0u8; 32],
+        cred_id: [0u8; 32].to_vec(),
         rp_id: "example.com",
         rp_name: "Ex",
         user_id: std.bytes.of_str("u"),
@@ -306,4 +306,190 @@ test "pk_p256_wrapper_direct_and_invalid_key" {
     }
     assert rejected
     assert bad_rec.sign_count == 0u32
+}
+
+priv fn pk_t_build_pkcs8(scalar: [u8; 32], include_params: bool, pub_opt: Option<[u8; 65]>) -> Vec<u8> {
+    let ec_body: Vec<u8> = [0x02u8, 0x01u8, 0x01u8, 0x04u8, 0x20u8]
+    for i in 0u64..32 { ec_body.push(scalar[i]) }
+    if include_params {
+        let p: [u8; 12] = [0xa0u8, 0x0au8, 0x06u8, 0x08u8, 0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x03u8, 0x01u8, 0x07u8]
+        for b in p { ec_body.push(b) }
+    }
+    if pub_opt is .Some(pk) {
+        let h: [u8; 5] = [0xa1u8, 0x44u8, 0x03u8, 0x42u8, 0x00u8]
+        for b in h { ec_body.push(b) }
+        for i in 0u64..65 { ec_body.push(pk[i]) }
+    }
+    let ec_seq: Vec<u8> = [0x30u8, ec_body.len().to_u8()]
+    std.Vec.push_bytes(mut ec_seq, ec_body)
+    let pki_body: Vec<u8> = [
+        0x02u8, 0x01u8, 0x00u8,
+        0x30u8, 0x13u8,
+        0x06u8, 0x07u8, 0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x02u8, 0x01u8,
+        0x06u8, 0x08u8, 0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x03u8, 0x01u8, 0x07u8,
+        0x04u8, ec_seq.len().to_u8(),
+    ]
+    std.Vec.push_bytes(mut pki_body, ec_seq)
+    let out: Vec<u8> = [0x30u8]
+    if pki_body.len() < 128u64 {
+        out.push(pki_body.len().to_u8())
+    } else {
+        out.push(0x81u8)
+        out.push(pki_body.len().to_u8())
+    }
+    std.Vec.push_bytes(mut out, pki_body)
+    out
+}
+
+priv fn pk_t_pkcs8_err(der: [u8]) -> bool {
+    try {
+        let (sk, _) = pk_parse_pkcs8_p256(der)?
+        db_crypto.wipe_bytes(mut sk)
+        false
+    } catch {
+        e => e == PasskeyErr.InvalidKey
+    }
+}
+
+test "pk_variable_cred_id_dbpk_v1_and_v2_roundtrip" {
+    let (base, _) = pk_create("example.com", "Example", b"uid-1", "ada", "Ada", 1_700_000_000u64, pk_t_rand64(0x33u8))?
+    defer pk_wipe_record(mut base)
+    // 32-byte cred_id encodes as DBPK v1 (backwards compatible).
+    let w32 = pk_encode_record(base)
+    assert w32[4] == 1u8
+    let d32 = pk_decode_record(w32.view_of())?
+    defer pk_wipe_record(mut d32)
+    assert d32.cred_id.len() == 32u64 && db_crypto.ct_eq(d32.cred_id.view_of(), base.cred_id.view_of())
+
+    // 16-byte Rust/Bitwarden cred_id encodes as DBPK v2 and signs/verifies cleanly.
+    let cid16: Vec<u8> = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8]
+    let rec16 = PasskeyRecord {
+        cred_id: cid16.clone(), rp_id: "example.com", rp_name: "Example",
+        user_id: b"uid-1".to_vec(), user_name: "ada", user_display: "Ada",
+        priv_key: base.priv_key, pub_key: base.pub_key, sign_count: 41u32,
+        created_at: 1_700_000_000u64, backup_eligible: false, backup_state: false,
+    }
+    defer pk_wipe_record(mut rec16)
+    let w16 = pk_encode_record(rec16)
+    assert w16[4] == 2u8
+    let d16 = pk_decode_record(w16.view_of())?
+    defer pk_wipe_record(mut d16)
+    assert d16.cred_id.len() == 16u64 && db_crypto.ct_eq(d16.cred_id.view_of(), cid16.view_of())
+    assert d16.sign_count == 41u32
+    let cd = b"{\"type\":\"webauthn.get\",\"challenge\":\"c\",\"origin\":\"https://example.com\"}"
+    let (auth, sig) = pk_sign_assertion(mut d16, cd, true)?
+    assert d16.sign_count == 42u32
+    assert pk_verify_assertion(d16.pub_key, auth.view_of(), cd, sig.view_of())
+
+    // 1023-byte WebAuthn max cred_id roundtrips cleanly; 0-byte and 1024-byte are rejected.
+    let cid_max: Vec<u8> = Vec.with_capacity(1023u64)
+    for i in 0u64..1023u64 { cid_max.push((i & 0xffu64).to_u8()) }
+    rec16.cred_id = cid_max.clone()
+    let w_max = pk_encode_record(rec16)
+    let d_max = pk_decode_record(w_max.view_of())?
+    defer pk_wipe_record(mut d_max)
+    assert d_max.cred_id.len() == 1023u64 && db_crypto.ct_eq(d_max.cred_id.view_of(), cid_max.view_of())
+
+    rec16.cred_id = []
+    assert pk_t_decode_err(pk_encode_record(rec16).view_of())
+    let cid_over = cid_max.clone()
+    cid_over.push(0x99u8)
+    rec16.cred_id = cid_over
+    assert pk_t_decode_err(pk_encode_record(rec16).view_of())
+
+    // Mismatched pub_key X/Y coordinate is rejected on decode.
+    rec16.cred_id = cid16
+    rec16.pub_key[1] = rec16.pub_key[1] ^ 0x01u8
+    assert pk_t_decode_err(pk_encode_record(rec16).view_of())
+}
+
+test "pk_parse_pkcs8_p256_valid_and_rejections" {
+    let scalar: [u8; 32] = [0u8; 32]
+    for i in 0u64..32 { scalar[i] = (0x10u64 + i).to_u8() }
+    let want_pub = db_crypto.p256_public_key(scalar)
+
+    // 1. Minimal PKCS#8 (no optional [0] params or [1] publicKey).
+    let d_min = pk_t_build_pkcs8(scalar, false, .None)
+    let (sk1, pk1) = pk_parse_pkcs8_p256(d_min.view_of())?
+    defer db_crypto.wipe_bytes(mut sk1)
+    assert db_crypto.ct_eq(sk1, scalar) && db_crypto.ct_eq(pk1, want_pub)
+
+    // 2. Full PKCS#8 with [0] prime256v1 params AND [1] publicKey.
+    let d_full = pk_t_build_pkcs8(scalar, true, .Some(want_pub))
+    let (sk2, pk2) = pk_parse_pkcs8_p256(d_full.view_of())?
+    defer db_crypto.wipe_bytes(mut sk2)
+    assert db_crypto.ct_eq(sk2, scalar) && db_crypto.ct_eq(pk2, want_pub)
+
+    // 3. Rejections: zero scalar, out-of-range scalar (0xff.. and exact curve order n),
+    // wrong curve OID, mismatched embedded public key, trailing byte, non-canonical DER.
+    let zero_sk: [u8; 32] = [0u8; 32]
+    assert pk_t_pkcs8_err(pk_t_build_pkcs8(zero_sk, false, .None).view_of())
+    let ff_sk: [u8; 32] = [0xffu8; 32]
+    assert pk_t_pkcs8_err(pk_t_build_pkcs8(ff_sk, false, .None).view_of())
+    let n_order: [u8; 32] = [
+        0xffu8, 0xffu8, 0xffu8, 0xffu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8,
+        0xbcu8, 0xe6u8, 0xfau8, 0xadu8, 0xa7u8, 0x17u8, 0x9eu8, 0x84u8,
+        0xf3u8, 0xb9u8, 0xcau8, 0xc2u8, 0xfcu8, 0x63u8, 0x25u8, 0x51u8,
+    ]
+    assert pk_t_pkcs8_err(pk_t_build_pkcs8(n_order, false, .None).view_of())
+    let wrong_pub = want_pub
+    wrong_pub[1] = wrong_pub[1] ^ 0x01u8
+    assert pk_t_pkcs8_err(pk_t_build_pkcs8(scalar, false, .Some(wrong_pub)).view_of())
+    let wrong_oid = d_min.clone()
+    // Flip last byte of prime256v1 OID (0x07 -> 0x08).
+    wrong_oid[23] = 0x08u8
+    assert pk_t_pkcs8_err(wrong_oid.view_of())
+    let with_tail = d_min.clone()
+    with_tail.push(0x00u8)
+    assert pk_t_pkcs8_err(with_tail.view_of())
+    assert pk_t_pkcs8_err(d_min[0..d_min.len() - 1u64])
+}
+
+test "pk_numeric_max_sign_count_merge" {
+    let dev_a = DeviceId { bytes: [0x01u8; 32] }
+    let dev_b = DeviceId { bytes: [0x02u8; 32] }
+    // Lexicographic "9" > "12", so numeric-max must pick "12" in either merge order.
+    let ma = mvr_new()?
+    let _ = mvr_set(mut ma, dev_a, b"9")?
+    let mb = mvr_new()?
+    let _ = mvr_set(mut mb, dev_b, b"12")?
+    let ab = pk_resolve_sign_count_mvr(mvr_merge(ma, mb)?)
+    let ba = pk_resolve_sign_count_mvr(mvr_merge(mb, ma)?)
+    assert ab.entries.len() == 1u64 && ba.entries.len() == 1u64
+    assert std.text.from_utf8_slice(ab.entries[0u64].value.view_of())? == "12"
+    assert std.text.from_utf8_slice(ba.entries[0u64].value.view_of())? == "12"
+    // Full DVV context preserved: re-merging stale sibling "9" keeps "12".
+    let re = pk_resolve_sign_count_mvr(mvr_merge(ab, ma)?)
+    assert re.entries.len() == 1u64 && std.text.from_utf8_slice(re.entries[0u64].value.view_of())? == "12"
+
+    // Concurrent passkey_key siblings for the same credential resolve to numeric-max sign_count.
+    let (rec_lo, _) = pk_create("example.com", "Example", b"u", "a", "A", 1u64, pk_t_rand64(0x41u8))?
+    defer pk_wipe_record(mut rec_lo)
+    rec_lo.sign_count = 9u32
+    let rec_hi = PasskeyRecord {
+        cred_id: rec_lo.cred_id.clone(), rp_id: rec_lo.rp_id.clone(), rp_name: rec_lo.rp_name.clone(),
+        user_id: rec_lo.user_id.clone(), user_name: rec_lo.user_name.clone(), user_display: rec_lo.user_display.clone(),
+        priv_key: rec_lo.priv_key, pub_key: rec_lo.pub_key, sign_count: 12u32,
+        created_at: rec_lo.created_at, backup_eligible: false, backup_state: false,
+    }
+    defer pk_wipe_record(mut rec_hi)
+    let pk_a = mvr_new()?
+    let _ = mvr_set(mut pk_a, dev_a, std.bytes.of_str(db_crypto.base64url_encode(pk_encode_record(rec_lo).view_of())))?
+    let pk_b = mvr_new()?
+    let _ = mvr_set(mut pk_b, dev_b, std.bytes.of_str(db_crypto.base64url_encode(pk_encode_record(rec_hi).view_of())))?
+    let pk_res = pk_resolve_passkey_key_mvr(mvr_merge(pk_a, pk_b)?)
+    assert pk_res.entries.len() == 1u64
+    let raw_win = db_crypto.base64url_decode(std.text.from_utf8_slice(pk_res.entries[0u64].value.view_of())?) ?? []
+    let dec_win = pk_decode_record(raw_win.view_of())?
+    defer pk_wipe_record(mut dec_win)
+    assert dec_win.sign_count == 12u32
+
+    // Different private keys must NOT silently resolve.
+    let (rec_other, _) = pk_create("example.com", "Example", b"u", "a", "A", 1u64, pk_t_rand64(0x88u8))?
+    defer pk_wipe_record(mut rec_other)
+    let pk_c = mvr_new()?
+    let _ = mvr_set(mut pk_c, dev_b, std.bytes.of_str(db_crypto.base64url_encode(pk_encode_record(rec_other).view_of())))?
+    let pk_conflict = pk_resolve_passkey_key_mvr(mvr_merge(pk_a, pk_c)?)
+    assert pk_conflict.entries.len() == 2u64
 }

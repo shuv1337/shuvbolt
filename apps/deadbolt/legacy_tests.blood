@@ -40,3 +40,385 @@ test "legacy import builds the same item on every device" {
         assert !(lgi_item_id([8u8; 32], [1u8; 16])? == ov1.item_id)
     }
 }
+
+priv fn lgt_pkcs8_b64(scalar: [u8; 32], include_pub: bool) -> str {
+    let ec_body: Vec<u8> = [0x02u8, 0x01u8, 0x01u8, 0x04u8, 0x20u8]
+    for i in 0u64..32 { ec_body.push(scalar[i]) }
+    if include_pub {
+        let pk = db_crypto.p256_public_key(scalar)
+        let h: [u8; 5] = [0xa1u8, 0x44u8, 0x03u8, 0x42u8, 0x00u8]
+        for b in h { ec_body.push(b) }
+        for i in 0u64..65 { ec_body.push(pk[i]) }
+    }
+    let ec_seq: Vec<u8> = [0x30u8, ec_body.len().to_u8()]
+    std.Vec.push_bytes(mut ec_seq, ec_body)
+    let pki_body: Vec<u8> = [
+        0x02u8, 0x01u8, 0x00u8,
+        0x30u8, 0x13u8,
+        0x06u8, 0x07u8, 0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x02u8, 0x01u8,
+        0x06u8, 0x08u8, 0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x03u8, 0x01u8, 0x07u8,
+        0x04u8, ec_seq.len().to_u8(),
+    ]
+    std.Vec.push_bytes(mut pki_body, ec_seq)
+    let out: Vec<u8> = [0x30u8]
+    if pki_body.len() < 128u64 {
+        out.push(pki_body.len().to_u8())
+    } else {
+        out.push(0x81u8)
+        out.push(pki_body.len().to_u8())
+    }
+    std.Vec.push_bytes(mut out, pki_body)
+    db_crypto.base64url_encode(out.view_of())
+}
+
+priv fn lgt_field(name: str, kind: str, val: str) -> db_legacy.LgField {
+    db_legacy.LgField { name: name.clone(), values: [db_legacy.LgValue { kind: kind.clone(), value: hx_str_to_vec(val) }] }
+}
+
+priv fn lgt_detail_field(det: LaDetail, name: str) -> str {
+    for f in det.fields { if f.name == name { return f.value.clone() } }
+    ""
+}
+
+priv fn lgt_verify_passkey_item(
+    sess: LaSession,
+    id_hex: str,
+    want_rp: str,
+    want_cred: [u8],
+    want_pub: [u8; 65],
+    want_sc: u32,
+) needs { crypto.Crypto, std.sys.Fs } fails { CliError, db_vault.PasskeyErr } {
+    let det = la_get_item(sess, id_hex)?
+    assert std.text.ascii_lower_str(det.template) == "passkey"
+    assert lgt_detail_field(det, "rp_id") == want_rp
+    assert lgt_detail_field(det, "cred_id") == db_crypto.base64url_encode(want_cred)
+    assert lgt_detail_field(det, "sign_count") == "$want_sc"
+    let pk_b64 = lgt_detail_field(det, "passkey_key")
+    let .Some(raw) = db_crypto.base64url_decode(pk_b64) else { assert false; return () }
+    let rec = db_vault.pk_decode_record(raw.view_of())?
+    defer db_vault.pk_wipe_record(mut rec)
+    assert rec.rp_id == want_rp
+    assert rec.cred_id.len() == want_cred.len() && db_crypto.ct_eq(rec.cred_id.view_of(), want_cred)
+    assert db_crypto.ct_eq(rec.pub_key, want_pub)
+    assert rec.sign_count == want_sc
+    let cd = std.bytes.of_str("{\"type\":\"webauthn.get\",\"challenge\":\"dGVzdA\",\"origin\":\"https://$want_rp\"}")
+    let (auth, sig) = db_vault.pk_sign_assertion(mut rec, cd.view_of(), true)?
+    assert rec.sign_count == want_sc + 1u32
+    assert db_vault.pk_verify_assertion(want_pub, auth.view_of(), cd.view_of(), sig.view_of())
+}
+
+test "legacy synthetic semantic inventory and passkey self-verification" {
+    provide { crypto.Unaudited } {
+        provide { std.sys.Fs = std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random = lst_DetRandom } {
+            std.sys.Clock.TestControl.advance(std.time.nanos(1_700_000_000_000_000_000u64))
+            std.sys.Clock.TestControl.set_step(std.time.nanos(1_000_000_000u64))
+            std.sys.Env.TestControl.set("DEADBOLT_KDF", "fast")
+
+            let vid: [u8; 32] = [0x4cu8; 32]
+            let login_old_id: [u8; 16] = [0x11u8; 16]
+            let pk16_old_id: [u8; 16] = [0x22u8; 16]
+            let pk32_old_id: [u8; 16] = [0x33u8; 16]
+            let trash_old_id: [u8; 16] = [0x44u8; 16]
+            let conf_old_id: [u8; 16] = [0x55u8; 16]
+
+            let sk16: [u8; 32] = [0x23u8; 32]
+            let pub16 = db_crypto.p256_public_key(sk16)
+            let cred16: [u8; 16] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8]
+
+            let sk32: [u8; 32] = [0x37u8; 32]
+            let pub32 = db_crypto.p256_public_key(sk32)
+            let cred32: [u8; 32] = [0x88u8; 32]
+
+            let login_it = db_legacy.LgItem {
+                id: login_old_id, item_type: "login", name: "GitHub", label: "GitHub",
+                fields: [
+                    lgt_field("username", "text", "ada"),
+                    lgt_field("password", "secret", "gh-secret-42"),
+                    lgt_field("url", "url", "https://github.com/login"),
+                    lgt_field("otp", "otp", "otpauth://totp/GitHub:ada?secret=JBSWY3DPEHPK3PXP"),
+                    lgt_field("notes", "note", "recovery info"),
+                ],
+                tags: ["Work", "Dev"], favorite: true, deleted: false, password_changed: "2026-01-01",
+            }
+            let pk16_it = db_legacy.LgItem {
+                id: pk16_old_id, item_type: "passkey", name: "GitHub Passkey", label: "GitHub Passkey",
+                fields: [
+                    lgt_field("rp-id", "text", "github.com"),
+                    lgt_field("credential-id", "text", db_crypto.base64url_encode(cred16)),
+                    lgt_field("private-key", "secret", lgt_pkcs8_b64(sk16, true)),
+                    lgt_field("user-handle", "text", db_crypto.base64url_encode(b"user-handle-1")),
+                    lgt_field("username", "text", "ada"),
+                    lgt_field("display-name", "text", "Ada Lovelace"),
+                    lgt_field("sign-count", "text", "41"),
+                    lgt_field("linked-login", "text", hx_encode(login_old_id)),
+                ],
+                tags: ["Auth"], favorite: false, deleted: false, password_changed: "",
+            }
+            let pk32_it = db_legacy.LgItem {
+                id: pk32_old_id, item_type: "passkey", name: "Example Passkey", label: "Example Passkey",
+                fields: [
+                    lgt_field("rp-id", "text", "example.org"),
+                    lgt_field("credential-id", "text", db_crypto.base64url_encode(cred32)),
+                    lgt_field("private-key", "secret", lgt_pkcs8_b64(sk32, false)),
+                    lgt_field("user-handle", "text", db_crypto.base64url_encode(b"user-handle-2")),
+                    lgt_field("username", "text", "bob"),
+                    // Concurrent sign-count writes in Rust ("9" vs "12"): numeric-max "12" must win.
+                    db_legacy.LgField {
+                        name: "sign-count",
+                        values: [
+                            db_legacy.LgValue { kind: "text", value: hx_str_to_vec("12") },
+                            db_legacy.LgValue { kind: "text", value: hx_str_to_vec("9") },
+                        ],
+                    },
+                ],
+                tags: [], favorite: false, deleted: false, password_changed: "",
+            }
+            let trash_it = db_legacy.LgItem {
+                id: trash_old_id, item_type: "login", name: "Old Bank", label: "Old Bank",
+                fields: [
+                    lgt_field("username", "text", "ada-old"),
+                    lgt_field("password", "secret", "archived-pw"),
+                ],
+                tags: ["Archive"], favorite: false, deleted: true, password_changed: "",
+            }
+            let conf_it = db_legacy.LgItem {
+                id: conf_old_id, item_type: "login", name: "AWS", label: "AWS",
+                fields: [
+                    lgt_field("username", "text", "root"),
+                    db_legacy.LgField {
+                        name: "password",
+                        values: [
+                            db_legacy.LgValue { kind: "secret", value: hx_str_to_vec("pw-alpha") },
+                            db_legacy.LgValue { kind: "secret", value: hx_str_to_vec("pw-beta") },
+                        ],
+                    },
+                ],
+                tags: [], favorite: false, deleted: false, password_changed: "",
+            }
+
+            let old_vault = db_legacy.LgVault {
+                id: vid, name: "synthetic",
+                items: [login_it, pk16_it, pk32_it, trash_it, conf_it],
+                removed: false, tips: [[0x01u8; 32]], rdv_secrets: [[0x02u8; 32]],
+            }
+            let imp = lgo_import_vault(old_vault, "/syn", b"syn-pw")?
+            assert imp.items == 5u64
+            let sess = la_unlock("/syn", "syn-pw", imp.init.secret_key_hex)?
+            defer la_wipe(mut sess)
+
+            // Semantic inventory: 4 active items, 1 trashed item, 0 semantic diffs.
+            let active = la_list_items(sess)?
+            let trash = la_list_trash(sess)?
+            assert active.len() == 4u64
+            assert trash.len() == 1u64
+
+            let want_login_id = hx_encode(lgi_item_id(vid, login_old_id)?)
+            let want_pk16_id = hx_encode(lgi_item_id(vid, pk16_old_id)?)
+            let want_pk32_id = hx_encode(lgi_item_id(vid, pk32_old_id)?)
+            let want_trash_id = hx_encode(lgi_item_id(vid, trash_old_id)?)
+            let want_conf_id = hx_encode(lgi_item_id(vid, conf_old_id)?)
+
+            // 1. Login semantic check.
+            let ld = la_get_item(sess, want_login_id)?
+            assert ld.title == "GitHub" && ld.notes == "recovery info"
+            assert lgt_detail_field(ld, "username") == "ada"
+            assert lgt_detail_field(ld, "password") == "gh-secret-42"
+            assert lgt_detail_field(ld, "totp_seed") == "otpauth://totp/GitHub:ada?secret=JBSWY3DPEHPK3PXP"
+            assert lgt_detail_field(ld, "password_changed") == "2026-01-01"
+
+            // 2. Passkey #1 (16-byte cred_id, sign_count=41, remapped linked-login -> Blood login ID).
+            lgt_verify_passkey_item(sess, want_pk16_id, "github.com", cred16, pub16, 41u32)?
+            let pk16_det = la_get_item(sess, want_pk16_id)?
+            assert lgt_detail_field(pk16_det, "linked_login") == want_login_id
+            assert lgt_detail_field(pk16_det, "linked_login") != hx_encode(login_old_id)
+
+            // 3. Passkey #2 (32-byte cred_id, numeric-max sign_count=12).
+            lgt_verify_passkey_item(sess, want_pk32_id, "example.org", cred32, pub32, 12u32)?
+
+            // 4. Trashed item preserved as trashed with full detail intact.
+            assert trash[0u64].id_hex == want_trash_id && trash[0u64].title == "Old Bank"
+            assert trash[0u64].tags == ["Archive"]
+            let td = la_get_item(sess, want_trash_id)?
+            assert lgt_detail_field(td, "username") == "ada-old"
+            assert lgt_detail_field(td, "password") == "archived-pw"
+
+            // 5. Concurrent field conflict preserved.
+            let conf_vals = lst_values("/syn", "syn-pw", imp.init.secret_key_hex, want_conf_id, "password")?
+            assert conf_vals.len() == 2u64
+
+            // 6. Invalid PKCS#8 (zero scalar) and bad linked-login hex fail loud.
+            let bad_pk = db_legacy.LgItem {
+                id: [0x66u8; 16], item_type: "passkey", name: "Bad", label: "Bad",
+                fields: [
+                    lgt_field("rp-id", "text", "example.com"),
+                    lgt_field("credential-id", "text", db_crypto.base64url_encode(cred16)),
+                    lgt_field("private-key", "secret", lgt_pkcs8_b64([0u8; 32], false)),
+                    lgt_field("user-handle", "text", db_crypto.base64url_encode(b"u")),
+                ],
+                tags: [], favorite: false, deleted: false, password_changed: "",
+            }
+            assert (try { lgi_build_item(vid, bad_pk)? }) is Result.Err { error: .Corrupt }
+            let bad_link = db_legacy.LgItem {
+                id: [0x67u8; 16], item_type: "passkey", name: "BadLink", label: "BadLink",
+                fields: [
+                    lgt_field("rp-id", "text", "example.com"),
+                    lgt_field("credential-id", "text", db_crypto.base64url_encode(cred16)),
+                    lgt_field("private-key", "secret", lgt_pkcs8_b64(sk16, false)),
+                    lgt_field("user-handle", "text", db_crypto.base64url_encode(b"u")),
+                    lgt_field("linked-login", "text", "not-valid-hex"),
+                ],
+                tags: [], favorite: false, deleted: false, password_changed: "",
+            }
+            assert (try { lgi_build_item(vid, bad_link)? }) is Result.Err { error: .Corrupt }
+        }
+    }
+}
+
+priv fn lgt_sign_passkey_in_vault(dir: str, pw: str, sk: str, id_hex: str, origin: str) -> u32
+    needs { crypto.Crypto, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { CliError }
+{
+    let sess = la_unlock(dir, pw, sk)?
+    defer la_wipe(mut sess)
+    let sh = vo_store_handle(dir)?
+    let u = sess.unlocked
+    let (k_ov, k_dt) = try { db_vault.derive_epoch_subkeys(u.k_epoch)? } catch { _ => fail .Vault }
+    defer db_crypto.wipe_bytes(mut k_ov)
+    defer db_crypto.wipe_bytes(mut k_dt)
+    let item_id = hx_decode_16(id_hex)?
+    let head = vo_load_head_in_epoch(sh, u.bootstrap, u.manifest)?
+    let replay = rp_replay_full(sh, u, head)?
+    let idx = rp_find_slot(replay.slots.view_of(), item_id)
+    if idx == replay.slots.len() { fail .NotFound }
+    let detail = rp_open_merged_detail(u, replay.slots[idx])?
+    defer io_wipe_detail(mut detail)
+    let pk_b64 = ""
+    let sc_f: u32 = 0u32
+    for fi in 0u64..detail.fields.len() {
+        if detail.fields[fi].name == "passkey_key" { pk_b64 = la_mvr_first(detail.fields[fi].value)? }
+        else if detail.fields[fi].name == "sign_count" {
+            if db_vault.pk_parse_sign_count(la_mvr_first(detail.fields[fi].value)?) is .Some(v) && v > sc_f { sc_f = v }
+        }
+    }
+    let .Some(raw_pk) = db_crypto.base64url_decode(pk_b64) else { fail .Corrupt }
+    let rec = try { db_vault.pk_decode_record(raw_pk.view_of())? } catch { _ => fail .Corrupt }
+    defer db_vault.pk_wipe_record(mut rec)
+    if sc_f > rec.sign_count { rec.sign_count = sc_f }
+    let cd = "{\"type\":\"webauthn.get\",\"challenge\":\"c\",\"origin\":\"$origin\"}"
+    let _ = try { db_vault.pk_sign_assertion(mut rec, cd, true)? } catch { _ => fail .Vault }
+    let next_raw = db_vault.pk_encode_record(rec)
+    let cnt = rec.sign_count
+    la_set_field(mut detail, u.bootstrap.device_id, "passkey_key", db_crypto.base64url_encode(next_raw.view_of()))?
+    la_set_field(mut detail, u.bootstrap.device_id, "sign_count", "$cnt")?
+    let prev = replay.slots[idx].overview
+    let ov = db_vault.ItemOverview {
+        item_id: item_id, kind: prev.kind, title: prev.title.clone(), subtitle: prev.subtitle.clone(),
+        origins: prev.origins.clone(), favorite: prev.favorite, trashed: prev.trashed, deleted: false,
+        tags: io_clone_orset(prev.tags), updated_at: la_next_ts(prev.updated_at),
+    }
+    let rnd = std.bytes.Bytes.from_vec(hx_rand_bytes(72u64)?)
+    defer rnd.zeroize()
+    let rv = rnd.view_of()
+    let payload = io_seal_put_payload(u, k_ov, k_dt, item_id, hx_copy_24(rv, 0u64), hx_copy_24(rv, 24u64), ov, detail)?
+    rp_append_delta(sh, u.bootstrap, head, u.ed_seed, k_ov, hx_copy_24(rv, 48u64), mut replay.log_idx, replay.next_seq, replay.prev_hash, db_vault.DeltaKind.ItemPut, move payload)?
+    cnt
+}
+
+test "legacy synced passkey concurrent sign_count resolves via numeric-max" {
+    provide { crypto.Unaudited } {
+        provide { std.sys.Fs = std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random = lst_DetRandom } {
+            std.sys.Clock.TestControl.advance(std.time.nanos(1_700_000_000_000_000_000u64))
+            std.sys.Clock.TestControl.set_step(std.time.nanos(1_000_000_000u64))
+            std.sys.Env.TestControl.set("DEADBOLT_KDF", "fast")
+
+            let vid: [u8; 32] = [0x5au8; 32]
+            let pk_old_id: [u8; 16] = [0x22u8; 16]
+            let sk: [u8; 32] = [0x29u8; 32]
+            let cred16: [u8; 16] = [0x7au8; 16]
+            let pk_item = db_legacy.LgItem {
+                id: pk_old_id, item_type: "passkey", name: "SyncPK", label: "SyncPK",
+                fields: [
+                    lgt_field("rp-id", "text", "example.com"),
+                    lgt_field("credential-id", "text", db_crypto.base64url_encode(cred16)),
+                    lgt_field("private-key", "secret", lgt_pkcs8_b64(sk, true)),
+                    lgt_field("user-handle", "text", db_crypto.base64url_encode(b"u1")),
+                    lgt_field("username", "text", "ada"),
+                    lgt_field("sign-count", "text", "8"),
+                ],
+                tags: [], favorite: false, deleted: false, password_changed: "",
+            }
+            let old_v = db_legacy.LgVault {
+                id: vid, name: "personal", items: [pk_item],
+                removed: false, tips: [[0x11u8; 32]], rdv_secrets: [[0x22u8; 32]],
+            }
+            let a = lgo_import_vault(old_v.clone(), "/pka", b"pw-a")?
+            let b = lgo_import_vault(old_v, "/pkb", b"pw-b")?
+            let sk_shared = lst_join("/pka", "pw-a", a.init.secret_key_hex, "/pkb", "pw-b", b.init.secret_key_hex)?
+            lst_sync("/pka", "pw-a", "/pkb", "pw-b", sk_shared)?
+
+            let pk_id = hx_encode(lgi_item_id(vid, pk_old_id)?)
+            // Offline concurrent assertions: A signs once (8 -> 9), B signs twice (8 -> 9 -> 10).
+            assert lgt_sign_passkey_in_vault("/pka", "pw-a", sk_shared, pk_id, "https://example.com")? == 9u32
+            assert lgt_sign_passkey_in_vault("/pkb", "pw-b", sk_shared, pk_id, "https://example.com")? == 9u32
+            assert lgt_sign_passkey_in_vault("/pkb", "pw-b", sk_shared, pk_id, "https://example.com")? == 10u32
+
+            lst_sync("/pka", "pw-a", "/pkb", "pw-b", sk_shared)?
+            // Both sides resolve numeric-max 10 (never lexicographic "9") with 1 winning MVR sibling.
+            for dir in ["/pka", "/pkb"] {
+                let pw = if dir == "/pka" { "pw-a" } else { "pw-b" }
+                let s = la_unlock(dir, pw, sk_shared)?
+                defer la_wipe(mut s)
+                assert lst_values(dir, pw, sk_shared, pk_id, "sign_count")? == ["10"]
+                assert lst_values(dir, pw, sk_shared, pk_id, "passkey_key")?.len() == 1u64
+                let det = la_get_item(s, pk_id)?
+                assert lgt_detail_field(det, "sign_count") == "10"
+                let .Some(raw) = db_crypto.base64url_decode(lgt_detail_field(det, "passkey_key")) else { assert false; return () }
+                let rec = db_vault.pk_decode_record(raw.view_of())?
+                defer db_vault.pk_wipe_record(mut rec)
+                assert rec.sign_count == 10u32
+            }
+            // Next assertion on A advances monotonically from 10 -> 11.
+            assert lgt_sign_passkey_in_vault("/pka", "pw-a", sk_shared, pk_id, "https://example.com")? == 11u32
+        }
+    }
+}
+
+test "legacy golden fixture end-to-end import verifies real Rust passkey and preserves trash" {
+    provide { crypto.Unaudited, std.sys.Host } {
+        let root = lgg_root()
+        let vaults = lgo_open("$root/alpha", b"fixture-alpha-pass")?
+        defer lgo_wipe_all(mut vaults)
+        let td = std.r#test.TempDir.with_prefix("db-legacy-gold-imp")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let target = hx_join_path(td.path(), "personal")
+        let picked: u64 = vaults.len()
+        for i in 0u64..vaults.len() { if vaults[i].name == "personal" { picked = i; break } }
+        assert picked < vaults.len()
+        let v = vaults[picked]
+        let kdf = db_crypto.Argon2Params { mem_kib: db_crypto.ARGON2_MIN_MEM_KIB, time_cost: 1u32, lanes: 1u32 }
+        let imp = lgo_import_vault_kdf(v, target, b"new-pass", kdf)?
+        assert imp.items == v.items.len()
+        let sess = la_unlock(target, "new-pass", imp.init.secret_key_hex)?
+        defer la_wipe(mut sess)
+        let active = la_list_items(sess)?
+        let trash = la_list_trash(sess)?
+        assert active.len() == 12u64
+        assert trash.len() == 1u64 && trash[0u64].title == "Old forum"
+        // Find the golden fixture passkey and verify 16-byte cred_id + ES256 assertion.
+        let pk_count: u64 = 0u64
+        for it in v.items {
+            if it.item_type != "passkey" { continue }
+            pk_count += 1u64
+            let id_hex = hx_encode(lgi_item_id(v.id, it.id)?)
+            let det = la_get_item(sess, id_hex)?
+            let .Some(raw) = db_crypto.base64url_decode(lgt_detail_field(det, "passkey_key")) else { assert false; return () }
+            let rec = db_vault.pk_decode_record(raw.view_of())?
+            defer db_vault.pk_wipe_record(mut rec)
+            assert rec.cred_id.len() == 16u64 && rec.rp_id == "example.com" && rec.sign_count == 0u32
+            let cd = b"{\"type\":\"webauthn.get\",\"challenge\":\"gold\",\"origin\":\"https://example.com\"}"
+            let (auth, sig) = db_vault.pk_sign_assertion(mut rec, cd, true)?
+            assert rec.sign_count == 1u32
+            assert db_vault.pk_verify_assertion(rec.pub_key, auth.view_of(), cd, sig.view_of())
+        }
+        assert pk_count == 1u64
+    }
+}

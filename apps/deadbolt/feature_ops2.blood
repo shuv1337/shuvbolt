@@ -302,7 +302,7 @@ priv fn fo_pk_create(
     let raw_pk: Vec<u8> = db_vault.pk_encode_record(rec)
     defer hx_wipe_vec_mut(mut raw_pk)
     let pk_b64u: str = db_crypto.base64url_encode(raw_pk.view_of())
-    let cred_b64u: str = db_crypto.base64url_encode(rec.cred_id)
+    let cred_b64u: str = db_crypto.base64url_encode(rec.cred_id.view_of())
     let sh = vo_store_handle(sess.vault_dir)?
     let u = sess.unlocked
     let (k_ov, k_dt) = try { db_vault.derive_epoch_subkeys(u.k_epoch)? } catch { _ => fail .Vault }
@@ -386,13 +386,18 @@ priv fn fo_pk_sign(
         let detail: db_vault.ItemDetail = rp_open_merged_detail(u, replay.slots[idx])?
         defer io_wipe_detail(mut detail)
         let pk_b64u: str = ""
+        let sc_field: u32 = 0u32
         for fi in 0u64..detail.fields.len() {
-            if detail.fields[fi].name == "passkey_key" { pk_b64u = la_mvr_first(detail.fields[fi].value)?; break }
+            if detail.fields[fi].name == "passkey_key" { pk_b64u = la_mvr_first(detail.fields[fi].value)? }
+            else if detail.fields[fi].name == "sign_count" {
+                if db_vault.pk_parse_sign_count(la_mvr_first(detail.fields[fi].value)?) is .Some(v) && v > sc_field { sc_field = v }
+            }
         }
         let Option.Some { value: raw_pk } = db_crypto.base64url_decode(pk_b64u) else { fail .Corrupt }
         defer hx_wipe_vec_mut(mut raw_pk)
         let rec = try { db_vault.pk_decode_record(raw_pk.view_of())? } catch { e => fail fo_map_pk_err(e) }
         defer db_vault.pk_wipe_record(mut rec)
+        if sc_field > rec.sign_count { rec.sign_count = sc_field }
         if !db_vault.pk_rp_id_matches_origin(rec.rp_id, origin) { fail .Auth }
         let (auth_data, sig) = try { db_vault.pk_sign_assertion(mut rec, client_data, true)? }
         catch { e => fail fo_map_pk_err(e) }
@@ -413,7 +418,7 @@ priv fn fo_pk_sign(
         let rv: [u8] = rnd.view_of()
         let payload = io_seal_put_payload(u, k_ov, k_dt, item_id, hx_copy_24(rv, 0u64), hx_copy_24(rv, 24u64), ov, detail)?
         rp_append_delta(sh, u.bootstrap, head, u.ed_seed, k_ov, hx_copy_24(rv, 48u64), mut replay.log_idx, replay.next_seq, replay.prev_hash, db_vault.DeltaKind.ItemPut, move payload)?
-        (db_crypto.base64url_encode(rec.cred_id), db_crypto.base64url_encode(auth_data.view_of()), db_crypto.base64url_encode(sig.view_of()), cnt)
+        (db_crypto.base64url_encode(rec.cred_id.view_of()), db_crypto.base64url_encode(auth_data.view_of()), db_crypto.base64url_encode(sig.view_of()), cnt)
     }
     vo_unlock_vault(move lock_fd)?
     hx_write_out("{\"cred_id\":\"$cred_b64u\",\"auth_data\":\"$auth_b64u\",\"signature\":\"$sig_b64u\",\"sign_count\":$new_cnt}\n")?

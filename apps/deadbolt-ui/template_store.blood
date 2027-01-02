@@ -48,7 +48,7 @@ priv fn dui_make_passkey(mut detail: db_vault.ItemDetail, device: db_vault.Devic
     defer db_vault.pk_wipe_record(mut key)
     let raw = std.bytes.Bytes.from_vec(db_vault.pk_encode_record(key))
     defer raw.zeroize()
-    dui_set_typed_value(mut detail, device, "cred_id", db_crypto.base64url_encode(key.cred_id))?
+    dui_set_typed_value(mut detail, device, "cred_id", db_crypto.base64url_encode(key.cred_id.view_of()))?
     dui_set_typed_value(mut detail, device, "passkey_key", db_crypto.base64url_encode(raw.view_of()))?
     dui_set_typed_value(mut detail, device, "sign_count", "0")?
 }

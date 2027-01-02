@@ -222,7 +222,7 @@ priv fn lgk_from_pack(ds: [LgData], res: LgRes, move pk: LgPack) -> LgState {
 /// length are the pack file's BLAKE3 and size.
 priv fn lgk_checkpoint(ds: [LgData], res: LgRes, pk: LgPack) -> Option<[u8; 32]> {
     for f in ds {
-        if !f.is_cp || !lgd_counts(res, f) || !lgw_eq(f.pack_hash, pk.hash) || f.pack_len != pk.size {
+        if !f.is_cp || !f.has_meta_mac || !lgd_counts(res, f) || !lgw_eq(f.pack_hash, pk.hash) || f.pack_len != pk.size {
             continue
         }
         if f.frontier.len() != pk.meta.frontier.len() {

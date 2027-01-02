@@ -275,7 +275,7 @@ pub fn dbw_op_passkey_create(req: std.json.Value) -> str fails { DbwErr } {
     let rec_buf = std.bytes.Bytes.from_vec(move rec_raw)
     defer rec_buf.zeroize()
     let out: str = ""
-    dbw_ex_push_kv(mut out, "\"cred_id_hex\":", dbw_hex_encode(rec.cred_id))
+    dbw_ex_push_kv(mut out, "\"cred_id_hex\":", dbw_hex_encode(rec.cred_id.view_of()))
     dbw_ex_push_kv(mut out, ",\"record_b64url\":", db_crypto.base64url_encode(rec_buf.view_of()))
     dbw_ex_push_kv(mut out, ",\"auth_data_hex\":", dbw_hex_encode(auth_data.view_of()))
     dbw_ex_push_kv(mut out, ",\"pub_key_hex\":", dbw_hex_encode(rec.pub_key))
