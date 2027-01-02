@@ -201,7 +201,7 @@ pub fn lgo_pair_join_merge(vault_dir: str, code_in: str, relay_flag: Option<str>
     nh_close(move h)
     let sk_hex = match res { .Ok(v) => v, .Err(e) => fail e }
     let n = lgm_finish(vault_dir, u, pw_buf.view_of(), sk_hex, origin, origin.created_at)?
-    hx_write_out("paired\nmerged $n items\nsecret_key: $sk_hex\n")?
+    hx_write_out("paired\nmerged $n items\n")?
     std.sys.Stdio.eprintln("run `deadbolt sync` so the other device gets the merged items")
 }
 

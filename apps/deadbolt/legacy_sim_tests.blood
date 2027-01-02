@@ -270,3 +270,69 @@ test "automatic background legacy merge rendezvous refuses fail-closed without m
         }
     }
 }
+
+priv layer lst_FailStdout: std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } { let _ = bytes.len(); fail std.sys.IoError { kind: std.sys.IoKind.BrokenPipe, path: "<stdout>" } }
+    fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } { let _ = bytes.len(); fail std.sys.IoError { kind: std.sys.IoKind.BrokenPipe, path: "<stdout>" } }
+    ..
+}
+
+priv layer lst_FailRemoveMergedAway: std.sys.Fs needs { std.sys.Fs, std.sys.Stdio.CaptureControl } {
+    fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if (to.to_str() ?? "").ends_with(".merged-away") && std.sys.Stdio.CaptureControl.stdout_bytes().len() == 0u64 {
+            fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: to.to_str() ?? "" }
+        }
+        std.sys.Fs.rename_os(r#from, to)?
+    }
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        if path.ends_with(".merged-away") { fail std.sys.IoError { kind: std.sys.IoKind.Denied, path: path.clone() } }
+        std.sys.Fs.remove_tree(path)?
+    }
+    ..
+}
+
+test "legacy merge aborts before swap on stdout failure leaving original vault intact" {
+    provide { crypto.Unaudited, VoKdfFast } {
+        provide { std.sys.Fs = std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random = lst_DetRandom } {
+            std.sys.Clock.TestControl.advance(std.time.nanos(1_700_000_000_000_000_000u64))
+            std.sys.Clock.TestControl.set_step(std.time.nanos(1_000_000_000u64))
+            let a = lgo_import_vault(lst_old_vault(), "/a", b"pw-a")?
+            let b = lgo_import_vault(lst_old_vault(), "/b", b"pw-b")?
+            lst_set_pw("/b", "pw-b", b.init.secret_key_hex, lst_id(2u8)?, "aws-from-b")?
+            let boot_b = vo_read_bootstrap("/b")?
+            let failed_io = provide { lst_FailStdout } {
+                try { let _ = lst_join("/a", "pw-a", a.init.secret_key_hex, "/b", "pw-b", b.init.secret_key_hex)?; false } catch { CliError.Io => true, _ => ? }
+            }
+            assert failed_io
+            assert std.sys.Stdio.CaptureControl.stdout_text()? == ""
+            assert vo_read_bootstrap("/b")?.vault_id == boot_b.vault_id
+            assert !(std.sys.Fs.exists("/b.joining") ?? false)
+            assert !(std.sys.Fs.exists("/b.merged-away") ?? false)
+            assert lst_live("/b", "pw-b", b.init.secret_key_hex)?.len() == 3u64
+            assert lst_values("/b", "pw-b", b.init.secret_key_hex, lst_id(2u8)?, "password")? == ["aws-from-b"]
+        }
+    }
+}
+
+test "legacy merge emits replacement key before swap even when merged-away cleanup fails" {
+    provide { crypto.Unaudited, VoKdfFast } {
+        provide { std.sys.Fs = std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random = lst_DetRandom } {
+            std.sys.Clock.TestControl.advance(std.time.nanos(1_700_000_000_000_000_000u64))
+            std.sys.Clock.TestControl.set_step(std.time.nanos(1_000_000_000u64))
+            let a = lgo_import_vault(lst_old_vault(), "/a", b"pw-a")?
+            let b = lgo_import_vault(lst_old_vault(), "/b", b"pw-b")?
+            lst_set_pw("/b", "pw-b", b.init.secret_key_hex, lst_id(2u8)?, "aws-from-b")?
+            let ska = a.init.secret_key_hex.clone()
+            let failed_io = provide { lst_FailRemoveMergedAway } {
+                try { let _ = lst_join("/a", "pw-a", ska, "/b", "pw-b", b.init.secret_key_hex)?; false } catch { CliError.Io => true, _ => ? }
+            }
+            assert failed_io
+            assert std.sys.Stdio.CaptureControl.stdout_text()? == "secret_key: $ska\n"
+            assert vo_read_bootstrap("/b")?.vault_id == vo_read_bootstrap("/a")?.vault_id
+            assert !(std.sys.Fs.exists("/b.joining") ?? false)
+            assert std.sys.Fs.exists("/b.merged-away") ?? false
+            assert lst_live("/b", "pw-b", ska)?.len() == 3u64
+            assert lst_values("/b", "pw-b", ska, lst_id(2u8)?, "password")? == ["aws-from-b"]
+        }
+    }
+}
