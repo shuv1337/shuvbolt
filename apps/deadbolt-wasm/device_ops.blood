@@ -161,7 +161,12 @@ priv fn dbw_dop_change_passphrase(mut dev: DbwDevice, req: std.json.Value) -> st
     let next = dbw_req_str(req, "new_password")?
     let sk = dbw_req_str(req, "secret_key")?
     let (sess, key) = provide { deadbolt.VoKdfProd } {
-        try { deadbolt.la_change_passphrase_resumable(dev.vault_dir, cur, next, sk)? } catch { e => fail dbw_cli_err(e) }
+        try { deadbolt.la_change_passphrase_resumable(dev.vault_dir, cur, next, sk)? } catch {
+            e => {
+                if e is deadbolt.CliError.Exists { dbw_device_lock(mut dev) }
+                fail dbw_cli_err(e)
+            }
+        }
     }
     defer db_crypto.wipe_bytes(mut key)
     dbw_device_clear_sessions(mut dev)

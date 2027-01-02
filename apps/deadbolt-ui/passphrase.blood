@@ -78,8 +78,10 @@ priv fn dui_exec_change_passphrase(mut s: AppState)
             if typed_sk.len() > 0u64 { let _ = dui_remember_sk(mut s, dir, typed_sk) }
             dui_clear_modal(mut s)
             dui_push_activity(mut s, "Security", "Changed device passphrase", true)
-            if had_touch {
+            if had_touch && !s.touch.enrolled {
                 dui_explain(mut s, "Passphrase changed · Touch ID disabled (re-enable in Settings)")
+            } else if had_touch {
+                dui_explain(mut s, "Passphrase changed · could not remove stale Touch ID enrollment")
             } else {
                 dui_explain(mut s, "Passphrase changed")
             }

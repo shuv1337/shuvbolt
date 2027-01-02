@@ -83,17 +83,22 @@ priv fn duil_setup_mock_bus(
     let drain: [u8; 4096] = [0u8; 4096]
     let _ = try { std.sys.read_raw(server_fd, mut drain)? }
     let r_hello = db_os.os_dbus_encode_msg(2u8, 1u32, 1u32, "", "", "", "org.freedesktop.DBus", "s", db_os.os_dbus_body_str(":1.42").view_of())
-    let r_owner = db_os.os_dbus_encode_msg(2u8, 2u32, 2u32, "", "", "", "org.freedesktop.DBus", "s", db_os.os_dbus_body_str(":1.7").view_of())
+    let r_owner = db_os.os_dbus_encode_msg(2u8, 2u32, 6u32, "", "", "", "org.freedesktop.DBus", "s", db_os.os_dbus_body_str(":1.7").view_of())
     let r_sess = db_os.os_dbus_encode_msg(2u8, 3u32, 7u32, "", "", "", ":1.7", "o", db_os.os_dbus_body_str("/org/freedesktop/login1/session/_42").view_of())
     let _ = try { std.os.write_raw_all(server_fd, r_hello.view_of())? }
-    let _ = try { std.os.write_raw_all(server_fd, r_owner.view_of())? }
     let empty: [u8; 0] = []
-    for ser in [3u32, 4u32, 5u32, 6u32] {
+    for ser in [2u32, 3u32, 4u32, 5u32] {
         let rm = db_os.os_dbus_encode_msg(2u8, 100u32 + ser, ser, "", "", "", "org.freedesktop.DBus", "", empty)
         let _ = try { std.os.write_raw_all(server_fd, rm.view_of())? }
     }
+    let _ = try { std.os.write_raw_all(server_fd, r_owner.view_of())? }
     let _ = try { std.os.write_raw_all(server_fd, r_sess.view_of())? }
     let _ = dui_watch_lock(mut watcher, mut app, now_ns + 2_000_000u64)
+    let _ = try { std.sys.read_raw(server_fd, mut drain)? }
+    let lh_false: [u8; 8] = [1u8, 98u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let r_lh = db_os.os_dbus_encode_msg(2u8, 110u32, 10u32, "", "", "", ":1.7", "v", lh_false)
+    let _ = try { std.os.write_raw_all(server_fd, r_lh.view_of())? }
+    let _ = dui_watch_lock(mut watcher, mut app, now_ns + 3_000_000u64)
     server_fd
 }
 

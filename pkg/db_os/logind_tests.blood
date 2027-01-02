@@ -66,10 +66,16 @@ priv fn os_t_name_owner_changed_body(name: str, old_o: str, new_o: str) -> Vec<u
 
 priv fn os_t_send_addmatch_ok(server_fd: i32) needs { std.os.Libc } {
     let empty: [u8; 0] = []
-    for ser in [3u32, 4u32, 5u32, 6u32] {
+    for ser in [2u32, 3u32, 4u32, 5u32] {
         let r = os_dbus_encode_msg(2u8, 100u32 + ser, ser, "", "", "", "org.freedesktop.DBus", "", empty)
         let _ = try { std.os.write_raw_all(server_fd, r.view_of())? }
     }
+}
+
+priv fn os_t_send_locked_hint_reply(server_fd: i32, owner: str, locked: bool) needs { std.os.Libc } {
+    let b: [u8; 8] = [1u8, 98u8, 0u8, 0u8, if locked { 1u8 } else { 0u8 }, 0u8, 0u8, 0u8]
+    let r = os_dbus_encode_msg(2u8, 110u32, 10u32, "", "", "", owner, "v", b)
+    let _ = try { std.os.write_raw_all(server_fd, r.view_of())? }
 }
 
 test "os_dbus_sasl_external_encodes_uid_ascii_hex" {
@@ -218,18 +224,35 @@ test "os_logind_live_socketpair_handshake_signals_and_clean_stop" {
         let drain: [u8; 4096] = [0u8; 4096]
         let n_start = std.sys.read_raw(server_fd, mut drain)?
         assert n_start > 64u64
+        // INV-1: Startup must install all 4 AddMatch rules BEFORE GetNameOwner.
+        let pos: u64 = 7u64 // skip "BEGIN\r\n"
+        let members: Vec<str> = []
+        while pos < n_start {
+            let OsDbusFrame.Msg { msg, consumed } = os_dbus_try_decode(drain[pos..n_start]) else { assert false; break }
+            members.push(msg.member)
+            pos += consumed
+        }
+        assert members.len() == 7u64 && members[0u64] == "Hello"
+        assert members[1u64] == "AddMatch" && members[2u64] == "AddMatch" && members[3u64] == "AddMatch" && members[4u64] == "AddMatch"
+        assert members[5u64] == "GetNameOwner" && members[6u64] == "GetSessionByPID"
 
         let owner = ":1.7"
         let sess = "/org/freedesktop/login1/session/_42"
         let r_hello = os_dbus_encode_msg(2u8, 1u32, 1u32, "", "", "", "org.freedesktop.DBus", "s", os_dbus_body_str(":1.42").view_of())
-        let r_owner = os_dbus_encode_msg(2u8, 2u32, 2u32, "", "", "", "org.freedesktop.DBus", "s", os_dbus_body_str(owner).view_of())
+        let r_owner = os_dbus_encode_msg(2u8, 2u32, 6u32, "", "", "", "org.freedesktop.DBus", "s", os_dbus_body_str(owner).view_of())
         let r_sess = os_dbus_encode_msg(2u8, 3u32, 7u32, "", "", "", owner, "o", os_dbus_body_str(sess).view_of())
         let _ = try { std.os.write_raw_all(server_fd, r_hello.view_of())? }
-        let _ = try { std.os.write_raw_all(server_fd, r_owner.view_of())? }
         os_t_send_addmatch_ok(server_fd)
+        let _ = try { std.os.write_raw_all(server_fd, r_owner.view_of())? }
         let _ = try { std.os.write_raw_all(server_fd, r_sess.view_of())? }
         let ev1 = os_logind_poll(mut w, t0 + 20_000_000u64)
-        assert ev1.len() == 0u64 && w.alive && w.established && w.login1_owner == owner && w.session_path == sess
+        assert ev1.len() == 0u64 && w.alive && !w.established
+        let n_lh = std.sys.read_raw(server_fd, mut drain)?
+        let OsDbusFrame.Msg { msg: m_lh, .. } = os_dbus_try_decode(drain[0u64..n_lh]) else { assert false; return }
+        assert m_lh.member == "Get" && m_lh.path == sess
+        os_t_send_locked_hint_reply(server_fd, owner, false)
+        let ev1b = os_logind_poll(mut w, t0 + 25_000_000u64)
+        assert ev1b.len() == 0u64 && w.alive && w.established && w.login1_owner == owner && w.session_path == sess
 
         let s_wake = os_dbus_encode_msg(4u8, 4u32, 0u32, "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "PrepareForSleep", owner, "b", os_dbus_body_u32(0u32).view_of())
         let s_spoof = os_dbus_encode_msg(4u8, 5u32, 0u32, "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "PrepareForSleep", ":1.evil", "b", os_dbus_body_u32(1u32).view_of())
@@ -296,7 +319,7 @@ test "os_logind_fails_on_addmatch_error_session_error_and_monotonic_deadline" {
         let _ = try { std.os.write_raw_all(sv2.b, b"OK 0123456789abcdef0123456789abcdef\r\n")? }
         let _ = os_logind_poll(mut w2, t0 + 1_000_000u64)
         let _ = try { std.sys.read_raw(sv2.b, mut tmp)? }
-        let r_owner = os_dbus_encode_msg(2u8, 21u32, 2u32, "", "", "", "org.freedesktop.DBus", "s", os_dbus_body_str(":1.7").view_of())
+        let r_owner = os_dbus_encode_msg(2u8, 21u32, 6u32, "", "", "", "org.freedesktop.DBus", "s", os_dbus_body_str(":1.7").view_of())
         let bad_sess = os_dbus_encode_msg(2u8, 22u32, 7u32, "", "", "", ":1.7", "o", os_dbus_body_str("/invalid/path").view_of())
         let _ = try { std.os.write_raw_all(sv2.b, r_owner.view_of())? }
         os_t_send_addmatch_ok(sv2.b)
@@ -352,7 +375,12 @@ test "os_logind_fails_on_addmatch_error_session_error_and_monotonic_deadline" {
         let r_disp = os_dbus_encode_msg(2u8, 32u32, 9u32, "", "", "", ":1.7", "v", os_t_display_reply_body("c2", "/org/freedesktop/login1/session/_c2").view_of())
         let _ = try { std.os.write_raw_all(sv4.b, r_disp.view_of())? }
         let _ = os_logind_poll(mut w4, t0 + 4_000_000u64)
-        assert w4.alive && w4.established && w4.session_path == "/org/freedesktop/login1/session/_c2"
+        assert w4.alive && !w4.established && w4.session_path == "/org/freedesktop/login1/session/_c2"
+        let _ = try { std.sys.read_raw(sv4.b, mut tmp)? }
+        // INV-2: Initial LockedHint == true immediately emits ScreenLock and marks established.
+        os_t_send_locked_hint_reply(sv4.b, ":1.7", true)
+        let ev4 = os_logind_poll(mut w4, t0 + 4_500_000u64)
+        assert ev4.len() == 1u64 && ev4[0u64] == OsLockEvent.ScreenLock && w4.alive && w4.established
 
         let noc = os_dbus_encode_msg(4u8, 33u32, 0u32, "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameOwnerChanged", "org.freedesktop.DBus", "sss", os_t_name_owner_changed_body("org.freedesktop.login1", ":1.7", "").view_of())
         let _ = try { std.os.write_raw_all(sv4.b, noc.view_of())? }

@@ -17,8 +17,10 @@ namespace deadbolt
 
 priv fn cp_remove_stale_touchid_blob(vault_dir: str) -> bool needs { std.sys.Fs } {
     if !enc_has_vault_blob(vault_dir) { return false }
-    let _ = try { std.sys.Fs.remove_os(std.path.OsPath.from_str(hx_join_path(hx_trim_dir(vault_dir), "touchid.blob")))? }
-    true
+    match try { std.sys.Fs.remove_os(std.path.OsPath.from_str(hx_join_path(hx_trim_dir(vault_dir), "touchid.blob")))? } {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
 }
 
 /// Verifies `current_password` + `secret_key`, validates `new_password` strength, re-seals
@@ -212,8 +214,10 @@ pub fn cp_change_passphrase_cli(
     let (u, new_k) = cp_change_passphrase(vault, move cur_pw, move new_pw, sk)?
     vo_wipe_unlocked(mut u)
     db_crypto.wipe_bytes(mut new_k)
-    if had_touch {
+    if had_touch && !enc_has_vault_blob(vault) {
         hx_write_out("passphrase changed (Touch ID disabled; re-enable with `deadbolt touchid enroll`)\n")?
+    } else if had_touch {
+        hx_write_out("passphrase changed (warning: could not remove stale Touch ID enrollment)\n")?
     } else {
         hx_write_out("passphrase changed\n")?
     }
