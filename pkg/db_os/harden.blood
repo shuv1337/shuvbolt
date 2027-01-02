@@ -44,6 +44,8 @@ pub struct OsHardenReport {
     pub core_limit_zero: bool,
     /// Core dumps are kernel-suppressed (`core_limit_zero` and on Linux a verified `core_pattern`).
     pub core_dumps_suppressed: bool,
+    /// Linux `#50` policy required `prctl(PR_SET_DUMPABLE, 0)` for this process.
+    pub dumpable_required: bool,
     /// `prctl(PR_SET_DUMPABLE, 0)` was applied on Linux.
     pub non_dumpable: bool,
     /// `ptrace(PT_DENY_ATTACH, 0, 0, 0)` was applied on macOS.
@@ -183,6 +185,23 @@ pub fn os_linux_get_dumpable() -> Option<i32> needs { HardenSys } {
     }
 }
 
+/// Returns `true` iff all mandatory process-hardening protections succeeded for `os` and `kind`.
+pub fn os_harden_ok_for(os: std.os.Os, kind: OsProcessKind, report: OsHardenReport) -> bool {
+    match os {
+        .Linux => report.core_limit_zero && match kind {
+            .Cli => report.non_dumpable,
+            .Gui => !report.dumpable_required || report.non_dumpable,
+        },
+        .MacOs => report.core_limit_zero && report.deny_attach,
+        .Windows | .Wasm => true,
+    }
+}
+
+/// Returns `true` iff all mandatory process-hardening protections succeeded on the current OS.
+pub fn os_harden_ok(kind: OsProcessKind, report: OsHardenReport) -> bool {
+    os_harden_ok_for(std.os.target(), kind, report)
+}
+
 /// Applies OS process hardening for the running process at startup.
 ///
 /// Pass `OsProcessKind.Cli` for headless CLI/daemon processes and `OsProcessKind.Gui` for `deadbolt-ui`.
@@ -190,6 +209,7 @@ pub fn os_harden_process(kind: OsProcessKind) -> OsHardenReport needs { HardenSy
     let rep = OsHardenReport {
         core_limit_zero: false,
         core_dumps_suppressed: false,
+        dumpable_required: false,
         non_dumpable: false,
         deny_attach: false,
     }
@@ -209,7 +229,9 @@ pub fn os_harden_process(kind: OsProcessKind) -> OsHardenReport needs { HardenSy
         let suppressed = rep.core_limit_zero && os_core_limit_suppresses_dumps(pattern)
         rep.core_dumps_suppressed = suppressed
         let yama = os_linux_yama_ptrace_scope()
-        if os_should_make_non_dumpable(yama, suppressed, kind) {
+        let need_non_dumpable = os_should_make_non_dumpable(yama, suppressed, kind)
+        rep.dumpable_required = need_non_dumpable
+        if need_non_dumpable {
             rep.non_dumpable = match try { HardenSys.prctl_set(OS_PR_SET_DUMPABLE, 0u64, 0u64, 0u64, 0u64)? } {
                 Result.Ok { .. } => true,
                 Result.Err { .. } => false,

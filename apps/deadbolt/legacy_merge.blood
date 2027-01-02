@@ -192,9 +192,6 @@ pub fn lgm_finish(
         defer lgs_wipe(mut rec)
         lgs_save(tmp, joined.ed_seed, rec)?
         lgm_copy_if_present(dir, tmp, "settings.dbv")?
-        if bt_stat_opt(std.path.OsPath.from_str(hx_join_path(dir, "device.sk")))? is .Some(_) {
-            bt_write_file_atomic_replace(hx_join_path(tmp, "device.sk"), std.bytes.of_str("$sk_hex\n"))?
-        }
         n
     }
     try { std.sys.Fs.rename_os(std.path.OsPath.from_str(dir), std.path.OsPath.from_str(old))? } catch { err => fail bt_map_io(err) }

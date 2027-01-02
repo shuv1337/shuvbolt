@@ -7,7 +7,7 @@ priv fn dlt_root() -> str needs { std.sys.Fs } {
     "pkg/db_legacy/fixtures"
 }
 
-priv fn dlt_call(req: str) -> Result<str, DbfFail> needs { crypto.Crypto, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio } {
+priv fn dlt_call(req: str) -> Result<str, DbfFail> needs { crypto.Crypto, DbfKdfPolicy, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio } {
     let op = (try { std.json.decode_bytes<RqOp>(std.bytes.of_str(req))? } catch { _ => RqOp { op: "" } }).op
     try { dbf_dispatch_legacy(op, std.bytes.of_str(req))? }
 }
@@ -21,7 +21,7 @@ test "legacy_setup brings an old phone store (iOS split) into a new device ring 
     provide { crypto.Unaudited, std.sys.Host } {
         let files = try { deadbolt.lgr_read_dir("${dlt_root()}/alpha")? } catch { _ => [] }
         assert files.len() > 0u64
-        provide { std.sys.Fs = std.sys.MemFs, std.sys.Env.Test, deadbolt.VoKdfFast } {
+        provide { std.sys.Fs = std.sys.MemFs, std.sys.Env.Test, deadbolt.VoKdfFast, DbfKdfFast } {
             for f in files {
                 // Packs lived in the App Group on iOS; everything else in the app's private dir.
                 let base = if f.path.ends_with(".pack") { "/group/deadbolt" } else { "/app/deadbolt" }
@@ -63,6 +63,33 @@ test "legacy_setup brings an old phone store (iOS split) into a new device ring 
             assert ar.skipped.len() == 2u64
             // The old store is untouched.
             assert std.sys.Fs.exists("/app/deadbolt/device") ?? false
+        }
+    }
+}
+
+test "legacy_setup ignores fast_kdf under production DbfKdfProd policy" {
+    provide { crypto.Unaudited, std.sys.Host } {
+        let files = try { deadbolt.lgr_read_dir("${dlt_root()}/alpha")? } catch { _ => [] }
+        assert files.len() > 0u64
+        provide { std.sys.Fs = std.sys.MemFs, std.sys.Env.Test, deadbolt.VoKdfProd, DbfKdfProd } {
+            for f in files {
+                let base = if f.path.ends_with(".pack") { "/group/deadbolt" } else { "/app/deadbolt" }
+                let p = "$base/${f.path}"
+                let parent = p[0u64..(p.rfind("/") ?? 0u64)].clone()
+                let _ = try { std.sys.Fs.make_dir_all(parent)? }
+                let _ = try { std.sys.Fs.write(p, f.bytes.clone())? }
+            }
+            let req = "{\"op\":\"legacy_setup\",\"private_dir\":\"/app/deadbolt/prod\",\"shared_dir\":\"/group/deadbolt/prod\",\"legacy_dir\":\"/app/deadbolt\",\"legacy_shared_dir\":\"/group/deadbolt\",\"passphrase\":\"fixture-alpha-pass\",\"fast_kdf\":true}"
+            let res = dlt_imported(dlt_call(req))
+            assert res.vaults.len() == 2u64 && res.session.len() > 0u64
+            let raw = std.sys.Fs.read("/app/deadbolt/prod/device.dbd")?
+            let v: [u8] = raw.view_of()
+            let def_params = db_crypto.argon2_default()
+            assert dbf_get_u32(v, 5u64) == def_params.mem_kib
+            assert dbf_get_u32(v, 9u64) == def_params.time_cost
+            assert dbf_get_u32(v, 13u64) == def_params.lanes
+            let h = try { dbf_parse_handle(res.session)? } catch { _ => 0u64 }
+            dbf_lock(h)
         }
     }
 }

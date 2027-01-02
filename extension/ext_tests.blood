@@ -254,6 +254,10 @@ test "lock_clear_state clears saved_secret, unlock_secret, key, and form/passkey
     s.offer = Offer { origin: "https://example.com", username: "alice", password: "offer-secret" }
     s.capture = DomCapture { origin: "https://example.com", ts: 1i64, fields: [df(0u64, "password", "pw", "captured-secret")] }
     s.pair = Pairing { code: "pair-code", name: "Chrome", password: "pair-password", active: true, status: "running" }
+    s.net = NetStatus { phase: "finishing", paired: .Some(Paired { secret_key: cr.secret_key.clone(), unlock_key: cr.unlock_key.clone() }) }
+    s.want_sync = true
+    s.want_pair = true
+    s.sync_again = true
     s.webauthn = WebAuthnAsk { id: 42u64, kind: "get", origin: "https://example.com" }
 
     lock_clear_state(mut s)
@@ -279,6 +283,8 @@ test "lock_clear_state clears saved_secret, unlock_secret, key, and form/passkey
     assert s.offer.password.is_empty() && s.offer.username.is_empty()
     assert s.capture.fields.is_empty() && s.capture.origin.is_empty()
     assert s.pair.code.is_empty() && s.pair.password.is_empty() && !s.pair.active
+    assert s.net.paired is .None && s.net.phase == "idle"
+    assert !s.want_sync && !s.want_pair && !s.sync_again
     assert s.webauthn.id == 0u64 && s.webauthn.kind.is_empty() && s.webauthn.origin.is_empty()
     // Core itself must also be locked.
     assert core_list(mut s.core, mut s.rand, 2000u64) is .Err(_)

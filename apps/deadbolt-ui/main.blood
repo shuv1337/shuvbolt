@@ -716,7 +716,11 @@ pub fn main() -> u8 {
         ui.WindowHost,
         std.os.Libc,
     } {
-        let _ = db_os.os_harden_process(db_os.OsProcessKind.Gui)
+        let harden = db_os.os_harden_process(db_os.OsProcessKind.Gui)
+        if !db_os.os_harden_ok(db_os.OsProcessKind.Gui, harden) {
+            std.sys.Stdio.eprintln("error: process hardening failed; refusing to start")
+            return 1u8
+        }
         dui_run(std.os.args())
     }
 }

@@ -92,9 +92,24 @@ pub fn dbw_device_new_impl(native: u32) -> u64 {
     }
 }
 
-priv fn dbw_device_lock(mut dev: DbwDevice) {
+/// Wipes and drops any unlocked vault sessions without disturbing an active network link
+/// (used only when pairing commits a newly joined session before sending COMMIT).
+priv fn dbw_device_clear_sessions(mut dev: DbwDevice) {
     for i in 0u64..dev.sess.len() { deadbolt.la_wipe(mut dev.sess[i]) }
     dev.sess = Vec.new()
+}
+
+/// Locks the device: wipes unlocked vault sessions AND cancels/wipes all backend network
+/// state (`pair_pw`, join private keys, identity seed, links, joiner/client, paired JSON),
+/// preserving only non-secret relay/RTC configuration.
+priv fn dbw_device_lock(mut dev: DbwDevice) {
+    dbw_device_clear_sessions(mut dev)
+    let relay = dev.net.relay_url.clone()
+    let rtc = dev.net.rtc
+    dbw_net_wipe(mut dev.net)
+    dev.net = dbw_net_new()
+    dev.net.relay_url = move relay
+    dev.net.rtc = rtc
 }
 
 priv fn dbw_device_destroy(move dev: DbwDevice) {

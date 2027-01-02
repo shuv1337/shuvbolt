@@ -17,7 +17,11 @@ pub fn main() -> u8 {
         std.sys.TlsRoots.Live,
         std.sys.SystemProcess,
     } {
-        let _ = db_os.os_harden_process(db_os.OsProcessKind.Cli)
+        let harden = db_os.os_harden_process(db_os.OsProcessKind.Cli)
+        if !db_os.os_harden_ok(db_os.OsProcessKind.Cli, harden) {
+            std.sys.Stdio.eprintln("error: process hardening failed; refusing to start")
+            return 1u8
+        }
         deadbolt.mn_dispatch_live(std.os.args())
     }
 }

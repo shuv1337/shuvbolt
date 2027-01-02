@@ -363,6 +363,16 @@ test "w11_enclave_available_and_blob" {
             std.sys.Env.TestControl.set("DEADBOLT_ENCLAVE_SHA256", "")
             assert enc_find_helper() is Option.None
         }
+        // Compiled pin is authoritative and cannot be overridden by $DEADBOLT_ENCLAVE_SHA256.
+        let compiled_pin = "1111111111111111111111111111111111111111111111111111111111111111"
+        let env_override = "2222222222222222222222222222222222222222222222222222222222222222"
+        assert enc_select_pin(compiled_pin, Option.Some { value: env_override.clone() }) == Option.Some { value: compiled_pin.clone() }
+        assert enc_select_pin(compiled_pin, Option.Some { value: "" }) == Option.Some { value: compiled_pin.clone() }
+        assert enc_select_pin(compiled_pin, Option.None) == Option.Some { value: compiled_pin.clone() }
+        assert enc_select_pin("", Option.Some { value: env_override.clone() }) == Option.Some { value: env_override.clone() }
+        assert enc_select_pin("", Option.Some { value: "" }) is Option.None
+        assert enc_select_pin("", Option.None) is Option.None
+
         // Unenroll keeps touchid.blob intact when helper fails or is missing.
         std.sys.Fs.create_dir_mode("/w11_enc_v", 448u32)?
         bt_write_file_atomic_replace("/w11_enc_v/touchid.blob", b"AAAA")?

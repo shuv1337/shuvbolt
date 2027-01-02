@@ -159,7 +159,10 @@ test "two devices that imported the same old vault merge into one, edits from bo
             // Offline edits on each side before they ever meet.
             lst_set_pw("/a", "pw-a", ska, lst_id(1u8)?, "gh-from-a")?
             lst_set_pw("/b", "pw-b", b.init.secret_key_hex, lst_id(2u8)?, "aws-from-b")?
+            // Legacy merge MUST never copy or write plaintext `<vault>/device.sk`.
+            bt_write_file_atomic_replace("/b/device.sk", std.bytes.of_str("${b.init.secret_key_hex}\n").view_of())?
             let sk = lst_join("/a", "pw-a", ska, "/b", "pw-b", b.init.secret_key_hex)?
+            assert !(std.sys.Fs.exists("/b/device.sk") ?? false)
             lst_sync("/a", "pw-a", "/b", "pw-b", sk)?
             for dir in ["/a", "/b"] {
                 let pw = if dir == "/a" { "pw-a" } else { "pw-b" }

@@ -190,8 +190,25 @@ pub fn dbw_op_import_parse(req: std.json.Value) -> str fails { DbwErr } {
     dbw_ok_json(out)
 }
 
+/// Controls whether WASM/FFI Send ops may honor `"fast_kdf": true`.
+/// Production entrypoints (`deadbolt_wasm.dbw_call`, `db_ffi`, `extension`) MUST provide
+/// `DbwKdfProd` (the default) so caller-controlled JSON cannot weaken human-passphrase KDF.
+pub shareable service DbwKdfPolicy default DbwKdfProd {
+    fn allow_fast() -> bool;
+}
+
+/// Production KDF policy: ignores `"fast_kdf": true` in Send ops and uses full Argon2id.
+pub layer DbwKdfProd: DbwKdfPolicy {
+    fn allow_fast() -> bool { false }
+}
+
+/// Test-only KDF policy for in-process fast Send unit tests.
+pub layer DbwKdfFast: DbwKdfPolicy {
+    fn allow_fast() -> bool { true }
+}
+
 /// Seals a Deadbolt Send payload into a fragment-key link and base64url CMT-4 envelope.
-pub fn dbw_op_send_seal(req: std.json.Value) -> str needs { crypto.Crypto } fails { DbwErr } {
+pub fn dbw_op_send_seal(req: std.json.Value) -> str needs { crypto.Crypto, DbwKdfPolicy } fails { DbwErr } {
     let base_url = dbw_req_str(req, "base_url")?
     let name = dbw_req_str(req, "name")?
     let body_raw = dbw_ex_b64url_decode(dbw_req_str(req, "body_b64url")?)?
@@ -206,7 +223,7 @@ pub fn dbw_op_send_seal(req: std.json.Value) -> str needs { crypto.Crypto } fail
     let id: [u8; 16] = dbw_hex_16(dbw_req_str(req, "id_hex")?)?
     let salt: [u8; 16] = dbw_hex_16(dbw_req_str(req, "salt_hex")?)?
     let nonce: [u8; 24] = dbw_hex_24(dbw_req_str(req, "nonce_hex")?)?
-    let fast_kdf: bool = dbw_opt_bool(req, "fast_kdf", false)?
+    let fast_kdf: bool = dbw_opt_bool(req, "fast_kdf", false)? && DbwKdfPolicy.allow_fast()
     let has_pw: bool = passphrase is Option.Some { .. }
     let meta = db_sync.SendMeta { id: id, max_views: mv_u64.to_u32(), expires_at: expires_at, has_passphrase: has_pw, name: name }
     let env = try { db_sync.snd_seal(meta, body.view_of(), passphrase, frag_key, salt, nonce, fast_kdf)? }
@@ -220,12 +237,12 @@ pub fn dbw_op_send_seal(req: std.json.Value) -> str needs { crypto.Crypto } fail
 }
 
 /// Parses a Deadbolt Send link and opens its CMT-4 envelope, checking ID binding and expiry.
-pub fn dbw_op_send_open(req: std.json.Value) -> str needs { crypto.Crypto } fails { DbwErr } {
+pub fn dbw_op_send_open(req: std.json.Value) -> str needs { crypto.Crypto, DbwKdfPolicy } fails { DbwErr } {
     let link = dbw_req_str(req, "link")?
     let env_b64 = dbw_req_str(req, "envelope_b64url")?
     let passphrase = dbw_ex_opt_str(req, "passphrase")?
     let now_secs: u64 = dbw_req_u64(req, "now_secs")?
-    let fast_kdf: bool = dbw_opt_bool(req, "fast_kdf", false)?
+    let fast_kdf: bool = dbw_opt_bool(req, "fast_kdf", false)? && DbwKdfPolicy.allow_fast()
     let (link_id, frag_key) = try { db_sync.snd_parse_link(link)? }
     catch { e => fail dbw_ex_send_err(e) }
     defer db_crypto.wipe_bytes(mut frag_key)

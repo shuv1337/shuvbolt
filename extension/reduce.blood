@@ -426,6 +426,10 @@ pub fn lock_clear_state(mut s: State) {
     s.capture = DomCapture {}
     s.pair = Pairing {}
     s.webauthn = WebAuthnAsk {}
+    s.net = NetStatus {}
+    s.sync_again = false
+    s.want_sync = false
+    s.want_pair = false
     s.screen = .Unlock
     s.net_url = ""
     s.net_next = -1i64
@@ -434,6 +438,7 @@ pub fn lock_clear_state(mut s: State) {
 priv fn lock_now(mut s: State, mut c: web.Cmds<Msg>) {
     lock_clear_state(mut s)
     ask_remove(mut c, "session", [KEY_UNLOCK, KEY_SEEN], "session.clear")
+    ask_remove(mut c, "local", [KEY_SECRET], "local.clear_secret")
     compute_offer(mut s)
 }
 

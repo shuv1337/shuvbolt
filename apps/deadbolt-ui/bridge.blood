@@ -103,6 +103,7 @@ priv fn dui_wipe_session(mut s: AppState) {
 /// Clears unlocked state and wipes key material and inputs.
 priv fn dui_lock_state(mut s: AppState) {
     dui_wipe_session(mut s)
+    dui_wipe_state_sk(mut s)
     dui_legacy_disarm(mut s)
     dui_reset_sync(mut s)
     s.locked = true
@@ -178,6 +179,7 @@ priv fn dui_load_state_from_vault(vault_dir: str) -> AppState needs { crypto.Cry
     let vaults: Vec<VaultSummary> = [VaultSummary { name: name, path: clean.clone(), in_registry: false }]
     let state = dui_base_state(move vaults, [], [], move devices, move activity, .None, err_msg, .Some(move clean), 1u64, if loaded { 2u64 } else { 1u64 }, if loaded { DuiVaultMode.Ready } else { DuiVaultMode.Failed })
     if loaded {
+        dui_purge_legacy_sk_file(vault_dir)
         dui_load_settings(mut state, vault_dir)
         state.touch.enrolled = deadbolt.la_touchid_has(vault_dir)
         state.sk_saved = false
@@ -355,6 +357,7 @@ priv fn dui_finish_unlock(mut s: AppState, vault_dir: str, move res: Result<dead
         }
         .Ok(sess) => {
             dui_wipe_session(mut s)
+            dui_purge_legacy_sk_file(vault_dir)
             dui_load_settings(mut s, vault_dir)
             s.touch.enrolled = deadbolt.la_touchid_has(vault_dir)
             s.touch.checked = false

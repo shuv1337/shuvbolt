@@ -3,9 +3,10 @@
 /// Security hardening (Phase 3 PR 3): `deadbolt-ui` NEVER writes plaintext `<vault>/device.sk`
 /// to disk and NEVER trusts a plaintext `device.sk` file on startup. Within a single running
 /// process, a verified 2SKD secret key is held only as a volatile-zeroizable 32-byte buffer
-/// (`AppState.remembered_sk`) bound to its normalized vault directory, and is wiped with
-/// `db_crypto.wipe_bytes` on `EnterSecretKey`, vault switch, forget, or app exit. Any legacy
-/// plaintext `<vault>/device.sk` found on disk is removed on forget/unlock.
+/// (`AppState.remembered_sk`) bound to its normalized vault directory while unlocked, and is
+/// wiped with `db_crypto.wipe_bytes` on lock (`Msg.Lock`), `EnterSecretKey`, vault switch,
+/// forget, or app exit. Any legacy plaintext `<vault>/device.sk` found on disk is purged on
+/// vault load/startup, Touch ID or typed unlock, and forget.
 namespace deadbolt_ui
 
 priv const DUI_LEGACY_SK_FILE: str = "device.sk"

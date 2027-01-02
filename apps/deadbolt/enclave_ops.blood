@@ -125,12 +125,24 @@ pub fn enc_env_var_strict(name: str) -> Option<str> needs { std.sys.Env } {
     }
 }
 
-priv fn enc_resolve_pin() -> Option<str> needs { std.sys.Env } {
-    if enc_env_var_strict("DEADBOLT_ENCLAVE_SHA256") is Option.Some { value: raw_pin } {
-        return Option.Some { value: aks_trim_ws(raw_pin) }
+/// Resolves the authoritative SHA-256 pin for `deadbolt-enclave`.
+/// A non-empty compiled-in pin (`compiled_pin`) is ALWAYS authoritative and cannot be
+/// overridden by `$DEADBOLT_ENCLAVE_SHA256`. Only when `compiled_pin` is empty does
+/// resolution fall back to `env_pin`.
+pub fn enc_select_pin(compiled_pin: str, env_pin: Option<str>) -> Option<str> {
+    let compiled: str = aks_trim_ws(compiled_pin)
+    if compiled.len() > 0u64 { return Option.Some { value: compiled } }
+    match env_pin {
+        Option.Some { value: raw_pin } => {
+            let trimmed: str = aks_trim_ws(raw_pin)
+            if trimmed.len() > 0u64 { Option.Some { value: trimmed } } else { Option.None }
+        },
+        Option.None => Option.None,
     }
-    let compiled: str = aks_trim_ws(ENC_COMPILED_SHA256)
-    if compiled.len() > 0u64 { Option.Some { value: compiled } } else { Option.None }
+}
+
+priv fn enc_resolve_pin() -> Option<str> needs { std.sys.Env } {
+    enc_select_pin(ENC_COMPILED_SHA256, enc_env_var_strict("DEADBOLT_ENCLAVE_SHA256"))
 }
 
 /// Verifies `path`'s SHA-256 digest against `$DEADBOLT_ENCLAVE_SHA256` or `ENC_COMPILED_SHA256`.
