@@ -20,6 +20,9 @@ pub linear struct DbwDevice {
     pub drbg: [u8; 32],
     pub now_ms: u64,
     pub sess: Vec<deadbolt.LaSession>,
+    /// True only when the active session was unlocked interactively (passphrase/create/pair/change_passphrase),
+    /// false when resumed from a cached session `unlock_key` without fresh user verification.
+    pub user_verified: bool,
     pub pending: Vec<u8>,
     pub net: DbwNet,
 }
@@ -80,6 +83,7 @@ pub fn dbw_device_new_impl(native: u32) -> u64 {
         drbg: [0u8; 32],
         now_ms: 0u64,
         sess: Vec.new(),
+        user_verified: false,
         pending: Vec.new(),
         net: dbw_net_new(),
     }
@@ -97,6 +101,7 @@ pub fn dbw_device_new_impl(native: u32) -> u64 {
 priv fn dbw_device_clear_sessions(mut dev: DbwDevice) {
     for i in 0u64..dev.sess.len() { deadbolt.la_wipe(mut dev.sess[i]) }
     dev.sess = Vec.new()
+    dev.user_verified = false
 }
 
 /// Locks the device: wipes unlocked vault sessions, pending response bytes, AND cancels/wipes
@@ -119,7 +124,7 @@ priv fn dbw_device_destroy(move dev: DbwDevice) {
     db_crypto.wipe_bytes(mut dev.drbg)
     dbw_wipe_vec(mut dev.pending)
     dbw_net_wipe(mut dev.net)
-    let DbwDevice { native: _, vault_dir: _, vol, drbg: _, now_ms: _, sess: _, pending: _, net: _ } = move dev
+    let DbwDevice { native: _, vault_dir: _, vol, drbg: _, now_ms: _, sess: _, user_verified: _, pending: _, net: _ } = move dev
     std.sys.MemoryVolume.close(move vol)
 }
 
@@ -312,6 +317,11 @@ pub fn dbw_archive_load(vault_dir: str, src: [u8]) needs { std.sys.Fs } fails { 
     let exists: bool = try { std.sys.Fs.exists(vault_dir)? } catch { _ => fail .Io }
     if exists { try { std.sys.Fs.remove_tree(vault_dir)? } catch { _ => fail .Io } }
     try { std.sys.Fs.make_dir_all(vault_dir)? } catch { _ => fail .Io }
+    if count > 0u64 {
+        for sub in ["wal", "packs", "objects", "blobs", "heads"] {
+            try { std.sys.Fs.make_dir_all("${vault_dir}/${sub}")? } catch { _ => fail .Io }
+        }
+    }
     for i in 0u64..paths.len() {
         let full: str = "${vault_dir}/${paths[i]}"
         let parent: str = dbw_parent(full)

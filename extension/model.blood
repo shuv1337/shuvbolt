@@ -101,17 +101,40 @@ pub struct Pairing {
     pub status: str = ""
 }
 
+/// An in-flight non-WebAuthn `KEY_ARCHIVE` write awaiting `chrome.storage.local.set` ack.
+@derive(Eq, Show, Default)
+pub struct PendingLocalSave {
+    pub seq: u64 = 0u64
+    pub tag: str = ""
+    pub archive: str = ""
+    pub vault_id: str = ""
+    pub is_import: bool = false
+}
+
+/// Socket/RTC event buffered while `webauthn_busy(s)` and replayed FIFO once settled.
+@derive(Eq, Show, Default)
+pub struct DeferredNetEvent {
+    pub kind: str = ""
+    pub text: str = ""
+    pub bin: Vec<u8> = []
+}
+
 pub struct State {
     pub screen: Screen = .Loading
     pub tab: Tab = .Items
     pub pane: Pane = .List
     pub boot_wait: u32 = 3u32
+    pub boot_error: str = ""
     pub now_ms: i64 = 0i64
 
     /// The vault device (`apps/deadbolt-wasm`) this popup runs.
     pub core: Core = Core {}
     // Persisted (chrome.storage.local).
     pub archive: str = ""
+    /// Confirmed `vault_id` that `s.archive` belongs to; WebAuthn is blocked unless this matches `s.vault_id`.
+    pub baseline_vault_id: str = ""
+    /// True after a replacement create/import/pair loaded a new vault into `s.core` whose `SaveLocal` has not yet acked.
+    pub archive_unconfirmed: bool = false
     pub vault_name: str = "Personal"
     pub saved_secret: str = ""
     /// Relay override (`relay` in storage); empty means the production relay.
@@ -119,6 +142,7 @@ pub struct State {
 
     // Session (chrome.storage.session) and decrypted view.
     pub key: str = ""
+    pub user_verified: bool = false
     pub vault_id: str = ""
     pub device_id: str = ""
     pub items: Vec<ItemRow> = []
@@ -156,6 +180,34 @@ pub struct State {
     pub fill: PendingFill = PendingFill {}
     pub pair: Pairing = Pairing {}
     pub webauthn: WebAuthnAsk = WebAuthnAsk {}
+    pub pending_webauthn: PendingWebAuthn = PendingWebAuthn {}
+    pub cancelled_webauthn_tags: Vec<str> = []
+    pub archive_write_seq: u64 = 0u64
+    pub archive_acked_seq: u64 = 0u64
+    pub pending_local_saves: Vec<PendingLocalSave> = []
+    /// Known-good pre-mutation archive retained durably under `KEY_WEBAUTHN_ROLLBACK` until a
+    /// restore or newer confirmed WebAuthn save succeeds.
+    pub rollback_archive: str = ""
+    /// True once a cancelled WebAuthn write (or startup rollback marker) is known to require
+    /// restoring `rollback_archive` into `KEY_ARCHIVE`.
+    pub rollback_dirty: bool = false
+    pub rollback_marker_rearm: bool = false
+    /// Non-empty while a `SaveRestore` of `rollback_archive` -> `KEY_ARCHIVE` is in flight.
+    pub pending_restore_tag: str = ""
+    pub pending_restore_seq: u64 = 0u64
+    pub pending_restore_archive: str = ""
+    /// Non-empty while a `SaveRollbackMarker` or `ClearRollbackMarker` write is in flight.
+    pub pending_marker_tag: str = ""
+    pub pending_marker_kind: str = ""
+    pub pending_marker_archive: str = ""
+    pub pending_marker_cancelled: bool = false
+    /// Held WebAuthn completion waiting for `KEY_WEBAUTHN_ROLLBACK` clear/update ack before
+    /// reporting success to the RP or closing the popup.
+    pub pending_marker_reply: PendingWebAuthn = PendingWebAuthn {}
+    /// Held Lock-cancellation RP reply waiting for `SaveRestore` to restore `KEY_ARCHIVE` before
+    /// emitting `NotAllowedError` + keyed cleanup.
+    pub pending_cancel_reply: PendingWebAuthn = PendingWebAuthn {}
+    pub boot_reconciling: bool = false
     pub passkeys: Vec<PasskeyRow> = []
 
     // Relay socket and sync pump (`net.blood`).
@@ -165,6 +217,12 @@ pub struct State {
     pub net_next: i64 = -1i64
     pub net_tick: u64 = 0u64
     pub sync_again: bool = false
+    pub net_resume: bool = false
+    pub net_aborted: bool = false
+    /// True after `pair_done` while the device's pairing task is still winding down to `idle`.
+    pub pair_finishing: bool = false
+    pub deferred_net_events: Vec<DeferredNetEvent> = []
+    pub deferred_net_bytes: u64 = 0u64
     /// Work waiting for a fresh clock reading (blood-web has no synchronous clock, and the
     /// device's link deadlines run on the time each call carries).
     pub want_sync: bool = false

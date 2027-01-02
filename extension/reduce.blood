@@ -11,14 +11,14 @@ pub fn on_mount(mut s: State, env: web.Env, mut c: web.Cmds<Msg>) {
     for i in 0..8u64 { seed.push(((lo >> (i * 8u64)) & 255u64).to_u8()) }
     s.rand.mix(seed)
     ask_tab(mut c, "boot.tab")
-    ask_get(mut c, "local", [KEY_ARCHIVE, KEY_VAULT_NAME, KEY_SECRET, KEY_RELAY], "boot.local")
+    ask_get(mut c, "local", [KEY_ARCHIVE, KEY_WEBAUTHN_ROLLBACK, KEY_VAULT_NAME, KEY_SECRET, KEY_RELAY], "boot.local")
     ask_get(mut c, "session", [KEY_UNLOCK, KEY_SEEN], "boot.session")
 }
 
 pub fn listen(s: State, mut sub: web.Subs<Msg>) {
     sub.audio_msg { move t => .Bridge(move t) }
     if s.step is .Some(st) { sub.after("step", std.time.millis(30), .Run(st)) }
-    if !s.totp_uri.is_empty() || s.toast_left > 0u32 { sub.every("tick", std.time.millis(1000), .Tick) }
+    if !s.totp_uri.is_empty() || s.toast_left > 0u32 || !s.webauthn.kind.is_empty() || s.rollback_dirty || s.rollback_marker_rearm { sub.every("tick", std.time.millis(1000), .Tick) }
     sub.clock("now") { e => .Now(e) }
     net_listen(s, mut sub)
 }
@@ -37,44 +37,15 @@ pub fn toast_err(mut s: State, msg: str) {
 
 pub fn now_u64(s: State) -> u64 { std.num.max(s.now_ms, 0i64).to_u64() }
 
-/// Seals the device's vault files into one archive and keeps it in `chrome.storage.local`.
-pub fn persist(mut s: State, mut c: web.Cmds<Msg>) {
-    match core_save(mut s.core, mut s.rand, now_u64(s)) {
-        .Ok(a) => {
-            s.archive = a.clone()
-            let j = Jo.new()
-            j.s(KEY_ARCHIVE, a)
-            ask_set(mut c, "local", j.done(), "save.local")
-        },
-        .Err(e) => toast_err(mut s, "Could not save the vault: ${e}"),
-    }
-}
-
-priv fn save_session(s: State, mut c: web.Cmds<Msg>) {
-    let j = Jo.new()
-    j.s(KEY_UNLOCK, s.key)
-    j.i(KEY_SEEN, s.now_ms)
-    // The service worker removes these keys at `bw.lock_at` (or when the OS locks), so the
-    // unlock key never outlives the timeout while the popup is closed.
-    j.i(KEY_LOCK_AT, s.now_ms + LOCK_AFTER_MS)
-    j.s(KEY_LOCK_KEYS, "${KEY_UNLOCK},${KEY_SEEN}")
-    ask_set(mut c, "session", j.done(), "save.session")
-}
-
-priv fn clear_detail(mut s: State) {
-    s.detail = ItemFull {}
-    s.show_password = false
-    s.totp_uri = ""
-    s.totp_code = ""
-    s.totp_left = 0u64
-    s.confirm_delete = false
-}
-
 pub fn enter_main(mut s: State, u: Unlocked, mut c: web.Cmds<Msg>) {
     let st = if u.vault_id.is_empty() { core_status(mut s.core, mut s.rand, now_u64(s)) } else { u.clone() }
     s.key = u.unlock_key.clone()
+    s.user_verified = st.user_verified
     s.vault_id = st.vault_id.clone()
     s.device_id = st.device_id.clone()
+    if !s.archive.is_empty() && !s.archive_unconfirmed && s.baseline_vault_id.is_empty() && !s.vault_id.is_empty() {
+        s.baseline_vault_id = s.vault_id.clone()
+    }
     s.screen = .Main
     s.tab = .Items
     s.pane = .List
@@ -88,6 +59,7 @@ pub fn enter_main(mut s: State, u: Unlocked, mut c: web.Cmds<Msg>) {
 }
 
 priv fn finish_boot(mut s: State, mut c: web.Cmds<Msg>) {
+    if !s.boot_error.is_empty() { return }
     if s.archive.is_empty() {
         s.screen = .Create
         return
@@ -219,42 +191,6 @@ priv fn clear_capture(mut s: State, mut c: web.Cmds<Msg>) {
     }
 }
 
-/// The pending WebAuthn call, if it is for the active tab's origin and still fresh.
-pub fn webauthn_live(s: State) -> bool {
-    if s.webauthn.kind.is_empty() { return false }
-    if s.now_ms > 0i64 && s.now_ms - s.webauthn.ts > WEBAUTHN_TTL_MS { return false }
-    let .Some(o) = parse_origin(s.tab_url) else { return false }
-    o.text == s.webauthn.origin
-}
-
-priv fn load_passkeys(mut s: State) {
-    s.passkeys = []
-    if s.key.is_empty() || !webauthn_live(s) || s.webauthn.kind != "get" { return }
-    match core_passkeys(mut s.core, mut s.rand, now_u64(s), s.webauthn.origin, s.webauthn.options.rp_id) {
-        .Ok(all) => {
-            let allow = s.webauthn.options.allow.clone()
-            for p in all {
-                let ok = allow.is_empty()
-                for a in allow { if a == p.credential_id { ok = true } }
-                if ok { s.passkeys.push(p.clone()) }
-            }
-        },
-        .Err(e) => toast_err(mut s, e),
-    }
-}
-
-/// Answers the page's WebAuthn call and closes the popup.
-priv fn webauthn_answer(mut s: State, reply: str, mut c: web.Cmds<Msg>) {
-    if s.tab_id >= 0i64 {
-        ask_tab_send(mut c, s.tab_id, reply, "webauthn.sent")
-        ask_remove(mut c, "session", [webauthn_key(s.tab_id)], "webauthn.clear")
-        ask_badge(mut c, s.tab_id, "")
-    }
-    s.webauthn = WebAuthnAsk {}
-    s.passkeys = []
-    ask_close(mut c, 600u64)
-}
-
 /// The form's template value for a template id or label ("Credit Card" -> "card").
 pub fn template_id(t: str) -> str {
     let l = std.text.ascii_lower_str(t)
@@ -356,8 +292,33 @@ priv fn on_bridge(mut s: State, text: str, mut c: web.Cmds<Msg>) {
         s.tab_url = t.url.clone()
         if s.tab_id >= 0i64 { ask_get(mut c, "session", [capture_key(s.tab_id), webauthn_key(s.tab_id)], "boot.capture") }
     } else if tag == "boot.local" {
-        let l = decode_or<LocalVals>(r.value)
-        s.archive = l.archive.clone()
+        let raw_local = r.value.trim()
+        let decoded: Option<LocalVals> = if r.ok && raw_local.starts_with("{") {
+            match try { std.json.decode<LocalVals>(raw_local)? } { .Ok(v) => .Some(v), .Err(_) => .None }
+        } else { .None }
+        let .Some(l) = decoded else {
+            let why = if !r.ok && !r.error.is_empty() { r.error } else { "browser storage is unreadable" }
+            s.boot_error = "Could not load the vault: ${why}"
+            toast_err(mut s, s.boot_error)
+            return
+        }
+        if !l.webauthn_rollback.is_empty() {
+            // A previous popup closed/crashed with an unresolved WebAuthn rollback marker:
+            // restore KEY_ARCHIVE from KEY_WEBAUTHN_ROLLBACK BEFORE unlocking.
+            s.archive = l.webauthn_rollback.clone()
+            s.archive_unconfirmed = false
+            s.baseline_vault_id = ""
+            s.rollback_archive = l.webauthn_rollback.clone()
+            s.rollback_dirty = true
+            s.boot_reconciling = true
+            s.boot_wait += 1u32
+            let eff = webauthn_start_restore(mut s, l.webauthn_rollback.clone())
+            webauthn_emit(mut s, [eff], mut c)
+        } else {
+            s.archive = l.archive.clone()
+            s.archive_unconfirmed = false
+            s.baseline_vault_id = ""
+        }
         if !l.vault_name.is_empty() { s.vault_name = l.vault_name.clone() }
         // Never retain or trust plaintext secret_key in chrome.storage.local; purge any legacy copy.
         s.saved_secret = ""
@@ -370,8 +331,14 @@ priv fn on_bridge(mut s: State, text: str, mut c: web.Cmds<Msg>) {
     } else if tag == "boot.capture" {
         s.capture = decode_or<DomCapture>(field_raw(r.value, capture_key(s.tab_id)))
         s.webauthn = decode_or<WebAuthnAsk>(field_raw(r.value, webauthn_key(s.tab_id)))
+        webauthn_emit(mut s, webauthn_expire_if_stale(mut s), mut c)
         compute_offer(mut s)
         load_passkeys(mut s)
+        return
+    } else if tag == "webauthn.changed" {
+        let ch = decode_or<WebAuthnChanged>(r.value)
+        let ask_raw = field_raw(r.value, "ask")
+        webauthn_emit(mut s, webauthn_on_session_changed(mut s, ch.tab, ask_raw), mut c)
         return
     } else if tag == "fill.scan" {
         on_scan(mut s, r, mut c)
@@ -382,6 +349,18 @@ priv fn on_bridge(mut s: State, text: str, mut c: web.Cmds<Msg>) {
         return
     } else if tag == "rtc" {
         // The device gives up on the DataChannel by itself and stays on the relay.
+        return
+    } else if webauthn_is_restore_tag(s, tag) || webauthn_is_marker_tag(s, tag) {
+        let was_boot = s.boot_reconciling
+        webauthn_emit(mut s, webauthn_on_save_ack(mut s, r), mut c)
+        // Advance boot countdown ONLY once BOTH SaveRestore AND ClearRollbackMarker succeed
+        // (which clears `s.boot_reconciling`). On failure, remain fail-closed on `.Loading`.
+        if !was_boot || s.boot_reconciling { return }
+    } else if (!s.pending_webauthn.tag.is_empty() && tag == s.pending_webauthn.tag) || webauthn_is_cancelled_tag(s, tag) {
+        webauthn_emit(mut s, webauthn_on_save_ack(mut s, r), mut c)
+        return
+    } else if is_pending_local_save(s, tag) {
+        on_local_save_ack(mut s, r, mut c)
         return
     } else if tag == "fill.done" {
         let d = decode_or<FillDone>(r.value)
@@ -397,53 +376,10 @@ priv fn on_bridge(mut s: State, text: str, mut c: web.Cmds<Msg>) {
         if !r.ok && !r.error.is_empty() { toast_err(mut s, r.error) }
         return
     }
-    if s.screen == Screen.Loading && s.boot_wait > 0u32 {
+    if s.screen == Screen.Loading && s.boot_error.is_empty() && s.boot_wait > 0u32 {
         s.boot_wait -= 1u32
         if s.boot_wait == 0u32 { finish_boot(mut s, mut c) }
     }
-}
-
-/// Clears all unlocked vault, unlock-credential, passkey, and form secret state on lock.
-/// Note: in Blood `v0.0.28`, `str` is immutable and cannot be overwritten in place via
-/// `volatile_zero`; clearing these fields drops references from live state while binary
-/// secret buffers inside `s.core` are explicitly volatile-zeroed by `core_lock`.
-pub fn lock_clear_state(mut s: State) {
-    core_lock(mut s.core, mut s.rand, now_u64(s))
-    s.key = ""
-    s.session_key = ""
-    s.saved_secret = ""
-    s.unlock_secret = ""
-    s.unlock_password = ""
-    s.create_password = ""
-    s.kit = Kit {}
-    s.items = []
-    s.devices = []
-    s.passkeys = []
-    clear_detail(mut s)
-    s.draft = Draft {}
-    s.generated = ""
-    s.import_text = ""
-    s.rec_id = ""
-    s.rec_words = ""
-    s.fill = PendingFill {}
-    s.offer = Offer {}
-    s.capture = DomCapture {}
-    s.pair = Pairing {}
-    s.webauthn = WebAuthnAsk {}
-    s.net = NetStatus {}
-    s.sync_again = false
-    s.want_sync = false
-    s.want_pair = false
-    s.screen = .Unlock
-    s.net_url = ""
-    s.net_next = -1i64
-}
-
-priv fn lock_now(mut s: State, mut c: web.Cmds<Msg>) {
-    lock_clear_state(mut s)
-    ask_remove(mut c, "session", [KEY_UNLOCK, KEY_SEEN], "session.clear")
-    ask_remove(mut c, "local", [KEY_SECRET], "local.clear_secret")
-    compute_offer(mut s)
 }
 
 pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
@@ -452,10 +388,12 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         .Tick => {
             if s.toast_left > 0u32 { s.toast_left -= 1u32 }
             if s.toast_left == 0u32 { s.toast = "" }
-            if !s.totp_uri.is_empty() { c.clock("now") }
+            if !s.totp_uri.is_empty() || !s.webauthn.kind.is_empty() { c.clock("now") }
+            webauthn_emit(mut s, webauthn_retry_recovery(mut s), mut c)
         },
         .Now(e) => {
             if e.epoch_ms > s.now_ms { s.now_ms = e.epoch_ms }
+            webauthn_emit(mut s, webauthn_expire_if_stale(mut s), mut c)
             on_clock(mut s, mut c)
             if !s.totp_uri.is_empty() {
                 match core_totp(mut s.core, mut s.rand, now_u64(s), s.totp_uri) {
@@ -554,6 +492,7 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             .Err(e) => toast_err(mut s, e),
         },
         .Save => {
+            if webauthn_busy(s) { toast_err(mut s, "Saving passkey; try again in a moment"); return }
             if s.draft.input.title.trim().is_empty() { toast_err(mut s, "Give it a title"); return }
             let input = s.draft.input.clone()
             input.title = input.title.trim()
@@ -580,6 +519,7 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         },
         .Delete => s.confirm_delete = true,
         .DeleteConfirm => {
+            if webauthn_busy(s) { toast_err(mut s, "Saving passkey; try again in a moment"); return }
             let id = s.detail.id.clone()
             match core_delete(mut s.core, mut s.rand, now_u64(s), id) {
                 .Ok(_) => {
@@ -638,6 +578,7 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         },
 
         .OfferSave => {
+            if webauthn_busy(s) { toast_err(mut s, "Saving passkey; try again in a moment"); return }
             if s.key.is_empty() || s.offer.password.is_empty() { return }
             let o = s.offer.clone()
             let res = if !o.update_id.is_empty() {
@@ -658,36 +599,9 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         },
         .OfferDismiss => clear_capture(mut s, mut c),
 
-        .PasskeyCreate => {
-            if s.key.is_empty() || !webauthn_live(s) || s.webauthn.kind != "create" { return }
-            let a = s.webauthn.clone()
-            match core_passkey_create(mut s.core, mut s.rand, now_u64(s), a.origin, a.options) {
-                .Ok(r) => {
-                    committed(mut s, mut c, "Passkey saved")
-                    webauthn_answer(mut s, webauthn_reply_ok(a, r), mut c)
-                },
-                .Err(e) => {
-                    let name = if e == "already exists" { "InvalidStateError" } else { "NotAllowedError" }
-                    webauthn_answer(mut s, webauthn_reply_err(a, name, "Deadbolt could not create the passkey: ${e}"), mut c)
-                },
-            }
-        },
-        .PasskeyUse(id) => {
-            if s.key.is_empty() || !webauthn_live(s) || s.webauthn.kind != "get" { return }
-            let a = s.webauthn.clone()
-            match core_passkey_get(mut s.core, mut s.rand, now_u64(s), a.origin, a.options, id) {
-                .Ok(r) => {
-                    committed(mut s, mut c, "Signed in with a passkey")
-                    webauthn_answer(mut s, webauthn_reply_ok(a, r), mut c)
-                },
-                .Err(e) => toast_err(mut s, e),
-            }
-        },
-        .PasskeyFallback => {
-            if s.webauthn.kind.is_empty() { return }
-            let a = s.webauthn.clone()
-            webauthn_answer(mut s, webauthn_reply_fallback(a), mut c)
-        },
+        .PasskeyCreate => webauthn_emit(mut s, webauthn_start_create(mut s), mut c),
+        .PasskeyUse(id) => webauthn_emit(mut s, webauthn_start_use(mut s, id), mut c),
+        .PasskeyFallback => webauthn_emit(mut s, webauthn_fallback(mut s), mut c),
 
         .VaultName(v) => s.vault_name = v,
         .SaveSettings => {
@@ -700,19 +614,29 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         },
         .ImportText(v) => s.import_text = v,
         .ImportSubmit => {
+            if webauthn_busy(s) { toast_err(mut s, "Saving passkey; try again in a moment"); return }
             let archive = s.import_text.trim()
             if archive.is_empty() { toast_err(mut s, "Paste an encrypted vault export"); return }
             match core_load(mut s.core, mut s.rand, now_u64(s), archive) {
                 .Ok(_) => (),
-                .Err(_) => { toast_err(mut s, "That isn't an encrypted vault export"); return },
+                .Err(_) => {
+                    if !s.archive.is_empty() {
+                        let _ = core_load(mut s.core, mut s.rand, now_u64(s), s.archive)
+                        if !s.key.is_empty() { let _ = core_resume(mut s.core, mut s.rand, now_u64(s), s.key) }
+                    }
+                    toast_err(mut s, "That isn't an encrypted vault export")
+                    return
+                },
             }
-            s.archive = archive.clone()
             s.import_text = ""
-            let j = Jo.new()
-            j.s(KEY_ARCHIVE, archive)
-            ask_set(mut c, "local", j.done(), "save.local")
+            s.archive_unconfirmed = true
+            stage_import_archive_write(mut s, archive, mut c)
             s.key = ""
+            s.user_verified = false
+            s.vault_id = ""
+            s.device_id = ""
             s.items = []
+            s.passkeys = []
             clear_detail(mut s)
             ask_remove(mut c, "session", [KEY_UNLOCK, KEY_SEEN], "session.clear")
             s.screen = .Unlock
@@ -720,7 +644,11 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         },
         .Reset => s.confirm_reset = true,
         .ResetConfirm => {
-            ask_remove(mut c, "local", [KEY_ARCHIVE, KEY_VAULT_NAME, KEY_SECRET], "reset.local")
+            if webauthn_busy(s) {
+                toast_err(mut s, "Vault save in progress; try again in a moment")
+                return
+            }
+            ask_remove(mut c, "local", [KEY_ARCHIVE, KEY_WEBAUTHN_ROLLBACK, KEY_VAULT_NAME, KEY_SECRET], "reset.local")
             ask_remove(mut c, "session", [KEY_UNLOCK, KEY_SEEN], "session.clear")
             let tab_id = s.tab_id
             let tab_url = s.tab_url.clone()
@@ -764,13 +692,16 @@ priv fn run_step(mut s: State, st: Step, mut c: web.Cmds<Msg>) {
                     s.create_password = ""
                     s.vault_name = if s.create_name.trim().is_empty() { "Personal" } else { s.create_name.trim() }
                     s.saved_secret = ""
+                    s.vault_id = cr.vault_id.clone()
+                    s.archive_unconfirmed = true
+                    s.baseline_vault_id = ""
                     let j = Jo.new()
                     j.s(KEY_VAULT_NAME, s.vault_name)
                     ask_set(mut c, "local", j.done(), "save.local")
                     ask_remove(mut c, "local", [KEY_SECRET], "local.clear_secret")
                     persist(mut s, mut c)
                     s.kit = Kit { secret_key: cr.secret_key.clone(), recovery_id: cr.recovery_key_id.clone(), recovery_words: std.text.join(cr.recovery_words, " ") }
-                    enter_main(mut s, Unlocked { vault_id: cr.vault_id.clone(), device_id: cr.device_id.clone(), unlock_key: cr.unlock_key.clone() }, mut c)
+                    enter_main(mut s, Unlocked { vault_id: cr.vault_id.clone(), device_id: cr.device_id.clone(), unlock_key: cr.unlock_key.clone(), user_verified: true }, mut c)
                     s.screen = .Kit
                 },
                 .Err(e) => toast_err(mut s, e),

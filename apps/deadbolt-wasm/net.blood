@@ -86,6 +86,19 @@ priv fn dbw_net_drop_session(mut n: DbwNet) {
     n.client = Vec.new()
 }
 
+priv fn dbw_net_drop_session_abort(mut n: DbwNet) {
+    n.pair_done = false
+    for i in 0u64..n.links.len() {
+        if db_p2p.dp_link_rtc_active(n.links[i]) { dbw_act_rtc(mut n, "{\"op\":\"close\",\"id\":${n.rtc_id}}") }
+        db_p2p.dp_link_wipe(mut n.links[i])
+    }
+    n.links = Vec.new()
+    for i in 0u64..n.joiner.len() { db_p2p.dp_pj_wipe(mut n.joiner[i]) }
+    n.joiner = Vec.new()
+    for i in 0u64..n.client.len() { db_p2p.dp_sc_wipe(mut n.client[i]) }
+    n.client = Vec.new()
+}
+
 pub fn dbw_net_wipe(mut n: DbwNet) {
     dbw_net_drop_session(mut n)
     db_crypto.wipe_bytes(mut n.identity)
@@ -206,6 +219,43 @@ pub fn dbw_net_status_fields(dev: DbwDevice) -> str {
 }
 
 pub fn dbw_net_status(dev: DbwDevice) -> str { dbw_ok_json(dbw_net_status_fields(dev)) }
+
+/// Aborts an active sync session cleanly without touching vault storage or pairing state.
+/// Preserves and returns ONLY close-only teardown host actions (`rtc {op:"close"}` / `ws_close`),
+/// never any outbound sync/data frames.
+pub fn dbw_net_abort(mut dev: DbwDevice) -> str {
+    let close_actions: Vec<str> = Vec.new()
+    if dev.net.task == DbwTask.Sync {
+        for a in dev.net.out {
+            if std.text.contains(a, "\"t\":\"rtc\"") && std.text.contains(a, "\\\"op\\\":\\\"close\\\"") {
+                close_actions.push(a.clone())
+            }
+        }
+        dev.net.out = Vec.new()
+        dbw_net_drop_session_abort(mut dev.net)
+        dev.net.task = DbwTask.Idle
+        dev.net.phase = "idle"
+        dev.net.peers = Vec.new()
+        dev.net.pair_token = ""
+        dev.net.pair_lookup = [0u8; 32]
+        dbw_wipe_vec(mut dev.net.pair_pw)
+        dev.net.pair_pw = Vec.new()
+        if dev.net.ws != DbwWs.Down {
+            dev.net.ws = DbwWs.Down
+            dbw_act(mut dev.net, "{\"t\":\"ws_close\"}")
+        }
+        for a in dev.net.out { close_actions.push(a.clone()) }
+        dev.net.out = Vec.new()
+    }
+    let out: str = "\"actions\":["
+    for i in 0u64..close_actions.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(close_actions[i])
+    }
+    out.push("],")
+    out.push(dbw_net_status_fields(dev))
+    dbw_ok_json(out)
+}
 
 /// Drains queued host actions; `next_ms` is when to send the next `tick` (`-1`: none).
 pub fn dbw_net_poll(mut dev: DbwDevice) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Env, crypto.Crypto } fails { DbwErr } {
@@ -489,6 +539,7 @@ priv fn dbw_pair_on_frame(mut dev: DbwDevice, frame: [u8]) needs { std.sys.Fs, s
             let _ = db_p2p.dp_link_send(mut dev.net.links[0], db_p2p.dp_pair_commit_frame().view_of(), dbw_now_ns(dev))
             dbw_device_clear_sessions(mut dev)
             dev.sess.push(res.sess)
+            dev.user_verified = true
             dev.net.paired = "{\"secret_key\":${dbw_jstr(res.secret_key_hex)},\"unlock_key\":${dbw_jstr(res.unlock_key_hex)}}"
             dev.net.pair_done = true
             dev.net.deadline_ms = dev.now_ms + 3_000u64

@@ -12,6 +12,7 @@
   let token = 0;
 
   // WebAuthn relay. The page hook keeps the first port offered, before any page script runs.
+  const WEBAUTHN_TTL_MS = 60000;
   const calls = new Map();
   const channel = new MessageChannel();
   window.postMessage({ bw: "webauthn-port" }, location.origin === "null" ? "*" : location.origin, [channel.port2]);
@@ -20,24 +21,39 @@
     const { id, op, payload, timeout } = m.data || {};
     if (typeof id !== "number") return;
     if (op === "cancel") {
-      clearTimeout(calls.get(id));
+      clearTimeout(calls.get(id)?.timer);
       calls.delete(id);
       try { chrome.runtime.sendMessage({ bw: "webauthn.cancel", id }).catch(() => {}); } catch {}
       return;
     }
     if (op !== "create" && op !== "get") return;
-    const ms = Math.min(Math.max(timeout || 300000, 60000), 600000);
-    calls.set(id, setTimeout(() => answer({ id, ok: false, error: { name: "NotAllowedError" } }), ms));
+    const rawTimeout = Number(timeout);
+    const ttlMs = Math.min(Math.max(1000, Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : WEBAUTHN_TTL_MS), WEBAUTHN_TTL_MS);
+    const expiresAt = Date.now() + ttlMs;
+    calls.set(id, { timer: setTimeout(() => expireCall(id), ttlMs), expiresAt });
     try {
-      chrome.runtime.sendMessage({ bw: "webauthn", id, kind: op, options: payload }).then(
-        (r) => { if (r?.fallback) answer({ id, fallback: true }); },
+      chrome.runtime.sendMessage({ bw: "webauthn", id, kind: op, ttl_ms: ttlMs, expires_at: expiresAt, options: payload }).then(
+        (r) => {
+          if (r?.fallback) answer({ id, fallback: true });
+          else if (r?.error) answer({ id, ok: false, error: r.error });
+        },
         () => answer({ id, fallback: true }),
       );
     } catch { answer({ id, fallback: true }); }
   };
+  function expireCall(id) {
+    const entry = calls.get(id);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    calls.delete(id);
+    pagePort.postMessage({ id, ok: false, error: { name: "NotAllowedError", message: "The operation timed out." } });
+    try { chrome.runtime.sendMessage({ bw: "webauthn.clear", callId: id, clearSession: true, clearBadge: true }).catch(() => {}); } catch {}
+  }
   function answer(reply) {
-    if (!calls.has(reply.id)) return;
-    clearTimeout(calls.get(reply.id));
+    const entry = calls.get(reply.id);
+    if (!entry) return;
+    if (Date.now() >= entry.expiresAt) { expireCall(reply.id); return; }
+    clearTimeout(entry.timer);
     calls.delete(reply.id);
     pagePort.postMessage(reply);
   }

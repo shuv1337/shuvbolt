@@ -4,6 +4,7 @@
 namespace deadbolt_ext
 
 pub const KEY_ARCHIVE: str = "archive"
+pub const KEY_WEBAUTHN_ROLLBACK: str = "webauthn_rollback"
 pub const KEY_RELAY: str = "relay"
 pub const KEY_VAULT_NAME: str = "vault_name"
 pub const KEY_SECRET: str = "secret_key"
@@ -63,6 +64,23 @@ pub fn ask_badge(mut c: web.Cmds<Msg>, tab_id: i64, text: str) {
     bridge_send(mut c, move j)
 }
 
+/// Conditionally removes `bw.webauthn.<tab_id>` from `chrome.storage.session` ONLY if the
+/// stored request matches `call_id` (prevents stale cleanup from clobbering a newer request).
+pub fn ask_webauthn_clear_session(mut c: web.Cmds<Msg>, tab_id: i64, call_id: u64) {
+    let j = req("webauthn.clear_session", "webauthn.clear")
+    j.i("tab", tab_id)
+    j.u("call_id", call_id)
+    bridge_send(mut c, move j)
+}
+
+/// Conditionally clears the tab's `"key"` badge ONLY if no newer WebAuthn request superseded `call_id`.
+pub fn ask_webauthn_clear_badge(mut c: web.Cmds<Msg>, tab_id: i64, call_id: u64) {
+    let j = req("webauthn.clear_badge", "webauthn.badge")
+    j.i("tab", tab_id)
+    j.u("call_id", call_id)
+    bridge_send(mut c, move j)
+}
+
 /// `cmd` is a ready JSON command for the offscreen WebRTC host; its events come back tagged `rtc.ev`.
 pub fn ask_rtc(mut c: web.Cmds<Msg>, cmd: str) {
     let j = req("rtc", "rtc")
@@ -73,6 +91,15 @@ pub fn ask_rtc(mut c: web.Cmds<Msg>, cmd: str) {
 pub fn ask_close(mut c: web.Cmds<Msg>, delay_ms: u64) {
     let j = req("close", "close")
     j.u("delay", delay_ms)
+    bridge_send(mut c, move j)
+}
+
+/// Conditionally closes the popup ONLY if no newer WebAuthn request replaced `(tab_id, call_id)`.
+pub fn ask_webauthn_close(mut c: web.Cmds<Msg>, delay_ms: u64, tab_id: i64, call_id: u64) {
+    let j = req("close", "close")
+    j.u("delay", delay_ms)
+    j.i("tab", tab_id)
+    j.u("call_id", call_id)
     bridge_send(mut c, move j)
 }
 
@@ -120,6 +147,7 @@ pub struct TabInfo {
 @derive(std.Json, Default)
 pub struct LocalVals {
     pub archive: str = ""
+    pub webauthn_rollback: str = ""
     pub vault_name: str = ""
     pub secret_key: str = ""
     pub relay: str = ""
