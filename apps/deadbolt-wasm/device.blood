@@ -99,11 +99,13 @@ priv fn dbw_device_clear_sessions(mut dev: DbwDevice) {
     dev.sess = Vec.new()
 }
 
-/// Locks the device: wipes unlocked vault sessions AND cancels/wipes all backend network
-/// state (`pair_pw`, join private keys, identity seed, links, joiner/client, paired JSON),
-/// preserving only non-secret relay/RTC configuration.
+/// Locks the device: wipes unlocked vault sessions, pending response bytes, AND cancels/wipes
+/// all backend network state (`pair_pw`, join private keys, identity seed, links, joiner/client,
+/// paired JSON), preserving only non-secret relay/RTC configuration.
 priv fn dbw_device_lock(mut dev: DbwDevice) {
     dbw_device_clear_sessions(mut dev)
+    dbw_wipe_vec(mut dev.pending)
+    dev.pending = Vec.new()
     let relay = dev.net.relay_url.clone()
     let rtc = dev.net.rtc
     dbw_net_wipe(mut dev.net)

@@ -242,3 +242,26 @@ test "device: lock wipes backend net pairing secrets, paired record, and active 
         dbw_device_destroy(move dev)
     }
 }
+
+test "device: lock wipes pending credential response after BUFFER_TOO_SMALL" {
+    provide { crypto.Unaudited } {
+        let h = dbw_device_new_impl(0u32)
+        assert h != 0u64
+        assert dbwt_ok(dbwt_call(h, "{\"op\":\"status\",\"entropy\":\"$DBWT_ENT\",\"now_ms\":1700000000000}"))
+        let tiny: [u8; 4] = [0u8; 4]
+        let w1: u64 = 0u64
+        let rc1 = dbw_device_call_impl(h, std.bytes.of_str("{\"op\":\"create\",\"password\":\"pw\"}").view_of(), mut tiny, mut w1)
+        assert rc1 == DBW_BUFFER_TOO_SMALL && w1 > 4u64
+        let ok_buf: [u8; 256] = [0u8; 256]
+        let w2: u64 = 0u64
+        let rc2 = dbw_device_call_impl(h, std.bytes.of_str("{\"op\":\"lock\"}").view_of(), mut ok_buf, mut w2)
+        assert rc2 == DBW_OK && w2 > 0u64
+        let empty_req: [u8; 0] = []
+        let drain: Vec<u8> = Vec.with_capacity<u8>(4096u64)
+        for _i in 0u64..4096u64 { drain.push(0u8) }
+        let w3: u64 = 99u64
+        let rc3 = dbw_device_call_impl(h, empty_req, mut drain, mut w3)
+        assert rc3 == DBW_OK && w3 == 0u64
+        assert dbw_device_free_impl(h) == DBW_OK
+    }
+}

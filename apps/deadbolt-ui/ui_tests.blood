@@ -442,15 +442,14 @@ test "duit_real_vault_unlock_verifies_bootstrap" {
             assert !st.sk_saved && st.locked && dui_state_sk_hex(st, "/real-vault") == ""
             for b in st.remembered_sk { assert b == 0u8 }
 
-            // Fresh process startup / vault load NEVER trusts plaintext `<vault>/device.sk`
-            // and proactively purges any legacy plaintext `device.sk` from disk.
+            // Fresh process startup / vault load NEVER trusts plaintext `<vault>/device.sk`,
+            // and preserves any legacy file while locked so upgrading users are not locked out.
             deadbolt.bt_write_file_atomic_replace("/real-vault/device.sk", std.bytes.of_str("$sk_hex\n").view_of())?
             assert std.sys.Fs.exists("/real-vault/device.sk") ?? false
             let again = dui_load_state_from_vault("/real-vault")
             assert !again.sk_saved && again.locked && dui_state_sk_hex(again, "/real-vault") == ""
-            assert !(std.sys.Fs.exists("/real-vault/device.sk") ?? false)
-            // Unlocking (including Touch ID via dui_finish_unlock) also purges any legacy `device.sk`.
-            deadbolt.bt_write_file_atomic_replace("/real-vault/device.sk", std.bytes.of_str("$sk_hex\n").view_of())?
+            assert std.sys.Fs.exists("/real-vault/device.sk") ?? false
+            // Legacy `device.sk` IS purged once unlock succeeds (typed or Touch ID via dui_finish_unlock).
             let touch_sess = deadbolt.la_unlock("/real-vault", "vault-pass-99", sk_hex)?
             dui_finish_unlock(mut again, "/real-vault", .Ok(move touch_sess))
             assert !again.locked
