@@ -2,11 +2,13 @@
 """Shuvbolt Blood fork safety & boundary guard (`check:fork`).
 
 Verifies without building the workspace that:
-1. `.github/workflows/release.yml` (and any publish/deploy workflow) gates every
-   job with `if: false` so tags/dispatches can never publish upstream artifacts.
+1. `.github/workflows/release.yml` (and any release/deploy/publish workflow) gates
+   every job with a single-line literal `if: false`, and any job in any workflow
+   containing publishing commands or actions is likewise gated `if: false`.
 2. `apps/deadbolt/update_ops.blood` and `apps/deadbolt/feature_ops.blood` hard-disable
-   self-update with zero network capabilities, zero live upstream release URLs in
-   active code, and unconditional refusal on update entry points.
+   self-update with `needs { std.sys.Stdio }` only, zero live upstream release URLs
+   in active code, and exact minimal fail-closed stub bodies (no internal `provide`,
+   conditionals, loops, or extra statements).
 """
 
 from __future__ import annotations
@@ -15,18 +17,33 @@ import argparse
 import re
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-WORKFLOW_PUBLISH_MARKERS = (
-    "release-service.sh",
-    "publish-npm.sh",
-    "push-homebrew.sh",
-    "environment: release",
-    "gh release create",
-    "gh release upload",
-    "https://anoma.ly/release",
+# Publishing commands/actions that must never run ungated in ANY workflow job.
+JOB_PUBLISH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("release-service.sh", re.compile(r"\brelease-service\.sh\b")),
+    ("publish-npm.sh", re.compile(r"\bpublish-npm\.sh\b")),
+    ("push-homebrew.sh", re.compile(r"\bpush-homebrew\.sh\b")),
+    ("anoma.ly/release", re.compile(r"anoma\.ly/release")),
+    ("environment: release", re.compile(r"^\s*environment\s*:\s*.*release\b", re.IGNORECASE)),
+    ("npm/pnpm/yarn/bun publish", re.compile(r"\b(?:npm|pnpm|yarn|bun)\s+publish\b")),
+    ("gh release", re.compile(r"\bgh\s+release\s+(?:create|upload|edit|delete)\b")),
+    ("wrangler deploy/publish", re.compile(r"\bwrangler\s+(?:deploy|publish|pages\s+deploy)\b")),
+    ("brew bump", re.compile(r"\bbrew\s+bump(?:-[a-z0-9-]+)?\b")),
+    ("cargo publish", re.compile(r"\bcargo\s+publish\b")),
+    ("twine upload", re.compile(r"\btwine\s+upload\b")),
+    ("softprops/action-gh-release", re.compile(r"softprops/action-gh-release\b", re.IGNORECASE)),
+    ("cloudflare/wrangler-action", re.compile(r"cloudflare/wrangler-action\b", re.IGNORECASE)),
+    ("actions/attest-build-provenance", re.compile(r"actions/attest-build-provenance\b", re.IGNORECASE)),
+    ("ncipollo/release-action", re.compile(r"ncipollo/release-action\b", re.IGNORECASE)),
+    ("JS-DevTools/npm-publish", re.compile(r"JS-DevTools/npm-publish\b", re.IGNORECASE)),
+    ("aws-actions/configure-aws-credentials", re.compile(r"aws-actions/configure-aws-credentials\b", re.IGNORECASE)),
+    ("homebrew-tap", re.compile(r"\bhomebrew-tap\b")),
+    ("xcrun notarytool", re.compile(r"\bxcrun\s+notarytool\b")),
+    ("fastlane release/deploy", re.compile(r"\bfastlane\s+(?:release|pilot|deliver|deploy)\b")),
 )
 
 FORBIDDEN_ACTIVE_UPDATER_TOKENS = (
@@ -46,6 +63,20 @@ FORBIDDEN_ACTIVE_UPDATER_TOKENS = (
     "up_rollout_bucket(",
     "rollout-bucket",
 )
+
+FORBIDDEN_STUB_KEYWORDS_RE = re.compile(
+    r"\b(?:provide|if|else|match|while|for|loop|try|catch|return|scope|fork)\b"
+)
+SIMPLE_DELEGATE_ARG_RE = re.compile(
+    r"^(?:true|false|\"\"|Option\.None|\.None|[A-Za-z_][A-Za-z0-9_]*)$"
+)
+YAML_MAPPING_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+\s*:")
+
+
+@dataclass
+class WorkflowJob:
+    ifs: list[str]
+    body_lines: list[str]
 
 
 def strip_blood_comments(text: str) -> str:
@@ -103,23 +134,29 @@ def strip_yaml_comment(value: str) -> str:
     return value.strip()
 
 
-def parse_workflow_jobs(text: str) -> dict[str, list[str]]:
-    """Return {job_id: [normalized if-expressions]} from a GitHub Actions workflow."""
+def parse_workflow_jobs(text: str) -> dict[str, WorkflowJob]:
+    """Return {job_id: WorkflowJob(ifs, body_lines)} from a GitHub Actions workflow.
+
+    Captures multiline `if:` continuations (any subsequent non-empty, non-comment
+    line more-indented than `if:`, or at the same indent without a mapping key) so
+    YAML constructs like `if: false\\n  || true` cannot bypass `is_if_false`.
+    """
     lines = text.splitlines()
-    jobs: dict[str, list[str]] = {}
+    jobs: dict[str, WorkflowJob] = {}
     in_jobs = False
     jobs_indent = -1
     job_indent: int | None = None
     prop_indent: int | None = None
     current_job: str | None = None
+    in_if = False
 
     for raw in lines:
         stripped = raw.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        indent = len(raw) - len(raw.lstrip(" "))
-        if raw.startswith("\t"):
+        if raw.startswith("\t") or "\t" in raw[: len(raw) - len(raw.lstrip(" \t"))]:
             raise ValueError("Tab indentation is invalid in YAML workflows")
+        indent = len(raw) - len(raw.lstrip(" "))
 
         if not in_jobs:
             if indent == 0 and re.match(r"^jobs\s*:\s*(#.*)?$", stripped):
@@ -130,6 +167,7 @@ def parse_workflow_jobs(text: str) -> dict[str, list[str]]:
         if indent <= jobs_indent:
             in_jobs = False
             current_job = None
+            in_if = False
             continue
 
         if job_indent is None:
@@ -142,32 +180,62 @@ def parse_workflow_jobs(text: str) -> dict[str, list[str]]:
             current_job = m.group(1)
             if current_job in jobs:
                 raise ValueError(f"Duplicate job id in workflow: {current_job}")
-            jobs[current_job] = []
+            jobs[current_job] = WorkflowJob(ifs=[], body_lines=[])
             prop_indent = None
+            in_if = False
             continue
 
         if current_job is None or indent < job_indent:
             continue
 
+        jobs[current_job].body_lines.append(raw)
+
         if prop_indent is None:
             prop_indent = indent
+
+        if in_if:
+            if indent > prop_indent or (
+                indent == prop_indent and not YAML_MAPPING_KEY_RE.match(stripped)
+            ):
+                cont = strip_yaml_comment(stripped)
+                if cont:
+                    jobs[current_job].ifs[-1] = f"{jobs[current_job].ifs[-1]}\n{cont}"
+                continue
+            in_if = False
 
         if indent == prop_indent:
             m = re.match(r"^if\s*:\s*(.*)$", stripped)
             if m:
                 val = strip_yaml_comment(m.group(1))
-                jobs[current_job].append(val)
+                jobs[current_job].ifs.append(val)
+                in_if = True
 
     return jobs
 
 
 def is_if_false(expr: str) -> bool:
-    """Only literal `false` (or `${{ false }}`) is accepted as a hard job gate."""
+    """Only single-line literal `false` (or `${{ false }}`) is accepted."""
+    if "\n" in expr or "\r" in expr:
+        return False
     norm = expr.strip()
     if norm == "false":
         return True
-    m = re.fullmatch(r"\$\{\{\s*false\s*\}\}", norm)
-    return m is not None
+    return re.fullmatch(r"\$\{\{\s*false\s*\}\}", norm) is not None
+
+
+def find_publish_hits(body_lines: list[str]) -> list[str]:
+    """Return names of publishing patterns matched by active lines of a job."""
+    hits: list[str] = []
+    seen: set[str] = set()
+    for raw in body_lines:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        for label, pat in JOB_PUBLISH_PATTERNS:
+            if label not in seen and pat.search(raw):
+                seen.add(label)
+                hits.append(label)
+    return hits
 
 
 def check_workflows(root: Path) -> list[str]:
@@ -177,52 +245,50 @@ def check_workflows(root: Path) -> list[str]:
     if not release_wf.is_file():
         return [f"missing required release workflow: {release_wf.relative_to(root)}"]
 
-    targets: list[Path] = []
     for path in sorted(wf_dir.iterdir()):
         if path.suffix not in (".yml", ".yaml") or not path.is_file():
             continue
+        rel = path.relative_to(root)
         name = path.name.lower()
         text = path.read_text(encoding="utf-8")
-        is_publish = (
+        is_release_named = (
             path == release_wf
             or "release" in name
             or "deploy" in name
             or "publish" in name
-            or any(marker in text for marker in WORKFLOW_PUBLISH_MARKERS)
         )
-        if is_publish:
-            targets.append(path)
-
-    for path in targets:
-        rel = path.relative_to(root)
-        text = path.read_text(encoding="utf-8")
         try:
             jobs = parse_workflow_jobs(text)
         except ValueError as exc:
             errors.append(f"{rel}: {exc}")
             continue
-        if not jobs:
+        if is_release_named and not jobs:
             errors.append(f"{rel}: no jobs found under jobs:")
             continue
-        for job_id, ifs in jobs.items():
-            if len(ifs) != 1 or not is_if_false(ifs[0]):
+        for job_id, job in jobs.items():
+            pub_hits = find_publish_hits(job.body_lines)
+            if not is_release_named and not pub_hits:
+                continue
+            if len(job.ifs) != 1 or not is_if_false(job.ifs[0]):
+                reason = (
+                    "in release/deploy/publish workflow"
+                    if is_release_named
+                    else f"contains publishing step(s) {pub_hits!r}"
+                )
                 errors.append(
-                    f"{rel}: job '{job_id}' must be gated with 'if: false' (found {ifs!r})"
+                    f"{rel}: job '{job_id}' ({reason}) must be gated with single-line 'if: false' (found {job.ifs!r})"
                 )
     return errors
 
 
-def extract_fn_block(active_code: str, fn_name: str) -> str | None:
-    """Extract a top-level function signature + body by balanced braces."""
+def extract_fn_parts(active_code: str, fn_name: str) -> tuple[str, str] | None:
+    """Extract `(signature, body_inner)` for a single top-level function definition."""
     pattern = re.compile(rf"\b(?:pub\s+|priv\s+)?fn\s+{re.escape(fn_name)}\s*\(")
-    m = pattern.search(active_code)
-    if not m:
+    matches = list(pattern.finditer(active_code))
+    if len(matches) != 1:
         return None
+    m = matches[0]
     start = m.start()
-    brace = active_code.find("{", m.end())
-    if brace == -1:
-        return None
-    # Skip `needs { ... }` and `fails { ... }` brace groups in the signature.
     pos = m.end()
     body_start = -1
     in_str = False
@@ -276,9 +342,93 @@ def extract_fn_block(active_code: str, fn_name: str) -> str | None:
         elif ch == "}":
             depth -= 1
             if depth == 0:
-                return active_code[start:pos + 1]
+                return active_code[start:body_start], active_code[body_start + 1 : pos]
         pos += 1
     return None
+
+
+def _split_stub_statements(body_inner: str) -> list[str]:
+    stmts: list[str] = []
+    for line in body_inner.splitlines():
+        for part in line.split(";"):
+            s = part.strip()
+            if s:
+                stmts.append(s)
+    return stmts
+
+
+def _is_delegation_call(stmt: str, allowed_targets: tuple[str, ...]) -> bool:
+    targets_pat = "|".join(re.escape(t) for t in allowed_targets)
+    m = re.fullmatch(rf"(?:{targets_pat})\(\s*([^()]*)\s*\)\?", stmt)
+    if not m:
+        return False
+    args_str = m.group(1).strip()
+    if not args_str:
+        return False
+    args = [a.strip() for a in args_str.split(",")]
+    return all(SIMPLE_DELEGATE_ARG_RE.fullmatch(a) is not None for a in args)
+
+
+def _check_disabled_stub(
+    file_label: str,
+    active_code: str,
+    fn_name: str,
+    mode: str,
+) -> list[str]:
+    errors: list[str] = []
+    parts = extract_fn_parts(active_code, fn_name)
+    if parts is None:
+        return [f"{file_label}: missing or duplicate function '{fn_name}'"]
+    sig, body_inner = parts
+
+    needs_matches = [m.strip() for m in re.findall(r"\bneeds\s*\{([^}]*)\}", sig)]
+    if needs_matches != ["std.sys.Stdio"]:
+        errors.append(
+            f"{file_label}: '{fn_name}' must only need std.sys.Stdio (found {needs_matches!r})"
+        )
+    fails_matches = [m.strip() for m in re.findall(r"\bfails\s*\{([^}]*)\}", sig)]
+    if fails_matches != ["CliError"]:
+        errors.append(
+            f"{file_label}: '{fn_name}' must declare fails {{ CliError }} (found {fails_matches!r})"
+        )
+
+    if "{" in body_inner or "}" in body_inner:
+        errors.append(
+            f"{file_label}: '{fn_name}' body must not contain nested blocks (e.g. provide/if/match)"
+        )
+    kw = FORBIDDEN_STUB_KEYWORDS_RE.search(body_inner)
+    if kw:
+        errors.append(
+            f"{file_label}: '{fn_name}' body contains forbidden control-flow/capability keyword {kw.group(0)!r}"
+        )
+
+    stmts = _split_stub_statements(body_inner)
+    if mode == "fail_closed":
+        eprintln_ok = (
+            len(stmts) == 2
+            and re.fullmatch(
+                r'std\.sys\.Stdio\.eprintln\(\s*(?:UP_DISABLED_MESSAGE|"[^"$]*Shuvbolt[^"$]*")\s*\)',
+                stmts[0],
+            )
+            is not None
+        )
+        fail_ok = (
+            len(stmts) == 2
+            and re.fullmatch(r"fail\s+(?:CliError)?\.NotFound", stmts[1]) is not None
+        )
+        if not (eprintln_ok and fail_ok):
+            errors.append(
+                f"{file_label}: '{fn_name}' must be the exact 2-statement disabled stub (eprintln + unconditional fail .NotFound); found {stmts!r}"
+            )
+    elif mode == "delegate":
+        if len(stmts) != 1 or not _is_delegation_call(stmts[0], ("up_run_to",)):
+            errors.append(
+                f"{file_label}: '{fn_name}' must be a single-statement delegation to up_run_to(...)?; found {stmts!r}"
+            )
+    else:
+        raise ValueError(f"unknown stub mode: {mode}")
+
+    return errors
 
 
 def check_updater(root: Path) -> list[str]:
@@ -296,61 +446,36 @@ def check_updater(root: Path) -> list[str]:
                 f"apps/deadbolt/update_ops.blood: forbidden active updater token {token!r}"
             )
 
-    if "Shuvbolt" not in active_up:
+    msg_match = re.search(
+        r'\bpub\s+const\s+UP_DISABLED_MESSAGE\s*:\s*str\s*=\s*"([^"$]*)"', active_up
+    )
+    if not msg_match or "Shuvbolt" not in msg_match.group(1):
         errors.append(
-            "apps/deadbolt/update_ops.blood: missing Shuvbolt disabled-updater message"
+            "apps/deadbolt/update_ops.blood: missing plain UP_DISABLED_MESSAGE constant mentioning Shuvbolt"
         )
 
-    for fn_name in ("up_run", "up_run_to"):
-        block = extract_fn_block(active_up, fn_name)
-        if block is None:
-            errors.append(f"apps/deadbolt/update_ops.blood: missing function '{fn_name}'")
-            continue
-        sig = block.split("{", 1)[0]
-        # Re-read full signature up to body brace.
-        needs_matches = re.findall(r"\bneeds\s*\{([^}]*)\}", block)
-        if needs_matches != [" std.sys.Stdio "] and [m.strip() for m in needs_matches] != ["std.sys.Stdio"]:
-            errors.append(
-                f"apps/deadbolt/update_ops.blood: '{fn_name}' must only need std.sys.Stdio (found {needs_matches!r})"
-            )
-        if fn_name == "up_run_to":
-            if "fail .NotFound" not in block and "fail CliError.NotFound" not in block:
-                errors.append(
-                    "apps/deadbolt/update_ops.blood: 'up_run_to' must unconditionally fail closed"
-                )
-            if "eprintln(" not in block:
-                errors.append(
-                    "apps/deadbolt/update_ops.blood: 'up_run_to' must print disabled message to stderr"
-                )
-        elif fn_name == "up_run":
-            if "up_run_to(" not in block and "fail " not in block:
-                errors.append(
-                    "apps/deadbolt/update_ops.blood: 'up_run' must delegate to 'up_run_to' or fail closed"
-                )
-        _ = sig
+    errors.extend(
+        _check_disabled_stub("apps/deadbolt/update_ops.blood", active_up, "up_run_to", "fail_closed")
+    )
+    errors.extend(
+        _check_disabled_stub("apps/deadbolt/update_ops.blood", active_up, "up_run", "delegate")
+    )
 
     fo_path = root / "apps" / "deadbolt" / "feature_ops.blood"
     if not fo_path.is_file():
         errors.append("missing apps/deadbolt/feature_ops.blood")
     else:
         active_fo = strip_blood_comments(fo_path.read_text(encoding="utf-8"))
-        fo_block = extract_fn_block(active_fo, "fo_update_cli")
-        if fo_block is None:
-            errors.append("apps/deadbolt/feature_ops.blood: missing function 'fo_update_cli'")
-        else:
-            needs_matches = [m.strip() for m in re.findall(r"\bneeds\s*\{([^}]*)\}", fo_block)]
-            if needs_matches != ["std.sys.Stdio"]:
-                errors.append(
-                    f"apps/deadbolt/feature_ops.blood: 'fo_update_cli' must only need std.sys.Stdio (found {needs_matches!r})"
-                )
-            if "up_run_to(" not in fo_block and "up_run(" not in fo_block:
-                errors.append(
-                    "apps/deadbolt/feature_ops.blood: 'fo_update_cli' must delegate to disabled updater"
-                )
-            if "anoma.ly/release" in fo_block:
-                errors.append(
-                    "apps/deadbolt/feature_ops.blood: 'fo_update_cli' references upstream release URL"
-                )
+        errors.extend(
+            _check_disabled_stub(
+                "apps/deadbolt/feature_ops.blood", active_fo, "fo_update_cli", "delegate"
+            )
+        )
+        parts = extract_fn_parts(active_fo, "fo_update_cli")
+        if parts and "anoma.ly/release" in (parts[0] + parts[1]):
+            errors.append(
+                "apps/deadbolt/feature_ops.blood: 'fo_update_cli' references upstream release URL"
+            )
 
     return errors
 
@@ -386,6 +511,17 @@ jobs:
     steps:
       - run: bash .github/release/release-service.sh publish
 """
+    valid_ci = """name: CI
+on:
+  push:
+    branches: [shuv/blood]
+jobs:
+  # Same static wgpu-native as release.yml (comment only, not a publish step).
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - run: blood test --engine native
+"""
     valid_update_ops = """/// Self-update disabled in Shuvbolt.
 namespace deadbolt
 pub const UP_DISABLED_MESSAGE: str = "update: self-update is disabled in Shuvbolt builds"
@@ -405,10 +541,11 @@ pub fn fo_update_cli(_args: Vec<str>) needs { std.sys.Stdio } fails { CliError }
 
     def make_base(td: Path) -> None:
         _write_fixture(td, ".github/workflows/release.yml", valid_release)
+        _write_fixture(td, ".github/workflows/ci.yml", valid_ci)
         _write_fixture(td, "apps/deadbolt/update_ops.blood", valid_update_ops)
         _write_fixture(td, "apps/deadbolt/feature_ops.blood", valid_feature_ops)
 
-    # 1. Valid fixture passes.
+    # 1. Valid fixture passes (including normal non-publishing ci.yml).
     with tempfile.TemporaryDirectory(prefix="check-fork-blood-ok-") as d:
         td = Path(d)
         make_base(td)
@@ -422,12 +559,30 @@ pub fn fo_update_cli(_args: Vec<str>) needs { std.sys.Stdio } fails { CliError }
         _write_fixture(
             td,
             ".github/workflows/release.yml",
-            valid_release.replace("    if: false\n    runs-on: ubuntu-24.04\n    steps:\n      - run: bash", "    if: needs.plan.outputs.channel != 'check'\n    runs-on: ubuntu-24.04\n    steps:\n      - run: bash"),
+            valid_release.replace(
+                "    if: false\n    runs-on: ubuntu-24.04\n    steps:\n      - run: bash",
+                "    if: needs.plan.outputs.channel != 'check'\n    runs-on: ubuntu-24.04\n    steps:\n      - run: bash",
+            ),
         )
         errs = check_repo(td)
         assert any("job 'publish'" in e for e in errs), f"expected publish job failure, got: {errs}"
 
-    # 3. Extra deploy workflow without `if: false` fails.
+    # 3. Multiline YAML `if: false\n  || true` bypass fails.
+    with tempfile.TemporaryDirectory(prefix="check-fork-blood-multiline-if-") as d:
+        td = Path(d)
+        make_base(td)
+        _write_fixture(
+            td,
+            ".github/workflows/release.yml",
+            valid_release.replace(
+                "  plan:\n    if: false\n",
+                "  plan:\n    if: false\n      || true\n",
+            ),
+        )
+        errs = check_repo(td)
+        assert any("job 'plan'" in e for e in errs), f"expected multiline if bypass failure, got: {errs}"
+
+    # 4. Extra deploy workflow without `if: false` fails.
     with tempfile.TemporaryDirectory(prefix="check-fork-blood-deploy-") as d:
         td = Path(d)
         make_base(td)
@@ -437,9 +592,53 @@ pub fn fo_update_cli(_args: Vec<str>) needs { std.sys.Stdio } fails { CliError }
             "name: Deploy\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo hi\n",
         )
         errs = check_repo(td)
-        assert any("deploy-site.yml" in e and "deploy" in e for e in errs), f"expected deploy-site failure, got: {errs}"
+        assert any(
+            "deploy-site.yml" in e and "deploy" in e for e in errs
+        ), f"expected deploy-site failure, got: {errs}"
 
-    # 4. Upstream release URL in active code fails.
+    # 5. Non-release workflow (ci.yml) with an ungated `npm publish` job fails.
+    with tempfile.TemporaryDirectory(prefix="check-fork-blood-ci-publish-") as d:
+        td = Path(d)
+        make_base(td)
+        _write_fixture(
+            td,
+            ".github/workflows/ci.yml",
+            valid_ci
+            + """
+  sneaky-publish:
+    runs-on: ubuntu-latest
+    steps:
+      - run: npm publish --access public
+""",
+        )
+        errs = check_repo(td)
+        assert any(
+            "ci.yml" in e and "sneaky-publish" in e and "npm/pnpm/yarn/bun publish" in e
+            for e in errs
+        ), f"expected ci.yml npm publish failure, got: {errs}"
+
+    # 6. Non-release workflow (ci.yml) with an ungated wrangler/gh-release action fails.
+    with tempfile.TemporaryDirectory(prefix="check-fork-blood-ci-action-") as d:
+        td = Path(d)
+        make_base(td)
+        _write_fixture(
+            td,
+            ".github/workflows/ci.yml",
+            valid_ci
+            + """
+  edge-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: cloudflare/wrangler-action@v3
+""",
+        )
+        errs = check_repo(td)
+        assert any(
+            "ci.yml" in e and "edge-deploy" in e and "cloudflare/wrangler-action" in e
+            for e in errs
+        ), f"expected ci.yml wrangler-action failure, got: {errs}"
+
+    # 7. Upstream release URL in active code fails.
     with tempfile.TemporaryDirectory(prefix="check-fork-blood-url-") as d:
         td = Path(d)
         make_base(td)
@@ -451,7 +650,7 @@ pub fn fo_update_cli(_args: Vec<str>) needs { std.sys.Stdio } fails { CliError }
         errs = check_repo(td)
         assert any("anoma.ly/release" in e for e in errs), f"expected URL leak failure, got: {errs}"
 
-    # 5. Re-introducing std.sys.Net into up_run_to fails.
+    # 8. Re-introducing std.sys.Net into up_run_to fails.
     with tempfile.TemporaryDirectory(prefix="check-fork-blood-net-") as d:
         td = Path(d)
         make_base(td)
@@ -463,7 +662,7 @@ pub fn fo_update_cli(_args: Vec<str>) needs { std.sys.Stdio } fails { CliError }
         errs = check_repo(td)
         assert any("std.sys.Net" in e for e in errs), f"expected Net capability failure, got: {errs}"
 
-    # 6. Removing fail-closed refusal in up_run_to fails.
+    # 9. Removing fail-closed refusal in up_run_to fails.
     with tempfile.TemporaryDirectory(prefix="check-fork-blood-nofail-") as d:
         td = Path(d)
         make_base(td)
@@ -473,21 +672,54 @@ pub fn fo_update_cli(_args: Vec<str>) needs { std.sys.Stdio } fails { CliError }
             valid_update_ops.replace("fail .NotFound", "()"),
         )
         errs = check_repo(td)
-        assert any("unconditionally fail closed" in e for e in errs), f"expected fail-closed failure, got: {errs}"
+        assert any("exact 2-statement disabled stub" in e for e in errs), f"expected fail-closed failure, got: {errs}"
 
-    # 7. Network capability in fo_update_cli fails.
+    # 10. Local `provide { std.sys.SystemFs } { ... }` inside up_run_to fails.
+    with tempfile.TemporaryDirectory(prefix="check-fork-blood-provide-") as d:
+        td = Path(d)
+        make_base(td)
+        _write_fixture(
+            td,
+            "apps/deadbolt/update_ops.blood",
+            valid_update_ops.replace(
+                "    std.sys.Stdio.eprintln(UP_DISABLED_MESSAGE)\n    fail .NotFound",
+                "    provide { std.sys.SystemFs } { std.sys.Stdio.eprintln(UP_DISABLED_MESSAGE) }\n    fail .NotFound",
+            ),
+        )
+        errs = check_repo(td)
+        assert any("provide" in e for e in errs), f"expected internal provide failure, got: {errs}"
+
+    # 11. Conditional `if _check_only { fail .NotFound }` inside up_run_to fails.
+    with tempfile.TemporaryDirectory(prefix="check-fork-blood-cond-fail-") as d:
+        td = Path(d)
+        make_base(td)
+        _write_fixture(
+            td,
+            "apps/deadbolt/update_ops.blood",
+            valid_update_ops.replace(
+                "    fail .NotFound",
+                "    if _c { fail .NotFound }",
+            ),
+        )
+        errs = check_repo(td)
+        assert any("'if'" in e or "nested blocks" in e for e in errs), f"expected conditional fail failure, got: {errs}"
+
+    # 12. Network capability or call-in-arg bypass in fo_update_cli fails.
     with tempfile.TemporaryDirectory(prefix="check-fork-blood-fo-") as d:
         td = Path(d)
         make_base(td)
         _write_fixture(
             td,
             "apps/deadbolt/feature_ops.blood",
-            valid_feature_ops.replace("needs { std.sys.Stdio }", "needs { std.sys.Net, std.sys.Stdio }"),
+            valid_feature_ops.replace(
+                'up_run_to(false, "", "", Option.None)?',
+                'up_run_to(do_network(), "", "", Option.None)?',
+            ),
         )
         errs = check_repo(td)
-        assert any("fo_update_cli" in e for e in errs), f"expected fo_update_cli failure, got: {errs}"
+        assert any("fo_update_cli" in e for e in errs), f"expected fo_update_cli call-in-arg failure, got: {errs}"
 
-    print("ok: check-fork-blood self-test (7/7 cases passed)")
+    print("ok: check-fork-blood self-test (12/12 cases passed)")
     return 0
 
 
