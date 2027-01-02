@@ -131,11 +131,12 @@ test "dbfpt_change_passphrase_guards_faults_unique_stage_syncdir_and_lossless_va
         assert !dbfpt_has_any_tmp(pdir)
         assert db_crypto.ct_eq(std.sys.Fs.read(dev_path)?.view_of(), before.view_of())
 
-        // 4. Unique staging file check + post-rename `sync_dir_os` fault reconciles committed state and succeeds!
+        // 4. Unique staging file check + post-rename `sync_dir_os` fault fails with durability-unconfirmed warning!
         let r_sd = provide { DbfptCheckUniqueStage, DbfptFailSyncDir } {
             dbfpt_call("{\"op\":\"change_passphrase\",\"session\":\"${rs.session}\",\"current_passphrase\":\"$pw1\",\"passphrase\":\"$pw2\",\"fast_kdf\":true}")
         }
-        assert r_sd is .Ok(_) && !dbfpt_has_any_tmp(pdir)
+        let .Err(DbfFail { code: sd_code, msg: sd_msg }) = r_sd else { assert false; return }
+        assert sd_code == .Io && !dbfpt_has_any_tmp(pdir) && std.text.contains(sd_msg, "persistence is unconfirmed") && std.text.contains(sd_msg, "both old and new passphrases")
 
         // 5. Rotation under DbfKdfProd enforces Prod Argon2id params even with fast_kdf:true.
         let r_ok = provide { DbfKdfProd, DbfptCheckUniqueStage } {

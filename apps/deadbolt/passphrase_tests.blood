@@ -220,12 +220,13 @@ test "cpt_fault_injected_write_sync_rename_syncdir_and_lockclose" {
             let new_fail = try { let s = la_unlock(dir, new_pw, sk_hex)?; la_wipe(mut s); false } catch { CliError.Auth => true, _ => ? }
             assert new_fail
 
-            // 4. Post-rename `sync_dir_os` failure reconciles committed state and succeeds cleanly!
-            let (u_sd, k_sd) = provide { CptFailSyncDir } {
-                cp_change_passphrase(dir, hx_str_to_vec(old_pw), hx_str_to_vec(new_pw), sk)?
-            }
-            vo_wipe_unlocked(mut u_sd)
-            db_crypto.wipe_bytes(mut k_sd)
+            // 4. Post-rename `sync_dir_os` failure (readback matches): purges touchid.blob, fails non-zero, warns to retain both passphrases.
+            std.sys.Fs.write(hx_join_path(dir, "touchid.blob"), std.bytes.of_str("c3RhbGU="))?
+            std.sys.Env.TestControl.set("DEADBOLT_SECRET_KEY", sk_hex)
+            std.sys.Stdio.CaptureControl.clear_stderr(); std.sys.Stdio.CaptureControl.feed_text("$old_pw\n$new_pw\n")
+            let rc_sd = provide { CptFailSyncDir } { mn_dispatch(["change-passphrase", "--vault", dir.clone(), "--passphrase-stdin"]) }
+            let err_sd = std.sys.Stdio.CaptureControl.stderr_text() ?? ""
+            assert rc_sd != 0u8 && !enc_has_vault_blob(dir) && std.text.contains(err_sd, "Touch ID disabled") && std.text.contains(err_sd, "persistence is unconfirmed") && std.text.contains(err_sd, "both old and new passphrases")
             let s_after_sd = la_unlock(dir, new_pw, sk_hex)?
             assert la_get_item(s_after_sd, login_id)?.title == "GitHub"
             la_wipe(mut s_after_sd)

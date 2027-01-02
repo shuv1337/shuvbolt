@@ -8,8 +8,8 @@
 /// - Rejects no-op rotation (`new == current`) in constant time after current verification.
 /// - Always uses `VoKdfPolicy` (`VoKdfProd` in production CLI/UI) and fresh random salt + nonce.
 /// - Replaces `bootstrap.dbv` atomically (`bt_write_file_atomic_replace`: `0o600` temp file +
-///   `fsync` + `rename_os` + `sync_dir_os` + `errdefer` temp cleanup), reconciling post-rename
-///   `sync_dir_os` errors against on-disk bytes so committed rotations never report false failure.
+///   `fsync` + `rename_os` + `sync_dir_os` + `errdefer` temp cleanup); any post-rename error fails
+///   with `CliError.Exists` after purging `touchid.blob` so callers lock and warn persistence is unconfirmed.
 /// - Removes obsolete `<vault>/touchid.blob` enrollment after commit so Touch ID never advertises
 ///   stale credentials.
 /// - Volatile-wipes all passphrase and key buffers on both success and failure (including lock close).
@@ -106,14 +106,9 @@ pub fn cp_change_passphrase(
         }
         if write_res is .Err(e) {
             if !renamed { fail e }
-            // `rename_os` already committed on disk; reconcile post-rename `sync_dir_os` failure
-            // against on-disk bytes, and always purge stale `touchid.blob` before signaling `.Exists`.
-            let committed = match try { bt_read_file_bounded(vo_bootstrap_path(sh.root), VO_BOOTSTRAP_MAX_BYTES)? } {
-                .Ok(raw) => db_crypto.ct_eq(raw.view_of(), file_bytes.view_of()),
-                .Err(_) => false,
-            }
+            // Post-rename `sync_dir_os` failed: directory durability is unconfirmed; purge touchid.blob and fail `.Exists`.
             let _ = cp_remove_stale_touchid_blob(sh.root)
-            if !committed { fail .Exists }
+            fail .Exists
         } else {
             let _ = cp_remove_stale_touchid_blob(sh.root)
         }
@@ -190,7 +185,7 @@ pub fn cp_change_passphrase_cli(
         e => {
             if e == CliError.Exists {
                 let tid = if had_touch && !enc_has_vault_blob(vault) { " (Touch ID disabled)" } else if had_touch { " (warning: stale Touch ID enrollment remains)" } else { "" }
-                std.sys.Stdio.eprintln("passphrase changed$tid, but post-commit cleanup failed; unlock with your new passphrase")
+                std.sys.Stdio.eprintln("passphrase updated$tid, but persistence is unconfirmed (directory sync or cleanup failed); retain both old and new passphrases until resolved")
             }
             fail e
         }

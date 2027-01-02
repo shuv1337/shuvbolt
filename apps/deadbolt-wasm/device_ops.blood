@@ -168,7 +168,7 @@ priv fn dbw_dop_change_passphrase(mut dev: DbwDevice, req: std.json.Value) -> st
         .Err(e) => {
             if e is deadbolt.CliError.Exists {
                 dbw_device_lock(mut dev)
-                return dbw_err_json("passphrase changed, but post-commit cleanup failed; unlock with your new passphrase")
+                return dbw_err_json("passphrase updated, but persistence is unconfirmed; retain both old and new passphrases until resolved")
             }
             fail dbw_cli_err(e)
         }

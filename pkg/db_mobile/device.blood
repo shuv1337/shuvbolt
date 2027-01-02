@@ -275,7 +275,11 @@ pub fn dbf_change_passphrase(
     if db_crypto.ct_eq(cur_b, new_b) {
         fail dbf_bad_input("new passphrase must differ from current passphrase")
     }
-    dbf_write_pass_slot(s.private_dir, s.k_dev, new_passphrase, fast)?
+    dbf_write_pass_slot(s.private_dir, s.k_dev, new_passphrase, fast) catch {
+        e => if e.code == .Io && std.text.contains(e.msg, "persistence is unconfirmed") {
+            fail dbf_fail(.Io, "passphrase updated, but directory sync failed and persistence is unconfirmed; retain both old and new passphrases until resolved")
+        } else { fail e }
+    }
 }
 
 /// Claims a parked session for one op; the caller must `dbf_put_session` it back.

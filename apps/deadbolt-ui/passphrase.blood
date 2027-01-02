@@ -88,16 +88,16 @@ priv fn dui_exec_change_passphrase(mut s: AppState)
         }
         .Err(e) => {
             if e == .Exists {
-                // On-disk bootstrap.dbv changed (post-commit sync/readback or lock-close error):
+                // Post-rename `sync_dir_os` or lock-close error (persistence unconfirmed):
                 // lock cleanly so the UI never continues operating with stale credentials.
                 dui_lock_state(mut s)
                 s.touch.enrolled = deadbolt.la_touchid_has(dir)
                 if had_touch && !s.touch.enrolled {
-                    s.unlock_error = "Passphrase changed (Touch ID disabled), but post-commit cleanup failed. Unlock with your new passphrase."
+                    s.unlock_error = "Passphrase updated (Touch ID disabled), but persistence is unconfirmed. Retain both old and new passphrases until resolved."
                 } else if had_touch {
-                    s.unlock_error = "Passphrase changed (warning: stale Touch ID enrollment remains), and post-commit cleanup failed. Unlock with your new passphrase."
+                    s.unlock_error = "Passphrase updated (warning: stale Touch ID enrollment remains), but persistence is unconfirmed. Retain both old and new passphrases until resolved."
                 } else {
-                    s.unlock_error = "Passphrase changed, but post-commit cleanup failed. Unlock with your new passphrase."
+                    s.unlock_error = "Passphrase updated, but persistence is unconfirmed. Retain both old and new passphrases until resolved."
                 }
             } else if e == .Auth {
                 s.modal_error = "Current passphrase is incorrect."

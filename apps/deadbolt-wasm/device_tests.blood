@@ -296,20 +296,8 @@ test "dbwt_device_change_passphrase_guards_and_rotation" {
     }
 }
 
-priv layer DbwtFailSyncDirAndReadback: std.sys.Fs needs { std.sys.Fs } {
-    let renamed: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
-    fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
-        std.sys.Fs.rename_os(r#from, to)?
-        if (to.to_str() ?? "").ends_with("bootstrap.dbv") { std.sync.Shared.with_mutex<bool, ()>(renamed, |mut r: bool| { r = true }) }
-    }
+priv layer DbwtFailSyncDir: std.sys.Fs needs { std.sys.Fs } {
     fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 5i32 }, path: dir.to_str() ?? "" } }
-    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
-        let after = std.sync.Shared.with_mutex<bool, bool>(renamed, |mut r: bool| { r })
-        if after && (how is std.sys.OpenHow.Read) && (path.to_str() ?? "").ends_with("bootstrap.dbv") {
-            fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 5i32 }, path: path.to_str() ?? "" }
-        }
-        std.sys.Fs.open_mode_os(path, how, mode)?
-    }
     ..
 }
 
@@ -323,7 +311,7 @@ priv fn dbwt_call_sys(h: u64, req: str) -> str
     std.text.from_utf8_slice(buf.view_of()[0u64..n]) ?? ""
 }
 
-test "dbwt_device_change_passphrase_locks_on_post_rename_sync_and_readback_fault" {
+test "dbwt_device_change_passphrase_locks_on_post_rename_sync_dir_fault" {
     provide { crypto.Unaudited, std.sys.Fs = std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Null } {
         let h = dbw_device_new_impl(1u32)
         let dir = "/dbwt-cp-fault"
@@ -335,10 +323,10 @@ test "dbwt_device_change_passphrase_locks_on_post_rename_sync_and_readback_fault
         assert dbwt_ok(cr)
         let sk = dbwt_str(cr, "secret_key")
         std.sys.Fs.write("$dir/touchid.blob", std.bytes.of_str("c3RhbGU="))?
-        let res = provide { DbwtFailSyncDirAndReadback } {
+        let res = provide { DbwtFailSyncDir } {
             dbwt_call_sys(h, "{\"op\":\"change_passphrase\",\"current_password\":\"$pw1\",\"new_password\":\"$pw2\",\"secret_key\":\"$sk\"}")
         }
-        assert std.text.contains(res, "\"ok\":false") && std.text.contains(res, "unlock with your new passphrase")
+        assert std.text.contains(res, "\"ok\":false") && std.text.contains(res, "persistence is unconfirmed") && std.text.contains(res, "both old and new passphrases")
         assert !(std.sys.Fs.exists("$dir/touchid.blob") ?? true)
         assert std.text.contains(dbwt_call_sys(h, "{\"op\":\"status\"}"), "\"unlocked\":false")
         assert std.text.contains(dbwt_call_sys(h, "{\"op\":\"unlock\",\"password\":\"$pw1\",\"secret_key\":\"$sk\"}"), "\"ok\":false")

@@ -622,5 +622,11 @@ test "os_logind_sessions_fallback_multi_session_ambiguity_and_xdg_hint" {
         let _ = try { std.os.write_raw_all(s4, r_two4.view_of())? }
         let _ = os_logind_poll(mut w4, t0 + 4_000_000u64)
         assert !w4.alive && !w4.established && w4.fd == -1i32 && w4.session_path == ""
+        // (e) Duplicate matching XDG_SESSION_ID entries fail closed.
+        let Option.Some { value: (s5, w5) } = os_t_authed_pair(t0, "a") else { assert false; return }
+        defer { std.sys.close_raw(s5); os_logind_stop(mut w5) }
+        let _ = os_t_drive_to_sessions_query(s5, mut w5, t0)
+        let _ = try { std.os.write_raw_all(s5, os_dbus_encode_msg(2u8, 80u32, 9u32, "", "", "", ":1.7", "v", os_t_sessions_reply_body([("a", sess_a.clone()), ("a", sess_b.clone())]).view_of()).view_of())? }
+        assert os_logind_poll(mut w5, t0 + 4_000_000u64).len() == 0u64 && !w5.alive && !w5.established && w5.fd == -1i32 && w5.session_path == ""
     }
 }
