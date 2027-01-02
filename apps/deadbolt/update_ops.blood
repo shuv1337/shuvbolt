@@ -1,11 +1,14 @@
-/// Self-update against the Anomaly release service (`anoma.ly/release`, protocol v1):
-/// channel manifests, per-target size + SHA-256 verification, macOS code-signing checks,
-/// and atomic installation of `deadbolt`, a sibling `deadbolt-ui`, or Deadbolt.app (prefix `up_`).
+/// Self-update boundary (prefix `up_`).
+///
+/// Self-update is hard-disabled on the Shuvbolt fork: `up_run` and `up_run_to`
+/// require only `std.sys.Stdio`, make zero network requests, write zero update
+/// state, and always exit with a clear disabled message. Pure manifest parsing,
+/// decision, verification, and atomic-install helpers remain for unit tests.
 namespace deadbolt
 
-/// Release-service app namespace holding the `cli` and `desktop` artifacts.
-pub const UP_DEFAULT_BASE_URL: str = "https://anoma.ly/release/deadbolt"
-/// Developer ID team every signed macOS release carries.
+/// Message emitted when any self-update entry point is invoked on Shuvbolt.
+pub const UP_DISABLED_MESSAGE: str = "update: self-update is disabled in Shuvbolt builds; rebuild from source or install a Shuvbolt release manually"
+/// Developer ID team every signed macOS release carries (retained for parser tests).
 pub const UP_TEAM_ID: str = "5NZ4Q7NXJ4"
 pub const UP_APP_ID: str = "anomaly.blood-deadbolt"
 pub const UP_CLI_ID: str = "anomaly.blood-deadbolt.cli"
@@ -15,9 +18,6 @@ priv const UP_MAX_ARTIFACT_BYTES: u64 = 268_435_456u64
 priv const UP_MAX_JSON_DEPTH: u64 = 8u64
 priv const UP_MAX_URL_LEN: u64 = 2048u64
 priv const UP_MAX_TOKEN_LEN: u64 = 64u64
-priv const UP_HTTP_TIMEOUT_MS: u64 = 15_000u64
-priv const UP_DOWNLOAD_TIMEOUT_MS: u64 = 600_000u64
-priv const UP_TOOL_TIMEOUT_NS: u64 = 300_000_000_000u64
 priv const UP_MODE_EXEC: u32 = 493u32 // 0o755
 
 /// One downloadable file of a release: an absolute HTTPS URL, its size, and its SHA-256.
@@ -54,18 +54,6 @@ priv fn up_is_token_byte(b: u8) -> bool {
         || (b >= 65u8 && b <= 90u8)
         || (b >= 97u8 && b <= 122u8)
         || b == 45u8 || b == 46u8 || b == 95u8
-}
-
-priv fn up_valid_channel(s: str) -> bool {
-    if s.len() == 0u64 || s.len() > UP_MAX_TOKEN_LEN { return false }
-    let i: u64 = 0u64
-    while i < s.len() {
-        let b: u8 = s.byte(i)
-        let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8
-        if !ok { return false }
-        i += 1u64
-    }
-    true
 }
 
 priv fn up_valid_version(s: str) -> bool {
@@ -330,231 +318,24 @@ pub fn up_install_atomic(target_path: str, bytes: [u8]) needs { std.sys.Fs } fai
     try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(sync_dir))? } catch { err => fail bt_map_io(err) }
 }
 
-priv fn up_self_exe() -> Option<str> needs { std.sys.Fs, std.sys.Process } fails { CliError } {
-    let self_opt: Option<str> = match try { std.sys.Process.self_path()? } {
-        Result.Ok { value: p } => if p.len() > 0u64 { Option.Some { value: p } } else { Option.None },
-        Result.Err { .. } => Option.None,
-    }
-    match self_opt {
-        Option.Some { value: p } => {
-            let resolved: str = try { std.sys.Fs.resolve(p)? } catch { err => fail bt_map_io(err) }
-            Option.Some { value: resolved }
-        }
-        Option.None => Option.None,
-    }
-}
-
-/// The install's rollout bucket (0..100), drawn once and kept beside the vault registry; an
-/// install with no registry location draws a fresh one per check.
-priv fn up_rollout_bucket() -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { CliError } {
-    let path: Option<str> = match try vr_default_path() {
-        .Ok(reg) => .Some(hx_join_path(hx_parent_dir(reg), "rollout-bucket")),
-        .Err(CliError.NotFound) => .None,
-        .Err(e) => fail e,
-    }
-    if path is .Some(p) {
-        if bt_stat_opt(std.path.OsPath.from_str(p))? is .Some(_) {
-            let raw = bt_read_file_bounded(p, 8u64)?
-            if (try std.text.from_utf8(raw)) is .Ok(text) {
-                let parsed: Option<u64> = try std.num.parse_u64(text.trim())
-                if parsed is .Some(n) && n < 100u64 { return n }
-            }
-        }
-    }
-    let r = hx_rand_bytes(1u64)?
-    let n: u64 = r[0u64].to_u64() % 100u64
-    if path is .Some(p) {
-        try {
-            std.sys.Fs.make_dir_all(hx_parent_dir(p))?
-            std.sys.write_text(p, "$n\n")?
-        } catch { err => fail bt_map_io(err) }
-    }
-    n
-}
-
-priv fn up_fetch(base: str, artifact: str, channel: str, target_name: str) -> UpRelease
-    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots } fails { CliError } {
-    let url = "${hx_trim_url_slash(base)}/$artifact/$channel.json"
-    let resp = hc_get(url, UP_MAX_MANIFEST_BYTES, UP_HTTP_TIMEOUT_MS)?
-    if resp.status == 404u16 { fail .NotFound }
-    if resp.status != 200u16 { fail .Net }
-    up_parse_manifest(resp.body.view_of(), url, artifact, channel, target_name)?
-}
-
-priv fn up_download(target: UpTarget) -> Vec<u8>
-    needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.sys.TlsRoots } fails { CliError } {
-    let art = hc_get(target.url, target.size, UP_DOWNLOAD_TIMEOUT_MS)?
-    if art.status != 200u16 { fail .Net }
-    up_verify_bytes(art.body.view_of(), target)?
-    art.body
-}
-
-priv fn up_tool(program: str, args: [str]) -> bool needs { std.sys.Process, std.sys.Stdio } {
-    let cmd = std.sys.command(program)
-    for a in args { std.sys.arg(mut cmd, a) }
-    cmd.stdout = std.sys.Stream.Null
-    cmd.stderr = std.sys.Stream.Inherit
-    std.sys.timeout(mut cmd, UP_TOOL_TIMEOUT_NS)
-    let out = match try std.sys.Process.run_status(cmd) {
-        .Ok(o) => o,
-        .Err(e) => {
-            std.sys.Stdio.eprintln("update: could not run $program: ${std.text.show(e)}")
-            return false
-        }
-    }
-    !out.timed_out && (out.status is .Code { code: 0u8 })
-}
-
-/// Signed release builds on macOS only accept replacements signed by Deadbolt's Developer ID.
-priv fn up_must_codesign() -> bool { std.os.target() is .MacOs && BUILD_CHANNEL.len() > 0u64 }
-
-/// Writes `bytes` to a scratch file beside `target_path` and requires `codesign` to accept it.
-priv fn up_codesign_bytes(target_path: str, bytes: [u8], identifier: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CliError } {
-    let (pid, nonce) = std.sys.Fs.temp_seed("deadbolt-check")
-    let check = hx_join_path(hx_parent_dir(target_path), ".deadbolt.$pid.$nonce.check")
-    let check_os = std.path.OsPath.from_str(check)
-    let fd = up_open_stage_exec(check_os)?
-    defer bt_remove_quiet(check_os)
-    {
-        errdefer std.sys.Fs.close_quiet(move fd)
-        try { std.sys.Fs.write_all(fd, bytes)? } catch { err => fail bt_map_io(err) }
-    }
-    try { std.sys.Fs.close(move fd)? } catch { err => fail bt_map_io(err) }
-    if !up_tool("/usr/bin/codesign", ["--verify", "--strict", "-R=${up_requirement(identifier, false)}", check.clone()]) {
-        std.sys.Stdio.eprintln("update: the download is not signed by Deadbolt's Developer ID ($identifier)")
-        fail .Crypto
-    }
-}
-
-/// Replaces Deadbolt.app at `bundle` with the verified `zip` (root `Deadbolt.app`), keeping the
-/// old bundle until the new one is in place and putting it back on any failure.
-priv fn up_replace_app(bundle: str, zip: [u8]) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { CliError } {
-    let parent = hx_parent_dir(bundle)
-    let (pid, nonce) = std.sys.Fs.temp_seed("deadbolt-app")
-    let stage = hx_join_path(parent, ".Deadbolt.app.$pid.$nonce.update")
-    try { std.sys.Fs.create_dir_mode(stage, 448u32)? } catch { err => fail bt_map_io(err) }
-    defer { let _ = try { std.sys.Fs.remove_tree(stage)? } }
-    let zip_path = hx_join_path(stage, "Deadbolt.app.zip")
-    try { std.sys.Fs.write(zip_path, zip.to_vec())? } catch { err => fail bt_map_io(err) }
-    let unpacked = hx_join_path(stage, "new")
-    if !up_tool("/usr/bin/ditto", ["-x", "-k", zip_path.clone(), unpacked.clone()]) { fail .Corrupt }
-    let fresh = hx_join_path(unpacked, "Deadbolt.app")
-    if bt_stat_opt(std.path.OsPath.from_str(fresh))? is .None { fail .Corrupt }
-    if up_must_codesign() || BUILD_CHANNEL.len() > 0u64 {
-        if !up_tool("/usr/bin/codesign", ["--verify", "--deep", "--strict", "-R=${up_requirement(UP_APP_ID, true)}", fresh.clone()]) {
-            std.sys.Stdio.eprintln("update: the new Deadbolt.app is not signed and notarized by Deadbolt's Developer ID")
-            fail .Crypto
-        }
-    }
-    let aside = hx_join_path(stage, "old.app")
-    try { std.sys.Fs.rename_os(std.path.OsPath.from_str(bundle), std.path.OsPath.from_str(aside))? } catch { err => fail bt_map_io(err) }
-    let moved: Result<(), std.sys.IoError> = try {
-        std.sys.Fs.rename_os(std.path.OsPath.from_str(fresh), std.path.OsPath.from_str(bundle))?
-        .Ok(())
-    } catch { err => .Err(err) }
-    if moved is .Err(err) {
-        try { std.sys.Fs.rename_os(std.path.OsPath.from_str(aside), std.path.OsPath.from_str(bundle))? } catch {
-            e2 => std.sys.Stdio.eprintln("update: could not restore the old Deadbolt.app (${std.text.show(e2)}); it is at ${hx_sanitize_display(aside)}")
-        }
-        fail bt_map_io(err)
-    }
-    let _ = up_tool("/usr/bin/xattr", ["-dr", "com.apple.quarantine", bundle.clone()])
-}
-
-/// Resolves the effective channel: `--channel`, else the build's; source builds must name one.
-priv fn up_channel(channel: str) -> str needs { std.sys.Stdio } fails { CliError } {
-    let eff: str = if channel.len() > 0u64 { channel.clone() } else { BUILD_CHANNEL }
-    if eff.len() == 0u64 {
-        std.sys.Stdio.eprintln("update: this build has no release channel; pass --channel dev|stable")
-        fail .Usage
-    }
-    if !up_valid_channel(eff) { fail .Usage }
-    eff
-}
-
-/// Checks `base_url` (or `UP_DEFAULT_BASE_URL`) for `channel`'s current release and, unless
-/// `check_only`, downloads, verifies, and installs it over the running install.
+/// Self-update is disabled in Shuvbolt builds: exits non-zero with zero network
+/// access and zero update-state writes.
 pub fn up_run(
     check_only: bool,
     channel: str,
     base_url: str,
-) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots }
-    fails { CliError } {
+) needs { std.sys.Stdio } fails { CliError } {
     up_run_to(check_only, channel, base_url, Option.None)?
 }
 
-/// Like `up_run`, installing to `target_opt` when supplied instead of `std.sys.Process.self_path()`.
+/// Self-update is disabled in Shuvbolt builds: exits non-zero with zero network
+/// access and zero update-state writes.
 pub fn up_run_to(
-    check_only: bool,
-    channel: str,
-    base_url: str,
-    target_opt: Option<str>,
-) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots }
-    fails { CliError } {
-    let eff_ch = up_channel(channel)?
-    let base: str = if base_url.len() == 0u64 { UP_DEFAULT_BASE_URL } else { base_url.clone() }
-    let exe: str = match target_opt {
-        Option.Some { value: t } => { if t.len() == 0u64 { fail .Usage }; t }
-        Option.None => match up_self_exe()? {
-            Option.Some { value: t } => t,
-            Option.None => {
-                std.sys.Stdio.eprintln("update: cannot resolve current executable path; pass --target PATH")
-                fail .NotFound
-            }
-        },
-    }
-    let host = up_host_target()
-    let bundle_opt: Option<str> = if std.os.target() is .MacOs { up_app_bundle_of(exe) } else { Option.None }
-    let artifact: str = if bundle_opt is .Some(_) { "desktop" } else { "cli" }
-    let target_name: str = if bundle_opt is .Some(_) { host.clone() } else { "$host-bin" }
-    let rel = up_fetch(base, artifact, eff_ch, target_name)?
-    let safe_ver = hx_sanitize_display(rel.version)
-    let decision = up_decide(rel, VERSION, BUILD_CHANNEL, up_rollout_bucket()?)
-    match decision {
-        .UpToDate => { hx_write_out("up to date ($VERSION, $eff_ch)\n")?; return () }
-        .NoTarget => {
-            std.sys.Stdio.eprintln("update: the $eff_ch release $safe_ver has no build for $target_name")
-            fail .NotFound
-        }
-        .Deferred => { hx_write_out("update $safe_ver is rolling out; not yet for this install\n")?; return () }
-        _ => (),
-    }
-    if check_only {
-        hx_write_out("update available: $VERSION -> $safe_ver ($eff_ch)\n")?
-        return ()
-    }
-    if up_managed_command(exe, eff_ch) is .Some(cmd) {
-        std.sys.Stdio.eprintln("update: deadbolt $safe_ver is out; this install is managed by $cmd")
-        fail .Usage
-    }
-    let Option.Some { value: target } = rel.target else { fail .NotFound }
-    let bytes = up_download(target)?
-    if bundle_opt is .Some(bundle) {
-        up_replace_app(bundle, bytes.view_of())?
-        hx_write_out("updated Deadbolt.app to $safe_ver (${hx_sanitize_display(bundle)}); reopen it to finish\n")?
-        return ()
-    }
-    if up_must_codesign() { up_codesign_bytes(exe, bytes.view_of(), UP_CLI_ID)? }
-    up_install_atomic(exe, bytes.view_of())?
-    hx_write_out("updated to $safe_ver (${hx_sanitize_display(exe)})\n")?
-    up_update_sibling_ui(base, eff_ch, exe, rel.version)?
-}
-
-/// Brings a `deadbolt-ui` beside `deadbolt` (Linux and Windows installs) to the same release.
-priv fn up_update_sibling_ui(base: str, channel: str, exe: str, version: str)
-    needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots }
-    fails { CliError } {
-    if std.os.target() is .MacOs { return () }
-    let name: str = if std.os.target() is .Windows { "deadbolt-ui.exe" } else { "deadbolt-ui" }
-    let ui = hx_join_path(hx_parent_dir(exe), name)
-    if bt_stat_opt(std.path.OsPath.from_str(ui))? is .None { return () }
-    let rel = up_fetch(base, "desktop", channel, "${up_host_target()}-bin")?
-    if rel.version != version {
-        std.sys.Stdio.eprintln("update: the desktop app's $channel release is not ${hx_sanitize_display(version)} yet; left ${hx_sanitize_display(ui)} as is")
-        return ()
-    }
-    let Option.Some { value: target } = rel.target else { return () }
-    let bytes = up_download(target)?
-    up_install_atomic(ui, bytes.view_of())?
-    hx_write_out("updated ${hx_sanitize_display(ui)}\n")?
+    _check_only: bool,
+    _channel: str,
+    _base_url: str,
+    _target_opt: Option<str>,
+) needs { std.sys.Stdio } fails { CliError } {
+    std.sys.Stdio.eprintln(UP_DISABLED_MESSAGE)
+    fail .NotFound
 }

@@ -6,9 +6,9 @@
 /// `<<` heredoc) in code, tooling, scripts, or CI workflows.
 namespace tools
 
-/// Python files allowed in the repository (none).
+/// Python files allowed in the repository (Shuvbolt fork boundary guard only).
 priv fn pf_allowed_files() -> Vec<str> {
-    []
+    ["scripts/check-fork-blood.py"]
 }
 
 /// Whether a first line such as `#!/usr/bin/env -S uv run` starts Python.

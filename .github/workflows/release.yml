@@ -1,5 +1,11 @@
 name: Release
 
+# DISABLED ON SHUVBOLT FORK (`shuv1337/shuvbolt`, `shuv/blood` branch).
+# Every job in this workflow is gated with `if: false` so pushed tags and
+# manual dispatches can never sign or publish upstream Anomaly / Deadbolt
+# artifacts. Enforced by `python3 scripts/check-fork-blood.py` in CI.
+#
+# Upstream note:
 # Builds, signs, and publishes Deadbolt (the CLI, the desktop app, and the
 # Chrome extension) for every platform from one commit to the Anomaly release
 # service (https://anoma.ly/release; docs/RELEASING.md):
@@ -52,6 +58,7 @@ env:
 
 jobs:
   plan:
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -107,6 +114,7 @@ jobs:
   # deadbolt (glibc 2.34+) and deadbolt-ui (glibc 2.38+). No static musl build: crypto.awslc
   # ships no musl archive.
   build-linux-x64:
+    if: false
     name: Build Linux x64
     needs: plan
     runs-on: ubuntu-24.04
@@ -196,6 +204,7 @@ jobs:
           retention-days: 7
 
   build-linux-arm64:
+    if: false
     name: Build Linux arm64
     needs: plan
     runs-on: ubuntu-24.04-arm
@@ -209,6 +218,7 @@ jobs:
     steps: *linux-steps
 
   build-windows:
+    if: false
     name: Build Windows x64
     needs: plan
     runs-on: windows-2025
@@ -292,6 +302,7 @@ jobs:
   # Universal Deadbolt.app (deadbolt-ui, with deadbolt and deadbolt-enclave in
   # Contents/Helpers) and the thin per-architecture CLI, all ad hoc signed.
   build-macos:
+    if: false
     name: Build macOS
     needs: plan
     runs-on: macos-15
@@ -364,6 +375,7 @@ jobs:
   # (manifest, blood-web popup and runtime, MV3 glue, static assets), with the
   # release version stamped into its manifest.
   build-extension:
+    if: false
     name: Build extension
     needs: plan
     runs-on: ubuntu-24.04
@@ -413,6 +425,7 @@ jobs:
   # APK and App Bundle. Not published: Play signing needs an upload key and a
   # Play Console service account (docs/RELEASING.md).
   build-android:
+    if: false
     name: Build Android
     needs: plan
     runs-on: ubuntu-24.04
@@ -464,6 +477,7 @@ jobs:
   # core. Not published: TestFlight and the App Store ship through Xcode Cloud,
   # whose signing lives in App Store Connect (docs/RELEASING.md).
   build-ios:
+    if: false
     name: Build iOS
     needs: plan
     runs-on: macos-26
@@ -514,6 +528,7 @@ jobs:
   # ---- Sign: release environment; only .github/release/ is checked out -----
 
   sign-macos:
+    if: false
     name: Sign macOS
     needs: [plan, build-macos]
     runs-on: macos-15
@@ -589,6 +604,7 @@ jobs:
   # ---- Verify: what a user's Mac checks, on the signed files; no secrets ---
 
   verify-macos:
+    if: false
     name: Verify macOS
     needs: [plan, sign-macos]
     runs-on: macos-15
@@ -640,6 +656,7 @@ jobs:
 
   # The npm packages, packed from the verified release files (no secrets).
   build-npm:
+    if: false
     name: Build npm packages
     needs: [plan, build-linux-x64, build-linux-arm64, build-windows, build-extension, sign-macos, verify-macos]
     runs-on: ubuntu-24.04
@@ -699,7 +716,7 @@ jobs:
 
   publish:
     needs: [plan, build-linux-x64, build-linux-arm64, build-windows, build-extension, sign-macos, verify-macos, build-npm]
-    if: needs.plan.outputs.channel != 'check'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: release
@@ -735,6 +752,7 @@ jobs:
           done
 
   publish-npm:
+    if: false
     name: Publish to npm
     needs: [plan, build-npm, publish]
     runs-on: ubuntu-24.04
@@ -761,7 +779,7 @@ jobs:
   github:
     name: GitHub release
     needs: [plan, build-linux-x64, build-linux-arm64, build-windows, build-extension, sign-macos, publish]
-    if: needs.plan.outputs.release-channel == 'stable'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -795,7 +813,7 @@ jobs:
   homebrew:
     name: Homebrew
     needs: [plan, publish]
-    if: needs.plan.outputs.release-channel == 'stable'
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: release

@@ -372,48 +372,9 @@ pub fn fo_settings_cli(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.
     }
 }
 
-/// Runs `deadbolt update [--check] [--channel dev|stable] [--url BASE] [--pubkey HEX] [--target PATH]`.
+/// Self-update CLI entrypoint (disabled in Shuvbolt builds; zero network or state writes).
 pub fn fo_update_cli(
-    args: Vec<str>,
-) needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } fails { CliError } {
-    let check_only: bool = false
-    let ch_opt: Option<str> = Option.None
-    let url_opt: Option<str> = Option.None
-    let tgt_opt: Option<str> = Option.None
-    let i: u64 = 0u64
-    while i < args.len() {
-        let a: str = args[i].clone()
-        if a == "--" {
-            if i + 1u64 < args.len() { fail .Usage }
-            break
-        } else if a == "--check" {
-            if check_only { fail .Usage }
-            check_only = true
-        } else if a == "--channel" {
-            ch_opt = Option.Some { value: fo_take_once(args, mut i, ch_opt is Option.Some { .. })? }
-        } else if a == "--url" {
-            url_opt = Option.Some { value: fo_take_once(args, mut i, url_opt is Option.Some { .. })? }
-        } else if a == "--target" {
-            tgt_opt = Option.Some { value: fo_take_once(args, mut i, tgt_opt is Option.Some { .. })? }
-        } else {
-            fail .Usage
-        }
-        i += 1u64
-    }
-    let channel: str = match ch_opt {
-        Option.Some { value } => {
-            if value != "dev" && value != "stable" { fail .Usage }
-            value
-        }
-        Option.None => "",
-    }
-    let base_url: str = match url_opt {
-        Option.Some { value } => { if value.len() == 0u64 { fail .Usage }; value }
-        Option.None => "",
-    }
-    let target_opt: Option<str> = match tgt_opt {
-        Option.Some { value } => { if value.len() == 0u64 { fail .Usage }; Option.Some { value: value } }
-        Option.None => Option.None,
-    }
-    up_run_to(check_only, channel, base_url, target_opt)?
+    _args: Vec<str>,
+) needs { std.sys.Stdio } fails { CliError } {
+    up_run_to(false, "", "", Option.None)?
 }
