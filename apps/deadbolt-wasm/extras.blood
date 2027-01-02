@@ -284,8 +284,9 @@ pub fn dbw_op_passkey_create(req: std.json.Value) -> str fails { DbwErr } {
     let now_secs: u64 = dbw_req_u64(req, "now_secs")?
     let rand64: [u8; 64] = dbw_ex_hex_64(dbw_req_str(req, "rand64_hex")?)?
     defer db_crypto.wipe_bytes(mut rand64)
+    let user_verified: bool = dbw_opt_bool(req, "user_verified", true)?
     let (rec, auth_data) = try {
-        db_vault.pk_create(rp_id, rp_name, uid.view_of(), user_name, user_display, now_secs, rand64)?
+        db_vault.pk_create_with_uv(rp_id, rp_name, uid.view_of(), user_name, user_display, now_secs, rand64, user_verified)?
     } catch { e => fail dbw_ex_pk_err(e) }
     defer db_vault.pk_wipe_record(mut rec)
     let rec_raw = db_vault.pk_encode_record(rec)

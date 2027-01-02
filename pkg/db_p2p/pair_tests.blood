@@ -42,7 +42,7 @@ test "token pairing delivers the bundle to the joiner" {
                         assert ed_pk == join_pub
                         assert k.kem_pk == [3u8; 32]
                         assert name == "laptop"
-                        for bf in move dp_pair_bundle_frames(bundle.view_of()) { to_join.push(move bf) }
+                        for bf in move dp_ph_bundle_frames(mut host, bundle.view_of())? { to_join.push(move bf) }
                     }
                     .Committed => { committed = true }
                     .Failed { reason } => { assert reason == "" }
@@ -57,7 +57,7 @@ test "token pairing delivers the bundle to the joiner" {
                     .Bundle { bytes } => {
                         assert bytes == bundle
                         got_bundle = true
-                        to_host.push(dp_pair_commit_frame())
+                        to_host.push(dp_pj_commit_frame(joiner, bytes.view_of())?)
                     }
                     .Failed { reason } => { assert reason == "" }
                     .None => (),
@@ -130,5 +130,72 @@ test "an expired token ends the host session" {
         let (_, req) = dp_pj_start(dp_pair_keys(token)?, join_seed, p2p_core.mc_ed25519_public(host_seed), k0, "", "", dpt_rnd64(1u8))?
         let st = dp_ph_on_frame(mut host, p2p_core.mc_ed25519_public(join_seed), req.view_of(), dpt_rnd64(2u8), "", 11u64)
         assert st.need is .Failed { .. }
+    }
+}
+
+test "premature, unauthenticated, tampered, and wrong-peer COMMIT frames are rejected" {
+    provide { crypto.Unaudited } {
+        let host_seed: [u8; 32] = [11u8; 32]
+        let join_seed: [u8; 32] = [22u8; 32]
+        let other_seed: [u8; 32] = [33u8; 32]
+        let host_pub = p2p_core.mc_ed25519_public(host_seed)
+        let join_pub = p2p_core.mc_ed25519_public(join_seed)
+        let other_pub = p2p_core.mc_ed25519_public(other_seed)
+        let k0 = JoinKeys { kem_pk: [3u8; 32], noise_pk: [4u8; 32] }
+        let bundle: Vec<u8> = std.slice.to_vec(b"staged-bundle-payload")
+
+        // 1. Premature COMMIT in Req stage does not claim or commit.
+        let tok1 = dpt_token(10u8)
+        let h1 = dp_ph_new(tok1, host_seed, 0u64, 0u64)?
+        let fake_commit = dp_pair_commit_frame(host_pub, join_pub, bundle.view_of())?
+        let r1 = dp_ph_on_frame(mut h1, join_pub, fake_commit.view_of(), dpt_rnd64(1u8), "", 1u64)
+        assert r1.need is .None && !dp_ph_claimed(h1)
+
+        // 2. Premature COMMIT in Join stage (before JOIN) fails the session.
+        let (j1, req1) = dp_pj_start(dp_pair_keys(tok1)?, join_seed, host_pub, k0, "d", "linux", dpt_rnd64(2u8))?
+        let s1 = dp_ph_on_frame(mut h1, join_pub, req1.view_of(), dpt_rnd64(3u8), "", 2u64)
+        assert s1.send.len() == 1u64 && dp_ph_claimed(h1)
+        let _ = dp_pj_on_frame(mut j1, s1.send[0].view_of())
+        let bad_join = dp_ph_on_frame(mut h1, join_pub, fake_commit.view_of(), dpt_rnd64(4u8), "", 3u64)
+        assert bad_join.need is .Failed { .. }
+
+        // 3. Premature COMMIT in WaitBundle stage (after JOIN, before dp_ph_bundle_frames) fails.
+        let tok2 = dpt_token(11u8)
+        let h2 = dp_ph_new(tok2, host_seed, 0u64, 0u64)?
+        let (j2, req2) = dp_pj_start(dp_pair_keys(tok2)?, join_seed, host_pub, k0, "d", "linux", dpt_rnd64(5u8))?
+        let s2 = dp_ph_on_frame(mut h2, join_pub, req2.view_of(), dpt_rnd64(6u8), "", 2u64)
+        let js2 = dp_pj_on_frame(mut j2, s2.send[0].view_of())
+        let b2 = dp_ph_on_frame(mut h2, join_pub, js2.send[0].view_of(), dpt_rnd64(7u8), "", 3u64)
+        assert b2.need is .Bundle { .. }
+        let pre_c = dp_ph_on_frame(mut h2, join_pub, fake_commit.view_of(), dpt_rnd64(8u8), "", 4u64)
+        assert pre_c.need is .Failed { .. }
+
+        // 4. Legacy 1-byte COMMIT [0x12] after bundle fails.
+        let tok3 = dpt_token(12u8)
+        let h3 = dp_ph_new(tok3, host_seed, 0u64, 0u64)?
+        let (j3, req3) = dp_pj_start(dp_pair_keys(tok3)?, join_seed, host_pub, k0, "d", "linux", dpt_rnd64(9u8))?
+        let s3 = dp_ph_on_frame(mut h3, join_pub, req3.view_of(), dpt_rnd64(10u8), "", 2u64)
+        let js3 = dp_pj_on_frame(mut j3, s3.send[0].view_of())
+        let b3 = dp_ph_on_frame(mut h3, join_pub, js3.send[0].view_of(), dpt_rnd64(11u8), "", 3u64)
+        assert b3.need is .Bundle { .. }
+        let _ = dp_ph_bundle_frames(mut h3, bundle.view_of())?
+        let legacy1 = dp_ph_on_frame(mut h3, join_pub, [0x12u8], dpt_rnd64(12u8), "", 4u64)
+        assert legacy1.need is .Failed { .. }
+
+        // 5. Tampered tag in COMMIT fails; wrong-peer COMMIT is ignored and does not commit.
+        let tok4 = dpt_token(13u8)
+        let h4 = dp_ph_new(tok4, host_seed, 0u64, 0u64)?
+        let (j4, req4) = dp_pj_start(dp_pair_keys(tok4)?, join_seed, host_pub, k0, "d", "linux", dpt_rnd64(13u8))?
+        let s4 = dp_ph_on_frame(mut h4, join_pub, req4.view_of(), dpt_rnd64(14u8), "", 2u64)
+        let js4 = dp_pj_on_frame(mut j4, s4.send[0].view_of())
+        let b4 = dp_ph_on_frame(mut h4, join_pub, js4.send[0].view_of(), dpt_rnd64(15u8), "", 3u64)
+        assert b4.need is .Bundle { .. }
+        let _ = dp_ph_bundle_frames(mut h4, bundle.view_of())?
+        let wrong_peer = dp_ph_on_frame(mut h4, other_pub, fake_commit.view_of(), dpt_rnd64(16u8), "", 4u64)
+        assert wrong_peer.need is .None
+        let bad_tag = fake_commit.clone()
+        bad_tag[10u64] = bad_tag[10u64] ^ 0xffu8
+        let tamp = dp_ph_on_frame(mut h4, join_pub, bad_tag.view_of(), dpt_rnd64(17u8), "", 5u64)
+        assert tamp.need is .Failed { .. }
     }
 }

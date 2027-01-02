@@ -486,9 +486,15 @@ priv fn dbw_pair_on_frame(mut dev: DbwDevice, frame: [u8]) needs { std.sys.Fs, s
             let res = try {
                 dbw_vault_join(dev.vault_dir, bytes.view_of(), dev.net.links[0].peer, dev.net.identity, dev.net.join_kem, dev.net.join_noise, pw)?
             } catch { e => { dbw_net_finish(mut dev.net, "failed", "could not store the vault: ${dbw_err_msg(e)}"); return } }
-            let _ = db_p2p.dp_link_send(mut dev.net.links[0], db_p2p.dp_pair_commit_frame().view_of(), dbw_now_ns(dev))
+            let commit_frame = match try { db_p2p.dp_pj_commit_frame(dev.net.joiner[0], bytes.view_of())? } {
+                .Ok(f) => f,
+                .Err(_) => { dbw_net_finish(mut dev.net, "failed", "could not confirm pairing"); return },
+            }
+            defer dbw_wipe_vec(mut commit_frame)
+            let _ = db_p2p.dp_link_send(mut dev.net.links[0], commit_frame.view_of(), dbw_now_ns(dev))
             dbw_device_clear_sessions(mut dev)
             dev.sess.push(res.sess)
+            dev.user_verified = true
             dev.net.paired = "{\"secret_key\":${dbw_jstr(res.secret_key_hex)},\"unlock_key\":${dbw_jstr(res.unlock_key_hex)}}"
             dev.net.pair_done = true
             dev.net.deadline_ms = dev.now_ms + 3_000u64

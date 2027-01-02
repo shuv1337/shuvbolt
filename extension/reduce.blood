@@ -73,6 +73,7 @@ priv fn clear_detail(mut s: State) {
 pub fn enter_main(mut s: State, u: Unlocked, mut c: web.Cmds<Msg>) {
     let st = if u.vault_id.is_empty() { core_status(mut s.core, mut s.rand, now_u64(s)) } else { u.clone() }
     s.key = u.unlock_key.clone()
+    s.user_verified = st.user_verified
     s.vault_id = st.vault_id.clone()
     s.device_id = st.device_id.clone()
     s.screen = .Main
@@ -383,6 +384,9 @@ priv fn on_bridge(mut s: State, text: str, mut c: web.Cmds<Msg>) {
     } else if tag == "rtc" {
         // The device gives up on the DataChannel by itself and stays on the relay.
         return
+    } else if !s.pending_webauthn.tag.is_empty() && tag == s.pending_webauthn.tag {
+        webauthn_emit(mut s, webauthn_on_save_ack(mut s, r), mut c)
+        return
     } else if tag == "fill.done" {
         let d = decode_or<FillDone>(r.value)
         if r.ok && d.ok && d.filled > 0u64 {
@@ -410,6 +414,7 @@ priv fn on_bridge(mut s: State, text: str, mut c: web.Cmds<Msg>) {
 pub fn lock_clear_state(mut s: State) {
     core_lock(mut s.core, mut s.rand, now_u64(s))
     s.key = ""
+    s.user_verified = false
     s.session_key = ""
     s.saved_secret = ""
     s.unlock_secret = ""
@@ -430,6 +435,7 @@ pub fn lock_clear_state(mut s: State) {
     s.capture = DomCapture {}
     s.pair = Pairing {}
     s.webauthn = WebAuthnAsk {}
+    s.pending_webauthn = PendingWebAuthn {}
     s.net = NetStatus {}
     s.sync_again = false
     s.want_sync = false
@@ -658,31 +664,8 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         },
         .OfferDismiss => clear_capture(mut s, mut c),
 
-        .PasskeyCreate => {
-            if s.key.is_empty() || !webauthn_live(s) || s.webauthn.kind != "create" { return }
-            let a = s.webauthn.clone()
-            match core_passkey_create(mut s.core, mut s.rand, now_u64(s), a.origin, a.options) {
-                .Ok(r) => {
-                    committed(mut s, mut c, "Passkey saved")
-                    webauthn_answer(mut s, webauthn_reply_ok(a, r), mut c)
-                },
-                .Err(e) => {
-                    let name = if e == "already exists" { "InvalidStateError" } else { "NotAllowedError" }
-                    webauthn_answer(mut s, webauthn_reply_err(a, name, "Deadbolt could not create the passkey: ${e}"), mut c)
-                },
-            }
-        },
-        .PasskeyUse(id) => {
-            if s.key.is_empty() || !webauthn_live(s) || s.webauthn.kind != "get" { return }
-            let a = s.webauthn.clone()
-            match core_passkey_get(mut s.core, mut s.rand, now_u64(s), a.origin, a.options, id) {
-                .Ok(r) => {
-                    committed(mut s, mut c, "Signed in with a passkey")
-                    webauthn_answer(mut s, webauthn_reply_ok(a, r), mut c)
-                },
-                .Err(e) => toast_err(mut s, e),
-            }
-        },
+        .PasskeyCreate => webauthn_emit(mut s, webauthn_start_create(mut s), mut c),
+        .PasskeyUse(id) => webauthn_emit(mut s, webauthn_start_use(mut s, id), mut c),
         .PasskeyFallback => {
             if s.webauthn.kind.is_empty() { return }
             let a = s.webauthn.clone()
@@ -770,7 +753,7 @@ priv fn run_step(mut s: State, st: Step, mut c: web.Cmds<Msg>) {
                     ask_remove(mut c, "local", [KEY_SECRET], "local.clear_secret")
                     persist(mut s, mut c)
                     s.kit = Kit { secret_key: cr.secret_key.clone(), recovery_id: cr.recovery_key_id.clone(), recovery_words: std.text.join(cr.recovery_words, " ") }
-                    enter_main(mut s, Unlocked { vault_id: cr.vault_id.clone(), device_id: cr.device_id.clone(), unlock_key: cr.unlock_key.clone() }, mut c)
+                    enter_main(mut s, Unlocked { vault_id: cr.vault_id.clone(), device_id: cr.device_id.clone(), unlock_key: cr.unlock_key.clone(), user_verified: true }, mut c)
                     s.screen = .Kit
                 },
                 .Err(e) => toast_err(mut s, e),

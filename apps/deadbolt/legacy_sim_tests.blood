@@ -132,8 +132,11 @@ priv fn lst_join(host: str, ph: str, sk_host: str, joiner: str, pj: str, sk_join
     let dev = db_vault.device_id_from_keys(db_vault.KEM_ID_X25519, db_vault.SIG_ID_ED25519, ed_pk, kem_pk, noise_pk)?
     assert dev == uj.bootstrap.device_id
     let jr = db_vault.DeviceRecord { device_id: dev, role: db_vault.MemberRole.Admin, ed_pk, kem_lr_pk: kem_pk, noise_pk, active: true }
-    let bundle = po_host_accept_joiner(vo_store_handle(host)?, uh, std.bytes.of_str(ph), skh, jr)?
-    let res = lgm_join_and_merge(joiner, uj, std.bytes.of_str(pj), bundle.view_of(), uh.bootstrap.device_ed_pk, origin, hor.created_at)?
+    let sh_host = vo_store_handle(host)?
+    let staged = po_host_stage_joiner(sh_host, uh, std.bytes.of_str(ph), skh, jr)?
+    defer po_wipe_staged(mut staged)
+    let res = lgm_join_and_merge(joiner, uj, std.bytes.of_str(pj), staged.bundle.view_of(), uh.bootstrap.device_ed_pk, origin, hor.created_at)?
+    po_host_commit_joiner(sh_host, uh, staged)?
     assert res.secret_key_hex == sk_host
     res.secret_key_hex
 }

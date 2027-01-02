@@ -597,3 +597,17 @@ test "pk_numeric_max_sign_count_merge" {
     pk_resolve_passkey_detail(mut det_bad)
     assert det_bad.fields[0u64].value.entries.len() == 2u64
 }
+
+test "pk_create_with_uv_sets_uv_bit_accurately" {
+    let (r_no_uv, auth_no_uv) = pk_create_with_uv("example.com", "Example", b"u1", "alice", "Alice", 10u64, pk_t_rand64(0x51u8), false)?
+    defer pk_wipe_record(mut r_no_uv)
+    assert auth_no_uv.len() >= 37u64
+    assert auth_no_uv[32u64] == (PK_FLAG_UP | PK_FLAG_AT)
+    assert (auth_no_uv[32u64] & PK_FLAG_UV) == 0u8
+
+    let (r_uv, auth_uv) = pk_create_with_uv("example.com", "Example", b"u1", "alice", "Alice", 10u64, pk_t_rand64(0x52u8), true)?
+    defer pk_wipe_record(mut r_uv)
+    assert auth_uv.len() >= 37u64
+    assert auth_uv[32u64] == (PK_FLAG_UP | PK_FLAG_UV | PK_FLAG_AT)
+    assert (auth_uv[32u64] & PK_FLAG_UV) != 0u8
+}

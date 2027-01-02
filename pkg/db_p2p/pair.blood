@@ -10,6 +10,8 @@ pub const DP_PAIR_ROLE: str = "deadbolt"
 priv const DP_PJ_JOIN: u8 = 0x10u8
 priv const DP_PJ_BUNDLE: u8 = 0x11u8
 priv const DP_PJ_COMMIT: u8 = 0x12u8
+priv const DP_PJ_COMMIT_DOMAIN: str = "deadbolt.v1.pair-commit"
+priv const DP_PJ_COMMIT_LEN: u64 = 33u64
 priv const DP_PJ_MAX_BUNDLE: u64 = 4 * 1024 * 1024u64
 priv const DP_PJ_BUNDLE_CHUNK: u64 = 60000u64
 
@@ -60,7 +62,26 @@ pub fn dp_pair_bundle_frames(bundle: [u8]) -> Vec<Vec<u8>> {
     out
 }
 
-pub fn dp_pair_commit_frame() -> Vec<u8> { [DP_PJ_COMMIT] }
+priv fn dp_pair_commit_tag(host_pub: [u8; 32], join_pub: [u8; 32], bundle: [u8]) -> [u8; 32] fails { db_crypto.CryptoError } {
+    let bh = db_crypto.blake3_hash(bundle)?
+    defer db_crypto.wipe_bytes(mut bh)
+    let mat = std.bytes.Bytes.with_capacity(96u64)
+    defer mat.zeroize()
+    mat.push_bytes(host_pub)
+    mat.push_bytes(join_pub)
+    mat.push_bytes(bh)
+    db_crypto.blake3_derive_key(DP_PJ_COMMIT_DOMAIN, mat.view_of())?
+}
+
+/// Authenticated COMMIT confirmation frame bound to both device identities and the exact bundle.
+pub fn dp_pair_commit_frame(host_pub: [u8; 32], join_pub: [u8; 32], bundle: [u8]) -> Vec<u8> fails { db_crypto.CryptoError } {
+    let tag = dp_pair_commit_tag(host_pub, join_pub, bundle)?
+    defer db_crypto.wipe_bytes(mut tag)
+    let out = std.bytes.Bytes.with_capacity(DP_PJ_COMMIT_LEN)
+    out.push_byte(DP_PJ_COMMIT)
+    out.push_bytes(tag)
+    out.into_vec()
+}
 
 priv fn dp_u32_le(b: [u8], at: u64) -> u64 {
     b[at].to_u64() | (b[at + 1u64].to_u64() << 8u64) | (b[at + 2u64].to_u64() << 16u64) | (b[at + 3u64].to_u64() << 24u64)
@@ -76,9 +97,10 @@ priv fn dp_copy32(b: [u8], at: u64) -> [u8; 32] {
 
 pub enum PhNeed {
     None
-    /// The joiner proved the token and sent its keys: build the bundle, then `dp_pair_bundle_frames`.
+    /// The joiner proved the token and sent its keys: stage the bundle in memory (do NOT persist
+    /// membership yet), then call `dp_ph_bundle_frames` to arm COMMIT verification and send chunks.
     Bundle { ed_pk: [u8; 32], keys: JoinKeys, name: str, platform: str }
-    /// Joiner stored the bundle.
+    /// Joiner proved receipt and storage of the exact bundle with a verified COMMIT frame.
     Committed
     Failed { reason: str }
 }
@@ -89,7 +111,7 @@ pub struct PhStep {
 }
 
 @derive(Copy, Eq)
-priv enum PhStage { Req, Join, Commit, Finished }
+priv enum PhStage { Req, Join, WaitBundle, Commit, Finished }
 
 pub struct PairHost {
     priv table: p2p_pair.TokenTable
@@ -98,6 +120,7 @@ pub struct PairHost {
     priv peer: [u8; 32]
     priv host_seed: [u8; 32]
     priv host_pub: [u8; 32]
+    priv commit_tag: [u8; 32]
     priv name: str
     priv platform: str
 }
@@ -109,13 +132,26 @@ pub fn dp_ph_new(token: str, host_seed: [u8; 32], ttl_ns: u64, now_ns: u64) -> P
     let (id, keys) = p2p_pair.mp_token_table_insert(mut table, token, ttl_ns, now_ns)?
     keys.wipe()
     PairHost {
-        table, id, stage: .Req, peer: [0u8; 32], host_seed, host_pub: p2p_core.mc_ed25519_public(host_seed), name: "", platform: "",
+        table, id, stage: .Req, peer: [0u8; 32], host_seed, host_pub: p2p_core.mc_ed25519_public(host_seed),
+        commit_tag: [0u8; 32], name: "", platform: "",
     }
 }
 
 pub fn dp_ph_wipe(mut h: PairHost) {
     h.table.wipe()
     db_crypto.wipe_bytes(mut h.host_seed)
+    db_crypto.wipe_bytes(mut h.commit_tag)
+}
+
+/// Arms `COMMIT` verification for the staged `bundle` and returns its `deadbolt-pair/2` frames.
+/// Must be called once after `PhNeed.Bundle` before accepting any `COMMIT` frame.
+pub fn dp_ph_bundle_frames(mut h: PairHost, bundle: [u8]) -> Vec<Vec<u8>> fails { db_crypto.CryptoError } {
+    if h.stage != .WaitBundle || bundle.len() == 0u64 || bundle.len() > DP_PJ_MAX_BUNDLE {
+        fail db_crypto.CryptoError.BadParam
+    }
+    h.commit_tag = dp_pair_commit_tag(h.host_pub, h.peer, bundle)?
+    h.stage = .Commit
+    dp_pair_bundle_frames(bundle)
 }
 
 /// True once a joiner proved the token (further offers should be rejected).
@@ -157,17 +193,22 @@ pub fn dp_ph_on_frame(mut h: PairHost, remote_id: [u8; 32], frame: [u8], rnd: [u
     if !db_crypto.ct_eq(remote_id, h.peer) { return dp_ph_step([], .None) }
     if h.stage == .Join {
         if frame.len() != 65u64 || frame[0] != DP_PJ_JOIN { return dp_ph_fail(mut h, "bad join message") }
-        h.stage = .Commit
+        h.stage = .WaitBundle
         let keys = JoinKeys { kem_pk: dp_copy32(frame, 1u64), noise_pk: dp_copy32(frame, 33u64) }
         return dp_ph_step([], .Bundle { ed_pk: remote_id, keys, name: h.name.clone(), platform: h.platform.clone() })
     }
+    if h.stage == .WaitBundle {
+        return dp_ph_fail(mut h, "unexpected message before bundle")
+    }
     if h.stage == .Commit {
-        if frame.len() == 1u64 && frame[0] == DP_PJ_COMMIT {
+        if frame.len() == DP_PJ_COMMIT_LEN && frame[0] == DP_PJ_COMMIT
+            && db_crypto.ct_eq(frame[1..DP_PJ_COMMIT_LEN], h.commit_tag)
+        {
             h.stage = .Finished
             dp_ph_wipe(mut h)
             return dp_ph_step([], .Committed)
         }
-        return dp_ph_step([], .None)
+        return dp_ph_fail(mut h, "bad commit message")
     }
     dp_ph_step([], .None)
 }
@@ -193,6 +234,7 @@ pub struct PairJoiner {
     priv sess: p2p_pair.TokenJoiner
     priv stage: PjStage
     priv host_pub: [u8; 32]
+    priv my_pub: [u8; 32]
     priv keys: JoinKeys
     priv buf: std.bytes.Bytes
     priv total: u64
@@ -210,9 +252,15 @@ pub fn dp_pj_start(
     platform: str,
     rnd: [u8; 64],
 ) -> (PairJoiner, Vec<u8>) needs { crypto.Crypto } fails { p2p_pair.PairErr } {
-    let req = p2p_pair.EnrollReq { ed25519_pub: p2p_core.mc_ed25519_public(my_seed), role: DP_PAIR_ROLE, name: name.clone(), platform: platform.clone() }
+    let my_pub = p2p_core.mc_ed25519_public(my_seed)
+    let req = p2p_pair.EnrollReq { ed25519_pub: my_pub, role: DP_PAIR_ROLE, name: name.clone(), platform: platform.clone() }
     let (sess, frame) = p2p_pair.mp_token_joiner_start_keys(tk, my_seed, req, rnd)?
-    (PairJoiner { sess, stage: .Resp, host_pub, keys, buf: std.bytes.Bytes.new(), total: 0u64 }, frame)
+    (PairJoiner { sess, stage: .Resp, host_pub, my_pub, keys, buf: std.bytes.Bytes.new(), total: 0u64 }, frame)
+}
+
+/// Builds the authenticated COMMIT frame confirming `bundle` for this joiner session.
+pub fn dp_pj_commit_frame(j: PairJoiner, bundle: [u8]) -> Vec<u8> fails { db_crypto.CryptoError } {
+    dp_pair_commit_frame(j.host_pub, j.my_pub, bundle)?
 }
 
 pub fn dp_pj_wipe(mut j: PairJoiner) {

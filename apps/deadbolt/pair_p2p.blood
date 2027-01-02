@@ -26,6 +26,83 @@ priv fn pp_device_name() -> str needs { std.sys.Env } {
 
 priv fn pp_secs_to_ns(ms: u64) -> u64 { ms.saturating_mul(1_000_000u64) }
 
+priv struct pp_HostSession {
+    ph: db_p2p.PairHost,
+    staged: Vec<po_StagedJoin>,
+    staged_name: str,
+    staged_id: str,
+    committed: bool,
+}
+
+priv fn pp_host_session_new(token: str, host_seed: [u8; 32], timeout_ms: u64, now_ns: u64) -> pp_HostSession needs { crypto.Crypto } fails { CliError } {
+    let ph = try { db_p2p.dp_ph_new(token, host_seed, pp_secs_to_ns(timeout_ms), now_ns)? } catch { _ => fail CliError.Crypto }
+    pp_HostSession { ph, staged: [], staged_name: "", staged_id: "", committed: false }
+}
+
+priv fn pp_host_session_wipe(mut hs: pp_HostSession) {
+    db_p2p.dp_ph_wipe(mut hs.ph)
+    for i in 0u64..hs.staged.len() { po_wipe_staged(mut hs.staged[i]) }
+    hs.staged = []
+}
+
+priv fn pp_host_wipe_frames(mut frames: Vec<Vec<u8>>) {
+    for i in 0u64..frames.len() { hx_wipe_vec_mut(mut frames[i]) }
+    frames = []
+}
+
+/// Processes one pairing frame on the host: stages membership in memory on `JOIN` (zero disk
+/// mutations) and commits to disk ONLY upon a verified `COMMIT` frame.
+priv fn pp_host_on_frame(
+    mut hs: pp_HostSession,
+    sh: db_store.StoreHandle,
+    u: UnlockedVault,
+    pw: [u8],
+    sk: [u8; 32],
+    pk: [u8; 32],
+    frame: [u8],
+    rnd: [u8; 64],
+    relay_url: str,
+    now_ns: u64,
+) -> Vec<Vec<u8>> needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, crypto.Crypto } fails { CliError } {
+    let st = db_p2p.dp_ph_on_frame(mut hs.ph, pk, frame, rnd, relay_url, now_ns)
+    let out: Vec<Vec<u8>> = move st.send
+    errdefer pp_host_wipe_frames(mut out)
+    match move st.need {
+        .None => (),
+        .Bundle { ed_pk, keys, name, .. } => {
+            if hs.staged.len() > 0u64 { fail CliError.Corrupt }
+            let dev = try {
+                db_vault.device_id_from_keys(db_vault.KEM_ID_X25519, db_vault.SIG_ID_ED25519, ed_pk, keys.kem_pk, keys.noise_pk)?
+            } catch { _ => fail CliError.Corrupt }
+            let jr = db_vault.DeviceRecord { device_id: dev, role: db_vault.MemberRole.Admin, ed_pk, kem_lr_pk: keys.kem_pk, noise_pk: keys.noise_pk, active: true }
+            let staged = po_host_stage_joiner(sh, u, pw, sk, jr)?
+            errdefer po_wipe_staged(mut staged)
+            let frames = try { db_p2p.dp_ph_bundle_frames(mut hs.ph, staged.bundle.view_of())? } catch { _ => fail CliError.Crypto }
+            hx_wipe_vec_mut(mut staged.bundle)
+            staged.bundle = []
+            hs.staged.push(move staged)
+            hs.staged_name = name.clone()
+            hs.staged_id = hx_encode(dev.bytes)
+            for f in move frames { out.push(move f) }
+        }
+        .Committed => {
+            if hs.staged.len() != 1u64 { fail CliError.Auth }
+            po_host_commit_joiner(sh, u, hs.staged[0u64])?
+            for i in 0u64..hs.staged.len() { po_wipe_staged(mut hs.staged[i]) }
+            hs.staged = []
+            hs.committed = true
+            std.sys.Stdio.eprintln("enrolled ${hs.staged_name} as ${hs.staged_id}")
+        }
+        .Failed { reason } => {
+            for i in 0u64..hs.staged.len() { po_wipe_staged(mut hs.staged[i]) }
+            hs.staged = []
+            std.sys.Stdio.eprintln("error: $reason")
+            fail CliError.Auth
+        }
+    }
+    out
+}
+
 priv fn pp_host_loop(
     mut h: NhHost,
     sh: db_store.StoreHandle,
@@ -43,8 +120,8 @@ priv fn pp_host_loop(
     let token = db_p2p.dp_pair_new_token(e16)
     let tk = try { db_p2p.dp_pair_keys(token)? } catch { _ => fail CliError.Crypto }
     defer tk.wipe()
-    let ph = try { db_p2p.dp_ph_new(token, u.ed_seed, pp_secs_to_ns(timeout_ms), nh_now_ns())? } catch { _ => fail CliError.Crypto }
-    defer db_p2p.dp_ph_wipe(mut ph)
+    let hs = pp_host_session_new(token, u.ed_seed, timeout_ms, nh_now_ns())?
+    defer pp_host_session_wipe(mut hs)
     let seq: u64 = 1u64
     nh_send_text(mut h, db_p2p.dp_sig_pair_publish(tk, seq, PP_PAIR_OPEN, h.pub_key, PP_PUBLISH_TTL))?
     let last_pub = nh_now_ns()
@@ -56,7 +133,7 @@ priv fn pp_host_loop(
         // App hosts cancel through their Env layer; a shell never sets this.
         if std.sys.Env.var(PP_CANCEL_ENV) is .Some(_) { fail CliError.Timeout }
         nh_pump(mut h, 25u64)?
-        if nh_now_ns().saturating_sub(last_pub) >= PP_REPUBLISH_NS && !db_p2p.dp_ph_claimed(ph) {
+        if nh_now_ns().saturating_sub(last_pub) >= PP_REPUBLISH_NS && !db_p2p.dp_ph_claimed(hs.ph) {
             seq += 1u64
             nh_send_text(mut h, db_p2p.dp_sig_pair_publish(tk, seq, PP_PAIR_OPEN, h.pub_key, PP_PUBLISH_TTL))?
             last_pub = nh_now_ns()
@@ -74,35 +151,33 @@ priv fn pp_host_loop(
         }
         let .Some(pk) = peer else { continue }
         while nh_peer_recv(mut h, pk) is .Some(frame) {
-            let st = db_p2p.dp_ph_on_frame(mut ph, pk, frame.view_of(), nh_rand64()?, h.relay_url, nh_now_ns())
-            for f in move st.send { let _ = nh_peer_send(mut h, pk, f.view_of()) }
-            match move st.need {
-                .None => (),
-                .Bundle { ed_pk, keys, name, .. } => {
-                    let dev = try {
-                        db_vault.device_id_from_keys(db_vault.KEM_ID_X25519, db_vault.SIG_ID_ED25519, ed_pk, keys.kem_pk, keys.noise_pk)?
-                    } catch { _ => fail CliError.Corrupt }
-                    let jr = db_vault.DeviceRecord { device_id: dev, role: db_vault.MemberRole.Admin, ed_pk, kem_lr_pk: keys.kem_pk, noise_pk: keys.noise_pk, active: true }
-                    let bundle = po_host_accept_joiner(sh, u, pw, sk, jr)?
-                    defer hx_wipe_vec_mut(mut bundle)
-                    for f in move db_p2p.dp_pair_bundle_frames(bundle.view_of()) { let _ = nh_peer_send(mut h, pk, f.view_of()) }
-                    let id = hx_encode(dev.bytes)
-                    std.sys.Stdio.eprintln("enrolled $name as $id")
+            let rnd = nh_rand64()?
+            defer db_crypto.wipe_bytes(mut rnd)
+            let res = try { pp_host_on_frame(mut hs, sh, u, pw, sk, pk, frame.view_of(), rnd, h.relay_url, nh_now_ns())? }
+            match move res {
+                .Ok(out) => {
+                    let send_frames = move out
+                    defer pp_host_wipe_frames(mut send_frames)
+                    for i in 0u64..send_frames.len() {
+                        if !nh_peer_send(mut h, pk, send_frames[i].view_of()) {
+                            nh_drop(mut h, pk)
+                            fail CliError.Net
+                        }
+                    }
+                    if hs.committed {
+                        nh_peer_finish(mut h, pk, 3000u64)
+                        hx_write_out("paired\n")?
+                        return ()
+                    }
                 }
-                .Committed => {
-                    nh_peer_finish(mut h, pk, 3000u64)
-                    hx_write_out("paired\n")?
-                    return ()
-                }
-                .Failed { reason } => {
-                    std.sys.Stdio.eprintln("error: $reason")
+                .Err(e) => {
                     nh_drop(mut h, pk)
-                    fail CliError.Auth
+                    fail e
                 }
             }
         }
         if nh_peer_closed(h, pk) is .Some(_) {
-            if db_p2p.dp_ph_claimed(ph) {
+            if db_p2p.dp_ph_claimed(hs.ph) {
                 std.sys.Stdio.eprintln("error: joiner disconnected")
                 fail CliError.Net
             }
@@ -218,7 +293,9 @@ priv fn pp_join_loop(
                             fail e
                         }
                     }
-                    let _ = nh_peer_send(mut h, host_pub, db_p2p.dp_pair_commit_frame().view_of())
+                    let commit_frame = try { db_p2p.dp_pj_commit_frame(pj, b.view_of())? } catch { _ => fail CliError.Crypto }
+                    defer hx_wipe_vec_mut(mut commit_frame)
+                    let _ = nh_peer_send(mut h, host_pub, commit_frame.view_of())
                     nh_peer_finish(mut h, host_pub, 3000u64)
                     return sk_hex
                 }

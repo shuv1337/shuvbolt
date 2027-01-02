@@ -76,6 +76,7 @@ pub struct Unlocked {
     pub vault_id: str = ""
     pub device_id: str = ""
     pub unlock_key: str = ""
+    pub user_verified: bool = false
 }
 
 @derive(std.Json, Default)
@@ -436,6 +437,7 @@ pub fn core_passkey_create(mut core: Core, mut p: Pool, now: u64, origin: str, r
     j.s("user_display", req.user_display)
     j.s("challenge", req.challenge)
     j.strs("exclude", req.exclude)
+    if !req.user_verification.is_empty() { j.s("user_verification", req.user_verification) }
     core.call<PasskeyResult>(move j, mut p, now)
 }
 
@@ -446,6 +448,7 @@ pub fn core_passkey_get(mut core: Core, mut p: Pool, now: u64, origin: str, req:
     j.s("challenge", req.challenge)
     j.strs("allow", req.allow)
     j.s("id", id)
+    if !req.user_verification.is_empty() { j.s("user_verification", req.user_verification) }
     core.call<PasskeyResult>(move j, mut p, now)
 }
 

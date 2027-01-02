@@ -186,8 +186,17 @@ test "po_host_joiner_multi_epoch_keyring" {
             let e0 = u0.bootstrap.current_epoch_id
             let k0 = u0.k_epoch
             assert u0.epoch_keys.len() == 1u64
-            let bundle_a = po_host_accept_joiner(sh, u0, b"init-pass-1", sk, rec_a)?
+            let staged_a = po_host_stage_joiner(sh, u0, b"init-pass-1", sk, rec_a)?
+            defer po_wipe_staged(mut staged_a)
+            let bundle_a = staged_a.bundle.clone()
             defer hx_wipe_vec_mut(mut bundle_a)
+            // Staging MUST NOT persist membership or bump epoch on disk yet.
+            let u0_check = vo_unlock("/po-h", hx_str_to_vec("init-pass-1"), sk)?
+            assert u0_check.bootstrap.current_epoch_id == e0
+            assert u0_check.manifest.members.len() == u0.manifest.members.len()
+            vo_wipe_unlocked(mut u0_check)
+            // Commit only upon verified COMMIT.
+            po_host_commit_joiner(sh, u0, staged_a)?
             vo_wipe_unlocked(mut u0)
             let u1 = vo_unlock("/po-h", hx_str_to_vec("init-pass-1"), sk)?
             let e1 = u1.bootstrap.current_epoch_id
@@ -204,8 +213,11 @@ test "po_host_joiner_multi_epoch_keyring" {
             assert db_crypto.ct_eq(vo_epoch_key(ua, e1)?, k1)
             vo_wipe_unlocked(mut ua)
 
-            let bundle_b = po_host_accept_joiner(sh, u1, b"init-pass-1", sk, rec_b)?
+            let staged_b = po_host_stage_joiner(sh, u1, b"init-pass-1", sk, rec_b)?
+            defer po_wipe_staged(mut staged_b)
+            let bundle_b = staged_b.bundle.clone()
             defer hx_wipe_vec_mut(mut bundle_b)
+            po_host_commit_joiner(sh, u1, staged_b)?
             vo_wipe_unlocked(mut u1)
             let u2 = vo_unlock("/po-h", hx_str_to_vec("init-pass-1"), sk)?
             let e2 = u2.bootstrap.current_epoch_id
@@ -252,6 +264,290 @@ test "po_host_joiner_multi_epoch_keyring" {
                 false
             } catch { e => e == CliError.Exists }
             vo_wipe_unlocked(mut u2)
+        }
+    }
+}
+
+priv fn po_test_rnd64(seed: u8) -> [u8; 64] {
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0u64..64u64 { out[i] = seed ^ ((i * 11u64) & 0xffu64).to_u8() }
+    out
+}
+
+priv fn po_test_token(seed: u8) -> str {
+    let ent: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 { ent[i] = seed ^ ((i * 17u64) & 0xffu64).to_u8() }
+    db_p2p.dp_pair_new_token(ent)
+}
+
+test "po_host_abort_before_commit_leaves_zero_phantom_members_and_allows_retry" {
+    provide { crypto.Unaudited, VoKdfFast } {
+        provide {
+            std.sys.Fs = std.sys.MemFs,
+            std.sys.Stdio.Capture,
+            std.sys.Env.Test,
+            std.sys.Clock.Test,
+            std.sys.Random = po_test_DetRandom,
+        } {
+            std.sys.Clock.TestControl.advance(std.time.nanos(1_700_000_000_000_000_000u64))
+            std.sys.Clock.TestControl.set_step(std.time.nanos(1_000_000_000u64))
+            std.sys.Env.TestControl.set("DEADBOLT_KDF", "fast")
+            std.sys.Env.TestControl.set("DEADBOLT_PASSWORD", "pair-pass-1")
+            std.sys.Stdio.CaptureControl.clear_stdout()
+            vo_init("/po-abort-h", hx_str_to_vec("pair-pass-1"))?
+            let out = std.sys.Stdio.CaptureControl.stdout_text()?
+            let sk = hx_decode_32(po_test_field(out, "secret_key"))?
+            defer db_crypto.wipe_bytes(mut sk)
+            let sh = vo_store_handle("/po-abort-h")?
+            let u0 = vo_unlock("/po-abort-h", hx_str_to_vec("pair-pass-1"), sk)?
+            defer vo_wipe_unlocked(mut u0)
+            let e0 = u0.bootstrap.current_epoch_id
+            let m0 = u0.manifest.members.len()
+            let host_pub = db_crypto.ed25519_public(u0.ed_seed)
+            let (rec_j, ed_j, kem_j, noise_j) = po_test_make_dev(0x60u8)?
+            let join_pub = rec_j.ed_pk
+            let keys_j = db_p2p.JoinKeys { kem_pk: rec_j.kem_lr_pk, noise_pk: rec_j.noise_pk }
+
+            // Attempt 1: handshake + JOIN + bundle sent, then aborted/disconnected BEFORE COMMIT.
+            let tok1 = po_test_token(1u8)
+            let hs1 = pp_host_session_new(tok1, u0.ed_seed, 60_000u64, 0u64)?
+            let (pj1, req1) = try { db_p2p.dp_pj_start(db_p2p.dp_pair_keys(tok1)?, ed_j, host_pub, keys_j, "laptop", "linux", po_test_rnd64(1u8))? } catch { _ => fail CliError.Crypto }
+            defer db_p2p.dp_pj_wipe(mut pj1)
+            let resp1 = pp_host_on_frame(mut hs1, sh, u0, b"pair-pass-1", sk, join_pub, req1.view_of(), po_test_rnd64(2u8), "", 1u64)?
+            assert resp1.len() == 1u64
+            let jstep1 = db_p2p.dp_pj_on_frame(mut pj1, resp1[0u64].view_of())
+            assert jstep1.send.len() == 1u64
+            let bframes1 = pp_host_on_frame(mut hs1, sh, u0, b"pair-pass-1", sk, join_pub, jstep1.send[0u64].view_of(), po_test_rnd64(3u8), "", 2u64)?
+            assert bframes1.len() >= 1u64 && !hs1.committed && hs1.staged.len() == 1u64
+            // Staged bundle plaintext was already wiped immediately after framing.
+            assert hs1.staged[0u64].bundle.len() == 0u64
+            pp_host_wipe_frames(mut bframes1)
+            // Abort before COMMIT: wipe session and verify ZERO phantom members on disk.
+            pp_host_session_wipe(mut hs1)
+            assert hs1.staged.len() == 0u64
+
+            let u_after_abort = vo_unlock("/po-abort-h", hx_str_to_vec("pair-pass-1"), sk)?
+            assert u_after_abort.bootstrap.current_epoch_id == e0
+            assert u_after_abort.manifest.members.len() == m0
+            for m in u_after_abort.manifest.members { assert m.device_id != rec_j.device_id }
+            assert db_sync.ho_len(dv_load_handoff_store(sh)?) == 0u64
+            vo_wipe_unlocked(mut u_after_abort)
+
+            // Attempt 2: retry pairing with the EXACT SAME device succeeds without `.Exists`.
+            let tok2 = po_test_token(2u8)
+            let hs2 = pp_host_session_new(tok2, u0.ed_seed, 60_000u64, 0u64)?
+            defer pp_host_session_wipe(mut hs2)
+            let (pj2, req2) = try { db_p2p.dp_pj_start(db_p2p.dp_pair_keys(tok2)?, ed_j, host_pub, keys_j, "laptop", "linux", po_test_rnd64(4u8))? } catch { _ => fail CliError.Crypto }
+            defer db_p2p.dp_pj_wipe(mut pj2)
+            let resp2 = pp_host_on_frame(mut hs2, sh, u0, b"pair-pass-1", sk, join_pub, req2.view_of(), po_test_rnd64(5u8), "", 1u64)?
+            let jstep2 = db_p2p.dp_pj_on_frame(mut pj2, resp2[0u64].view_of())
+            let bframes2 = pp_host_on_frame(mut hs2, sh, u0, b"pair-pass-1", sk, join_pub, jstep2.send[0u64].view_of(), po_test_rnd64(6u8), "", 2u64)?
+            assert !hs2.committed
+            let got_bundle: Vec<u8> = []
+            for bf in bframes2 {
+                let stj = db_p2p.dp_pj_on_frame(mut pj2, bf.view_of())
+                if stj.need is .Bundle { bytes } { got_bundle = bytes }
+            }
+            defer hx_wipe_vec_mut(mut got_bundle)
+            pp_host_wipe_frames(mut bframes2)
+            assert got_bundle.len() > 0u64
+            // Host still has zero mutation until COMMIT arrives.
+            let u_pre_commit = vo_unlock("/po-abort-h", hx_str_to_vec("pair-pass-1"), sk)?
+            assert u_pre_commit.bootstrap.current_epoch_id == e0 && u_pre_commit.manifest.members.len() == m0
+            vo_wipe_unlocked(mut u_pre_commit)
+
+            // Joiner verifies & persists bundle, then sends authenticated COMMIT.
+            let sk_hex_j = ja_join_bundle("/po-abort-j", got_bundle.view_of(), host_pub, ed_j, kem_j, noise_j, b"join-pass-1")?
+            assert sk_hex_j == hx_encode(sk)
+            let commit_frame = try { db_p2p.dp_pj_commit_frame(pj2, got_bundle.view_of())? } catch { _ => fail CliError.Crypto }
+            let _ = pp_host_on_frame(mut hs2, sh, u0, b"pair-pass-1", sk, join_pub, commit_frame.view_of(), po_test_rnd64(7u8), "", 3u64)?
+            assert hs2.committed && hs2.staged.len() == 0u64
+
+            // Host and joiner now share the exact member list and epoch.
+            let uh_done = vo_unlock("/po-abort-h", hx_str_to_vec("pair-pass-1"), sk)?
+            defer vo_wipe_unlocked(mut uh_done)
+            let uj_done = vo_unlock("/po-abort-j", hx_str_to_vec("join-pass-1"), sk)?
+            defer vo_wipe_unlocked(mut uj_done)
+            assert uh_done.bootstrap.current_epoch_id == uj_done.bootstrap.current_epoch_id
+            assert uh_done.manifest.members.len() == m0 + 1u64
+            assert uh_done.manifest.members.len() == uj_done.manifest.members.len()
+            for i in 0u64..uh_done.manifest.members.len() {
+                assert uh_done.manifest.members[i].device_id == uj_done.manifest.members[i].device_id
+                assert uh_done.manifest.members[i].active == uj_done.manifest.members[i].active
+            }
+        }
+    }
+}
+
+test "po_host_rejects_unauthenticated_and_premature_commit_with_zero_disk_writes" {
+    provide { crypto.Unaudited, VoKdfFast } {
+        provide {
+            std.sys.Fs = std.sys.MemFs,
+            std.sys.Stdio.Capture,
+            std.sys.Env.Test,
+            std.sys.Clock.Test,
+            std.sys.Random = po_test_DetRandom,
+        } {
+            std.sys.Clock.TestControl.advance(std.time.nanos(1_700_000_000_000_000_000u64))
+            std.sys.Clock.TestControl.set_step(std.time.nanos(1_000_000_000u64))
+            std.sys.Env.TestControl.set("DEADBOLT_KDF", "fast")
+            std.sys.Env.TestControl.set("DEADBOLT_PASSWORD", "pair-pass-2")
+            std.sys.Stdio.CaptureControl.clear_stdout()
+            vo_init("/po-unauth-h", hx_str_to_vec("pair-pass-2"))?
+            let out = std.sys.Stdio.CaptureControl.stdout_text()?
+            let sk = hx_decode_32(po_test_field(out, "secret_key"))?
+            defer db_crypto.wipe_bytes(mut sk)
+            let sh = vo_store_handle("/po-unauth-h")?
+            let u0 = vo_unlock("/po-unauth-h", hx_str_to_vec("pair-pass-2"), sk)?
+            defer vo_wipe_unlocked(mut u0)
+            let e0 = u0.bootstrap.current_epoch_id
+            let m0 = u0.manifest.members.len()
+            let host_pub = db_crypto.ed25519_public(u0.ed_seed)
+            let (rec_j, ed_j, _, _) = po_test_make_dev(0x70u8)?
+            let join_pub = rec_j.ed_pk
+            let stranger_pub = db_crypto.ed25519_public([0x99u8; 32])
+            let keys_j = db_p2p.JoinKeys { kem_pk: rec_j.kem_lr_pk, noise_pk: rec_j.noise_pk }
+
+            // Case 1: legacy 1-byte unauthenticated [0x12] COMMIT rejected with zero host persistence.
+            let tok1 = po_test_token(10u8)
+            let hs1 = pp_host_session_new(tok1, u0.ed_seed, 60_000u64, 0u64)?
+            defer pp_host_session_wipe(mut hs1)
+            let (pj1, req1) = try { db_p2p.dp_pj_start(db_p2p.dp_pair_keys(tok1)?, ed_j, host_pub, keys_j, "j1", "linux", po_test_rnd64(10u8))? } catch { _ => fail CliError.Crypto }
+            defer db_p2p.dp_pj_wipe(mut pj1)
+            let r1 = pp_host_on_frame(mut hs1, sh, u0, b"pair-pass-2", sk, join_pub, req1.view_of(), po_test_rnd64(11u8), "", 1u64)?
+            let j1 = db_p2p.dp_pj_on_frame(mut pj1, r1[0u64].view_of())
+            let bf1 = pp_host_on_frame(mut hs1, sh, u0, b"pair-pass-2", sk, join_pub, j1.send[0u64].view_of(), po_test_rnd64(12u8), "", 2u64)?
+            pp_host_wipe_frames(mut bf1)
+            assert try {
+                let _ = pp_host_on_frame(mut hs1, sh, u0, b"pair-pass-2", sk, join_pub, [0x12u8], po_test_rnd64(13u8), "", 3u64)?
+                false
+            } catch { e => e == CliError.Auth }
+            assert !hs1.committed && hs1.staged.len() == 0u64
+
+            // Case 2: wrong-peer COMMIT ignored and tampered 33-byte COMMIT rejected with zero persistence.
+            let tok2 = po_test_token(11u8)
+            let hs2 = pp_host_session_new(tok2, u0.ed_seed, 60_000u64, 0u64)?
+            defer pp_host_session_wipe(mut hs2)
+            let (pj2, req2) = try { db_p2p.dp_pj_start(db_p2p.dp_pair_keys(tok2)?, ed_j, host_pub, keys_j, "j2", "linux", po_test_rnd64(14u8))? } catch { _ => fail CliError.Crypto }
+            defer db_p2p.dp_pj_wipe(mut pj2)
+            let r2 = pp_host_on_frame(mut hs2, sh, u0, b"pair-pass-2", sk, join_pub, req2.view_of(), po_test_rnd64(15u8), "", 1u64)?
+            let j2 = db_p2p.dp_pj_on_frame(mut pj2, r2[0u64].view_of())
+            let bf2 = pp_host_on_frame(mut hs2, sh, u0, b"pair-pass-2", sk, join_pub, j2.send[0u64].view_of(), po_test_rnd64(16u8), "", 2u64)?
+            let got2: Vec<u8> = []
+            for bf in bf2 {
+                let stj = db_p2p.dp_pj_on_frame(mut pj2, bf.view_of())
+                if stj.need is .Bundle { bytes } { got2 = bytes }
+            }
+            defer hx_wipe_vec_mut(mut got2)
+            pp_host_wipe_frames(mut bf2)
+            let good_c = try { db_p2p.dp_pj_commit_frame(pj2, got2.view_of())? } catch { _ => fail CliError.Crypto }
+            // Wrong peer cannot commit even with valid bytes.
+            let _ = pp_host_on_frame(mut hs2, sh, u0, b"pair-pass-2", sk, stranger_pub, good_c.view_of(), po_test_rnd64(17u8), "", 3u64)?
+            assert !hs2.committed
+            // Tampered commit tag fails and wipes staged state.
+            let bad_c = good_c.clone()
+            bad_c[5u64] = bad_c[5u64] ^ 0x80u8
+            assert try {
+                let _ = pp_host_on_frame(mut hs2, sh, u0, b"pair-pass-2", sk, join_pub, bad_c.view_of(), po_test_rnd64(18u8), "", 4u64)?
+                false
+            } catch { e => e == CliError.Auth }
+            assert !hs2.committed && hs2.staged.len() == 0u64
+
+            // Case 3: premature COMMIT before JOIN rejected with zero persistence.
+            let tok3 = po_test_token(12u8)
+            let hs3 = pp_host_session_new(tok3, u0.ed_seed, 60_000u64, 0u64)?
+            defer pp_host_session_wipe(mut hs3)
+            let (pj3, req3) = try { db_p2p.dp_pj_start(db_p2p.dp_pair_keys(tok3)?, ed_j, host_pub, keys_j, "j3", "linux", po_test_rnd64(19u8))? } catch { _ => fail CliError.Crypto }
+            defer db_p2p.dp_pj_wipe(mut pj3)
+            let _ = pp_host_on_frame(mut hs3, sh, u0, b"pair-pass-2", sk, join_pub, req3.view_of(), po_test_rnd64(20u8), "", 1u64)?
+            assert try {
+                let _ = pp_host_on_frame(mut hs3, sh, u0, b"pair-pass-2", sk, join_pub, good_c.view_of(), po_test_rnd64(21u8), "", 2u64)?
+                false
+            } catch { e => e == CliError.Auth }
+            assert !hs3.committed
+
+            // Host disk state is completely unchanged after all rejected COMMIT attempts.
+            let u_chk = vo_unlock("/po-unauth-h", hx_str_to_vec("pair-pass-2"), sk)?
+            assert u_chk.bootstrap.current_epoch_id == e0
+            assert u_chk.manifest.members.len() == m0
+            assert db_sync.ho_len(dv_load_handoff_store(sh)?) == 0u64
+            vo_wipe_unlocked(mut u_chk)
+        }
+    }
+}
+
+test "po_host_commit_handles_concurrent_item_writes_drift_and_syncs_cleanly" {
+    provide { crypto.Unaudited, VoKdfFast } {
+        provide {
+            std.sys.Fs = std.sys.MemFs,
+            std.sys.Stdio.Capture,
+            std.sys.Env.Test,
+            std.sys.Clock.Test,
+            std.sys.Random = po_test_DetRandom,
+        } {
+            std.sys.Clock.TestControl.advance(std.time.nanos(1_700_000_000_000_000_000u64))
+            std.sys.Clock.TestControl.set_step(std.time.nanos(1_000_000_000u64))
+            std.sys.Env.TestControl.set("DEADBOLT_KDF", "fast")
+            std.sys.Env.TestControl.set("DEADBOLT_PASSWORD", "pair-pass-3")
+            std.sys.Stdio.CaptureControl.clear_stdout()
+            vo_init("/po-sync-h", hx_str_to_vec("pair-pass-3"))?
+            let out = std.sys.Stdio.CaptureControl.stdout_text()?
+            let sk_hex = po_test_field(out, "secret_key")
+            let sk = hx_decode_32(sk_hex)?
+            defer db_crypto.wipe_bytes(mut sk)
+            let sh_h = vo_store_handle("/po-sync-h")?
+            let u0 = vo_unlock("/po-sync-h", hx_str_to_vec("pair-pass-3"), sk)?
+            defer vo_wipe_unlocked(mut u0)
+            let host_pub = db_crypto.ed25519_public(u0.ed_seed)
+            let (rec_a, ed_a, kem_a, noise_a) = po_test_make_dev(0x80u8)?
+            let (rec_b, _, _, _) = po_test_make_dev(0x90u8)?
+
+            // Stage two joins against the same base epoch: A will commit after a concurrent item
+            // write; B (stale base epoch) must be rejected cleanly on commit.
+            let st_a = po_host_stage_joiner(sh_h, u0, b"pair-pass-3", sk, rec_a)?
+            defer po_wipe_staged(mut st_a)
+            let st_b = po_host_stage_joiner(sh_h, u0, b"pair-pass-3", sk, rec_b)?
+            defer po_wipe_staged(mut st_b)
+
+            // Concurrent same-epoch item write on host while A is staged (before COMMIT).
+            let s_pre = la_unlock("/po-sync-h", "pair-pass-3", sk_hex)?
+            let item_pre = la_add_item(s_pre, "PreCommit", "alice", "pw-pre", "https://pre.example", "", "login")?
+            la_wipe(mut s_pre)
+
+            // Joiner A verifies bundle and commits; host commits A preserving PreCommit item.
+            let _ = ja_join_bundle("/po-sync-a", st_a.bundle.view_of(), host_pub, ed_a, kem_a, noise_a, b"join-a")?
+            po_host_commit_joiner(sh_h, u0, st_a)?
+
+            // Stale staged join B must fail with .Store due to concurrent epoch drift.
+            assert try { po_host_commit_joiner(sh_h, u0, st_b)?; false } catch { e => e == CliError.Store }
+
+            // Host writes a post-commit item in epoch 1; transfer deltas to joiner A and merge.
+            let s_h = la_unlock("/po-sync-h", "pair-pass-3", sk_hex)?
+            defer la_wipe(mut s_h)
+            let item_post = la_add_item(s_h, "PostCommit", "bob", "pw-post", "https://post.example", "", "login")?
+            let sh_a = vo_store_handle("/po-sync-a")?
+            let u_a = vo_unlock("/po-sync-a", hx_str_to_vec("join-a"), sk)?
+            defer vo_wipe_unlocked(mut u_a)
+            let deltas = nm_local_delta_hashes(sh_h, s_h.unlocked)?
+            assert deltas.len() >= 2u64
+            for h in deltas {
+                let raw = try { db_store.store_get_object(sh_h, h)? } catch { err => fail hx_map_store_err(err) }
+                assert nm_try_open_delta(u_a, raw.view_of()) is .Some(_)
+                let _ = try { db_store.store_put_object(sh_a, raw.view_of())? } catch { err => fail hx_map_store_err(err) }
+            }
+            let merged = nm_merge_deltas(sh_a, u_a)?
+            assert merged >= 2u64
+            let s_a = la_unlock("/po-sync-a", "join-a", sk_hex)?
+            defer la_wipe(mut s_a)
+            let items_a = la_list_items(s_a)?
+            assert items_a.len() == 2u64
+            let found_pre = false
+            let found_post = false
+            for it in items_a {
+                if it.id_hex == item_pre { found_pre = true }
+                if it.id_hex == item_post { found_post = true }
+            }
+            assert found_pre && found_post
         }
     }
 }

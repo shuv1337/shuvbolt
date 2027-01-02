@@ -119,6 +119,7 @@ pub struct State {
 
     // Session (chrome.storage.session) and decrypted view.
     pub key: str = ""
+    pub user_verified: bool = false
     pub vault_id: str = ""
     pub device_id: str = ""
     pub items: Vec<ItemRow> = []
@@ -156,6 +157,8 @@ pub struct State {
     pub fill: PendingFill = PendingFill {}
     pub pair: Pairing = Pairing {}
     pub webauthn: WebAuthnAsk = WebAuthnAsk {}
+    pub pending_webauthn: PendingWebAuthn = PendingWebAuthn {}
+    pub webauthn_save_seq: u64 = 0u64
     pub passkeys: Vec<PasskeyRow> = []
 
     // Relay socket and sync pump (`net.blood`).
