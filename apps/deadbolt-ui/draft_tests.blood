@@ -8,6 +8,7 @@ test "duit_inline_real_title_change_preserves_notes_password_and_authenticator" 
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
             std.sys.Env.Test,
+            deadbolt.VoKdfFast,
             std.sys.Clock.Test,
             std.sys.Random = duit_DetRandom,
         } {

@@ -44,8 +44,10 @@ priv fn af_put(this: AfRef, move st: AfState) needs { AfCf } {
     }
 }
 
-/// Reads the shared snapshot from the App Group container (no entries when absent or malformed).
+/// Reads the shared snapshot from the App Group container. Refuses plaintext JSON snapshots
+/// while `AF_PLAINTEXT_SNAPSHOT_ENABLED` is `false` (until encrypted viewer packs in Phase 4 PR 7).
 priv fn af_load() -> Vec<AfEntry> needs { AfCf, AfUi, std.sys.Fs } {
+    if !AF_PLAINTEXT_SNAPSHOT_ENABLED { return [] }
     let group = af_ns(AF_APP_GROUP)
     let url = AfUi.container_url(AfUi.default_manager(AfUi.file_manager_cls()), group)
     AfCf.release(group)
@@ -53,7 +55,7 @@ priv fn af_load() -> Vec<AfEntry> needs { AfCf, AfUi, std.sys.Fs } {
     let dir = af_text(AfUi.path(u))
     if dir.len() == 0u64 { return [] }
     match try { std.sys.Fs.read("$dir/$AF_SNAPSHOT_FILE")? } {
-        .Ok(bytes) => if bytes.len() > AF_MAX_SNAPSHOT_BYTES { [] } else { af_parse_snapshot(bytes.view_of()) }
+        .Ok(bytes) => if bytes.len() > AF_MAX_SNAPSHOT_BYTES { [] } else { af_load_plaintext_snapshot(bytes.view_of()) }
         .Err(_) => []
     }
 }

@@ -117,7 +117,7 @@ priv fn lst_sync(a: str, pa: str, b: str, pb: str, sk: str) needs { crypto.Crypt
 
 /// `joiner` (its own imported vault, password `pj`) loses the rendezvous to `host` and merges in.
 priv fn lst_join(host: str, ph: str, sk_host: str, joiner: str, pj: str, sk_joiner: str) -> str
-    needs { crypto.Crypto, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { CliError, db_vault.VaultError } {
+    needs { crypto.Crypto, VoKdfPolicy, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { CliError, db_vault.VaultError } {
     let skh = hx_decode_32(sk_host)?
     let uh = vo_unlock(host, hx_str_to_vec(ph), skh)?
     defer vo_wipe_unlocked(mut uh)
@@ -139,7 +139,7 @@ priv fn lst_join(host: str, ph: str, sk_host: str, joiner: str, pj: str, sk_join
 }
 
 test "two devices that imported the same old vault merge into one, edits from both survive" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide { std.sys.Fs = std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random = lst_DetRandom } {
             std.sys.Clock.TestControl.advance(std.time.nanos(1_700_000_000_000_000_000u64))
             std.sys.Clock.TestControl.set_step(std.time.nanos(1_000_000_000u64))
@@ -159,7 +159,10 @@ test "two devices that imported the same old vault merge into one, edits from bo
             // Offline edits on each side before they ever meet.
             lst_set_pw("/a", "pw-a", ska, lst_id(1u8)?, "gh-from-a")?
             lst_set_pw("/b", "pw-b", b.init.secret_key_hex, lst_id(2u8)?, "aws-from-b")?
+            // Legacy merge MUST never copy or write plaintext `<vault>/device.sk`.
+            bt_write_file_atomic_replace("/b/device.sk", std.bytes.of_str("${b.init.secret_key_hex}\n").view_of())?
             let sk = lst_join("/a", "pw-a", ska, "/b", "pw-b", b.init.secret_key_hex)?
+            assert !(std.sys.Fs.exists("/b/device.sk") ?? false)
             lst_sync("/a", "pw-a", "/b", "pw-b", sk)?
             for dir in ["/a", "/b"] {
                 let pw = if dir == "/a" { "pw-a" } else { "pw-b" }
@@ -190,7 +193,7 @@ test "two devices that imported the same old vault merge into one, edits from bo
 }
 
 test "three devices converge: the third imports later and joins the merged vault" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide { std.sys.Fs = std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random = lst_DetRandom } {
             std.sys.Clock.TestControl.advance(std.time.nanos(1_700_000_000_000_000_000u64))
             std.sys.Clock.TestControl.set_step(std.time.nanos(1_000_000_000u64))
@@ -233,6 +236,37 @@ test "three devices converge: the third imports later and joins the merged vault
             for m in ua.manifest.members { if m.active && m.role != db_vault.MemberRole.RecoveryRoot { n += 1u64 } }
             assert n == 3u64
             vo_wipe_unlocked(mut ua)
+        }
+    }
+}
+
+test "automatic background legacy merge rendezvous refuses fail-closed without mutating vault" {
+    provide { crypto.Unaudited, VoKdfFast } {
+        provide { std.sys.Fs = std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random = lst_DetRandom } {
+            std.sys.Clock.TestControl.advance(std.time.nanos(1_700_000_000_000_000_000u64))
+            std.sys.Clock.TestControl.set_step(std.time.nanos(1_000_000_000u64))
+            let a = lgo_import_vault(lst_old_vault(), "/a", b"pw-a")?
+            let ska = a.init.secret_key_hex.clone()
+            let sk_bytes = hx_decode_32(ska)?
+            let boot_before = vo_read_bootstrap("/a")?
+
+            // Both `lgn_run` and `lgn_listen` refuse fail-closed with zero network/fs mutation.
+            let run_res = try { lgn_run("/a", b"pw-a", sk_bytes, .None, 1000u64, true, false)? }
+            assert run_res is .Err(.Usage)
+            let listen_res = try { lgn_listen("/a", .None, 1000u64, true)? }
+            assert listen_res is .Err(.Usage)
+
+            // Vault bootstrap, membership, and original secret key remain 100% intact.
+            let boot_after = vo_read_bootstrap("/a")?
+            assert boot_after.vault_id == boot_before.vault_id
+            assert !(std.sys.Fs.exists("/a.joining") ?? false)
+            assert !(std.sys.Fs.exists("/a.merged-away") ?? false)
+            let ua = vo_unlock("/a", hx_str_to_vec("pw-a"), sk_bytes)?
+            defer vo_wipe_unlocked(mut ua)
+            let active_devs: u64 = 0u64
+            for m in ua.manifest.members { if m.active && m.role != db_vault.MemberRole.RecoveryRoot { active_devs += 1u64 } }
+            assert active_devs == 1u64
+            assert lst_live("/a", "pw-a", ska)?.len() == 3u64
         }
     }
 }

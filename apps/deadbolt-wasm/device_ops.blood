@@ -102,7 +102,9 @@ priv fn dbw_dop_create(mut dev: DbwDevice, req: std.json.Value) -> str
 {
     let pw = dbw_req_str(req, "password")?
     if dbw_vault_exists(dev) { fail .Duplicate }
-    let res = try { deadbolt.vo_init_headless(dev.vault_dir, std.bytes.of_str(pw))? } catch { e => fail dbw_cli_err(e) }
+    let res = provide { deadbolt.VoKdfProd } {
+        try { deadbolt.vo_init_headless(dev.vault_dir, std.bytes.of_str(pw))? } catch { e => fail dbw_cli_err(e) }
+    }
     dbw_device_lock(mut dev)
     let (sess, key) = try { deadbolt.la_unlock_resumable(dev.vault_dir, pw, res.secret_key_hex)? } catch { e => fail dbw_cli_err(e) }
     defer db_crypto.wipe_bytes(mut key)

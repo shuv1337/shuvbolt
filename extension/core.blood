@@ -243,7 +243,7 @@ priv fn dev_raw(mut core: Core, move j: Jo, rand: str, now_ms: u64) -> str {
 
 /// Stateless op (no device): selftest, recovery check.
 priv fn util_call<T: std.Json>(move j: Jo) -> Result<T, str> {
-    let reply = provide { crypto.Unaudited } { deadbolt_wasm.dbw_handle_bytes(std.bytes.of_str(j.done())) }
+    let reply = provide { crypto.Unaudited, deadbolt_wasm.DbwKdfProd } { deadbolt_wasm.dbw_handle_bytes(std.bytes.of_str(j.done())) }
     decode_reply<T>(reply)
 }
 

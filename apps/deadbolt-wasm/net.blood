@@ -89,10 +89,21 @@ priv fn dbw_net_drop_session(mut n: DbwNet) {
 pub fn dbw_net_wipe(mut n: DbwNet) {
     dbw_net_drop_session(mut n)
     db_crypto.wipe_bytes(mut n.identity)
+    db_crypto.wipe_bytes(mut n.pair_lookup)
     db_crypto.wipe_bytes(mut n.join_kem)
     db_crypto.wipe_bytes(mut n.join_noise)
     dbw_wipe_vec(mut n.pair_pw)
     n.pair_pw = Vec.new()
+    n.peers = Vec.new()
+    n.pair_token = ""
+    n.paired = ""
+    n.last_error = ""
+    n.path = ""
+    n.task = DbwTask.Idle
+    n.phase = "idle"
+    n.ws = DbwWs.Down
+    n.deadline_ms = 0u64
+    n.pair_done = false
     n.out = Vec.new()
 }
 
@@ -476,7 +487,7 @@ priv fn dbw_pair_on_frame(mut dev: DbwDevice, frame: [u8]) needs { std.sys.Fs, s
                 dbw_vault_join(dev.vault_dir, bytes.view_of(), dev.net.links[0].peer, dev.net.identity, dev.net.join_kem, dev.net.join_noise, pw)?
             } catch { e => { dbw_net_finish(mut dev.net, "failed", "could not store the vault: ${dbw_err_msg(e)}"); return } }
             let _ = db_p2p.dp_link_send(mut dev.net.links[0], db_p2p.dp_pair_commit_frame().view_of(), dbw_now_ns(dev))
-            dbw_device_lock(mut dev)
+            dbw_device_clear_sessions(mut dev)
             dev.sess.push(res.sess)
             dev.net.paired = "{\"secret_key\":${dbw_jstr(res.secret_key_hex)},\"unlock_key\":${dbw_jstr(res.unlock_key_hex)}}"
             dev.net.pair_done = true

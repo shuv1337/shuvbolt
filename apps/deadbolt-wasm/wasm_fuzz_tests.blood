@@ -8,7 +8,7 @@ priv fn dbwf_next(mut state: u64) -> u64 {
     state
 }
 
-priv fn dbwf_check_resp(input: [u8]) needs { crypto.Crypto } {
+priv fn dbwf_check_resp(input: [u8]) needs { crypto.Crypto, DbwKdfPolicy } {
     let resp: str = dbw_handle_bytes(input)
     assert resp.len() >= 2u64
     assert resp.byte(0u64) == 123u8
@@ -73,7 +73,7 @@ priv fn dbwf_edge_token(idx: u64) -> str {
 }
 
 test "dbwf_dispatch_500_seeded_fuzz_inputs" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, DbwKdfProd } {
         let seed: u64 = 0x5eed_cafe_d00d_0007u64
         let ran: u64 = 0u64
 

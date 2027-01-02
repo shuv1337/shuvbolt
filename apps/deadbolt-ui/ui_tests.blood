@@ -290,16 +290,19 @@ priv fn duit_dispatch(
     msg: Msg,
 ) needs { crypto.Crypto, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     ui.dispatch(mut w, mut app, msg)
-    if dui_drain_pending(mut app) { w.invalidate() }
+    provide { deadbolt.VoKdfFast } {
+        if dui_drain_pending(mut app) { w.invalidate() }
+    }
 }
 
 priv fn duit_init_fast_vault(
     dir: str,
     pw: str,
 ) -> str needs { crypto.Crypto, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { deadbolt.CliError, std.Malformed } {
-    std.sys.Env.TestControl.set("DEADBOLT_KDF", "fast")
     std.sys.Stdio.CaptureControl.clear_stdout()
-    deadbolt.vo_init(dir, deadbolt.hx_str_to_vec(pw))?
+    provide { deadbolt.VoKdfFast } {
+        deadbolt.vo_init(dir, deadbolt.hx_str_to_vec(pw))?
+    }
     let out: str = std.sys.Stdio.CaptureControl.stdout_text()?
     let sk: str = duit_field_value(out, "secret_key")
     assert sk.len() == 64u64
@@ -412,43 +415,60 @@ test "duit_real_vault_unlock_verifies_bootstrap" {
             assert st.sk_field.value.len() == 0u64
             assert duit_step_and_audit(mut w, st, mut sh) == 0u64
 
-            // Lock clears session, items, detail, and devices.
+            // Lock clears session, items, detail, devices, AND wipes remembered_sk so locked
+            // desktop UI retains zero raw 32-byte 2SKD secret key in memory.
+            assert st.sk_saved && dui_state_sk_hex(st, "/real-vault") == sk_hex
+            assert !(std.sys.Fs.exists("/real-vault/device.sk") ?? false)
             duit_dispatch(mut w, mut st, Msg.Lock)
             assert st.locked
             assert st.session is .None
             assert st.items.len() == 0u64
             assert st.detail is .None
             assert st.devices.len() == 0u64
+            assert !st.sk_saved && dui_state_sk_hex(st, "/real-vault") == ""
+            for b in st.remembered_sk { assert b == 0u8 }
 
-            // This device now remembers the secret key: the passphrase alone unlocks,
-            // also after a restart, and a wrong passphrase still fails.
-            assert st.sk_saved && dui_saved_sk("/real-vault") == sk_hex
+            // Unlocking after lock requires entering the secret key again (never trusts disk).
+            duit_dispatch(mut w, mut st, Msg.PwChanged { change: duit_commit_change("vault-pass-99") })
+            duit_dispatch(mut w, mut st, Msg.Unlock)
+            assert st.locked && st.unlock_error == "Enter your secret key to unlock."
+            assert st.pw_field.value == "vault-pass-99"
+            duit_dispatch(mut w, mut st, Msg.SkChanged { change: duit_commit_change(sk_hex) })
+            duit_dispatch(mut w, mut st, Msg.Unlock)
+            assert !st.locked && st.session is .Some(_) && st.sk_saved
+            assert !(std.sys.Fs.exists("/real-vault/device.sk") ?? false)
+            assert duit_step_and_audit(mut w, st, mut sh) == 0u64
+            duit_dispatch(mut w, mut st, Msg.Lock)
+            assert !st.sk_saved && st.locked && dui_state_sk_hex(st, "/real-vault") == ""
+            for b in st.remembered_sk { assert b == 0u8 }
+
+            // Fresh process startup / vault load NEVER trusts plaintext `<vault>/device.sk`,
+            // and preserves any legacy file while locked so upgrading users are not locked out.
+            deadbolt.bt_write_file_atomic_replace("/real-vault/device.sk", std.bytes.of_str("$sk_hex\n").view_of())?
+            assert std.sys.Fs.exists("/real-vault/device.sk") ?? false
             let again = dui_load_state_from_vault("/real-vault")
-            assert again.sk_saved && again.locked
-            duit_dispatch(mut w, mut again, Msg.PwChanged { change: duit_commit_change("wrong-pass") })
-            duit_dispatch(mut w, mut again, Msg.Unlock)
-            assert again.locked && again.unlock_error == "Invalid password or secret key"
-            assert duit_step_and_audit(mut w, again, mut sh) == 0u64
-            duit_dispatch(mut w, mut again, Msg.PwChanged { change: duit_commit_change("vault-pass-99") })
-            duit_dispatch(mut w, mut again, Msg.Unlock)
-            assert !again.locked && again.session is .Some(_)
-            duit_dispatch(mut w, mut again, Msg.Lock)
-            // "Enter secret key…" asks for the key again; a good one is saved again.
-            duit_dispatch(mut w, mut again, Msg.PwChanged { change: duit_commit_change("wrong-pass") })
-            duit_dispatch(mut w, mut again, Msg.Unlock)
-            duit_dispatch(mut w, mut again, Msg.EnterSecretKey)
-            assert !again.sk_saved && again.locked
-            duit_dispatch(mut w, mut again, Msg.PwChanged { change: duit_commit_change("vault-pass-99") })
-            duit_dispatch(mut w, mut again, Msg.Unlock)
-            assert again.locked && again.unlock_error == "Enter your secret key to unlock."
-            assert again.pw_field.value == "vault-pass-99"
-            duit_dispatch(mut w, mut again, Msg.SkChanged { change: duit_commit_change(sk_hex) })
-            duit_dispatch(mut w, mut again, Msg.Unlock)
-            assert !again.locked && again.sk_saved
-            assert duit_step_and_audit(mut w, again, mut sh) == 0u64
-            duit_dispatch(mut w, mut again, Msg.Lock)
-            dui_forget_sk("/real-vault")
-            assert dui_saved_sk("/real-vault") == ""
+            assert !again.sk_saved && again.locked && dui_state_sk_hex(again, "/real-vault") == ""
+            assert std.sys.Fs.exists("/real-vault/device.sk") ?? false
+            // Sessionless onboarding open (`created == .None`) must NOT cache `remembered_sk` or delete `device.sk`.
+            again.form.name.set("real-vault")
+            again.form.path.set("/real-vault")
+            dui_show_recovery(mut again, [], sk_hex.clone())
+            again.form.saved = true
+            dui_open_created(mut again)
+            assert again.locked && !again.sk_saved && dui_state_sk_hex(again, "/real-vault") == ""
+            assert std.sys.Fs.exists("/real-vault/device.sk") ?? false
+            // Legacy `device.sk` IS purged once unlock succeeds (typed or Touch ID via dui_finish_unlock).
+            let touch_sess = deadbolt.la_unlock("/real-vault", "vault-pass-99", sk_hex)?
+            dui_finish_unlock(mut again, "/real-vault", .Ok(move touch_sess))
+            assert !again.locked
+            assert !(std.sys.Fs.exists("/real-vault/device.sk") ?? false)
+            dui_lock_state(mut again)
+            // Forgetting wipes in-memory bytes and purges any legacy plaintext `device.sk`.
+            deadbolt.bt_write_file_atomic_replace("/real-vault/device.sk", std.bytes.of_str("$sk_hex\n").view_of())?
+            dui_forget_sk(mut st, "/real-vault")
+            assert !st.sk_saved && dui_state_sk_hex(st, "/real-vault") == ""
+            for b in st.remembered_sk { assert b == 0u8 }
+            assert !(std.sys.Fs.exists("/real-vault/device.sk") ?? false)
         }
     }
 }

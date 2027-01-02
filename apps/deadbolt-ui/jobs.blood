@@ -74,7 +74,11 @@ priv fn dui_take_work(mut s: AppState) -> Option<DuiWork> needs { std.sys.Env } 
     }
     if job is .Join | .Listen | .Send | .EnableTouch {
         req.password = s.form.password.field.value.clone()
-        req.key = s.form.key.field.value.clone()
+        req.key = if s.form.key.field.value.len() == 0 && job is .Listen | .EnableTouch {
+            dui_state_sk_hex(s, req.dir)
+        } else {
+            s.form.key.field.value.clone()
+        }
         s.form.password = DuiSecret {}
         s.form.key = DuiSecret {}
         s.form.code = DuiSecret {}
@@ -83,10 +87,10 @@ priv fn dui_take_work(mut s: AppState) -> Option<DuiWork> needs { std.sys.Env } 
 }
 
 priv fn dui_work_result(req: DuiWork, mut reply: DuiReply)
-    needs { crypto.Crypto, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Clock,
+    needs { crypto.Crypto, deadbolt.VoKdfPolicy, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Clock,
         std.sys.TlsRoots, std.sys.Dns, std.sys.Process, DuiPairBridge }
     fails { deadbolt.CliError } {
-    let key = if req.key.len() == 0 && req.job is .Listen | .EnableTouch { dui_saved_sk(req.dir) } else { req.key.clone() }
+    let key = req.key.clone()
     match req.job {
         .None => fail .Usage
         .Breaches => {
@@ -156,7 +160,7 @@ priv fn dui_drop_session(move session: Option<deadbolt.LaSession>) {
 }
 
 priv fn dui_worker(input: std.sync.Channel<DuiWork>, output: std.sync.Channel<DuiReply>)
-    needs { crypto.Crypto, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock,
+    needs { crypto.Crypto, deadbolt.VoKdfPolicy, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock,
         std.sys.TlsRoots, std.sys.Dns, std.sys.Process, DuiPairBridge } {
     loop {
         let request = try { input.recv()? } catch { std.sync.ChannelClosed {} => break }

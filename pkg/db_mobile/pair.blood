@@ -122,7 +122,6 @@ priv fn dbf_pair_var(pair: u64, password: str, key: str, device: str, name: str)
     if name == "DEADBOLT_PASSWORD" && password.len() > 0u64 { return .Some(password.clone()) }
     if name == "DEADBOLT_SECRET_KEY" && key.len() > 0u64 { return .Some(key.clone()) }
     if name == "DEADBOLT_DEVICE_NAME" && device.len() > 0u64 { return .Some(device.clone()) }
-    if name == "DEADBOLT_KDF" { return .Some("fast") }
     if name == deadbolt.PP_CANCEL_ENV && dbf_pair_cancelled(pair) { return .Some("1") }
     .None
 }
@@ -190,7 +189,9 @@ pub fn dbf_pair_join(session: u64, pair: u64, code: str, name: str, relay: str) 
     let tmp_rel = "vaults/join-${dbf_hex(dbf_rand(8u64)?)}"
     let tmp_dir = dbf_path(private_dir, tmp_rel)
     dbf_mkdirs(tmp_dir)?
-    let res = provide { DbfPairEnv(pair, "", "", device), DbfPairOut(pair) } {
+    // Mobile vaults use a random 256-bit keyring password (never a human passphrase), so the
+    // per-vault KDF is explicitly minimal while the device passphrase uses full Argon2id.
+    let res = provide { DbfPairEnv(pair, "", "", device), DbfPairOut(pair), deadbolt.VoKdfFast } {
         try { deadbolt.la_pair_join_once(tmp_dir, "", password, code, relay)? }
     }
     if res is .Err(e) {

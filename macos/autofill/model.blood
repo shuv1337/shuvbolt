@@ -1,10 +1,16 @@
-/// AutoFill snapshot model: `autofill-snapshot.json` (schema v1) in the App Group container,
-/// host normalisation, credential matching and list filtering (pure; prefix `af_` / `Af`).
+/// AutoFill snapshot model: schema v1 parsing, host normalisation, credential matching and list
+/// filtering (pure; prefix `af_` / `Af`).
+///
+/// Security guard (Phase 3 PR 3): plaintext `autofill-snapshot.json` persistence and loading are
+/// disabled (`AF_PLAINTEXT_SNAPSHOT_ENABLED = false`). No production code writes plaintext
+/// snapshots, and the extension refuses to read plaintext JSON until encrypted viewer packs
+/// (`DBVP` / `DBVB`, matching `pkg/db_mobile`) replace it in Phase 4 PR 7.
 namespace deadbolt_autofill
 
 pub const AF_APP_GROUP: str = "group.anomaly.blood-deadbolt"
 pub const AF_SNAPSHOT_FILE: str = "autofill-snapshot.json"
 pub const AF_MAX_SNAPSHOT_BYTES: u64 = 8388608u64
+pub const AF_PLAINTEXT_SNAPSHOT_ENABLED: bool = false
 
 pub struct AfEntry {
     pub id: str,
@@ -22,7 +28,15 @@ priv fn af_str(v: std.json.Value, key: str) -> Option<str> {
     }
 }
 
-/// Parses a v1 snapshot; anything malformed (or another version) yields no entries.
+/// Guarded snapshot loader: refuses plaintext JSON snapshots while
+/// `AF_PLAINTEXT_SNAPSHOT_ENABLED` is `false` (until encrypted packs land in Phase 4 PR 7).
+pub fn af_load_plaintext_snapshot(bytes: [u8]) -> Vec<AfEntry> {
+    if !AF_PLAINTEXT_SNAPSHOT_ENABLED { return [] }
+    af_parse_snapshot(bytes)
+}
+
+/// Parses a v1 snapshot model (pure parser; never wired to plaintext disk I/O while
+/// `AF_PLAINTEXT_SNAPSHOT_ENABLED` is `false`). Anything malformed or another version yields no entries.
 pub fn af_parse_snapshot(bytes: [u8]) -> Vec<AfEntry> {
     let out: Vec<AfEntry> = []
     let Result.Ok(root) = try { std.json.decode_value_bytes(bytes, 8u64)? } else { return out }

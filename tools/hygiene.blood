@@ -103,9 +103,11 @@ priv fn hy_line_matches(rule: HyRule, line: str) -> bool {
                 || (hy_has_word_then(line, "needs", '{') && !std.text.contains(line, "needs { crypto.Crypto }"))
                 || (hy_has_word_then(line, "provide", '{') && !std.text.contains(line, "provide { crypto.Unaudited }"))
         }
-        // The one allowed native dependency: AWS-LC as the `crypto.Crypto` backend.
+        // Allowed native dependencies: AWS-LC as the `crypto.Crypto` backend and `db_os` for
+        // the four OS process-hardening syscalls (zero C sources, zero `unsafe`).
         .NoFfiManifest => (hy_has_word_then(line, "ffi", ':') || hy_has_word_then(line, "allow_ffi", ':'))
             && !std.text.contains(line, "name: \"crypto.awslc\"")
+            && !std.text.contains(line, "name: \"db_os\"")
     }
 }
 
@@ -226,8 +228,9 @@ priv fn hy_check_static(root: str) needs { std.sys.Fs, std.sys.Stdio } fails { T
     )?
 
     let manifests: Vec<str> = []
-    // `pkg/db_ffi*` are the mobile C ABIs: their manifests need `ffi:` for `@export`.
-    for d in core_dirs { if !d.starts_with("pkg/db_ffi") { manifests.push("$d/package.blood") } }
+    // `pkg/db_ffi*` are the mobile C ABIs (`@export`) and `pkg/db_os` binds only the four OS
+    // process-hardening syscalls (`setrlimit`, `getrlimit`, `prctl`, `ptrace`; zero C sources).
+    for d in core_dirs { if !d.starts_with("pkg/db_ffi") && d != "pkg/db_os" { manifests.push("$d/package.blood") } }
     manifests.push("apps/deadbolt/package.blood")
     manifests.push("apps/deadbolt-cli/package.blood")
     manifests.push("tools/package.blood")

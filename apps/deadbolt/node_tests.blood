@@ -68,7 +68,7 @@ priv fn ndt_limits() -> nn_Limits {
     nn_Limits { max_routes: 8u64, max_total_bytes: 64u64 * 1024u64 * 1024u64, closed: false, allow_routes: [] }
 }
 
-priv fn ndt_titles(dir: str) -> str needs { crypto.Crypto, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock } fails { std.Malformed } {
+priv fn ndt_titles(dir: str) -> str needs { crypto.Crypto, VoKdfPolicy, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock } fails { std.Malformed } {
     std.sys.Stdio.CaptureControl.clear_stdout()
     assert mn_dispatch(["list", "--vault", dir.clone()]) == 0u8
     let out = std.sys.Stdio.CaptureControl.stdout_text()?
@@ -111,6 +111,7 @@ priv fn ndt_node_contains(dir: str, needle: [u8]) -> bool needs { std.sys.Fs } f
 
 test "ndt_device_b_catches_up_from_node_over_p2p" {
     provide {
+        VoKdfFast,
         std.sys.Fs = std.sys.MemFs,
         std.sys.Stdio.Capture,
         std.sys.Env.Test,
@@ -156,6 +157,7 @@ test "ndt_device_b_catches_up_from_node_over_p2p" {
 
 test "ndt_node_refuses_writes_without_route_key" {
     provide {
+        VoKdfFast,
         std.sys.Fs = std.sys.MemFs,
         std.sys.Stdio.Capture,
         std.sys.Env.Test,
@@ -221,6 +223,7 @@ priv fn ndt_sync_cli(move srv: nn_Server, dir: str, sk: [u8; 32]) -> (nl_SyncSta
 
 test "ndt_lagging_device_follows_an_epoch_rotation_through_the_node" {
     provide {
+        VoKdfFast,
         std.sys.Fs = std.sys.MemFs,
         std.sys.Stdio.Capture,
         std.sys.Env.Test,

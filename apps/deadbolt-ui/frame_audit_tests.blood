@@ -677,6 +677,7 @@ priv fn duit_frame(mut t: DuitSim) needs { crypto.Crypto } {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Env.Test,
             std.sys.Clock.Test,
+            deadbolt.VoKdfFast,
             std.sys.Random = duit_DetRandom,
         } {
             if dui_drain_pending(mut t.app) { t.w.invalidate() }

@@ -87,7 +87,7 @@ priv fn to_field(output: str, key: str) -> str {
 
 priv fn to_setup(
     dir: str,
-) -> str needs { crypto.Crypto,
+) -> str needs { crypto.Crypto, VoKdfPolicy,
     std.sys.Env,
     std.sys.Env.TestControl,
     std.sys.Fs,
@@ -108,7 +108,7 @@ priv fn to_setup(
 }
 
 test "to_create_rejects_bad_field_specs" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -134,7 +134,7 @@ test "to_create_rejects_bad_field_specs" {
 }
 
 test "to_custom_template_roundtrip_and_tamper" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,

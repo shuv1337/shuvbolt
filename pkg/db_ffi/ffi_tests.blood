@@ -14,10 +14,15 @@ priv fn dbft_call(req: str) -> std.json.Value needs { crypto.Crypto } {
     let req_bytes = std.bytes.of_str(req)
     let out: Vec<u8> = dbft_zeros(64u64)
     let written: u64 = 0u64
-    let rc = deadbolt_wasm.dbw_call_impl(req_bytes.view_of(), mut out.view_of_mut(), mut written)
+    let rc = provide { deadbolt_wasm.DbwKdfProd } {
+        deadbolt_wasm.dbw_call_impl(req_bytes.view_of(), mut out.view_of_mut(), mut written)
+    }
     if rc == 2i32 {
         out = dbft_zeros(written)
-        assert deadbolt_wasm.dbw_call_impl(req_bytes.view_of(), mut out.view_of_mut(), mut written) == 0i32
+        let rc2 = provide { deadbolt_wasm.DbwKdfProd } {
+            deadbolt_wasm.dbw_call_impl(req_bytes.view_of(), mut out.view_of_mut(), mut written)
+        }
+        assert rc2 == 0i32
     } else {
         assert rc == 0i32
     }

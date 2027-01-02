@@ -271,6 +271,8 @@ priv struct AppState {
     pw_mask: ui.TextField = ui.TextField {},
     sk_mask: ui.TextField = ui.TextField {},
     sk_saved: bool = false,
+    remembered_sk: [u8; 32] = [0u8; 32],
+    remembered_sk_dir: str = "",
     legacy_dir: str = "",
     legacy_queue: Vec<DuiLegacyVault> = [],
     merge: DuiLegacyMerge = DuiLegacyMerge {},

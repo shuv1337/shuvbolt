@@ -397,10 +397,10 @@ try {
   await waitFor(p.s, "__text().includes('Login saved') && __text().includes('bob')");
   ok("save-login offer after submit");
 
-  // Lock, then unlock with the password (secret key remembered on this device).
+  // Lock clears cached secret key from state; unlock requires both password and secret key.
   await evaluate(p.s, "__click('Lock')");
-  await waitFor(p.s, "__text().includes('Unlock')");
-  await evaluate(p.s, "__t('unlock-password', 'correct horse battery'), document.querySelector('form').requestSubmit(), true");
+  await waitFor(p.s, "__text().includes('Unlock') && !!document.getElementById('unlock-secret') && document.getElementById('unlock-secret').value === ''");
+  await evaluate(p.s, `__t('unlock-password', 'correct horse battery'), __t('unlock-secret', ${JSON.stringify(secret)}), document.querySelector('form').requestSubmit(), true`);
   await waitFor(p.s, "__text().includes('bob') && __text().includes('Local test')", 60000);
   ok("lock and unlock");
   await closePopup(p);

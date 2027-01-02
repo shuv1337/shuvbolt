@@ -3,7 +3,7 @@ namespace deadbolt_wasm
 
 pub fn main() -> i32 { 0i32 }
 
-priv fn dbw_dispatch_json(req: std.json.Value) -> str needs { crypto.Crypto } fails { DbwErr } {
+priv fn dbw_dispatch_json(req: std.json.Value) -> str needs { crypto.Crypto, DbwKdfPolicy } fails { DbwErr } {
     let op = dbw_req_str(req, "op")?
     if op == "version" { return dbw_op_version() }
     if op == "selftest" { return dbw_op_selftest()? }
@@ -36,7 +36,7 @@ priv fn dbw_dispatch_json(req: std.json.Value) -> str needs { crypto.Crypto } fa
     fail .UnknownOp
 }
 
-pub fn dbw_handle_bytes(req: [u8]) -> str needs { crypto.Crypto } {
+pub fn dbw_handle_bytes(req: [u8]) -> str needs { crypto.Crypto, DbwKdfPolicy } {
     if req.len() > DBW_MAX_REQ_BYTES {
         return dbw_err_json(dbw_err_msg(DbwErr.TooLarge))
     }
@@ -60,7 +60,7 @@ pub fn dbw_selftest_impl() -> i32 needs { crypto.Crypto } {
     }
 }
 
-pub fn dbw_call_impl(req: [u8], mut out: [u8], mut written: u64) -> i32 needs { crypto.Crypto } {
+pub fn dbw_call_impl(req: [u8], mut out: [u8], mut written: u64) -> i32 needs { crypto.Crypto, DbwKdfPolicy } {
     let res_str = dbw_handle_bytes(req)
     let raw = std.bytes.Bytes.from_vec(std.bytes.of_str(res_str))
     defer raw.zeroize()
@@ -89,7 +89,7 @@ pub fn dbw_selftest() -> i32 {
 /// Returns 0 on success; sets `written` and returns 2 (`BUFFER_TOO_SMALL`) if `out` is too short.
 @export("dbw_call")
 pub fn dbw_call(req: [u8], mut out: [u8], mut written: u64) -> i32 {
-    provide { crypto.Unaudited } { dbw_call_impl(req, mut out, mut written) }
+    provide { crypto.Unaudited, DbwKdfProd } { dbw_call_impl(req, mut out, mut written) }
 }
 
 /// Creates a device handle (`native != 0`: system Fs/Random/Clock). Returns `0` on failure.

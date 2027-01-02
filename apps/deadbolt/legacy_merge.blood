@@ -174,29 +174,24 @@ pub fn lgm_prepare_join(vault_dir: str) needs { std.sys.Fs } fails { CliError } 
 
 /// `lgm_join_dir(vault_dir)` now holds the vault this device joined with its own keys (secret
 /// key `sk_hex`, same `password`): merge every item of `vault_dir` (unlocked as `u`) into it,
-/// carry the origin record and device-local files over, and replace `vault_dir` with it.
+/// carry the origin record and device-local files over (never copying or writing plaintext
+/// `device.sk`), and replace `vault_dir` with it.
 pub fn lgm_finish(
     vault_dir: str, u: UnlockedVault, password: [u8], sk_hex: str, origin: LgsOrigin, created_at: u64,
 ) -> u64 needs { crypto.Crypto, std.sys.Fs, std.sys.Random } fails { CliError } {
     let dir = hx_trim_dir(vault_dir)
     let tmp = lgm_join_dir(dir)
     let old = "$dir$LGM_OLD_SUFFIX"
-    let merged: u64 = {
-        errdefer { if (try { lgm_remove_tree_quiet(tmp)? }) is .Err(_) { () } }
-        let sk = hx_decode_32(sk_hex)?
-        defer db_crypto.wipe_bytes(mut sk)
-        let joined = vo_unlock(tmp, std.slice.to_vec(password), sk)?
-        defer vo_wipe_unlocked(mut joined)
-        let n = lgm_merge_items(dir, u, tmp, joined)?
-        let rec = LgsOrigin { old_vault_id: origin.old_vault_id, created_at, secrets: origin.secrets.clone() }
-        defer lgs_wipe(mut rec)
-        lgs_save(tmp, joined.ed_seed, rec)?
-        lgm_copy_if_present(dir, tmp, "settings.dbv")?
-        if bt_stat_opt(std.path.OsPath.from_str(hx_join_path(dir, "device.sk")))? is .Some(_) {
-            bt_write_file_atomic_replace(hx_join_path(tmp, "device.sk"), std.bytes.of_str("$sk_hex\n"))?
-        }
-        n
-    }
+    errdefer { if (try { lgm_remove_tree_quiet(tmp)? }) is .Err(_) { () } }
+    let sk = hx_decode_32(sk_hex)?
+    defer db_crypto.wipe_bytes(mut sk)
+    let joined = vo_unlock(tmp, std.slice.to_vec(password), sk)?
+    defer vo_wipe_unlocked(mut joined)
+    let n = lgm_merge_items(dir, u, tmp, joined)?
+    let rec = LgsOrigin { old_vault_id: origin.old_vault_id, created_at, secrets: origin.secrets.clone() }
+    defer lgs_wipe(mut rec)
+    lgs_save(tmp, joined.ed_seed, rec)?
+    lgm_copy_if_present(dir, tmp, "settings.dbv")?
     try { std.sys.Fs.rename_os(std.path.OsPath.from_str(dir), std.path.OsPath.from_str(old))? } catch { err => fail bt_map_io(err) }
     let back = try { std.sys.Fs.rename_os(std.path.OsPath.from_str(tmp), std.path.OsPath.from_str(dir))? }
     if back is .Err(err) {
@@ -204,7 +199,7 @@ pub fn lgm_finish(
         fail bt_map_io(err)
     }
     lgm_remove_tree_quiet(old)?
-    merged
+    n
 }
 
 pub struct LgmResult {
@@ -217,7 +212,7 @@ pub struct LgmResult {
 pub fn lgm_join_and_merge(
     vault_dir: str, u: UnlockedVault, password: [u8], bundle: [u8], host_pub: [u8; 32],
     origin: LgsOrigin, created_at: u64,
-) -> LgmResult needs { crypto.Crypto, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { CliError } {
+) -> LgmResult needs { crypto.Crypto, VoKdfPolicy, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { CliError } {
     lgm_prepare_join(vault_dir)?
     let sk_hex = ja_join_bundle(lgm_join_dir(vault_dir), bundle, host_pub, u.ed_seed, u.kem_sk, u.noise_sk, password)?
     let n = lgm_finish(vault_dir, u, password, sk_hex, origin, created_at)?

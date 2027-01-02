@@ -183,7 +183,7 @@ pub fn rn_recover_from_node(
     relay_url: str,
     node_pk: [u8; 32],
     timeout_ms: u64,
-) needs { crypto.Crypto, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } fails { CliError } {
+) needs { crypto.Crypto, VoKdfPolicy, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } fails { CliError } {
     let pw_buf = std.bytes.Bytes.from_vec(move password)
     defer pw_buf.zeroize()
     if pw_buf.len() == 0u64 { fail .Usage }

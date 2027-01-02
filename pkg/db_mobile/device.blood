@@ -44,11 +44,17 @@ pub struct DbfSession {
     pub open: Vec<DbfOpenVault>,
 }
 
+/// Clears keyring vault credentials from live state.
+/// Note: in Blood `v0.0.28`, `str` is immutable and cannot be volatile-zeroed in place;
+/// reassigning `""` and clearing `ring.vaults` drops live references, while all byte-buffer
+/// keys (`k_dev`, `pw`, `pt`, `js`, `wk`, `rnd`, and unlocked vault sessions) are explicitly
+/// overwritten with `std.mem.volatile_zero` via `db_crypto.wipe_bytes`.
 pub fn dbf_wipe_ring(mut ring: DbfRing) {
     for v in mut ring.vaults {
         v.password = ""
         v.secret_key = ""
     }
+    ring.vaults = []
 }
 
 pub fn dbf_wipe_session(mut s: DbfSession) {
@@ -62,8 +68,26 @@ pub fn dbf_device_initialized(private_dir: str) -> bool needs { crypto.Crypto, s
     dbf_exists(dbf_path(private_dir, DBF_DEV_FILE)) && dbf_exists(dbf_path(private_dir, DBF_RING_FILE))
 }
 
-priv fn dbf_kdf(fast: bool) -> db_crypto.Argon2Params {
-    if fast {
+/// KDF policy for mobile device passphrases (`device.dbd`).
+/// Production FFI roots (`db_ffi`, `db_ffi_ios`) provide `DbfKdfProd`, which ignores any
+/// caller-supplied JSON `"fast_kdf": true` and always uses `argon2_default()` (`m=65536, t=3, p=4`).
+/// Only in-process tests may explicitly provide `DbfKdfFast`.
+pub shareable service DbfKdfPolicy default DbfKdfProd {
+    fn allow_fast() -> bool;
+}
+
+/// Production mobile KDF policy: never honors `"fast_kdf": true` for human passphrases.
+pub layer DbfKdfProd: DbfKdfPolicy {
+    fn allow_fast() -> bool { false }
+}
+
+/// Fast mobile KDF policy strictly for in-process tests; never wired into production FFI roots.
+pub layer DbfKdfFast: DbfKdfPolicy {
+    fn allow_fast() -> bool { true }
+}
+
+priv fn dbf_kdf(fast: bool) -> db_crypto.Argon2Params needs { DbfKdfPolicy } {
+    if fast && DbfKdfPolicy.allow_fast() {
         db_crypto.Argon2Params { mem_kib: db_crypto.ARGON2_MIN_MEM_KIB, time_cost: 1u32, lanes: 1u32 }
     } else {
         db_crypto.argon2_default()
@@ -85,7 +109,7 @@ priv fn dbf_pass_key(params: db_crypto.Argon2Params, passphrase: str, salt: [u8]
     dbf_copy32(out, 0u64)
 }
 
-priv fn dbf_write_pass_slot(private_dir: str, k_dev: [u8; 32], passphrase: str, fast: bool) needs { crypto.Crypto, std.sys.Fs, std.sys.Random } fails { DbfFail } {
+priv fn dbf_write_pass_slot(private_dir: str, k_dev: [u8; 32], passphrase: str, fast: bool) needs { crypto.Crypto, DbfKdfPolicy, std.sys.Fs, std.sys.Random } fails { DbfFail } {
     let params = dbf_kdf(fast)
     let rnd = dbf_rand(40u64)?
     let salt = dbf_copy16(rnd, 0u64)
@@ -160,12 +184,14 @@ pub fn dbf_park_session(move s: DbfSession) -> u64 fails { DbfFail } {
 
 pub fn dbf_device_setup(
     private_dir: str, shared_dir: str, passphrase: str, device_name: str, fast: bool,
-) -> u64 needs { crypto.Crypto, std.sys.Fs, std.sys.Random } fails { DbfFail } {
+) -> u64 needs { crypto.Crypto, DbfKdfPolicy, std.sys.Fs, std.sys.Random } fails { DbfFail } {
     if passphrase.len() < 8u64 { fail dbf_bad_input("passphrase must be at least 8 characters") }
     if dbf_device_initialized(private_dir) { fail dbf_fail(.AlreadyInitialized, "this device is already set up") }
     dbf_mkdirs(private_dir)?
     dbf_mkdirs(shared_dir)?
-    let k_dev = dbf_copy32(dbf_rand(32u64)?, 0u64)
+    let k_dev_raw = dbf_rand(32u64)?
+    defer db_crypto.wipe_bytes(mut k_dev_raw)
+    let k_dev = dbf_copy32(k_dev_raw, 0u64)
     errdefer db_crypto.wipe_bytes(mut k_dev)
     let ring = DbfRing { device_name: device_name.clone(), vaults: [] }
     dbf_save_ring(private_dir, k_dev, ring)?
@@ -208,6 +234,7 @@ pub fn dbf_bio_clear(private_dir: str) needs { crypto.Crypto, std.sys.Fs } { dbf
 /// behind Face ID / BiometricPrompt; Blood never stores it).
 pub fn dbf_bio_enroll(s: DbfSession) -> Vec<u8> needs { crypto.Crypto, std.sys.Fs, std.sys.Random } fails { DbfFail } {
     let rnd = dbf_rand(56u64)?
+    defer db_crypto.wipe_bytes(mut rnd)
     let wk = dbf_copy32(rnd, 0u64)
     defer db_crypto.wipe_bytes(mut wk)
     let nonce = dbf_copy24(rnd, 32u64)
@@ -223,7 +250,7 @@ pub fn dbf_bio_enroll(s: DbfSession) -> Vec<u8> needs { crypto.Crypto, std.sys.F
     out
 }
 
-pub fn dbf_change_passphrase(s: DbfSession, passphrase: str, fast: bool) needs { crypto.Crypto, std.sys.Fs, std.sys.Random } fails { DbfFail } {
+pub fn dbf_change_passphrase(s: DbfSession, passphrase: str, fast: bool) needs { crypto.Crypto, DbfKdfPolicy, std.sys.Fs, std.sys.Random } fails { DbfFail } {
     if passphrase.len() < 8u64 { fail dbf_bad_input("passphrase must be at least 8 characters") }
     dbf_write_pass_slot(s.private_dir, s.k_dev, passphrase, fast)?
 }

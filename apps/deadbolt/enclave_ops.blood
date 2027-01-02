@@ -62,9 +62,17 @@ priv fn enc_json_str(v: std.json.Value, key: str) -> str {
     }
 }
 
+/// Compiled-in SHA-256 pin for the bundled `deadbolt-enclave` helper (64 lowercase hex chars).
+/// Empty in unpinned dev/CI builds so enclave execution fails closed unless an explicit
+/// 64-hex `DEADBOLT_ENCLAVE_SHA256` pin is provided and matches the helper binary.
+pub const ENC_COMPILED_SHA256: str = ""
+
 priv fn enc_call_helper_raw(
     helper: str, req_bytes: [u8], timeout_ms: u64,
 ) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    if !enc_is_abs_path(helper) {
+        fail std.sys.IoError { kind: std.sys.IoKind.Denied, path: helper.clone() }
+    }
     std.sys.Process.ignore_sigpipe()
     let cmd = std.sys.command(helper)
     cmd.stdout = std.sys.Stream.Capture
@@ -117,10 +125,33 @@ pub fn enc_env_var_strict(name: str) -> Option<str> needs { std.sys.Env } {
     }
 }
 
-priv fn enc_verify_pin(path: str) -> bool needs { std.sys.Env, std.sys.Fs } {
-    let Option.Some { value: raw_pin } = enc_env_var_strict("DEADBOLT_ENCLAVE_SHA256") else { return true }
-    let pin_hex: str = aks_trim_ws(raw_pin)
-    if pin_hex.len() == 0u64 { return false }
+/// Resolves the authoritative SHA-256 pin for `deadbolt-enclave`.
+/// A non-empty compiled-in pin (`compiled_pin`) is ALWAYS authoritative and cannot be
+/// overridden by `$DEADBOLT_ENCLAVE_SHA256`. Only when `compiled_pin` is empty does
+/// resolution fall back to `env_pin`.
+pub fn enc_select_pin(compiled_pin: str, env_pin: Option<str>) -> Option<str> {
+    let compiled: str = aks_trim_ws(compiled_pin)
+    if compiled.len() > 0u64 { return Option.Some { value: compiled } }
+    match env_pin {
+        Option.Some { value: raw_pin } => {
+            let trimmed: str = aks_trim_ws(raw_pin)
+            if trimmed.len() > 0u64 { Option.Some { value: trimmed } } else { Option.None }
+        },
+        Option.None => Option.None,
+    }
+}
+
+priv fn enc_resolve_pin() -> Option<str> needs { std.sys.Env } {
+    enc_select_pin(ENC_COMPILED_SHA256, enc_env_var_strict("DEADBOLT_ENCLAVE_SHA256"))
+}
+
+/// Verifies `path`'s SHA-256 digest against `$DEADBOLT_ENCLAVE_SHA256` or `ENC_COMPILED_SHA256`.
+/// Always FAILS CLOSED (`false`) when no pin is configured, or when the pin is empty,
+/// non-64-hex, malformed, unreadable, or mismatched.
+pub fn enc_verify_pin(path: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if !enc_is_abs_path(path) || !enc_is_file(path) { return false }
+    let Option.Some { value: pin_hex } = enc_resolve_pin() else { return false }
+    if pin_hex.len() != 64u64 { return false }
     let Result.Ok { value: expected } = (try { hx_decode_32(pin_hex)? }) else { return false }
     let Result.Ok { value: bytes } = (try { bt_read_file_bounded(path, 16u64 * 1024u64 * 1024u64)? }) else { return false }
     db_crypto.ct_eq(db_crypto.sha256(bytes.view_of()), expected)
@@ -135,8 +166,9 @@ priv fn enc_is_abs_path(path: str) -> bool {
 
 /// Locates `deadbolt-enclave` via an absolute `$DEADBOLT_ENCLAVE` override or relative to the
 /// resolved `self_path()` (`../Helpers/deadbolt-enclave`, sibling `deadbolt-enclave`).
-/// Never resolves a relative path from the current working directory.
-/// If `$DEADBOLT_ENCLAVE_SHA256` is set, rejects any helper whose SHA-256 differs.
+/// Never resolves a relative path or falls back to `$PATH` lookup.
+/// Always requires a valid 64-hex SHA-256 pin (`$DEADBOLT_ENCLAVE_SHA256` or `ENC_COMPILED_SHA256`),
+/// failing closed whenever unpinned or mismatched.
 pub fn enc_find_helper() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     if enc_env_var_strict("DEADBOLT_ENCLAVE") is Option.Some { value: env_p } {
         let p: str = aks_trim_ws(env_p)
@@ -343,6 +375,7 @@ pub fn enc_spawn_lock_watcher() -> Option<EncLockWatcher> needs { std.os.Libc, s
     if std.os.target() is .Windows { return Option.None }
     if std.os.target() is .Wasm { return Option.None }
     let Option.Some { value: helper } = enc_find_helper() else { return Option.None }
+    if !enc_is_abs_path(helper) { return Option.None }
     std.sys.Process.ignore_sigpipe()
     let Option.Some { value: (in_r0, in_w0) } = enc_make_pipe() else { return Option.None }
     let in_r: i32 = in_r0

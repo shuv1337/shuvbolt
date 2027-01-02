@@ -1,7 +1,7 @@
 /// Native unit tests for `deadbolt_wasm` JSON dispatch and vault ops (prefix `dbwt_`).
 namespace deadbolt_wasm
 
-priv fn dbwt_call_str(req_s: str) -> str needs { crypto.Crypto } {
+priv fn dbwt_call_str(req_s: str) -> str needs { crypto.Crypto, DbwKdfPolicy } {
     let req_bytes = std.bytes.of_str(req_s)
     let out: Vec<u8> = Vec.with_capacity<u8>(64u64)
     let i: u64 = 0u64
@@ -69,7 +69,7 @@ priv fn dbwt_json_ok(doc: str) -> bool {
 }
 
 test "dbwt_selftest_and_version" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, DbwKdfProd } {
         assert dbw_selftest_impl() == DBW_OK
         let ver = dbwt_call_str("{\"op\":\"version\"}")
         assert dbwt_json_ok(ver)
@@ -81,7 +81,7 @@ test "dbwt_selftest_and_version" {
 }
 
 test "dbwt_duplicate_key_and_unknown_op" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, DbwKdfProd } {
         let dup = dbwt_call_str("{\"op\":\"version\",\"op\":\"selftest\"}")
         assert !dbwt_json_ok(dup)
         let unk = dbwt_call_str("{\"op\":\"no_such_op\"}")
@@ -92,7 +92,7 @@ test "dbwt_duplicate_key_and_unknown_op" {
 }
 
 test "dbwt_blake3_and_templates_and_retry" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, DbwKdfProd } {
         let h = dbwt_call_str("{\"op\":\"blake3\",\"data_hex\":\"616263\"}")
         assert dbwt_json_ok(h)
         assert dbwt_json_str(h, "hash_hex") == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
@@ -112,7 +112,7 @@ test "dbwt_blake3_and_templates_and_retry" {
 }
 
 test "dbwt_route_rbsr_approval" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, DbwKdfProd } {
         let psk = dbwt_repeat_hex("11", 32u64)
         let hpk = dbwt_repeat_hex("33", 32u64)
         let rt = dbwt_call_str("{\"op\":\"sync_derive_route\",\"k_epoch_hex\":\"$psk\",\"vault_id_hex\":\"$hpk\"}")
@@ -134,7 +134,7 @@ test "dbwt_route_rbsr_approval" {
 }
 
 test "dbwt_ask_keygen_seal_open_deny_and_grant" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, DbwKdfProd } {
         let ask_rnd = dbwt_repeat_hex("12", 32u64)
         let kg = dbwt_call_str("{\"op\":\"ask_keygen\",\"rand_hex\":\"$ask_rnd\"}")
         assert dbwt_json_ok(kg)
@@ -274,7 +274,7 @@ test "dbwt_ask_keygen_seal_open_deny_and_grant" {
 }
 
 test "dbwt_sync_frame" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, DbwKdfProd } {
         let k = dbwt_repeat_hex("aa", 32u64)
         let n = dbwt_repeat_hex("bb", 24u64)
         let sealed = dbwt_call_str("{\"op\":\"sync_seal_frame\",\"key_hex\":\"$k\",\"nonce_hex\":\"$n\",\"aad_hex\":\"616164\",\"plaintext_hex\":\"68656c6c6f\"}")
@@ -288,7 +288,7 @@ test "dbwt_sync_frame" {
 }
 
 test "dbwt_passgen_and_totp" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, DbwKdfProd } {
         let rnd = dbwt_repeat_hex("42", 32u64)
         let pw = dbwt_call_str("{\"op\":\"gen_password\",\"rand_hex\":\"$rnd\",\"len\":24}")
         assert dbwt_json_ok(pw)
@@ -342,7 +342,7 @@ priv fn dbwt_push_unique_str(mut xs: Vec<str>, s: str) {
 }
 
 test "dbwt_rbsr_deferred_ranges_256_disjoint" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, DbwKdfProd } {
         let a_json: str = "["
         let b_json: str = "["
         let i: u64 = 0u64
@@ -413,7 +413,7 @@ test "dbwt_rbsr_deferred_ranges_256_disjoint" {
 }
 
 test "dbwt_import_parse" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, DbwKdfProd } {
         let csv = "name,url,username,password,note\\nGitHub,https://github.com,alice,pw123,dev"
         let imp = dbwt_call_str("{\"op\":\"import_parse\",\"data_utf8\":\"$csv\"}")
         assert dbwt_json_ok(imp)
@@ -428,7 +428,7 @@ test "dbwt_import_parse" {
 }
 
 test "dbwt_send_and_passkey_ops" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, DbwKdfFast } {
         let fkey = dbwt_repeat_hex("3c", 32u64)
         let sid = dbwt_repeat_hex("1a", 16u64)
         let salt = dbwt_repeat_hex("2b", 16u64)
@@ -479,4 +479,29 @@ test "dbwt_send_and_passkey_ops" {
         assert std.text.contains(dbwt_call_str("{\"op\":\"passkey_rp_matches\",\"rp_id\":\"example.com\",\"origin\":\"https://app.example.com\"}"), "\"matches\":true")
         assert std.text.contains(dbwt_call_str("{\"op\":\"passkey_rp_matches\",\"rp_id\":\"example.com\",\"origin\":\"https://notexample.com\"}"), "\"matches\":false")
     }
+}
+
+test "dbwt_send_prod_policy_ignores_fast_kdf" {
+    let fkey = dbwt_repeat_hex("3c", 32u64)
+    let sid = dbwt_repeat_hex("1a", 16u64)
+    let salt = dbwt_repeat_hex("2b", 16u64)
+    let nonce = dbwt_repeat_hex("4d", 24u64)
+    let sealed = provide { crypto.Unaudited, DbwKdfProd } {
+        dbwt_call_str("{\"op\":\"send_seal\",\"base_url\":\"https://send.example\",\"name\":\"note.txt\",\"body_b64url\":\"aGVsbG8\",\"max_views\":3,\"expires_at\":2000,\"passphrase\":\"open-sesame\",\"frag_key_hex\":\"$fkey\",\"id_hex\":\"$sid\",\"salt_hex\":\"$salt\",\"nonce_hex\":\"$nonce\",\"fast_kdf\":true}")
+    }
+    assert dbwt_json_ok(sealed)
+    let link = dbwt_json_str(sealed, "link")
+    let env = dbwt_json_str(sealed, "envelope_b64url")
+    // Under fast policy, opening with fast_kdf=true MUST fail because DbwKdfProd sealed with full Argon2id.
+    let wrong_kdf = provide { crypto.Unaudited, DbwKdfFast } {
+        dbwt_call_str("{\"op\":\"send_open\",\"link\":\"$link\",\"envelope_b64url\":\"$env\",\"passphrase\":\"open-sesame\",\"now_secs\":1500,\"fast_kdf\":true}")
+    }
+    assert !dbwt_json_ok(wrong_kdf)
+    // Under prod policy, fast_kdf=true is also ignored on open and full Argon2id succeeds.
+    let opened = provide { crypto.Unaudited, DbwKdfProd } {
+        dbwt_call_str("{\"op\":\"send_open\",\"link\":\"$link\",\"envelope_b64url\":\"$env\",\"passphrase\":\"open-sesame\",\"now_secs\":1500,\"fast_kdf\":true}")
+    }
+    assert dbwt_json_ok(opened)
+    assert dbwt_json_str(opened, "name") == "note.txt"
+    assert dbwt_json_str(opened, "body_b64url") == "aGVsbG8"
 }

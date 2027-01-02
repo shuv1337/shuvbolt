@@ -1,0 +1,248 @@
+/// OS process hardening for `deadbolt` CLI and `deadbolt-ui` desktop app (prefix `os_`).
+///
+/// - Linux & macOS: disables core dumps via `setrlimit(RLIMIT_CORE, {0, 0})`.
+/// - Linux (`#50` Yama-aware portal policy): CLI (`is_gui == false`) ALWAYS calls
+///   `prctl(PR_SET_DUMPABLE, 0)`. GUI (`is_gui == true`) calls `prctl(PR_SET_DUMPABLE, 0)`
+///   unless core dumps are kernel-suppressed (verified non-pipe file pattern or canonical
+///   `systemd-coredump` handler with `%c`) AND Yama `ptrace_scope >= 1`, so XDG desktop
+///   portals can still identify the GUI via `/proc/<pid>/root` without exposing core dumps
+///   or same-UID `ptrace`.
+/// - macOS: calls `ptrace(PT_DENY_ATTACH, 0, 0, 0)`.
+/// - Other targets (Windows, WASM): safe no-op.
+namespace db_os
+
+/// `RLIMIT_CORE` is 4 on both Linux (x86_64, aarch64) and macOS (arm64, x86_64).
+pub const OS_RLIMIT_CORE: i32 = 4i32
+/// Linux `PR_GET_DUMPABLE` / `PR_SET_DUMPABLE` (`<linux/prctl.h>`).
+pub const OS_PR_GET_DUMPABLE: i32 = 3i32
+pub const OS_PR_SET_DUMPABLE: i32 = 4i32
+/// macOS `PT_DENY_ATTACH` (`<sys/ptrace.h>`).
+pub const OS_PT_DENY_ATTACH: i32 = 31i32
+
+priv const OS_CORE_PATTERN_PATH: str = "/proc/sys/kernel/core_pattern"
+priv const OS_YAMA_SCOPE_PATH: str = "/proc/sys/kernel/yama/ptrace_scope"
+
+/// Process profile for OS hardening (`Cli` = headless/daemon, `Gui` = desktop UI).
+@derive(Copy, Eq, Show)
+pub enum OsProcessKind {
+    Cli,
+    Gui,
+}
+
+/// POSIX `struct rlimit` on 64-bit Linux and macOS (`rlim_t` = `uint64_t`).
+@derive(Copy, Eq, Show)
+@repr(C)
+pub struct OsRlimit {
+    pub cur: u64,
+    pub max: u64,
+}
+
+/// Summary of hardening steps applied to the current process.
+@derive(Copy, Eq, Show)
+pub struct OsHardenReport {
+    /// `setrlimit(RLIMIT_CORE, {0, 0})` succeeded.
+    pub core_limit_zero: bool,
+    /// Core dumps are kernel-suppressed (`core_limit_zero` and on Linux a verified `core_pattern`).
+    pub core_dumps_suppressed: bool,
+    /// Linux `#50` policy required `prctl(PR_SET_DUMPABLE, 0)` for this process.
+    pub dumpable_required: bool,
+    /// `prctl(PR_SET_DUMPABLE, 0)` was applied on Linux.
+    pub non_dumpable: bool,
+    /// `ptrace(PT_DENY_ATTACH, 0, 0, 0)` was applied on macOS.
+    pub deny_attach: bool,
+}
+
+/// Minimal libc bindings for process hardening syscalls (zero C sources, zero `std.Unsafe`).
+pub shareable extern service HardenSys {
+    @target(os: "linux", os: "macos")
+    fn setrlimit(resource: i32, limit: OsRlimit) -> i32 fails { std.os.Errno } = "setrlimit";
+
+    @target(os: "linux", os: "macos")
+    fn getrlimit(resource: i32, mut limit: OsRlimit) -> i32 fails { std.os.Errno } = "getrlimit";
+
+    @target(os: "linux")
+    fn prctl_set(option: i32, ...arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32 fails { std.os.Errno } = "prctl";
+
+    @target(os: "linux")
+    fn prctl_get(option: i32, ...arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32 fails { std.os.Errno } = "prctl";
+
+    @target(os: "macos")
+    fn ptrace(request: i32, pid: i32, addr: u64, data: i32) -> i32 fails { std.os.Errno } = "ptrace";
+}
+
+priv fn os_is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 12u8
+}
+
+priv fn os_split_ascii_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        while i < n && os_is_ascii_ws(s.byte(i)) { i += 1u64 }
+        let start: u64 = i
+        while i < n && !os_is_ascii_ws(s.byte(i)) { i += 1u64 }
+        if i > start { out.push(s[start..i].clone()) }
+    }
+    out
+}
+
+/// Returns `true` iff `RLIMIT_CORE = 0` suppresses core dumps under Linux `core_pattern`.
+///
+/// The kernel honors `RLIMIT_CORE` for non-pipe file patterns. Pipe handlers (`|...`) receive
+/// dumps regardless of `RLIMIT_CORE`; `systemd-coredump` is the verified exception, checking
+/// `%c` in its canonical 7th argument position before accepting process memory. Socket
+/// patterns (`@` / `@@`) and missing/unreadable `core_pattern` fail closed (`false`).
+pub fn os_core_limit_suppresses_dumps(core_pattern: Option<str>) -> bool {
+    let Option.Some { value: pattern } = core_pattern else { return false }
+    if pattern.starts_with("@") { return false }
+    if !pattern.starts_with("|") { return true }
+    let command = pattern[1u64..pattern.len()].clone()
+    let args = os_split_ascii_ws(command)
+    if args.len() < 7u64 { return false }
+    let bin = args[0u64]
+    if bin != "/usr/lib/systemd/systemd-coredump" && bin != "/lib/systemd/systemd-coredump" {
+        return false
+    }
+    let pid_arg = args[1u64]
+    if pid_arg != "%P" && pid_arg != "%p" { return false }
+    args[2u64] == "%u"
+        && args[3u64] == "%g"
+        && args[4u64] == "%s"
+        && args[5u64] == "%t"
+        && args[6u64] == "%c"
+}
+
+/// Parses `/proc/sys/kernel/yama/ptrace_scope` content into an unsigned integer.
+pub fn os_parse_yama_ptrace_scope(text: str) -> Option<u32> {
+    let trimmed = std.text.trim_bytes(text, os_is_ascii_ws)
+    if trimmed.len() == 0u64 { return Option.None }
+    let acc: u64 = 0u64
+    for i in 0u64..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b < 48u8 || b > 57u8 { return Option.None }
+        acc = acc * 10u64 + (b - 48u8).to_u64()
+        if acc > 0xffff_ffffu64 { return Option.None }
+    }
+    Option.Some { value: acc.to_u32() }
+}
+
+/// Shuvbolt `#50` Linux `PR_SET_DUMPABLE` policy decision.
+///
+/// A non-dumpable Linux process makes `/proc/<pid>/root` inaccessible to the same-user
+/// XDG desktop portal. Yama `ptrace_scope >= 1` blocks attach-class access from unrelated
+/// same-UID processes; once core dumps are kernel-suppressed, a GUI process
+/// (`OsProcessKind.Gui`) may stay dumpable so portals keep working. Non-GUI processes
+/// (`OsProcessKind.Cli`), systems without verified core suppression, and systems with
+/// Yama scope `< 1` or absent always return `true` (make non-dumpable).
+pub fn os_should_make_non_dumpable(
+    yama_ptrace_scope: Option<u32>,
+    core_dumps_suppressed: bool,
+    kind: OsProcessKind,
+) -> bool {
+    if kind != OsProcessKind.Gui || !core_dumps_suppressed { return true }
+    match yama_ptrace_scope {
+        Option.Some { value: scope } => scope < 1u32,
+        Option.None => true,
+    }
+}
+
+priv fn os_read_proc_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? }
+}
+
+/// Reads the live Linux `/proc/sys/kernel/core_pattern` (or `None` on failure / non-Linux).
+pub fn os_linux_core_pattern() -> Option<str> needs { std.sys.Fs } {
+    if !(std.os.target() is .Linux) { return Option.None }
+    os_read_proc_text(OS_CORE_PATTERN_PATH)
+}
+
+/// Reads the live Linux `/proc/sys/kernel/yama/ptrace_scope` (or `None` on failure / non-Linux).
+pub fn os_linux_yama_ptrace_scope() -> Option<u32> needs { std.sys.Fs } {
+    if !(std.os.target() is .Linux) { return Option.None }
+    match os_read_proc_text(OS_YAMA_SCOPE_PATH) {
+        Option.Some { value } => os_parse_yama_ptrace_scope(value),
+        Option.None => Option.None,
+    }
+}
+
+/// Queries the current process's `RLIMIT_CORE` on Linux and macOS.
+pub fn os_get_core_rlimit() -> Option<OsRlimit> needs { HardenSys } {
+    if !(std.os.target() is .Linux | .MacOs) { return Option.None }
+    let rl = OsRlimit { cur: 0u64, max: 0u64 }
+    match try { HardenSys.getrlimit(OS_RLIMIT_CORE, mut rl)? } {
+        Result.Ok { .. } => Option.Some { value: rl },
+        Result.Err { .. } => Option.None,
+    }
+}
+
+/// Queries `prctl(PR_GET_DUMPABLE)` on Linux (`0` = non-dumpable, `1` = dumpable).
+pub fn os_linux_get_dumpable() -> Option<i32> needs { HardenSys } {
+    if !(std.os.target() is .Linux) { return Option.None }
+    match try { HardenSys.prctl_get(OS_PR_GET_DUMPABLE, 0u64, 0u64, 0u64, 0u64)? } {
+        Result.Ok { value } => Option.Some { value },
+        Result.Err { .. } => Option.None,
+    }
+}
+
+/// Returns `true` iff all mandatory process-hardening protections succeeded for `os` and `kind`.
+pub fn os_harden_ok_for(os: std.os.Os, kind: OsProcessKind, report: OsHardenReport) -> bool {
+    match os {
+        .Linux => report.core_limit_zero && match kind {
+            .Cli => report.non_dumpable,
+            .Gui => !report.dumpable_required || report.non_dumpable,
+        },
+        .MacOs => report.core_limit_zero && report.deny_attach,
+        .Windows | .Wasm => true,
+    }
+}
+
+/// Returns `true` iff all mandatory process-hardening protections succeeded on the current OS.
+pub fn os_harden_ok(kind: OsProcessKind, report: OsHardenReport) -> bool {
+    os_harden_ok_for(std.os.target(), kind, report)
+}
+
+/// Applies OS process hardening for the running process at startup.
+///
+/// Pass `OsProcessKind.Cli` for headless CLI/daemon processes and `OsProcessKind.Gui` for `deadbolt-ui`.
+pub fn os_harden_process(kind: OsProcessKind) -> OsHardenReport needs { HardenSys, std.sys.Fs } {
+    let rep = OsHardenReport {
+        core_limit_zero: false,
+        core_dumps_suppressed: false,
+        dumpable_required: false,
+        non_dumpable: false,
+        deny_attach: false,
+    }
+    if std.os.target() is .Linux | .MacOs {
+        let zero = OsRlimit { cur: 0u64, max: 0u64 }
+        let ok = match try { HardenSys.setrlimit(OS_RLIMIT_CORE, zero)? } {
+            Result.Ok { .. } => true,
+            Result.Err { .. } => false,
+        }
+        rep.core_limit_zero = ok
+        if std.os.target() is .MacOs {
+            rep.core_dumps_suppressed = ok
+        }
+    }
+    if std.os.target() is .Linux {
+        let pattern = os_linux_core_pattern()
+        let suppressed = rep.core_limit_zero && os_core_limit_suppresses_dumps(pattern)
+        rep.core_dumps_suppressed = suppressed
+        let yama = os_linux_yama_ptrace_scope()
+        let need_non_dumpable = os_should_make_non_dumpable(yama, suppressed, kind)
+        rep.dumpable_required = need_non_dumpable
+        if need_non_dumpable {
+            rep.non_dumpable = match try { HardenSys.prctl_set(OS_PR_SET_DUMPABLE, 0u64, 0u64, 0u64, 0u64)? } {
+                Result.Ok { .. } => true,
+                Result.Err { .. } => false,
+            }
+        }
+    }
+    if std.os.target() is .MacOs {
+        rep.deny_attach = match try { HardenSys.ptrace(OS_PT_DENY_ATTACH, 0i32, 0u64, 0i32)? } {
+            Result.Ok { .. } => true,
+            Result.Err { .. } => false,
+        }
+    }
+    rep
+}

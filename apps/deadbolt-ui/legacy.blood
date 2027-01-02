@@ -40,7 +40,7 @@ priv fn dui_legacy_name(s: AppState, name: str, taken: [DuiLegacyVault]) -> str 
     ""
 }
 
-priv fn dui_exec_legacy(mut s: AppState) needs { crypto.Crypto, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+priv fn dui_exec_legacy(mut s: AppState) needs { crypto.Crypto, deadbolt.VoKdfPolicy, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     if s.modal != .Legacy || s.is_demo || s.legacy_dir.len() == 0 { return }
     let pw = s.form.password.field.value.clone()
     if pw.len() == 0 { s.modal_error = "Enter your old passphrase."; return }
@@ -79,13 +79,21 @@ priv fn dui_exec_legacy(mut s: AppState) needs { crypto.Crypto, std.sys.Env, std
     s.form.name.set(first.name)
     s.form.path.set(first.dir)
     s.legacy_queue = move made
-    s.merge.password = pw.clone()
     dui_show_recovery(mut s, move first.words, move first.key)
     if failed.len() > 0 { s.modal_error = failed }
 }
 
+/// Clears any queued multi-vault import recovery sheets and drops their secret strings.
+priv fn dui_clear_legacy_queue(mut s: AppState) {
+    for q in mut s.legacy_queue {
+        q.key = ""
+        q.words = []
+    }
+    s.legacy_queue = []
+}
+
 /// After one recovery sheet is saved, the next imported vault's sheet follows. Its vault opens
-/// locked; the remembered secret key means the passphrase alone unlocks it.
+/// locked and requires re-entering its passphrase and secret key to unlock.
 priv fn dui_next_legacy(mut s: AppState, move queue: Vec<DuiLegacyVault>) {
     if queue.is_empty() { return }
     let next = match try queue.remove(0) { .Ok(v) => v, .Err(_) => return }

@@ -154,6 +154,7 @@ pub fn dbf_totp_now(value: str, now_ms: u64) -> DbfTotp fails { DbfFail } {
     let v = value.trim()
     let (secret, algo, digits, period): (Vec<u8>, db_crypto.TotpAlgo, u8, u64) = if v.starts_with("otpauth://") {
         let spec = try { db_crypto.totp_parse_uri(v)? } catch { _ => fail dbf_bad_input("invalid one-time code link") }
+        defer db_crypto.wipe_bytes(mut spec.secret)
         (spec.secret.clone(), spec.algo, spec.digits, spec.period)
     } else {
         let sec = try { db_crypto.totp_base32_decode(v.replace(" ", ""))? } catch { _ => fail dbf_bad_input("invalid one-time code secret") }
@@ -180,6 +181,7 @@ priv fn dbf_outbox_key(k_epoch: [u8; 32], vault_id: str) -> [u8; 32] fails { Dbf
 /// seals with the key from its last bundle, which may predate a rotation.
 pub fn dbf_outbox_keys(epoch_keys: [(db_vault.EpochId, [u8; 32])], vault_id: str) -> Vec<[u8; 32]> fails { DbfFail } {
     let out: Vec<[u8; 32]> = []
+    errdefer { for i in 0u64..out.len() { db_crypto.wipe_bytes(mut out[i]) } }
     for i in 0u64..epoch_keys.len() { out.push(dbf_outbox_key(epoch_keys[i].1, vault_id)?) }
     out
 }
@@ -288,8 +290,8 @@ pub fn dbf_repack(mut s: DbfSession, vault: str, now: u64) -> DbfRepack needs { 
     let k_outbox = dbf_outbox_key(s.open[oi].sess.unlocked.k_epoch, vault)?
     defer db_crypto.wipe_bytes(mut k_outbox)
     let ob_keys = dbf_outbox_keys(s.open[oi].sess.unlocked.epoch_keys.view_of(), vault)?
+    defer { for i in 0u64..ob_keys.len() { db_crypto.wipe_bytes(mut ob_keys[i]) } }
     let (drained, rejected) = dbf_drain_outbox(mut s, vault, ob_keys.view_of())
-    for i in 0u64..ob_keys.len() { db_crypto.wipe_bytes(mut ob_keys[i]) }
     let items = dbf_list_full(mut s, vault)?
     defer deadbolt.la_wipe_full(mut items)
     let pack = DbfViewPack { vault_id: vault.clone(), entries: [] }
@@ -311,6 +313,7 @@ pub fn dbf_repack(mut s: DbfSession, vault: str, now: u64) -> DbfRepack needs { 
     let t = if now == 0u64 { dbf_now_secs() } else { now }
     let expires = t + DBF_PACK_TTL
     let rnd = dbf_rand(56u64)?
+    defer db_crypto.wipe_bytes(mut rnd)
     let k_pack = dbf_copy32(rnd, 0u64)
     defer db_crypto.wipe_bytes(mut k_pack)
     let nonce = dbf_copy24(rnd, 32u64)
@@ -338,6 +341,10 @@ pub fn dbf_repack(mut s: DbfSession, vault: str, now: u64) -> DbfRepack needs { 
     }
 }
 
+/// Clears viewer entry secret fields from live state.
+/// Note: in Blood `v0.0.28`, `str` is immutable and cannot be volatile-zeroed in place;
+/// byte-buffer keys (`k_outbox`, `k_pack`, `pt`, `js`, `bundle`, `rnd`) are volatile-zeroed
+/// via `db_crypto.wipe_bytes` / `Bytes.zeroize`.
 pub fn dbf_wipe_entries(mut entries: Vec<DbfViewEntry>) {
     for e in mut entries {
         e.password = ""

@@ -88,7 +88,7 @@ priv fn w2d_lines(output: str) -> Vec<str> {
 
 priv fn w2d_setup(
     dir: str,
-) -> (str, str, str, str) needs { crypto.Crypto, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { CliError, std.Malformed } {
+) -> (str, str, str, str) needs { crypto.Crypto, VoKdfPolicy, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { CliError, std.Malformed } {
     std.sys.Env.TestControl.set("DEADBOLT_KDF", "fast")
     std.sys.Env.TestControl.set("DEADBOLT_PASSWORD", "init-pass-1")
     std.sys.Stdio.CaptureControl.clear_stdout()
@@ -154,7 +154,7 @@ priv fn w2d_append_raw(path: str, extra: [u8]) needs { std.sys.Fs } fails { std.
 }
 
 test "w2d_edit_partial_and_errors" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -241,7 +241,7 @@ test "w2d_edit_partial_and_errors" {
 }
 
 test "w2d_compact_replay_and_tamper" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -304,7 +304,7 @@ test "w2d_compact_replay_and_tamper" {
 }
 
 test "w2d_recover_erasure_chain_and_items" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -398,7 +398,7 @@ test "w2d_recover_erasure_chain_and_items" {
 }
 
 test "w2d_recover_wrong_words_fails" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -440,7 +440,7 @@ test "w2d_recover_wrong_words_fails" {
 }
 
 test "w2d_double_compact_after_edit_and_delete" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -521,7 +521,7 @@ priv fn w2d_sort_members(mut members: Vec<db_vault.DeviceRecord>) {
 }
 
 test "w2d_compact_seq_continuation_and_empty" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -601,7 +601,7 @@ test "w2d_compact_seq_continuation_and_empty" {
 }
 
 test "w2d_compact_interrupted_retry" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -648,7 +648,7 @@ test "w2d_compact_interrupted_retry" {
 }
 
 test "w2d_recover_fork_fails_and_ignores_bogus" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -750,7 +750,7 @@ test "w2d_recover_fork_fails_and_ignores_bogus" {
 }
 
 test "w2d_edit_conflict_guard_and_resolve" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,

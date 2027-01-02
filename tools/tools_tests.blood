@@ -150,7 +150,7 @@ test "tt_hygiene_line_rules" {
     for line in ["    ffi: Ffi {}", "ffi : .Some { value: Ffi {} }", "Dep { name: \"x\", allow_ffi: true }"] {
         assert hy_line_matches(.NoFfiManifest, line)
     }
-    for line in ["Dep { name: \"crypto.awslc\", source: .Blood, allow_ffi: true }", "my_ffi: true", "disallow_ffi: false", "ffi_name: \"x\""] {
+    for line in ["Dep { name: \"crypto.awslc\", source: .Blood, allow_ffi: true }", "Dep { name: \"db_os\", caps: [.Fs], allow_ffi: true }", "my_ffi: true", "disallow_ffi: false", "ffi_name: \"x\""] {
         assert !hy_line_matches(.NoFfiManifest, line)
     }
 }
