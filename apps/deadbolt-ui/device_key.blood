@@ -1,12 +1,16 @@
-/// The vault's 2SKD secret key remembered on this device (prefix `dui_`), so an
-/// unlock asks only for the passphrase. It lives next to the Touch ID blob in the
-/// vault folder (owner-only like the folder) and never leaves the device: sync
-/// carries only sealed objects.
+/// In-memory-only 2SKD secret key cache for the running `deadbolt-ui` process (prefix `dui_`).
+///
+/// Security hardening (Phase 3 PR 3): `deadbolt-ui` NEVER writes plaintext `<vault>/device.sk`
+/// to disk and NEVER trusts a plaintext `device.sk` file on startup. Within a single running
+/// process, a verified 2SKD secret key is held only as a volatile-zeroizable 32-byte buffer
+/// (`AppState.remembered_sk`) bound to its normalized vault directory, and is wiped with
+/// `db_crypto.wipe_bytes` on `EnterSecretKey`, vault switch, forget, or app exit. Any legacy
+/// plaintext `<vault>/device.sk` found on disk is removed on forget/unlock.
 namespace deadbolt_ui
 
-priv const DUI_SK_FILE: str = "device.sk"
+priv const DUI_LEGACY_SK_FILE: str = "device.sk"
 
-priv fn dui_sk_path(vault_dir: str) -> str { "${dui_trim_slash(vault_dir)}/$DUI_SK_FILE" }
+priv fn dui_legacy_sk_path(vault_dir: str) -> str { "${dui_trim_slash(vault_dir)}/$DUI_LEGACY_SK_FILE" }
 
 priv fn dui_sk_valid(sk: str) -> bool {
     if sk.len() != 64 { return false }
@@ -16,22 +20,44 @@ priv fn dui_sk_valid(sk: str) -> bool {
     true
 }
 
-/// Returns the remembered secret key, or "" when none is saved or it is unreadable.
-priv fn dui_saved_sk(vault_dir: str) -> str needs { std.sys.Fs } {
-    if vault_dir.len() == 0 { return "" }
-    let raw: Vec<u8> = deadbolt.bt_read_file_bounded(dui_sk_path(vault_dir), 256) ?? []
-    let text = deadbolt.hx_trim_line(std.text.from_utf8_slice(raw.view_of()) ?? "")
-    if dui_sk_valid(text) { text } else { "" }
-}
-
-priv fn dui_remember_sk(vault_dir: str, sk: str) -> bool needs { std.sys.Fs } {
-    let key = deadbolt.hx_trim_line(sk)
-    if vault_dir.len() == 0 || !dui_sk_valid(key) { return false }
-    if dui_saved_sk(vault_dir) == key { return true }
-    (try deadbolt.bt_write_file_atomic_replace(dui_sk_path(vault_dir), std.bytes.of_str("$key\n").view_of())) is .Ok
-}
-
-priv fn dui_forget_sk(vault_dir: str) needs { std.sys.Fs } {
+/// Removes any legacy plaintext `<vault>/device.sk` file if present on disk.
+priv fn dui_purge_legacy_sk_file(vault_dir: str) needs { std.sys.Fs } {
     if vault_dir.len() == 0 { return }
-    std.sys.Fs.remove_os(std.path.OsPath.from_str(dui_sk_path(vault_dir))) ?? ()
+    std.sys.Fs.remove_os(std.path.OsPath.from_str(dui_legacy_sk_path(vault_dir))) ?? ()
+}
+
+/// Volatile-zeros any in-memory remembered 2SKD secret key held in `s`.
+priv fn dui_wipe_state_sk(mut s: AppState) {
+    db_crypto.wipe_bytes(mut s.remembered_sk)
+    s.remembered_sk_dir = ""
+    s.sk_saved = false
+}
+
+/// Returns the in-memory remembered 64-hex secret key for `vault_dir`, or `""` if none is cached.
+/// Never reads plaintext `<vault>/device.sk` from disk.
+priv fn dui_state_sk_hex(s: AppState, vault_dir: str) -> str {
+    let clean = dui_trim_slash(vault_dir)
+    if !s.sk_saved || clean.len() == 0 || s.remembered_sk_dir != clean { return "" }
+    deadbolt.hx_encode(s.remembered_sk)
+}
+
+/// Decodes and caches `sk` strictly in volatile-zeroizable process memory on `s` (never on disk),
+/// purging any legacy plaintext `<vault>/device.sk` file if one exists.
+priv fn dui_remember_sk(mut s: AppState, vault_dir: str, sk: str) -> bool needs { std.sys.Fs } {
+    let clean = dui_trim_slash(vault_dir)
+    let key = deadbolt.hx_trim_line(sk)
+    if clean.len() == 0 || !dui_sk_valid(key) { return false }
+    let Result.Ok { value: decoded } = (try { deadbolt.hx_decode_32(key)? }) else { return false }
+    db_crypto.wipe_bytes(mut s.remembered_sk)
+    s.remembered_sk = decoded
+    s.remembered_sk_dir = clean
+    s.sk_saved = true
+    dui_purge_legacy_sk_file(vault_dir)
+    true
+}
+
+/// Wipes the in-memory secret key and removes any legacy plaintext `<vault>/device.sk`.
+priv fn dui_forget_sk(mut s: AppState, vault_dir: str) needs { std.sys.Fs } {
+    dui_wipe_state_sk(mut s)
+    dui_purge_legacy_sk_file(vault_dir)
 }

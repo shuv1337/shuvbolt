@@ -112,7 +112,7 @@ priv fn lgn_start_rdv(
 priv fn lgn_loop(
     mut h: NhHost, vault_dir: str, sh: db_store.StoreHandle, u: UnlockedVault, origin: LgsOrigin,
     pw: [u8], sk: [u8; 32], deadline: u64,
-) -> LgnNext needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, crypto.Crypto, std.sys.Poll }
+) -> LgnNext needs { VoKdfPolicy, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, crypto.Crypto, std.sys.Poll }
     fails { CliError } {
     let ho = dv_load_handoff_store(sh)?
     let routes = nps_routes(u, ho)?
@@ -284,7 +284,7 @@ priv fn lgn_loop(
 /// DEADBOLT_PASSWORD and DEADBOLT_SECRET_KEY. Prints `secret_key: <hex>` if this device joined
 /// another vault (its secret key changes to that vault's).
 pub fn lgn_listen(vault_dir: str, relay_flag: Option<str>, timeout_ms: u64, use_udp: bool)
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto, std.sys.Poll }
+    needs { VoKdfPolicy, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto, std.sys.Poll }
     fails { CliError } {
     let pw_buf = std.bytes.Bytes.from_vec(hx_read_password(.None, "DEADBOLT_PASSWORD")?)
     defer pw_buf.zeroize()
@@ -298,7 +298,7 @@ pub fn lgn_listen(vault_dir: str, relay_flag: Option<str>, timeout_ms: u64, use_
 /// themselves (desktop, mobile). Returns this device's new secret key (hex) when it joined another
 /// vault, `.None` when it kept its own. `print_join` writes `joined vault` / `secret_key:` to stdout.
 pub fn lgn_run(vault_dir: str, pw: [u8], sk_in: [u8; 32], relay_flag: Option<str>, timeout_ms: u64, use_udp: bool, print_join: bool) -> Option<str>
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto, std.sys.Poll }
+    needs { VoKdfPolicy, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto, std.sys.Poll }
     fails { CliError } {
     if pw.len() == 0u64 { fail .Usage }
     let sk: [u8; 32] = sk_in

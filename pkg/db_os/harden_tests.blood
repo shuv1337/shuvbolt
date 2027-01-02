@@ -1,0 +1,92 @@
+/// Unit and runtime verification tests for OS process hardening (`#50` Yama policy + `RLIMIT_CORE=0` + `PR_SET_DUMPABLE`).
+namespace db_os
+
+test "os_gui_uses_yama_only_after_core_dumps_are_suppressed" {
+    for scope in [1u32, 2u32, 3u32] {
+        assert !os_should_make_non_dumpable(Option.Some { value: scope }, true, OsProcessKind.Gui)
+        assert os_should_make_non_dumpable(Option.Some { value: scope }, false, OsProcessKind.Gui)
+    }
+    assert os_should_make_non_dumpable(Option.None, true, OsProcessKind.Gui)
+    assert os_should_make_non_dumpable(Option.Some { value: 0u32 }, true, OsProcessKind.Gui)
+    assert os_should_make_non_dumpable(Option.None, false, OsProcessKind.Gui)
+    assert os_should_make_non_dumpable(Option.Some { value: 0u32 }, false, OsProcessKind.Gui)
+}
+
+test "os_non_gui_processes_always_stay_non_dumpable" {
+    assert os_should_make_non_dumpable(Option.None, true, OsProcessKind.Cli)
+    assert os_should_make_non_dumpable(Option.Some { value: 0u32 }, true, OsProcessKind.Cli)
+    assert os_should_make_non_dumpable(Option.Some { value: 1u32 }, true, OsProcessKind.Cli)
+    assert os_should_make_non_dumpable(Option.Some { value: 2u32 }, true, OsProcessKind.Cli)
+    assert os_should_make_non_dumpable(Option.Some { value: 3u32 }, true, OsProcessKind.Cli)
+    assert os_should_make_non_dumpable(Option.Some { value: 1u32 }, false, OsProcessKind.Cli)
+}
+
+test "os_parse_yama_ptrace_scope_rejects_malformed" {
+    assert os_parse_yama_ptrace_scope("0\n") == Option.Some { value: 0u32 }
+    assert os_parse_yama_ptrace_scope(" 1\r\n") == Option.Some { value: 1u32 }
+    assert os_parse_yama_ptrace_scope("2") == Option.Some { value: 2u32 }
+    assert os_parse_yama_ptrace_scope("3\n") == Option.Some { value: 3u32 }
+    assert os_parse_yama_ptrace_scope("") is Option.None
+    assert os_parse_yama_ptrace_scope("   \n") is Option.None
+    assert os_parse_yama_ptrace_scope("-1") is Option.None
+    assert os_parse_yama_ptrace_scope("1x") is Option.None
+    assert os_parse_yama_ptrace_scope("99999999999999") is Option.None
+}
+
+test "os_core_limit_trusted_only_for_files_and_canonical_systemd_coredump" {
+    assert os_core_limit_suppresses_dumps(Option.Some { value: "core.%p\n" })
+    assert os_core_limit_suppresses_dumps(Option.Some {
+        value: "|/usr/lib/systemd/systemd-coredump %P %u %g %s %t %c %h %d %F %I",
+    })
+    assert os_core_limit_suppresses_dumps(Option.Some {
+        value: "|/lib/systemd/systemd-coredump %p %u %g %s %t %c %h",
+    })
+    for rejected in [
+        "|/usr/lib/systemd/systemd-coredump %P %u %g %s %t",
+        "|/usr/lib/systemd/systemd-coredump %P %u %g %s %c %t",
+        "|/usr/lib/systemd/systemd-coredump %P %u %g %s %t 9223372036854775808",
+        "|/usr/lib/systemd/systemd-coredump %P %u %g %s %t 1073741824",
+        "|/usr/lib/systemd/systemd-coredump %P %u",
+        "|/usr/lib/systemd/systemd-coredump --pid=%P %u %g %s %t %c",
+        "|/usr/lib/systemd/systemd-coredump --backtrace %P %u %g %s %t %c",
+        "|systemd-coredump %P %u %g %s %t %c",
+        "|/tmp/systemd-coredump %P %u %g %s %t %c",
+        "|/usr/local/lib/systemd/systemd-coredump %P %u %g %s %t %c",
+        "|/usr/bin/custom-handler %P %u %g %s %t %c",
+        "@@/run/systemd/coredump",
+        "@/run/systemd/coredumpd/kernel",
+    ] {
+        assert !os_core_limit_suppresses_dumps(Option.Some { value: rejected.clone() })
+    }
+    assert !os_core_limit_suppresses_dumps(Option.None)
+}
+
+@target(os: "linux")
+test "os_linux_runtime_harden_sets_rlimit_core_zero_and_enforces_dumpable" {
+    provide { HardenSys, std.sys.SystemFs } {
+        // First check GUI mode against the live host's core_pattern + Yama ptrace_scope.
+        let yama = os_linux_yama_ptrace_scope()
+        let pattern = os_linux_core_pattern()
+        let expect_gui_non_dumpable = os_should_make_non_dumpable(
+            yama,
+            os_core_limit_suppresses_dumps(pattern),
+            OsProcessKind.Gui,
+        )
+        let gui_rep = os_harden_process(OsProcessKind.Gui)
+        assert gui_rep.core_limit_zero
+        assert gui_rep.non_dumpable == expect_gui_non_dumpable
+        let rl_gui = os_get_core_rlimit() ?? OsRlimit { cur: 1u64, max: 1u64 }
+        assert rl_gui.cur == 0u64 && rl_gui.max == 0u64
+        if expect_gui_non_dumpable {
+            assert os_linux_get_dumpable() == Option.Some { value: 0i32 }
+        }
+
+        // Non-GUI (CLI) mode MUST always enforce RLIMIT_CORE=0 and PR_SET_DUMPABLE=0.
+        let cli_rep = os_harden_process(OsProcessKind.Cli)
+        assert cli_rep.core_limit_zero
+        assert cli_rep.non_dumpable
+        let rl_cli = os_get_core_rlimit() ?? OsRlimit { cur: 1u64, max: 1u64 }
+        assert rl_cli.cur == 0u64 && rl_cli.max == 0u64
+        assert os_linux_get_dumpable() == Option.Some { value: 0i32 }
+    }
+}

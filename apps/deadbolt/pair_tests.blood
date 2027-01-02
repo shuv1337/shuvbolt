@@ -161,7 +161,7 @@ priv fn po_test_make_dev(seed: u8) -> (db_vault.DeviceRecord, [u8; 32], [u8; 32]
 }
 
 test "po_host_joiner_multi_epoch_keyring" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,

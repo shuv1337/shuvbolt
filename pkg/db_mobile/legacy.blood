@@ -127,7 +127,9 @@ priv fn dbf_lg_listen(r: RqLgListen) -> DbfLgListen needs { crypto.Crypto, std.s
     defer db_crypto.wipe_bytes(mut sk)
     let rf: Option<str> = if r.relay.trim().len() == 0u64 { .None } else { .Some(r.relay.trim()) }
     let to: u64 = if r.timeout_ms == 0u64 { 60_000u64 } else { r.timeout_ms }
-    let res = provide { std.sys.Poll.Live } {
+    // Mobile vaults use a random 256-bit keyring password (never a human passphrase), so the
+    // per-vault KDF is explicitly minimal while the device passphrase uses full Argon2id.
+    let res = provide { std.sys.Poll.Live, deadbolt.VoKdfFast } {
         try { deadbolt.lgn_run(dir, std.bytes.of_str(password), sk, rf, to, true, false)? }
     }
     let joined = match move res { .Ok(j) => j, .Err(e) => fail dbf_cli_fail(e) }

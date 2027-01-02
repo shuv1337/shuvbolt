@@ -42,9 +42,9 @@ test "duit_brought_over_vault_arms_the_background_merge" {
             std.sys.Clock.Test,
             std.sys.Random = duit_DetRandom,
             DuiLegacyMemory,
+            deadbolt.VoKdfFast,
         } {
             std.sys.Clock.TestControl.advance(std.time.nanos(1_700_000_000_000_000_000))
-            std.sys.Env.TestControl.set("DEADBOLT_KDF", "fast")
             std.sys.Env.TestControl.set("HOME", "/home")
             std.sys.Env.TestControl.set("DEADBOLT_REGISTRY", "/reg/vaults.dbv")
             std.sys.Env.TestControl.set(deadbolt.LGO_HOME_ENV, "/old")
@@ -82,7 +82,8 @@ test "duit_brought_over_vault_arms_the_background_merge" {
             let other = "ab".repeat(32)
             DuiLegacyBridge.publish_secret(other)
             assert !dui_legacy_pump(mut st, mut running, input, output, 0u64)
-            assert st.merge.joined == other && st.merge.key == other && dui_saved_sk(dir) == other
+            assert st.merge.joined == other && st.merge.key == other && dui_state_sk_hex(st, dir) == other
+            assert !(std.sys.Fs.exists("$dir/device.sk") ?? false)
             assert st.modal == .Recovery && !st.locked
 
             // Lock cancels the worker and forgets the merge secrets.

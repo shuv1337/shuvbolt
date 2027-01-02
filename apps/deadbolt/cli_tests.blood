@@ -81,7 +81,7 @@ priv fn ct_split_lines(output: str) -> Vec<str> {
 
 priv fn ct_setup_vault(
     dir: str,
-) -> (str, str, str) needs { crypto.Crypto, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { CliError, std.Malformed } {
+) -> (str, str, str) needs { crypto.Crypto, VoKdfPolicy, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { CliError, std.Malformed } {
     std.sys.Env.TestControl.set("DEADBOLT_KDF", "fast")
     std.sys.Env.TestControl.set("DEADBOLT_PASSWORD", "correct horse battery staple")
     std.sys.Stdio.CaptureControl.clear_stdout()
@@ -136,7 +136,7 @@ priv fn ct_corrupt_byte(path: str, offset: u64) needs { std.sys.Fs } fails { std
 }
 
 test "ct_init_status_verify_and_selftest" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         assert mn_selftest()
         provide {
             std.sys.Fs = std.sys.MemFs,
@@ -170,7 +170,7 @@ test "ct_init_status_verify_and_selftest" {
 }
 
 test "ct_init_twice_fails_exists" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -190,7 +190,7 @@ test "ct_init_twice_fails_exists" {
 }
 
 test "ct_add_list_get_and_delete" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -262,7 +262,7 @@ test "ct_add_list_get_and_delete" {
 }
 
 test "ct_wrong_password_or_secret_key_fails_auth" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -295,7 +295,7 @@ test "ct_wrong_password_or_secret_key_fails_auth" {
 }
 
 test "ct_tampered_wal_and_cas_fail_corrupt" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -336,7 +336,7 @@ test "ct_tampered_wal_and_cas_fail_corrupt" {
 }
 
 test "ct_recover_verify_and_hex_helpers" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -395,7 +395,7 @@ test "ct_recover_verify_and_hex_helpers" {
 }
 
 test "ct_gen_and_totp" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,

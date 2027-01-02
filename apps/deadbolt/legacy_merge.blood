@@ -217,7 +217,7 @@ pub struct LgmResult {
 pub fn lgm_join_and_merge(
     vault_dir: str, u: UnlockedVault, password: [u8], bundle: [u8], host_pub: [u8; 32],
     origin: LgsOrigin, created_at: u64,
-) -> LgmResult needs { crypto.Crypto, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { CliError } {
+) -> LgmResult needs { crypto.Crypto, VoKdfPolicy, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { CliError } {
     lgm_prepare_join(vault_dir)?
     let sk_hex = ja_join_bundle(lgm_join_dir(vault_dir), bundle, host_pub, u.ed_seed, u.kem_sk, u.noise_sk, password)?
     let n = lgm_finish(vault_dir, u, password, sk_hex, origin, created_at)?

@@ -44,11 +44,17 @@ pub struct DbfSession {
     pub open: Vec<DbfOpenVault>,
 }
 
+/// Clears keyring vault credentials from live state.
+/// Note: in Blood `v0.0.28`, `str` is immutable and cannot be volatile-zeroed in place;
+/// reassigning `""` and clearing `ring.vaults` drops live references, while all byte-buffer
+/// keys (`k_dev`, `pw`, `pt`, `js`, `wk`, `rnd`, and unlocked vault sessions) are explicitly
+/// overwritten with `std.mem.volatile_zero` via `db_crypto.wipe_bytes`.
 pub fn dbf_wipe_ring(mut ring: DbfRing) {
     for v in mut ring.vaults {
         v.password = ""
         v.secret_key = ""
     }
+    ring.vaults = []
 }
 
 pub fn dbf_wipe_session(mut s: DbfSession) {
@@ -165,7 +171,9 @@ pub fn dbf_device_setup(
     if dbf_device_initialized(private_dir) { fail dbf_fail(.AlreadyInitialized, "this device is already set up") }
     dbf_mkdirs(private_dir)?
     dbf_mkdirs(shared_dir)?
-    let k_dev = dbf_copy32(dbf_rand(32u64)?, 0u64)
+    let k_dev_raw = dbf_rand(32u64)?
+    defer db_crypto.wipe_bytes(mut k_dev_raw)
+    let k_dev = dbf_copy32(k_dev_raw, 0u64)
     errdefer db_crypto.wipe_bytes(mut k_dev)
     let ring = DbfRing { device_name: device_name.clone(), vaults: [] }
     dbf_save_ring(private_dir, k_dev, ring)?
@@ -208,6 +216,7 @@ pub fn dbf_bio_clear(private_dir: str) needs { crypto.Crypto, std.sys.Fs } { dbf
 /// behind Face ID / BiometricPrompt; Blood never stores it).
 pub fn dbf_bio_enroll(s: DbfSession) -> Vec<u8> needs { crypto.Crypto, std.sys.Fs, std.sys.Random } fails { DbfFail } {
     let rnd = dbf_rand(56u64)?
+    defer db_crypto.wipe_bytes(mut rnd)
     let wk = dbf_copy32(rnd, 0u64)
     defer db_crypto.wipe_bytes(mut wk)
     let nonce = dbf_copy24(rnd, 32u64)

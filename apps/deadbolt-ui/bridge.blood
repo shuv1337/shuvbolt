@@ -180,7 +180,7 @@ priv fn dui_load_state_from_vault(vault_dir: str) -> AppState needs { crypto.Cry
     if loaded {
         dui_load_settings(mut state, vault_dir)
         state.touch.enrolled = deadbolt.la_touchid_has(vault_dir)
-        state.sk_saved = dui_saved_sk(vault_dir).len() > 0
+        state.sk_saved = false
     }
     state
 }
@@ -329,9 +329,9 @@ priv fn dui_exec_unlock(mut s: AppState, vault_dir: str, password: str, secret_k
         return ()
     }
     let typed = secret_key_hex.len() > 0
-    let key = if typed { secret_key_hex } else { dui_saved_sk(vault_dir) }
+    let key = if typed { secret_key_hex } else { dui_state_sk_hex(s, vault_dir) }
     if key.len() == 0 {
-        s.sk_saved = false
+        dui_wipe_state_sk(mut s)
         s.locked = true
         s.unlock_error = "Enter your secret key to unlock."
         return ()
@@ -342,7 +342,7 @@ priv fn dui_exec_unlock(mut s: AppState, vault_dir: str, password: str, secret_k
         e => .Err(deadbolt.la_err_text(e))
     }
     dui_finish_unlock(mut s, vault_dir, move res)
-    if typed && !s.locked { s.sk_saved = dui_remember_sk(vault_dir, key) }
+    if typed && !s.locked { let _ = dui_remember_sk(mut s, vault_dir, key) }
     dui_legacy_arm(mut s, vault_dir, password, key)
 }
 
@@ -411,7 +411,7 @@ priv fn dui_finish_item_op(
     }
 }
 
-priv fn dui_exec_op(mut s: AppState, move op: PendingOp) needs { crypto.Crypto, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+priv fn dui_exec_op(mut s: AppState, move op: PendingOp) needs { crypto.Crypto, deadbolt.VoKdfPolicy, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     match move op {
         .GeneratePassword { phrase } => dui_generate(mut s, phrase)
         .Health => dui_exec_health(mut s)
@@ -438,6 +438,7 @@ priv fn dui_exec_op(mut s: AppState, move op: PendingOp) needs { crypto.Crypto, 
                 match r { .Ok(_) => "", .Err(e) => deadbolt.la_err_text(e) }
             } else { "" }
             dui_wipe_session(mut s)
+            dui_wipe_state_sk(mut s)
             dui_merge_registry_vaults(mut next, path)
             if switch_err.len() > 0u64 { next.status_toast = move switch_err }
             next.clear_clip = s.clear_clip
@@ -650,7 +651,7 @@ priv fn dui_exec_resolve_conflict(mut s: AppState) needs { crypto.Crypto, std.sy
 }
 
 /// Drains all queued `PendingOp`s in FIFO order; returns `true` if any op ran.
-priv fn dui_drain_pending(mut s: AppState) -> bool needs { crypto.Crypto, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+priv fn dui_drain_pending(mut s: AppState) -> bool needs { crypto.Crypto, deadbolt.VoKdfPolicy, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     let dirty = s.settings_dirty
     if dirty { dui_persist_settings(mut s) }
     if s.pending_ops.len() == 0u64 { return dirty }
@@ -664,7 +665,7 @@ priv fn dui_drain_pending(mut s: AppState) -> bool needs { crypto.Crypto, std.sy
     true
 }
 
-priv fn dui_exec_create_live(mut s: AppState) needs { crypto.Crypto, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+priv fn dui_exec_create_live(mut s: AppState) needs { crypto.Crypto, deadbolt.VoKdfPolicy, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
     if std.os.target() is .Windows && s.modal == .CreateVault && !s.is_demo && dui_confirm_password(mut s) {
         let dir = dui_setup_path(s.form.name.value, s.form.path.value)
         if dir.len() > 0 && !std.path.is_root_in(.Windows, dir) {
@@ -684,7 +685,7 @@ priv fn dui_exec_create_live(mut s: AppState) needs { crypto.Crypto, std.sys.Env
     dui_exec_create(mut s)
 }
 
-priv fn dui_exec_recover_live(mut s: AppState) needs { crypto.Crypto, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+priv fn dui_exec_recover_live(mut s: AppState) needs { crypto.Crypto, deadbolt.VoKdfPolicy, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
     if std.os.target() is .Windows && s.modal == .RecoverVault && !s.is_demo && dui_confirm_password(mut s) {
         let dir = dui_setup_path(s.form.name.value, s.form.path.value)
         if dir.len() > 0 && !std.path.is_root_in(.Windows, dir) {
@@ -704,7 +705,7 @@ priv fn dui_exec_recover_live(mut s: AppState) needs { crypto.Crypto, std.sys.En
 /// Live-window drain that enforces owner-only Windows NTFS DACLs on new vaults, registry, and exports
 /// while keeping `dui_drain_pending` free of `std.sys.Process` for in-memory tests.
 priv fn dui_drain_pending_live(mut s: AppState) -> bool
-    needs { crypto.Crypto, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } {
+    needs { crypto.Crypto, deadbolt.VoKdfPolicy, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } {
     if !(std.os.target() is .Windows) { return dui_drain_pending(mut s) }
     let dirty = s.settings_dirty
     if dirty { dui_persist_settings(mut s) }

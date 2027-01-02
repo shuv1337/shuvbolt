@@ -17,8 +17,8 @@ priv fn fo_open_session(vault_dir: str) -> LaSession needs { crypto.Crypto, std.
     LaSession { vault_dir: sh.root.clone(), unlocked: move u, bootstrap_key: std.bytes.Bytes.new() }
 }
 
-priv fn fo_fast_kdf() -> bool needs { std.sys.Env } {
-    std.sys.Env.var("DEADBOLT_KDF") is Option.Some { value } && value == "fast"
+priv fn fo_fast_kdf() -> bool needs { VoKdfPolicy } {
+    VoKdfPolicy.is_fast()
 }
 
 priv fn fo_take_once(args: Vec<str>, mut i: u64, already: bool) -> str fails { CliError } {

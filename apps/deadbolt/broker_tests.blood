@@ -111,7 +111,7 @@ priv fn bkt_lines(s: str) -> Vec<str> {
 
 priv fn bkt_setup(
     dir: str,
-) -> (str, str) needs { crypto.Crypto, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock } fails { CliError, std.Malformed } {
+) -> (str, str) needs { crypto.Crypto, VoKdfPolicy, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock } fails { CliError, std.Malformed } {
     std.sys.Env.TestControl.set("DEADBOLT_KDF", "fast")
     std.sys.Env.TestControl.set("DEADBOLT_PASSWORD", "master-pass-bkt")
     std.sys.Stdio.CaptureControl.clear_stdout()
@@ -181,7 +181,7 @@ priv fn bkt_unwrap(move opt: Option<str>) -> str {
 }
 
 test "bkt_mcp_protocol_tools_handles_audit_and_errors" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -343,7 +343,7 @@ test "bkt_mcp_protocol_tools_handles_audit_and_errors" {
 }
 
 test "bkt_mcp_loop_stdio_and_cli_args" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,

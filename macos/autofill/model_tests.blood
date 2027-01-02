@@ -15,6 +15,12 @@ test "af_host normalises URLs and bare domains" {
     assert af_host("android://abc@com.example.app/") == "com.example.app"
 }
 
+test "af_plaintext_snapshot_loading_fails_closed" {
+    assert !AF_PLAINTEXT_SNAPSHOT_ENABLED
+    let sample = b"{\"version\":1,\"entries\":[{\"id\":\"a\",\"title\":\"A\",\"service\":\"a.com\",\"username\":\"u\",\"password\":\"p\"}]}"
+    assert af_load_plaintext_snapshot(sample).len() == 0u64
+}
+
 test "af_parse_snapshot reads v1 and rejects anything else" {
     let ok = af_parse_snapshot(b"{\"version\":1,\"entries\":[{\"id\":\"a\",\"title\":\"A\",\"service\":\"a.com\",\"username\":\"u\",\"password\":\"p\"},{\"id\":\"b\",\"title\":\"B\",\"service\":\"b.com\",\"username\":\"v\",\"totp\":\"123456\"}]}")
     assert ok.len() == 2u64

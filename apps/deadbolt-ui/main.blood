@@ -199,9 +199,9 @@ impl ui.App<Msg> for AppState {
             .CopyPairing => dui_copy_pairing(mut s)
             .ToggleTouchID => dui_request_touch(mut s)
             .TouchUnlock => dui_request_touch_unlock(mut s)
-            // A remembered key that no longer opens the vault can be typed again; a
-            // successful unlock replaces the saved copy.
-            .EnterSecretKey => { if s.sk_saved { s.sk_saved = false; s.unlock_error = "" } }
+            // A remembered in-memory key that no longer opens the vault can be typed again;
+            // immediately volatile-zero the cached bytes.
+            .EnterSecretKey => { if s.sk_saved { dui_wipe_state_sk(mut s); s.unlock_error = "" } }
             .EnableTouchID => {
                 if s.modal == .TouchID && !s.is_demo && s.touch.available && dui_credentials_ready(s) {
                     dui_start_job(mut s, .EnableTouch, "Enabling Touch ID…")
@@ -554,7 +554,7 @@ priv fn dui_parse_args(args: Vec<str>) -> Result<(Option<str>, bool), str> {
 
 priv fn dui_run(
     args: Vec<str>,
-) -> u8 needs { crypto.Crypto, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, ui.WindowHost, std.os.Libc,
+) -> u8 needs { crypto.Crypto, deadbolt.VoKdfPolicy, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, ui.WindowHost, std.os.Libc,
     std.sys.Process, std.sys.ProcSys, std.sys.Net, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, DuiPairBridge, DuiLegacyBridge } {
     let (vault_dir, demo) = match dui_parse_args(args) {
         .Ok(parsed) => parsed,
@@ -677,6 +677,7 @@ priv fn dui_run(
         if app.settings_dirty { dui_persist_settings(mut app) }
         dui_stop_watcher(mut watcher)
         dui_lock_state(mut app)
+        dui_wipe_state_sk(mut app)
         let _ = dui_sync_clip(mut app, sh, std.sys.Clock.now())
         // A pending network call can take seconds. Retire the window first.
         sh.close()
@@ -695,6 +696,8 @@ priv fn dui_run(
 
 pub fn main() -> u8 {
     provide {
+        db_os.HardenSys,
+        deadbolt.VoKdfProd,
         crypto.awslc.Sys,
         crypto.awslc.Live,
         std.sys.SystemStdio,
@@ -713,6 +716,7 @@ pub fn main() -> u8 {
         ui.WindowHost,
         std.os.Libc,
     } {
+        let _ = db_os.os_harden_process(db_os.OsProcessKind.Gui)
         dui_run(std.os.args())
     }
 }

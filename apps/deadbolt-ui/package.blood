@@ -13,6 +13,7 @@ Package {
     deps: [
         Dep { name: "crypto", source: .Blood }
         Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }
+        Dep { name: "db_os", caps: [.Fs], allow_ffi: true }
         Dep { name: "db_crypto", caps: [.Fs] }
         Dep { name: "db_vault", caps: [.Fs] }
         Dep { name: "db_store", caps: [.Fs] }

@@ -40,7 +40,7 @@ priv fn dui_legacy_name(s: AppState, name: str, taken: [DuiLegacyVault]) -> str 
     ""
 }
 
-priv fn dui_exec_legacy(mut s: AppState) needs { crypto.Crypto, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+priv fn dui_exec_legacy(mut s: AppState) needs { crypto.Crypto, deadbolt.VoKdfPolicy, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     if s.modal != .Legacy || s.is_demo || s.legacy_dir.len() == 0 { return }
     let pw = s.form.password.field.value.clone()
     if pw.len() == 0 { s.modal_error = "Enter your old passphrase."; return }

@@ -78,3 +78,29 @@ test "AutoFill logins queued before an epoch rotation still open after it" {
         }
     }
 }
+
+test "dbf_wipe_viewer and dbf_wipe_session volatile-zero key buffers and clear live secrets" {
+    let v = DbfViewer {
+        vault_id: "v",
+        vault_dir: "/v",
+        k_outbox: [0x5au8; 32],
+        entries: [DbfViewEntry { item_id: "a", kind: "login", title: "Bank", username: "alice", password: "pw", totp: "123456", notes: "note" }],
+    }
+    dbf_wipe_viewer(mut v)
+    for b in v.k_outbox { assert b == 0u8 }
+    assert v.entries.len() == 0u64
+
+    let s = DbfSession {
+        private_dir: "/p",
+        shared_dir: "/s",
+        k_dev: [0xa5u8; 32],
+        ring: DbfRing {
+            device_name: "Phone",
+            vaults: [DbfRingVault { id: "v1", name: "Main", dir: "vaults/v1", password: "pw", secret_key: "sk" }],
+        },
+        open: [],
+    }
+    dbf_wipe_session(mut s)
+    for b in s.k_dev { assert b == 0u8 }
+    assert s.ring.vaults.len() == 0u64
+}

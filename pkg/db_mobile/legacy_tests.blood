@@ -21,8 +21,7 @@ test "legacy_setup brings an old phone store (iOS split) into a new device ring 
     provide { crypto.Unaudited, std.sys.Host } {
         let files = try { deadbolt.lgr_read_dir("${dlt_root()}/alpha")? } catch { _ => [] }
         assert files.len() > 0u64
-        provide { std.sys.Fs = std.sys.MemFs, std.sys.Env.Test } {
-            std.sys.Env.TestControl.set("DEADBOLT_KDF", "fast")
+        provide { std.sys.Fs = std.sys.MemFs, std.sys.Env.Test, deadbolt.VoKdfFast } {
             for f in files {
                 // Packs lived in the App Group on iOS; everything else in the app's private dir.
                 let base = if f.path.ends_with(".pack") { "/group/deadbolt" } else { "/app/deadbolt" }

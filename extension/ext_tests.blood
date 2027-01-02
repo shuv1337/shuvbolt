@@ -223,3 +223,63 @@ test "net poll replies decode, with and without a paired record" {
     assert b.status.phase == "finishing" && b.next_ms == -1i64
     assert b.status.paired == .Some(Paired { secret_key: "ab", unlock_key: "cd" })
 }
+
+test "lock_clear_state clears saved_secret, unlock_secret, key, and form/passkey secrets" {
+    let s = State {}
+    s.rand = tpool()
+    let cr: Created = match core_create(mut s.core, mut s.rand, 1000u64, "pw-for-tests") {
+        .Ok(v) => v,
+        .Err(e) => { assert e == ""; return },
+    }
+    s.screen = .Main
+    s.key = cr.unlock_key.clone()
+    s.session_key = cr.unlock_key.clone()
+    s.saved_secret = cr.secret_key.clone()
+    s.unlock_secret = cr.secret_key.clone()
+    s.unlock_password = "pw-for-tests"
+    s.create_password = "pw-for-tests"
+    s.kit = Kit { secret_key: cr.secret_key.clone(), recovery_id: cr.recovery_key_id.clone(), recovery_words: "alpha beta" }
+    s.items = [ItemRow { id: "1", title: "GitHub" }]
+    s.devices = [DeviceRow { id: "d1", role: "Admin" }]
+    s.passkeys = [PasskeyRow { id: "pk1", title: "Example", username: "alice", credential_id: "cred1" }]
+    s.detail = ItemFull { id: "1", title: "GitHub", username: "alice", password: "top-secret", notes: "otpauth://totp/x" }
+    s.totp_uri = "otpauth://totp/x"
+    s.totp_code = "123456"
+    s.draft = Draft { id: "1", input: ItemInput { password: "draft-secret" }, tags: "dev" }
+    s.generated = "gen-secret"
+    s.import_text = "csv-secret"
+    s.rec_id = "rec-id"
+    s.rec_words = "word1 word2"
+    s.fill = PendingFill { item_id: "1", origin: "https://example.com", username: "alice", password: "fill-secret" }
+    s.offer = Offer { origin: "https://example.com", username: "alice", password: "offer-secret" }
+    s.capture = DomCapture { origin: "https://example.com", ts: 1i64, fields: [df(0u64, "password", "pw", "captured-secret")] }
+    s.pair = Pairing { code: "pair-code", name: "Chrome", password: "pair-password", active: true, status: "running" }
+    s.webauthn = WebAuthnAsk { id: 42u64, kind: "get", origin: "https://example.com" }
+
+    lock_clear_state(mut s)
+
+    assert s.screen == .Unlock
+    assert s.key.is_empty()
+    assert s.session_key.is_empty()
+    assert s.saved_secret.is_empty()
+    assert s.unlock_secret.is_empty()
+    assert s.unlock_password.is_empty()
+    assert s.create_password.is_empty()
+    assert s.kit.secret_key.is_empty() && s.kit.recovery_id.is_empty() && s.kit.recovery_words.is_empty()
+    assert s.items.is_empty()
+    assert s.devices.is_empty()
+    assert s.passkeys.is_empty()
+    assert s.detail.password.is_empty() && s.detail.notes.is_empty()
+    assert s.totp_uri.is_empty() && s.totp_code.is_empty()
+    assert s.draft.input.password.is_empty()
+    assert s.generated.is_empty()
+    assert s.import_text.is_empty()
+    assert s.rec_id.is_empty() && s.rec_words.is_empty()
+    assert s.fill.password.is_empty() && s.fill.username.is_empty()
+    assert s.offer.password.is_empty() && s.offer.username.is_empty()
+    assert s.capture.fields.is_empty() && s.capture.origin.is_empty()
+    assert s.pair.code.is_empty() && s.pair.password.is_empty() && !s.pair.active
+    assert s.webauthn.id == 0u64 && s.webauthn.kind.is_empty() && s.webauthn.origin.is_empty()
+    // Core itself must also be locked.
+    assert core_list(mut s.core, mut s.rand, 2000u64) is .Err(_)
+}

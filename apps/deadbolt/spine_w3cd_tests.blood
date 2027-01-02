@@ -2,7 +2,7 @@
 namespace deadbolt
 
 test "sp3_multi_epoch_keyring_rotation" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -128,7 +128,7 @@ test "sp3_multi_epoch_keyring_rotation" {
 }
 
 test "sp3cd_load_head_accepts_parent_epoch_after_bootstrap_crash" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,

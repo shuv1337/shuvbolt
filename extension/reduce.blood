@@ -399,19 +399,40 @@ priv fn on_bridge(mut s: State, text: str, mut c: web.Cmds<Msg>) {
     }
 }
 
-priv fn lock_now(mut s: State, mut c: web.Cmds<Msg>) {
+/// Clears all unlocked vault, unlock-credential, passkey, and form secret state on lock.
+/// Note: in Blood `v0.0.28`, `str` is immutable and cannot be overwritten in place via
+/// `volatile_zero`; clearing these fields drops references from live state while binary
+/// secret buffers inside `s.core` are explicitly volatile-zeroed by `core_lock`.
+pub fn lock_clear_state(mut s: State) {
     core_lock(mut s.core, mut s.rand, now_u64(s))
     s.key = ""
+    s.session_key = ""
+    s.saved_secret = ""
+    s.unlock_secret = ""
+    s.unlock_password = ""
+    s.create_password = ""
+    s.kit = Kit {}
     s.items = []
     s.devices = []
     s.passkeys = []
     clear_detail(mut s)
     s.draft = Draft {}
     s.generated = ""
+    s.import_text = ""
+    s.rec_id = ""
+    s.rec_words = ""
+    s.fill = PendingFill {}
+    s.offer = Offer {}
+    s.capture = DomCapture {}
+    s.pair = Pairing {}
+    s.webauthn = WebAuthnAsk {}
     s.screen = .Unlock
-    s.unlock_secret = s.saved_secret.clone()
     s.net_url = ""
     s.net_next = -1i64
+}
+
+priv fn lock_now(mut s: State, mut c: web.Cmds<Msg>) {
+    lock_clear_state(mut s)
     ask_remove(mut c, "session", [KEY_UNLOCK, KEY_SEEN], "session.clear")
     compute_offer(mut s)
 }

@@ -13,7 +13,7 @@ priv fn lgt_item(id: u8, pw: str) -> db_legacy.LgItem {
 }
 
 test "legacy import builds the same item on every device" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         let vid: [u8; 32] = [7u8; 32]
         let (ov1, dt1) = lgi_build_item(vid, lgt_item(1u8, "pw"))?
         let (ov2, dt2) = lgi_build_item(vid, lgt_item(1u8, "pw"))?
@@ -109,7 +109,7 @@ priv fn lgt_verify_passkey_item(
 }
 
 test "legacy synthetic semantic inventory and passkey self-verification" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide { std.sys.Fs = std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random = lst_DetRandom } {
             std.sys.Clock.TestControl.advance(std.time.nanos(1_700_000_000_000_000_000u64))
             std.sys.Clock.TestControl.set_step(std.time.nanos(1_000_000_000u64))
@@ -443,7 +443,7 @@ priv fn lgt_sign_passkey_in_vault(dir: str, pw: str, sk: str, id_hex: str, origi
 }
 
 test "legacy synced passkey concurrent sign_count resolves via numeric-max" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide { std.sys.Fs = std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random = lst_DetRandom } {
             std.sys.Clock.TestControl.advance(std.time.nanos(1_700_000_000_000_000_000u64))
             std.sys.Clock.TestControl.set_step(std.time.nanos(1_000_000_000u64))

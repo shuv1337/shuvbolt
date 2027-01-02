@@ -171,7 +171,7 @@ priv fn pp_join_loop(
     noise_sk: [u8; 32],
     pw: [u8],
     timeout_ms: u64,
-) -> str needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, crypto.Crypto, std.sys.Poll }
+) -> str needs { VoKdfPolicy, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, crypto.Crypto, std.sys.Poll }
     fails { CliError } {
     let deadline = nh_now_ns().saturating_add(pp_secs_to_ns(timeout_ms))
     std.sys.Stdio.eprintln("looking up pairing code...")
@@ -234,7 +234,7 @@ priv fn pp_join_loop(
 
 /// Joins with a pairing code (token or URL) and returns the new device's vault secret key (hex).
 pub fn pp_pair_join_with_pw(vault_dir: str, code_in: str, relay_flag: Option<str>, move password: Vec<u8>, timeout_ms: u64, use_udp: bool)
-    -> str needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto, std.sys.Poll }
+    -> str needs { VoKdfPolicy, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto, std.sys.Poll }
     fails { CliError } {
     let pw_buf = std.bytes.Bytes.from_vec(move password)
     defer pw_buf.zeroize()
@@ -262,7 +262,7 @@ pub fn pp_pair_join_with_pw(vault_dir: str, code_in: str, relay_flag: Option<str
 }
 
 pub fn pp_pair_join(vault_dir: str, code_in: str, relay_flag: Option<str>, timeout_ms: u64, use_udp: bool)
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto, std.sys.Poll }
+    needs { VoKdfPolicy, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto, std.sys.Poll }
     fails { CliError } {
     let pw = hx_read_password(.None, "DEADBOLT_PASSWORD")?
     let sk_hex = pp_pair_join_with_pw(vault_dir, code_in, relay_flag, move pw, timeout_ms, use_udp)?

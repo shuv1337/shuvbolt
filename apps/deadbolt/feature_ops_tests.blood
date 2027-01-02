@@ -24,7 +24,7 @@ priv layer fo_t_DetRandom: std.sys.Random {
 
 priv fn fo_t_setup(
     dir: str,
-) -> str needs { crypto.Crypto,
+) -> str needs { crypto.Crypto, VoKdfPolicy,
     std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Random,
     std.sys.Stdio, std.sys.Stdio.CaptureControl, std.sys.Clock.TestControl,
 } fails { CliError, std.Malformed } {
@@ -67,7 +67,7 @@ priv fn fo_t_json_u64(raw: [u8], key: str) -> u64 fails { CliError } {
 }
 
 test "fo_t_health_and_no_plaintext_leak" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -109,7 +109,7 @@ test "fo_t_health_and_no_plaintext_leak" {
 }
 
 test "fo_t_import_dry_run_real_and_templates" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -173,7 +173,7 @@ test "fo_t_import_dry_run_real_and_templates" {
 }
 
 test "fo_t_send_offline_roundtrip_and_passphrase" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -224,7 +224,7 @@ test "fo_t_send_offline_roundtrip_and_passphrase" {
 }
 
 test "fo_t_passkey_create_list_sign_and_origin_check" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -295,7 +295,7 @@ test "fo_t_passkey_create_list_sign_and_origin_check" {
 }
 
 test "fo_t_settings_show_set_and_validation" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -344,7 +344,7 @@ test "fo_t_settings_show_set_and_validation" {
     }
 }
 test "fo_t_import_typed_fields_template_ids_and_zip_diag" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,

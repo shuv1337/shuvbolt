@@ -119,7 +119,7 @@ priv fn dui_legacy_disarm(mut s: AppState) {
 /// secret key and reopen it once no other job holds the session.
 priv fn dui_legacy_joined(mut s: AppState, key: str) needs { std.sys.Fs } {
     if key.len() != 64 || key == s.merge.key || s.merge.dir.len() == 0 { return }
-    if dui_remember_sk(s.merge.dir, key) { s.sk_saved = true }
+    let _ = dui_remember_sk(mut s, s.merge.dir, key)
     s.merge.key = key.clone()
     s.merge.joined = key.clone()
 }
@@ -183,7 +183,7 @@ priv fn dui_legacy_pump(mut s: AppState, mut running: str, input: std.sync.Chann
 }
 
 priv fn dui_legacy_worker(input: std.sync.Channel<DuiLegacyWork>, output: std.sync.Channel<DuiLegacyReply>)
-    needs { crypto.Crypto, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock,
+    needs { crypto.Crypto, deadbolt.VoKdfPolicy, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock,
         std.sys.TlsRoots, std.sys.Dns, DuiPairBridge, DuiLegacyBridge } {
     loop {
         let req = try { input.recv()? } catch { std.sync.ChannelClosed {} => break }

@@ -3,6 +3,8 @@ namespace deadbolt_cli
 
 pub fn main() -> u8 {
     provide {
+        db_os.HardenSys,
+        deadbolt.VoKdfProd,
         crypto.awslc.Sys,
         crypto.awslc.Live,
         std.sys.SystemStdio,
@@ -15,6 +17,7 @@ pub fn main() -> u8 {
         std.sys.TlsRoots.Live,
         std.sys.SystemProcess,
     } {
+        let _ = db_os.os_harden_process(db_os.OsProcessKind.Cli)
         deadbolt.mn_dispatch_live(std.os.args())
     }
 }

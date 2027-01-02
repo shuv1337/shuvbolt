@@ -70,7 +70,7 @@ priv fn dv_field(output: str, key: str) -> str {
 
 priv fn dv_setup(
     dir: str,
-) -> (str, str, str, str) needs { crypto.Crypto, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { CliError, std.Malformed } {
+) -> (str, str, str, str) needs { crypto.Crypto, VoKdfPolicy, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { CliError, std.Malformed } {
     std.sys.Env.TestControl.set("DEADBOLT_KDF", "fast")
     std.sys.Env.TestControl.set("DEADBOLT_PASSWORD", "init-pass-1")
     std.sys.Stdio.CaptureControl.clear_stdout()
@@ -269,7 +269,7 @@ test "dv_handoff_store_roundtrip_and_corrupt" {
 }
 
 test "dv_list_revoke_handoff_apply" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
