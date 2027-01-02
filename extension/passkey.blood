@@ -40,8 +40,8 @@ pub struct PendingWebAuthn {
 pub enum WebAuthnEffect {
     SaveLocal { tag: str, archive: str }
     SaveRestore { tag: str, archive: str }
-    SaveRollbackMarker { archive: str }
-    ClearRollbackMarker
+    SaveRollbackMarker { tag: str, archive: str }
+    ClearRollbackMarker { tag: str }
     ReplyTab { tab_id: i64, msg: str, tag: str }
     ClearSession { tab_id: i64, call_id: u64 }
     ClearBadge { tab_id: i64, call_id: u64 }
@@ -151,7 +151,7 @@ pub fn is_pending_local_save(s: State, tag: str) -> bool {
     false
 }
 
-pub fn on_local_save_ack(mut s: State, r: Reply) {
+pub fn on_local_save_ack(mut s: State, r: Reply, mut c: web.Cmds<Msg>) {
     let kept: Vec<PendingLocalSave> = []
     let matched: Option<PendingLocalSave> = .None
     for p in s.pending_local_saves {
@@ -168,21 +168,40 @@ pub fn on_local_save_ack(mut s: State, r: Reply) {
             s.archive = entry.archive
             s.archive_acked_seq = entry.seq
         }
+        sync_resume_if_needed(mut s, mut c)
     } else {
         let why = if !r.error.is_empty() { r.error } else { "storage write failed" }
         toast_err(mut s, "Could not save the vault: ${why}")
     }
 }
 
-/// True while a WebAuthn storage write or durable rollback restore is in flight.
-/// All other vault mutations and `persist` calls serialize/defer while this is true.
+/// True while ANY WebAuthn write, durable rollback restore, marker update/clear, cancelled
+/// WebAuthn write, unresolved dirty rollback, or local archive write is in flight.
+/// All vault mutations, `persist`, `ResetConfirm`, and sync pump/start serialize behind this.
 pub fn webauthn_busy(s: State) -> bool {
-    !s.pending_webauthn.tag.is_empty() || !s.pending_restore_tag.is_empty()
+    !s.pending_webauthn.tag.is_empty()
+        || !s.pending_restore_tag.is_empty()
+        || !s.pending_marker_tag.is_empty()
+        || !s.cancelled_webauthn_tags.is_empty()
+        || s.rollback_dirty
+        || !s.pending_local_saves.is_empty()
+}
+
+/// True while an active WebAuthn save, restore, or marker op is awaiting its storage ack.
+priv fn webauthn_op_in_flight(s: State) -> bool {
+    !s.pending_webauthn.tag.is_empty()
+        || !s.pending_restore_tag.is_empty()
+        || !s.pending_marker_tag.is_empty()
 }
 
 /// True when `tag` matches the in-flight durable rollback restore write.
 pub fn webauthn_is_restore_tag(s: State, tag: str) -> bool {
     !s.pending_restore_tag.is_empty() && s.pending_restore_tag == tag
+}
+
+/// True when `tag` matches the in-flight `KEY_WEBAUTHN_ROLLBACK` marker set/clear op.
+pub fn webauthn_is_marker_tag(s: State, tag: str) -> bool {
+    !s.pending_marker_tag.is_empty() && s.pending_marker_tag == tag
 }
 
 priv fn webauthn_matches_active(s: State, tab_id: i64, call_id: u64) -> bool {
@@ -222,6 +241,26 @@ priv fn webauthn_take_cancelled(mut s: State, tag: str) -> bool {
     found
 }
 
+/// Begins a tracked `SaveRollbackMarker` writing `archive` into `KEY_WEBAUTHN_ROLLBACK`.
+pub fn webauthn_start_save_marker(mut s: State, archive: str) -> WebAuthnEffect {
+    s.archive_write_seq += 1u64
+    let tag = "save.webauthn.marker.${s.archive_write_seq}"
+    s.pending_marker_tag = tag.clone()
+    s.pending_marker_kind = "save"
+    s.pending_marker_archive = archive.clone()
+    .SaveRollbackMarker { tag, archive: archive.clone() }
+}
+
+/// Begins a tracked `ClearRollbackMarker` removing `KEY_WEBAUTHN_ROLLBACK`.
+pub fn webauthn_start_clear_marker(mut s: State) -> WebAuthnEffect {
+    s.archive_write_seq += 1u64
+    let tag = "clear.webauthn.marker.${s.archive_write_seq}"
+    s.pending_marker_tag = tag.clone()
+    s.pending_marker_kind = "clear"
+    s.pending_marker_archive = ""
+    .ClearRollbackMarker { tag }
+}
+
 /// Begins a tracked `SaveRestore` writing `archive` back into `KEY_ARCHIVE`.
 pub fn webauthn_start_restore(mut s: State, archive: str) -> WebAuthnEffect {
     s.archive_write_seq += 1u64
@@ -231,6 +270,112 @@ pub fn webauthn_start_restore(mut s: State, archive: str) -> WebAuthnEffect {
     s.pending_restore_seq = seq
     s.pending_restore_archive = archive.clone()
     .SaveRestore { tag, archive: archive.clone() }
+}
+
+/// Emits the success reply, conditional cleanup, close, and sync for a confirmed WebAuthn save.
+priv fn webauthn_complete_success(mut s: State, pw: PendingWebAuthn) -> Vec<WebAuthnEffect> {
+    if pw.seq > s.archive_acked_seq {
+        s.archive = pw.archive.clone()
+        s.archive_acked_seq = pw.seq
+    }
+    let matches_active = webauthn_matches_active(s, pw.tab_id, pw.call_id)
+    let out: Vec<WebAuthnEffect> = []
+    refresh_items(mut s)
+    toast(mut s, pw.done_toast)
+    if pw.tab_id >= 0i64 {
+        out.push(.ReplyTab { tab_id: pw.tab_id, msg: pw.reply_ok.clone(), tag: "webauthn.sent" })
+    }
+    if matches_active {
+        s.webauthn = WebAuthnAsk {}
+        s.passkeys = []
+        if pw.tab_id >= 0i64 {
+            out.push(.ClearSession { tab_id: pw.tab_id, call_id: pw.call_id })
+            out.push(.ClearBadge { tab_id: pw.tab_id, call_id: pw.call_id })
+        }
+        out.push(.Close { delay_ms: 600u64, tab_id: pw.tab_id, call_id: pw.call_id })
+    } else {
+        load_passkeys(mut s)
+    }
+    s.sync_again = false
+    out.push(.Sync)
+    out
+}
+
+/// Handles `chrome.storage.local` acknowledgement for `SaveRollbackMarker` and `ClearRollbackMarker`.
+priv fn webauthn_on_marker_ack(mut s: State, r: Reply) -> Vec<WebAuthnEffect> {
+    if s.pending_marker_tag.is_empty() || r.tag != s.pending_marker_tag { return [] }
+    let kind = s.pending_marker_kind.clone()
+    let marker_arc = s.pending_marker_archive.clone()
+    let held = s.pending_marker_reply.clone()
+    s.pending_marker_tag = ""
+    s.pending_marker_kind = ""
+    s.pending_marker_archive = ""
+    s.pending_marker_reply = PendingWebAuthn {}
+    if !held.tag.is_empty() {
+        if r.ok {
+            if kind == "clear" {
+                s.rollback_archive = ""
+                s.rollback_dirty = false
+            } else {
+                s.rollback_archive = marker_arc
+                s.rollback_dirty = false
+            }
+            return webauthn_complete_success(mut s, held)
+        }
+        // Fail closed: marker clear/update failed while a stale rollback marker may remain on disk.
+        // Do NOT report RP success, do NOT advance `s.archive`, and keep `rollback_dirty = true`!
+        s.rollback_dirty = true
+        webauthn_rollback_core(mut s)
+        let why = if !r.error.is_empty() { r.error } else { "rollback marker update failed" }
+        toast_err(mut s, "Could not finalize passkey durability: ${why}")
+        let matches_active = webauthn_matches_active(s, held.tab_id, held.call_id)
+        let out: Vec<WebAuthnEffect> = []
+        if held.tab_id >= 0i64 {
+            out.push(.ReplyTab {
+                tab_id: held.tab_id,
+                msg: webauthn_reply_err(held.ask, "NotAllowedError", "Deadbolt could not finalize passkey durability: ${why}"),
+                tag: "webauthn.err",
+            })
+        }
+        if matches_active {
+            s.webauthn = WebAuthnAsk {}
+            s.passkeys = []
+            if held.tab_id >= 0i64 {
+                out.push(.ClearSession { tab_id: held.tab_id, call_id: held.call_id })
+                out.push(.ClearBadge { tab_id: held.tab_id, call_id: held.call_id })
+            }
+        } else {
+            load_passkeys(mut s)
+        }
+        return out
+    }
+    if r.ok {
+        if kind == "clear" {
+            s.rollback_archive = ""
+            s.rollback_dirty = false
+            s.boot_reconciling = false
+            if !webauthn_busy(s) && s.sync_again && !s.key.is_empty() {
+                s.sync_again = false
+                return [.Sync]
+            }
+            return []
+        }
+        // Marker `save` succeeded: if all cancelled writes already settled while this marker write
+        // was in flight, immediately reconcile (`SaveRestore` if dirty, else `ClearRollbackMarker`).
+        if s.cancelled_webauthn_tags.is_empty() && !webauthn_op_in_flight(s) && !s.rollback_archive.is_empty() {
+            if s.rollback_dirty {
+                return [webauthn_start_restore(mut s, s.rollback_archive.clone())]
+            }
+            return [webauthn_start_clear_marker(mut s)]
+        }
+        return []
+    }
+    // Fail closed: keep `rollback_dirty = true` (and `boot_reconciling` intact if booting) so the
+    // write fence remains engaged until reconciliation succeeds.
+    s.rollback_dirty = true
+    let why = if !r.error.is_empty() { r.error } else { "storage write failed" }
+    toast_err(mut s, "Could not update vault rollback marker: ${why}")
+    []
 }
 
 /// Handles `chrome.storage.local.set` acknowledgement for an in-flight durable rollback restore.
@@ -246,20 +391,16 @@ priv fn webauthn_on_restore_ack(mut s: State, r: Reply) -> Vec<WebAuthnEffect> {
             s.archive = arc
             s.archive_acked_seq = seq
         }
-        let out: Vec<WebAuthnEffect> = []
-        s.rollback_dirty = false
         if s.cancelled_webauthn_tags.is_empty() {
-            s.rollback_archive = ""
-            out.push(.ClearRollbackMarker)
+            // Keep `rollback_archive` and `boot_reconciling` active until `ClearRollbackMarker`
+            // acknowledges `r.ok == true`!
+            return [webauthn_start_clear_marker(mut s)]
         }
-        if s.sync_again && !s.key.is_empty() {
-            s.sync_again = false
-            out.push(.Sync)
-        }
-        return out
+        s.rollback_dirty = false
+        return []
     }
-    // Keep `rollback_archive`, `rollback_dirty = true`, and `KEY_WEBAUTHN_ROLLBACK` intact so
-    // startup reconciliation or a subsequent operation repairs `KEY_ARCHIVE`.
+    // Fail closed: keep `rollback_archive`, `rollback_dirty = true`, `boot_reconciling`, and
+    // `KEY_WEBAUTHN_ROLLBACK` intact until restore and marker clear succeed.
     s.rollback_dirty = true
     let why = if !r.error.is_empty() { r.error } else { "storage write failed" }
     toast_err(mut s, "Could not restore the vault backup: ${why}")
@@ -341,9 +482,14 @@ priv fn webauthn_stage_persist(mut s: State, a: WebAuthnAsk, reply_ok: str, done
 /// Runs `makeCredential` and stages storage persistence; emits NO RP reply or Close until the
 /// `chrome.storage.local.set` acknowledgement arrives.
 pub fn webauthn_start_create(mut s: State) -> Vec<WebAuthnEffect> {
-    if webauthn_busy(s) { return [] }
-    if !s.pending_local_saves.is_empty() {
-        toast_err(mut s, "Saving vault; try again in a moment")
+    if webauthn_busy(s) {
+        if !s.pending_local_saves.is_empty() || !s.cancelled_webauthn_tags.is_empty() || s.rollback_dirty {
+            toast_err(mut s, "Saving vault; try again in a moment")
+        }
+        return []
+    }
+    if net_busy(s) {
+        toast_err(mut s, "Sync in progress; try again in a moment")
         return []
     }
     if s.key.is_empty() || !webauthn_live(s) || s.webauthn.kind != "create" { return [] }
@@ -381,9 +527,14 @@ pub fn webauthn_start_create(mut s: State) -> Vec<WebAuthnEffect> {
 /// Runs `getAssertion` (incrementing `sign_count`) and stages storage persistence; emits NO RP
 /// reply or Close until the `chrome.storage.local.set` acknowledgement arrives.
 pub fn webauthn_start_use(mut s: State, id: str) -> Vec<WebAuthnEffect> {
-    if webauthn_busy(s) { return [] }
-    if !s.pending_local_saves.is_empty() {
-        toast_err(mut s, "Saving vault; try again in a moment")
+    if webauthn_busy(s) {
+        if !s.pending_local_saves.is_empty() || !s.cancelled_webauthn_tags.is_empty() || s.rollback_dirty {
+            toast_err(mut s, "Saving vault; try again in a moment")
+        }
+        return []
+    }
+    if net_busy(s) {
+        toast_err(mut s, "Sync in progress; try again in a moment")
         return []
     }
     if s.key.is_empty() || !webauthn_live(s) || s.webauthn.kind != "get" { return [] }
@@ -426,6 +577,27 @@ pub fn webauthn_fallback(mut s: State) -> Vec<WebAuthnEffect> {
 /// `NotAllowedError`, clears session/badge conditionally on `(tab_id, call_id)`, and records the
 /// tag so any late storage ack is reconciled without emitting a second RP reply.
 pub fn webauthn_abort_on_lock(mut s: State) -> Vec<WebAuthnEffect> {
+    if !s.pending_marker_reply.tag.is_empty() {
+        let held = s.pending_marker_reply.clone()
+        s.pending_marker_reply = PendingWebAuthn {}
+        s.rollback_dirty = true
+        let snap = if s.archive.is_empty() { EMPTY_ARCHIVE } else { s.archive.clone() }
+        let _ = core_load(mut s.core, mut s.rand, now_u64(s), snap)
+        let matches_active = webauthn_matches_active(s, held.tab_id, held.call_id)
+        let out: Vec<WebAuthnEffect> = []
+        if held.tab_id >= 0i64 {
+            out.push(.ReplyTab {
+                tab_id: held.tab_id,
+                msg: webauthn_reply_err(held.ask, "NotAllowedError", "Deadbolt was locked before finalizing the passkey"),
+                tag: "webauthn.err",
+            })
+            if matches_active {
+                out.push(.ClearSession { tab_id: held.tab_id, call_id: held.call_id })
+                out.push(.ClearBadge { tab_id: held.tab_id, call_id: held.call_id })
+            }
+        }
+        return out
+    }
     if s.pending_webauthn.tag.is_empty() { return [] }
     let pw = s.pending_webauthn.clone()
     s.pending_webauthn = PendingWebAuthn {}
@@ -437,8 +609,8 @@ pub fn webauthn_abort_on_lock(mut s: State) -> Vec<WebAuthnEffect> {
     }
     let matches_active = webauthn_matches_active(s, pw.tab_id, pw.call_id)
     let out: Vec<WebAuthnEffect> = []
-    if !s.rollback_archive.is_empty() {
-        out.push(.SaveRollbackMarker { archive: s.rollback_archive.clone() })
+    if !s.rollback_archive.is_empty() && s.pending_marker_tag.is_empty() {
+        out.push(webauthn_start_save_marker(mut s, s.rollback_archive.clone()))
     }
     if pw.tab_id >= 0i64 {
         out.push(.ReplyTab {
@@ -462,6 +634,9 @@ pub fn webauthn_abort_on_lock(mut s: State) -> Vec<WebAuthnEffect> {
 /// write dirtied `KEY_ARCHIVE`, discards the RP success reply, emits an RP error and UI toast,
 /// and NEVER closes.
 pub fn webauthn_on_save_ack(mut s: State, r: Reply) -> Vec<WebAuthnEffect> {
+    if webauthn_is_marker_tag(s, r.tag) {
+        return webauthn_on_marker_ack(mut s, r)
+    }
     if webauthn_is_restore_tag(s, r.tag) {
         return webauthn_on_restore_ack(mut s, r)
     }
@@ -471,18 +646,17 @@ pub fn webauthn_on_save_ack(mut s: State, r: Reply) -> Vec<WebAuthnEffect> {
             if s.rollback_archive.is_empty() && !s.archive.is_empty() {
                 s.rollback_archive = s.archive.clone()
             }
-            // Reconcile immediately only if no newer WebAuthn save or restore is in flight;
-            // otherwise keep `rollback_archive` + `rollback_dirty = true` armed so if the newer
-            // request fails (or the popup closes), `KEY_ARCHIVE` is still restored.
-            if !webauthn_busy(s) && !s.rollback_archive.is_empty() {
+            // Reconcile immediately only once no active save/restore/marker op or other cancelled
+            // write is still in flight; otherwise keep `rollback_archive` + `rollback_dirty = true`
+            // armed so reconciliation runs as soon as the in-flight op finishes.
+            if !webauthn_op_in_flight(s) && s.cancelled_webauthn_tags.is_empty() && !s.rollback_archive.is_empty() {
                 return [webauthn_start_restore(mut s, s.rollback_archive.clone())]
             }
             return []
         }
-        // Cancelled write failed to land; clear marker only if nothing else dirtied storage.
-        if !s.rollback_dirty && s.cancelled_webauthn_tags.is_empty() && !webauthn_busy(s) && !s.rollback_archive.is_empty() {
-            s.rollback_archive = ""
-            return [.ClearRollbackMarker]
+        // Cancelled write failed to land; clear marker only once no other write is in flight or dirty.
+        if !s.rollback_dirty && s.cancelled_webauthn_tags.is_empty() && !webauthn_op_in_flight(s) && !s.rollback_archive.is_empty() {
+            return [webauthn_start_clear_marker(mut s)]
         }
         return []
     }
@@ -491,48 +665,21 @@ pub fn webauthn_on_save_ack(mut s: State, r: Reply) -> Vec<WebAuthnEffect> {
     s.pending_webauthn = PendingWebAuthn {}
     let matches_active = webauthn_matches_active(s, pw.tab_id, pw.call_id)
     if r.ok {
-        if pw.seq > s.archive_acked_seq {
-            s.archive = pw.archive.clone()
-            s.archive_acked_seq = pw.seq
-        }
-        let out: Vec<WebAuthnEffect> = []
         if !s.rollback_archive.is_empty() {
-            s.rollback_dirty = false
+            // Hold RP success / cleanup / Close until KEY_WEBAUTHN_ROLLBACK clear or update acks!
+            s.pending_marker_reply = pw.clone()
             if s.cancelled_webauthn_tags.is_empty() {
-                s.rollback_archive = ""
-                out.push(.ClearRollbackMarker)
-            } else {
-                // Another older cancelled save is still in flight; advance the rollback target so
-                // a late ack restores this confirmed save instead of regressing.
-                s.rollback_archive = pw.archive.clone()
-                out.push(.SaveRollbackMarker { archive: pw.archive.clone() })
+                return [webauthn_start_clear_marker(mut s)]
             }
+            return [webauthn_start_save_marker(mut s, pw.archive.clone())]
         }
-        refresh_items(mut s)
-        toast(mut s, pw.done_toast)
-        if pw.tab_id >= 0i64 {
-            out.push(.ReplyTab { tab_id: pw.tab_id, msg: pw.reply_ok, tag: "webauthn.sent" })
-        }
-        if matches_active {
-            s.webauthn = WebAuthnAsk {}
-            s.passkeys = []
-            if pw.tab_id >= 0i64 {
-                out.push(.ClearSession { tab_id: pw.tab_id, call_id: pw.call_id })
-                out.push(.ClearBadge { tab_id: pw.tab_id, call_id: pw.call_id })
-            }
-            out.push(.Close { delay_ms: 600u64, tab_id: pw.tab_id, call_id: pw.call_id })
-        } else {
-            load_passkeys(mut s)
-        }
-        s.sync_again = false
-        out.push(.Sync)
-        return out
+        return webauthn_complete_success(mut s, pw)
     }
     webauthn_rollback_core(mut s)
     let why = if !r.error.is_empty() { r.error } else { "storage write failed" }
     toast_err(mut s, "Could not save the vault: ${why}")
     let out: Vec<WebAuthnEffect> = []
-    if !s.rollback_archive.is_empty() && s.rollback_dirty && s.pending_restore_tag.is_empty() {
+    if !s.rollback_archive.is_empty() && s.rollback_dirty && !webauthn_op_in_flight(s) {
         out.push(webauthn_start_restore(mut s, s.rollback_archive.clone()))
     }
     if pw.tab_id >= 0i64 {
@@ -573,17 +720,19 @@ pub fn webauthn_emit(mut s: State, effects: Vec<WebAuthnEffect>, mut c: web.Cmds
                 j.s(KEY_ARCHIVE, archive)
                 ask_set(mut c, "local", j.done(), tag)
             },
-            .SaveRollbackMarker { archive } => {
+            .SaveRollbackMarker { tag, archive } => {
                 let j = Jo.new()
                 j.s(KEY_WEBAUTHN_ROLLBACK, archive)
-                ask_set(mut c, "local", j.done(), "save.webauthn.rollback_marker")
+                ask_set(mut c, "local", j.done(), tag)
             },
-            .ClearRollbackMarker => ask_remove(mut c, "local", [KEY_WEBAUTHN_ROLLBACK], "webauthn.rollback.clear"),
+            .ClearRollbackMarker { tag } => ask_remove(mut c, "local", [KEY_WEBAUTHN_ROLLBACK], tag),
             .ReplyTab { tab_id, msg, tag } => ask_tab_send(mut c, tab_id, msg, tag),
             .ClearSession { tab_id, call_id } => ask_webauthn_clear_session(mut c, tab_id, call_id),
             .ClearBadge { tab_id, call_id } => ask_webauthn_clear_badge(mut c, tab_id, call_id),
             .Close { delay_ms, tab_id, call_id } => ask_webauthn_close(mut c, delay_ms, tab_id, call_id),
-            .Sync => sync_request(mut s, mut c),
+            .Sync => if !webauthn_busy(s) {
+                if net_busy(s) { net_pump(mut s, mut c) } else { sync_request(mut s, mut c) }
+            },
         }
     }
 }

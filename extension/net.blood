@@ -21,7 +21,13 @@ pub fn net_listen(s: State, mut sub: web.Subs<Msg>) {
 pub fn net_busy(s: State) -> bool { s.net_next >= 0i64 }
 
 /// Drains the device's socket actions and schedules its next tick.
+/// Pauses while `webauthn_busy(s)` (unless pairing) so sync never advertises tentative passkey
+/// deltas or mutates `MemoryVolume` mid-WebAuthn.
 pub fn net_pump(mut s: State, mut c: web.Cmds<Msg>) {
+    if webauthn_busy(s) && !s.pair.active {
+        s.sync_again = true
+        return
+    }
     let poll: NetPoll = match core_net_poll(mut s.core, mut s.rand, now_u64(s)) {
         .Ok(p) => p,
         .Err(e) => {
@@ -54,6 +60,10 @@ pub fn net_pump(mut s: State, mut c: web.Cmds<Msg>) {
 }
 
 pub fn net_event(mut s: State, kind: str, text: str, bin: [u8], mut c: web.Cmds<Msg>) {
+    if webauthn_busy(s) && !s.pair.active {
+        s.sync_again = true
+        return
+    }
     match core_net_event(mut s.core, mut s.rand, now_u64(s), kind, text, bin) {
         .Ok(_) => (),
         .Err(e) => s.net.error = e,
@@ -80,6 +90,18 @@ pub fn sync_request(mut s: State, mut c: web.Cmds<Msg>) {
     if s.key.is_empty() { return }
     s.want_sync = true
     c.clock("now")
+}
+
+/// Resumes a deferred or paused sync once `webauthn_busy(s)` clears.
+pub fn sync_resume_if_needed(mut s: State, mut c: web.Cmds<Msg>) {
+    if webauthn_busy(s) || s.key.is_empty() { return }
+    if net_busy(s) {
+        s.sync_again = false
+        net_pump(mut s, mut c)
+    } else if s.sync_again {
+        s.sync_again = false
+        sync_request(mut s, mut c)
+    }
 }
 
 /// Runs work that waited for the clock.

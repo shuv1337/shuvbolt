@@ -180,6 +180,13 @@ pub struct State {
     pub pending_restore_tag: str = ""
     pub pending_restore_seq: u64 = 0u64
     pub pending_restore_archive: str = ""
+    /// Non-empty while a `SaveRollbackMarker` or `ClearRollbackMarker` write is in flight.
+    pub pending_marker_tag: str = ""
+    pub pending_marker_kind: str = ""
+    pub pending_marker_archive: str = ""
+    /// Held WebAuthn completion waiting for `KEY_WEBAUTHN_ROLLBACK` clear/update ack before
+    /// reporting success to the RP or closing the popup.
+    pub pending_marker_reply: PendingWebAuthn = PendingWebAuthn {}
     pub boot_reconciling: bool = false
     pub passkeys: Vec<PasskeyRow> = []
 

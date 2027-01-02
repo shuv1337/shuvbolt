@@ -30,7 +30,10 @@
     calls.set(id, setTimeout(() => answer({ id, ok: false, error: { name: "NotAllowedError" } }), ms));
     try {
       chrome.runtime.sendMessage({ bw: "webauthn", id, kind: op, options: payload }).then(
-        (r) => { if (r?.fallback) answer({ id, fallback: true }); },
+        (r) => {
+          if (r?.fallback) answer({ id, fallback: true });
+          else if (r?.error) answer({ id, ok: false, error: r.error });
+        },
         () => answer({ id, fallback: true }),
       );
     } catch { answer({ id, fallback: true }); }

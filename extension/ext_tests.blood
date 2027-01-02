@@ -407,9 +407,19 @@ priv fn has_rollback_marker(effs: [WebAuthnEffect]) -> bool {
     false
 }
 
+priv fn first_save_marker_tag(effs: [WebAuthnEffect]) -> str {
+    for e in effs { if e is .SaveRollbackMarker { tag, .. } { return tag.clone() } }
+    ""
+}
+
 priv fn has_clear_rollback_marker(effs: [WebAuthnEffect]) -> bool {
-    for e in effs { if e is .ClearRollbackMarker { return true } }
+    for e in effs { if e is .ClearRollbackMarker { .. } { return true } }
     false
+}
+
+priv fn first_clear_marker_tag(effs: [WebAuthnEffect]) -> str {
+    for e in effs { if e is .ClearRollbackMarker { tag } { return tag.clone() } }
+    ""
 }
 
 priv fn has_clear_session(effs: [WebAuthnEffect]) -> bool {
@@ -643,22 +653,29 @@ test "webauthn fences PasskeyFallback, Lock with late ack, and newer request B w
     let tag_b = first_save_tag(e_b.view_of())
     assert !tag_b.is_empty() && s.pending_webauthn.call_id == 42u64
     let abort_effs = webauthn_abort_on_lock(mut s)
-    assert has_rollback_marker(abort_effs.view_of())
+    let mtag = first_save_marker_tag(abort_effs.view_of())
+    assert has_rollback_marker(abort_effs.view_of()) && !mtag.is_empty()
     assert has_reply(abort_effs.view_of()) && !has_close(abort_effs.view_of())
     assert first_reply_msg(abort_effs.view_of()).contains("\"id\":42") && first_reply_msg(abort_effs.view_of()).contains("\"ok\":false")
     assert has_clear_session(abort_effs.view_of()) && clear_session_call_id(abort_effs.view_of()) == 42u64
     assert has_clear_badge(abort_effs.view_of()) && clear_badge_call_id(abort_effs.view_of()) == 42u64
     lock_clear_state(mut s)
     assert s.pending_webauthn.tag.is_empty() && webauthn_is_cancelled_tag(s, tag_b)
-    assert s.rollback_archive == arc_before_b
+    assert s.rollback_archive == arc_before_b && s.pending_marker_tag == mtag && webauthn_busy(s)
+    // Marker save acks ok; webauthn_busy stays true while cancelled tag_b is still in flight.
+    assert webauthn_on_save_ack(mut s, Reply { tag: mtag, ok: true, error: "", rand: "", now: 2190i64, value: "{}" }).is_empty()
+    assert s.pending_marker_tag.is_empty() && webauthn_busy(s)
     // (b.1) Late ok ack after Lock with no newer pending write reconciles storage via SaveRestore (no RP reply/Close).
     let late_e = webauthn_on_save_ack(mut s, Reply { tag: tag_b.clone(), ok: true, error: "", rand: "", now: 2200i64, value: "{}" })
     let rtag = first_restore_tag(late_e.view_of())
     assert late_e.len() == 1u64 && !rtag.is_empty() && first_restore_archive(late_e.view_of()) == arc_before_b
     assert !has_reply(late_e.view_of()) && !has_close(late_e.view_of()) && s.archive == arc_before_b && !webauthn_is_cancelled_tag(s, tag_b)
-    // Restore ack clears the durable rollback marker.
+    // Restore ack emits ClearRollbackMarker; rollback_archive & busy stay active until marker clear acks ok!
     let done_r = webauthn_on_save_ack(mut s, Reply { tag: rtag, ok: true, error: "", rand: "", now: 2210i64, value: "{}" })
-    assert has_clear_rollback_marker(done_r.view_of()) && s.rollback_archive.is_empty() && !s.rollback_dirty
+    let cmtag = first_clear_marker_tag(done_r.view_of())
+    assert has_clear_rollback_marker(done_r.view_of()) && !cmtag.is_empty() && webauthn_busy(s) && !s.rollback_archive.is_empty()
+    let done_cm = webauthn_on_save_ack(mut s, Reply { tag: cmtag, ok: true, error: "", rand: "", now: 2220i64, value: "{}" })
+    assert done_cm.is_empty() && s.rollback_archive.is_empty() && !s.rollback_dirty && !webauthn_busy(s)
 }
 
 test "astra #6: serialize vault mutations, sync, and persist while WebAuthn save or restore is in flight" {
@@ -718,21 +735,27 @@ test "astra #6: serialize vault mutations, sync, and persist while WebAuthn save
     assert items_after.len() == 1u64 && items_after[0u64].id == seed_id
     assert (core_passkeys(mut s.core, mut s.rand, 2200u64, "https://github.com", "github.com").ok() ?? [PasskeyRow {}]).is_empty()
 
-    // 6. Non-WebAuthn persist advances s.archive STRICTLY on ack, and an older ack NEVER regresses s.archive.
+    // 6. Non-WebAuthn persist serializes behind pending_local_saves, advances s.archive STRICTLY on ack,
+    // and an older out-of-order ack NEVER regresses s.archive.
     let _ = core_add(mut s.core, mut s.rand, 2300u64, ItemInput {
         template: "login", title: "Item1", username: "a", password: "1", url: "https://a.test", tags: [],
     })
     let c_p1 = web.Cmds.new<Msg>()
     persist(mut s, mut c_p1)
-    assert c_p1.host_count() == 1u64 && s.archive == orig_arc && s.pending_local_saves.len() == 1u64
+    assert c_p1.host_count() == 1u64 && s.archive == orig_arc && s.pending_local_saves.len() == 1u64 && webauthn_busy(s)
+    // A second persist while p1 is still in flight is serialized (blocked by webauthn_busy).
+    let c_p_blocked = web.Cmds.new<Msg>()
+    persist(mut s, mut c_p_blocked)
+    assert c_p_blocked.host_count() == 0u64 && s.pending_local_saves.len() == 1u64
     let tag_p1 = s.pending_local_saves[0u64].tag.clone()
     let arc_p1 = s.pending_local_saves[0u64].archive.clone()
 
     let _ = core_add(mut s.core, mut s.rand, 2400u64, ItemInput {
         template: "login", title: "Item2", username: "b", password: "2", url: "https://b.test", tags: [],
     })
+    let arc_p2_raw = core_save(mut s.core, mut s.rand, 2400u64).ok() ?? ""
     let c_p2 = web.Cmds.new<Msg>()
-    persist(mut s, mut c_p2)
+    stage_local_archive_write(mut s, arc_p2_raw, mut c_p2)
     assert c_p2.host_count() == 1u64 && s.archive == orig_arc && s.pending_local_saves.len() == 2u64
     let tag_p2 = s.pending_local_saves[1u64].tag.clone()
     let arc_p2 = s.pending_local_saves[1u64].archive.clone()
@@ -745,7 +768,7 @@ test "astra #6: serialize vault mutations, sync, and persist while WebAuthn save
     // Older write p1 acks late -> MUST NOT regress s.archive back to arc_p1!
     let c_ack1 = web.Cmds.new<Msg>()
     on(mut s, .Bridge("{\"tag\":\"$tag_p1\",\"ok\":true,\"rand\":\"cd\",\"now\":2600,\"value\":{}}"), mut c_ack1)
-    assert s.archive == arc_p2 && s.pending_local_saves.is_empty()
+    assert s.archive == arc_p2 && s.pending_local_saves.is_empty() && !webauthn_busy(s)
 
     // 7. Mutations & persist are ALSO blocked while a durable rollback restore is in flight.
     let _ = webauthn_start_restore(mut s, orig_arc.clone())
@@ -755,7 +778,7 @@ test "astra #6: serialize vault mutations, sync, and persist while WebAuthn save
     assert c_blocked_per.host_count() == 0u64
 }
 
-test "astra #7a: cancelled A -> B starts -> A late ok ack -> B fails STILL restores archive_0" {
+test "astra #7a: cancelled A reconciliation, marker ack gating, and fail-closed marker error" {
     let (s, cr) = tstate_unlocked(true)
     let arc0 = s.archive.clone()
 
@@ -768,67 +791,85 @@ test "astra #7a: cancelled A -> B starts -> A late ok ack -> B fails STILL resto
     let tag_a = first_save_tag(e_a.view_of())
     assert !tag_a.is_empty() && s.archive == arc0
 
-    // 2. Lock cancels A -> rolls back s.core to arc0, records tag_a, persists KEY_WEBAUTHN_ROLLBACK = arc0.
+    // 2. Lock cancels A -> rolls back s.core to arc0, records tag_a, emits tracked SaveRollbackMarker.
     let abort_a = webauthn_abort_on_lock(mut s)
-    assert has_rollback_marker(abort_a.view_of()) && s.rollback_archive == arc0
+    let mtag_a = first_save_marker_tag(abort_a.view_of())
+    assert !mtag_a.is_empty() && s.rollback_archive == arc0 && s.pending_marker_tag == mtag_a
     lock_clear_state(mut s)
-    assert s.rollback_archive == arc0 && webauthn_is_cancelled_tag(s, tag_a)
+    assert s.rollback_archive == arc0 && webauthn_is_cancelled_tag(s, tag_a) && webauthn_busy(s)
 
-    // 3. User unlocks interactively again (with clean arc0) and starts newer request B.
+    // 3. User unlocks interactively again; while tag_a / marker is still in flight, new WebAuthn B is FENCED!
     s.unlock_password = "pw-for-tests"
     s.unlock_secret = cr.secret_key.clone()
     let c_un = web.Cmds.new<Msg>()
     on(mut s, .Run(.Unlock), mut c_un)
-    assert s.user_verified && s.archive == arc0 && s.rollback_archive == arc0
+    assert s.user_verified && s.archive == arc0 && webauthn_busy(s)
     s.tab_id = 7i64
     s.tab_url = "https://github.com/login"
     s.webauthn = WebAuthnAsk {
         id: 72u64, kind: "create", origin: "https://github.com", ts: 2100i64,
         options: WebAuthnOptions { rp_id: "github.com", rp_name: "GitHub", user_id: "BAUG", user_name: "bob", challenge: "Y2hhbGxlbmdl" },
     }
-    let e_b = webauthn_start_create(mut s)
-    let tag_b = first_save_tag(e_b.view_of())
-    assert !tag_b.is_empty()
+    assert webauthn_start_create(mut s).is_empty()
 
-    // 4. A's late r.ok == true arrives WHILE B is pending:
-    // MUST NOT clobber B, MUST arm rollback_dirty=true and retain rollback_archive == arc0!
-    let e_late_a = webauthn_on_save_ack(mut s, Reply { tag: tag_a, ok: true, error: "", rand: "", now: 2150i64, value: "{}" })
-    assert e_late_a.is_empty() && s.rollback_dirty && s.rollback_archive == arc0
-    assert s.pending_webauthn.tag == tag_b
+    // 4. A's late r.ok == true arrives BEFORE marker mtag_a acks -> marks rollback_dirty=true and waits for mtag_a.
+    assert webauthn_on_save_ack(mut s, Reply { tag: tag_a, ok: true, error: "", rand: "", now: 2150i64, value: "{}" }).is_empty()
+    assert s.rollback_dirty && s.cancelled_webauthn_tags.is_empty() && s.pending_marker_tag == mtag_a
 
-    // 5. B FAILS (r.ok == false) -> reducer MUST STILL emit SaveRestore restoring arc0 to KEY_ARCHIVE!
-    let e_fail_b = webauthn_on_save_ack(mut s, Reply { tag: tag_b, ok: false, error: "quota", rand: "", now: 2200i64, value: "null" })
-    let rtag = first_restore_tag(e_fail_b.view_of())
-    assert !rtag.is_empty() && first_restore_archive(e_fail_b.view_of()) == arc0
-    assert !has_close(e_fail_b.view_of()) && !has_clear_rollback_marker(e_fail_b.view_of())
+    // 5. Marker mtag_a acks ok -> IMMEDIATELY starts SaveRestore(arc0)!
+    let e_m_ack = webauthn_on_save_ack(mut s, Reply { tag: mtag_a, ok: true, error: "", rand: "", now: 2160i64, value: "{}" })
+    let rtag = first_restore_tag(e_m_ack.view_of())
+    assert !rtag.is_empty() && first_restore_archive(e_m_ack.view_of()) == arc0
     assert s.pending_restore_tag == rtag && s.rollback_archive == arc0
 
-    // 6. If restore fails once, rollback marker MUST remain armed (no ClearRollbackMarker).
+    // 6. If restore fails once, rollback_dirty and webauthn_busy MUST remain true (no ClearRollbackMarker).
     let e_rfail = webauthn_on_save_ack(mut s, Reply { tag: rtag, ok: false, error: "io err", rand: "", now: 2250i64, value: "null" })
-    assert !has_clear_rollback_marker(e_rfail.view_of()) && s.rollback_archive == arc0 && s.rollback_dirty
+    assert !has_clear_rollback_marker(e_rfail.view_of()) && s.rollback_archive == arc0 && s.rollback_dirty && webauthn_busy(s)
 
-    // 7. When a subsequent restore succeeds, rollback marker is cleared.
+    // 7. When a subsequent restore succeeds, ClearRollbackMarker is emitted; busy stays true until marker clear acks!
     let e_r2 = webauthn_start_restore(mut s, arc0.clone())
     let r2_list: Vec<WebAuthnEffect> = [e_r2]
     let rtag2 = first_restore_tag(r2_list.view_of())
     let e_rok = webauthn_on_save_ack(mut s, Reply { tag: rtag2, ok: true, error: "", rand: "", now: 2300i64, value: "{}" })
-    assert has_clear_rollback_marker(e_rok.view_of()) && s.rollback_archive.is_empty() && !s.rollback_dirty
+    let cmtag = first_clear_marker_tag(e_rok.view_of())
+    assert !cmtag.is_empty() && webauthn_busy(s) && !s.rollback_archive.is_empty()
+    assert webauthn_on_save_ack(mut s, Reply { tag: cmtag, ok: true, error: "", rand: "", now: 2310i64, value: "{}" }).is_empty()
+    assert s.rollback_archive.is_empty() && !s.rollback_dirty && !webauthn_busy(s)
 
-    // 8. Sibling case: if B SUCCEEDS after A's late ack, B supersedes rollback_archive and clears KEY_WEBAUTHN_ROLLBACK.
+    // 8. Finding #2 (Marker ack gating on B): when rollback_archive is present and B's SaveLocal succeeds,
+    // B MUST hold RP success / Close until ClearRollbackMarker acks ok!
+    // 8a. Marker clear FAILS -> fail-closed: ZERO RP success, ZERO Close, s.archive unchanged, rollback_dirty=true!
     s.rollback_archive = arc0.clone()
-    s.rollback_dirty = true
     s.webauthn = WebAuthnAsk {
         id: 73u64, kind: "create", origin: "https://github.com", ts: 2350i64,
         options: WebAuthnOptions { rp_id: "github.com", rp_name: "GitHub", user_id: "BwgJ", user_name: "carol", challenge: "Y2hhbGxlbmdl" },
     }
-    let e_c = webauthn_start_create(mut s)
-    let tag_c = first_save_tag(e_c.view_of())
-    let e_cok = webauthn_on_save_ack(mut s, Reply { tag: tag_c, ok: true, error: "", rand: "", now: 2400i64, value: "{}" })
-    assert has_clear_rollback_marker(e_cok.view_of()) && s.rollback_archive.is_empty() && !s.rollback_dirty
-    assert s.archive != arc0
+    let e_c1 = webauthn_start_create(mut s)
+    let tag_c1 = first_save_tag(e_c1.view_of())
+    let e_c1_ack = webauthn_on_save_ack(mut s, Reply { tag: tag_c1, ok: true, error: "", rand: "", now: 2360i64, value: "{}" })
+    let cm_fail_tag = first_clear_marker_tag(e_c1_ack.view_of())
+    assert !cm_fail_tag.is_empty() && !has_reply(e_c1_ack.view_of()) && !has_close(e_c1_ack.view_of()) && s.archive == arc0
+    let e_cm_fail = webauthn_on_save_ack(mut s, Reply { tag: cm_fail_tag, ok: false, error: "marker io", rand: "", now: 2370i64, value: "null" })
+    assert !has_close(e_cm_fail.view_of()) && first_reply_msg(e_cm_fail.view_of()).contains("\"ok\":false")
+    assert s.archive == arc0 && s.rollback_dirty && webauthn_busy(s)
+
+    // 8b. Marker clear SUCCEEDS -> advances s.archive to D, clears rollback_archive, and releases held RP reply + Close!
+    s.rollback_dirty = false
+    s.webauthn = WebAuthnAsk {
+        id: 74u64, kind: "create", origin: "https://github.com", ts: 2400i64,
+        options: WebAuthnOptions { rp_id: "github.com", rp_name: "GitHub", user_id: "CgsM", user_name: "dave", challenge: "Y2hhbGxlbmdl" },
+    }
+    let e_d = webauthn_start_create(mut s)
+    let tag_d = first_save_tag(e_d.view_of())
+    let e_d_ack = webauthn_on_save_ack(mut s, Reply { tag: tag_d, ok: true, error: "", rand: "", now: 2410i64, value: "{}" })
+    let cm_ok_tag = first_clear_marker_tag(e_d_ack.view_of())
+    assert !cm_ok_tag.is_empty() && !has_reply(e_d_ack.view_of()) && !has_close(e_d_ack.view_of()) && s.archive == arc0
+    let e_cm_ok = webauthn_on_save_ack(mut s, Reply { tag: cm_ok_tag, ok: true, error: "", rand: "", now: 2420i64, value: "{}" })
+    assert has_reply(e_cm_ok.view_of()) && first_reply_msg(e_cm_ok.view_of()).contains("\"ok\":true")
+    assert has_close(e_cm_ok.view_of()) && s.rollback_archive.is_empty() && !s.rollback_dirty && s.archive != arc0
 }
 
-test "astra #7b: startup boot.local with KEY_WEBAUTHN_ROLLBACK reconciles KEY_ARCHIVE before unlock" {
+test "astra #7b: startup boot.local reconciles KEY_ARCHIVE + marker clear before unlock and fails closed on error" {
     // Build clean archive_0 (0 passkeys) and dirty archive_dirty (1 passkey that was cancelled).
     let (src, cr) = tstate_unlocked(true)
     let arc0 = src.archive.clone()
@@ -837,43 +878,71 @@ test "astra #7b: startup boot.local with KEY_WEBAUTHN_ROLLBACK reconciles KEY_AR
     let arc_dirty = core_save(mut src.core, mut src.rand, 1500u64).ok() ?? ""
     assert arc_dirty != arc0
 
-    // Boot a fresh popup where chrome.storage.local has dirty `archive` + `webauthn_rollback = arc0`.
+    let boot_local_msg = {
+        let bl = Jo.new()
+        bl.s("tag", "boot.local")
+        bl.b("ok", true)
+        bl.s("rand", "ab")
+        bl.i("now", 2000i64)
+        let lv = Jo.new()
+        lv.s(KEY_ARCHIVE, arc_dirty.clone())
+        lv.s(KEY_WEBAUTHN_ROLLBACK, arc0.clone())
+        lv.s(KEY_VAULT_NAME, "Personal")
+        bl.raw("value", lv.done())
+        bl.done()
+    }
+
+    // Subcase 1: Happy path — MUST wait for BOTH SaveRestore AND ClearRollbackMarker before unlocking!
     let s = State {}
     s.rand = tpool()
     let c_local = web.Cmds.new<Msg>()
-    let bl = Jo.new()
-    bl.s("tag", "boot.local")
-    bl.b("ok", true)
-    bl.s("rand", "ab")
-    bl.i("now", 2000i64)
-    let lv = Jo.new()
-    lv.s(KEY_ARCHIVE, arc_dirty)
-    lv.s(KEY_WEBAUTHN_ROLLBACK, arc0)
-    lv.s(KEY_VAULT_NAME, "Personal")
-    bl.raw("value", lv.done())
-    on(mut s, .Bridge(bl.done()), mut c_local)
-
-    // Startup MUST immediately emit SaveRestore(arc0), hold boot_reconciling=true, and stay on Loading.
+    on(mut s, .Bridge(boot_local_msg.clone()), mut c_local)
     assert c_local.host_count() == 1u64
-    assert s.boot_reconciling && !s.pending_restore_tag.is_empty()
-    assert s.archive == arc0 && s.screen == .Loading
+    assert s.boot_reconciling && !s.pending_restore_tag.is_empty() && s.archive == arc0 && s.screen == .Loading
     let rtag = s.pending_restore_tag.clone()
 
-    // Even after boot.tab and boot.session arrive, popup MUST NOT unlock until restore acks!
     let c_rest = web.Cmds.new<Msg>()
     on(mut s, .Bridge("{\"tag\":\"boot.tab\",\"ok\":true,\"rand\":\"cd\",\"now\":2000,\"value\":{\"id\":1,\"url\":\"https://github.com\"}}"), mut c_rest)
     on(mut s, .Bridge("{\"tag\":\"boot.session\",\"ok\":true,\"rand\":\"ef\",\"now\":2000,\"value\":{\"unlock_key\":\"${cr.unlock_key}\",\"seen\":1900}}"), mut c_rest)
     assert s.screen == .Loading && s.key.is_empty()
 
-    // Once restore acks r.ok == true: KEY_WEBAUTHN_ROLLBACK is removed and boot finishes using clean arc0!
-    let c_ack = web.Cmds.new<Msg>()
-    on(mut s, .Bridge("{\"tag\":\"$rtag\",\"ok\":true,\"rand\":\"12\",\"now\":2050,\"value\":{}}"), mut c_ack)
-    assert !s.boot_reconciling && s.pending_restore_tag.is_empty()
-    assert s.rollback_archive.is_empty() && !s.rollback_dirty
+    // SaveRestore acks ok -> emits ClearRollbackMarker; MUST STILL stay on Loading until marker clear acks!
+    let c_rack = web.Cmds.new<Msg>()
+    on(mut s, .Bridge("{\"tag\":\"$rtag\",\"ok\":true,\"rand\":\"12\",\"now\":2050,\"value\":{}}"), mut c_rack)
+    assert s.boot_reconciling && s.screen == .Loading && s.key.is_empty() && !s.pending_marker_tag.is_empty()
+    let cmtag = s.pending_marker_tag.clone()
+
+    // ClearRollbackMarker acks ok -> NOW finishes boot and unlocks cleanly with arc0!
+    let c_cmack = web.Cmds.new<Msg>()
+    on(mut s, .Bridge("{\"tag\":\"$cmtag\",\"ok\":true,\"rand\":\"34\",\"now\":2060,\"value\":{}}"), mut c_cmack)
+    assert !s.boot_reconciling && s.pending_marker_tag.is_empty() && s.rollback_archive.is_empty() && !s.rollback_dirty
     assert s.screen == .Main && !s.key.is_empty() && s.archive == arc0
-    // Verify the dirty unpersisted passkey is completely absent after reconciled unlock.
     let pks = core_passkeys(mut s.core, mut s.rand, 2100u64, "https://github.com", "github.com").ok() ?? [PasskeyRow {}]
     assert pks.is_empty()
+
+    // Subcase 2 (Finding #3): Failed SaveRestore during boot MUST fail closed (never unlock)!
+    let s_rf = State {}
+    s_rf.rand = tpool()
+    let c_rf = web.Cmds.new<Msg>()
+    on(mut s_rf, .Bridge(boot_local_msg.clone()), mut c_rf)
+    let rtag_f = s_rf.pending_restore_tag.clone()
+    on(mut s_rf, .Bridge("{\"tag\":\"boot.tab\",\"ok\":true,\"rand\":\"cd\",\"now\":2000,\"value\":{\"id\":1,\"url\":\"https://github.com\"}}"), mut c_rf)
+    on(mut s_rf, .Bridge("{\"tag\":\"boot.session\",\"ok\":true,\"rand\":\"ef\",\"now\":2000,\"value\":{\"unlock_key\":\"${cr.unlock_key}\",\"seen\":1900}}"), mut c_rf)
+    on(mut s_rf, .Bridge("{\"tag\":\"$rtag_f\",\"ok\":false,\"error\":\"quota\",\"rand\":\"12\",\"now\":2050,\"value\":null}"), mut c_rf)
+    assert s_rf.screen == .Loading && s_rf.key.is_empty() && s_rf.boot_reconciling && s_rf.rollback_dirty && webauthn_busy(s_rf)
+
+    // Subcase 3 (Finding #3): Failed ClearRollbackMarker during boot MUST fail closed (never unlock)!
+    let s_mf = State {}
+    s_mf.rand = tpool()
+    let c_mf = web.Cmds.new<Msg>()
+    on(mut s_mf, .Bridge(boot_local_msg.clone()), mut c_mf)
+    let rtag_m = s_mf.pending_restore_tag.clone()
+    on(mut s_mf, .Bridge("{\"tag\":\"boot.tab\",\"ok\":true,\"rand\":\"cd\",\"now\":2000,\"value\":{\"id\":1,\"url\":\"https://github.com\"}}"), mut c_mf)
+    on(mut s_mf, .Bridge("{\"tag\":\"boot.session\",\"ok\":true,\"rand\":\"ef\",\"now\":2000,\"value\":{\"unlock_key\":\"${cr.unlock_key}\",\"seen\":1900}}"), mut c_mf)
+    on(mut s_mf, .Bridge("{\"tag\":\"$rtag_m\",\"ok\":true,\"rand\":\"12\",\"now\":2050,\"value\":{}}"), mut c_mf)
+    let cmtag_m = s_mf.pending_marker_tag.clone()
+    on(mut s_mf, .Bridge("{\"tag\":\"$cmtag_m\",\"ok\":false,\"error\":\"remove err\",\"rand\":\"34\",\"now\":2060,\"value\":null}"), mut c_mf)
+    assert s_mf.screen == .Loading && s_mf.key.is_empty() && s_mf.boot_reconciling && s_mf.rollback_dirty && webauthn_busy(s_mf)
 }
 
 test "astra #8: keyed (tab_id, call_id) conditional cleanup prevents stale request A from clobbering B" {
@@ -930,4 +999,70 @@ test "astra #8: keyed (tab_id, call_id) conditional cleanup prevents stale reque
     let ab = webauthn_abort_on_lock(mut s)
     assert first_reply_msg(ab.view_of()).contains("\"id\":84") && first_reply_msg(ab.view_of()).contains("\"ok\":false")
     assert !has_clear_session(ab.view_of()) && !has_clear_badge(ab.view_of()) && !has_close(ab.view_of())
+}
+
+test "r1 findings #4 #5 #6: ResetConfirm gated, pending_local_saves retained across Lock, bidirectional sync/WebAuthn fencing" {
+    // Finding #4 + #5: pending_local_saves retained across Lock and gates ResetConfirm & WebAuthn.
+    let (s, _) = tstate_unlocked(true)
+    let orig_arc = s.archive.clone()
+    let _ = core_add(mut s.core, mut s.rand, 1800u64, ItemInput {
+        template: "login", title: "LocalItem", username: "u", password: "p", url: "https://a.test", tags: [],
+    })
+    let c_per = web.Cmds.new<Msg>()
+    persist(mut s, mut c_per)
+    assert c_per.host_count() == 1u64 && s.pending_local_saves.len() == 1u64 && webauthn_busy(s)
+    let ltag = s.pending_local_saves[0u64].tag.clone()
+    let larc = s.pending_local_saves[0u64].archive.clone()
+    assert larc != orig_arc
+
+    // Finding #4: ResetConfirm MUST be refused while webauthn_busy(s) (pending_local_saves non-empty).
+    let c_rst1 = web.Cmds.new<Msg>()
+    on(mut s, .ResetConfirm, mut c_rst1)
+    assert c_rst1.host_count() == 0u64 && s.toast_err && s.screen == .Main && s.archive == orig_arc
+
+    // Finding #5: Lock MUST retain pending_local_saves; late ok ack after Lock advances s.archive monotonically.
+    let c_lock = web.Cmds.new<Msg>()
+    on(mut s, .Lock, mut c_lock)
+    assert s.screen == .Unlock && s.pending_local_saves.len() == 1u64 && webauthn_busy(s)
+    let c_rst2 = web.Cmds.new<Msg>()
+    on(mut s, .ResetConfirm, mut c_rst2)
+    assert c_rst2.host_count() == 0u64 && s.toast_err && s.screen == .Unlock
+
+    let c_lack = web.Cmds.new<Msg>()
+    on(mut s, .Bridge("{\"tag\":\"$ltag\",\"ok\":true,\"rand\":\"ab\",\"now\":2100,\"value\":{}}"), mut c_lack)
+    assert s.pending_local_saves.is_empty() && !webauthn_busy(s) && s.archive == larc
+
+    // Once webauthn_busy(s) clears, ResetConfirm succeeds.
+    let c_rst3 = web.Cmds.new<Msg>()
+    on(mut s, .ResetConfirm, mut c_rst3)
+    assert c_rst3.host_count() >= 2u64 && s.screen == .Create && s.archive.is_empty()
+
+    // Finding #6: Bidirectional sync <-> WebAuthn serialization.
+    let (s2, _) = tstate_unlocked(true)
+    s2.webauthn = WebAuthnAsk {
+        id: 91u64, kind: "create", origin: "https://github.com", ts: 1900i64,
+        options: WebAuthnOptions { rp_id: "github.com", rp_name: "GitHub", user_id: "AQID", user_name: "alice", challenge: "Y2hhbGxlbmdl" },
+    }
+    // While net_busy(s2) (active sync), WebAuthn create/use MUST be refused with toast.
+    s2.net_next = 100i64
+    assert net_busy(s2)
+    assert webauthn_start_create(mut s2).is_empty() && s2.toast_err && s2.pending_webauthn.tag.is_empty()
+    s2.webauthn.kind = "get"
+    s2.toast_err = false
+    assert webauthn_start_use(mut s2, "id").is_empty() && s2.toast_err && s2.pending_webauthn.tag.is_empty()
+
+    // Once sync finishes (net_next = -1), WebAuthn starts; while webauthn_busy(s2), net_pump & net_event PAUSE!
+    s2.net_next = -1i64
+    s2.webauthn.kind = "create"
+    let e_go = webauthn_start_create(mut s2)
+    assert !first_save_tag(e_go.view_of()).is_empty() && webauthn_busy(s2)
+    s2.sync_again = false
+    let c_np = web.Cmds.new<Msg>()
+    net_pump(mut s2, mut c_np)
+    assert c_np.host_count() == 0u64 && s2.sync_again
+    s2.sync_again = false
+    let none: Vec<u8> = []
+    let c_ne = web.Cmds.new<Msg>()
+    net_event(mut s2, "tick", "", none.view_of(), mut c_ne)
+    assert c_ne.host_count() == 0u64 && s2.sync_again
 }

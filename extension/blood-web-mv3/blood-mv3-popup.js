@@ -68,11 +68,16 @@
       case "close":
         setTimeout(async () => {
           if (typeof req.tab === "number" && typeof req.call_id === "number") {
+            let resp;
             try {
-              const key = "bw.webauthn." + req.tab;
-              const cur = (await chrome.storage.session.get(key))[key];
-              if (cur && cur.id !== req.call_id) return;
-            } catch {}
+              resp = await chrome.runtime.sendMessage({
+                bw: "webauthn.can_close", tabId: req.tab, callId: req.call_id,
+              });
+            } catch {
+              // Fail closed: never close the popup on SW IPC failure.
+              return;
+            }
+            if (!resp || resp.ok !== true || resp.canClose !== true) return;
           }
           window.close();
         }, req.delay ?? 0);

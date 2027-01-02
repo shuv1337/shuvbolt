@@ -362,16 +362,17 @@ priv fn on_bridge(mut s: State, text: str, mut c: web.Cmds<Msg>) {
     } else if tag == "rtc" {
         // The device gives up on the DataChannel by itself and stays on the relay.
         return
-    } else if webauthn_is_restore_tag(s, tag) {
+    } else if webauthn_is_restore_tag(s, tag) || webauthn_is_marker_tag(s, tag) {
         let was_boot = s.boot_reconciling
-        s.boot_reconciling = false
         webauthn_emit(mut s, webauthn_on_save_ack(mut s, r), mut c)
-        if !was_boot { return }
+        // Advance boot countdown ONLY once BOTH SaveRestore AND ClearRollbackMarker succeed
+        // (which clears `s.boot_reconciling`). On failure, remain fail-closed on `.Loading`.
+        if !was_boot || s.boot_reconciling { return }
     } else if (!s.pending_webauthn.tag.is_empty() && tag == s.pending_webauthn.tag) || webauthn_is_cancelled_tag(s, tag) {
         webauthn_emit(mut s, webauthn_on_save_ack(mut s, r), mut c)
         return
     } else if is_pending_local_save(s, tag) {
-        on_local_save_ack(mut s, r)
+        on_local_save_ack(mut s, r, mut c)
         return
     } else if tag == "fill.done" {
         let d = decode_or<FillDone>(r.value)
@@ -422,8 +423,8 @@ pub fn lock_clear_state(mut s: State) {
     s.pair = Pairing {}
     s.webauthn = WebAuthnAsk {}
     s.pending_webauthn = PendingWebAuthn {}
-    s.pending_local_saves = []
-    if s.archive_write_seq > s.archive_acked_seq { s.archive_acked_seq = s.archive_write_seq }
+    // Retain `pending_local_saves`, `archive_write_seq`, and `archive_acked_seq` across Lock so
+    // late local save acks still advance `s.archive` monotonically and fence new WebAuthn saves.
     s.net = NetStatus {}
     s.sync_again = false
     s.want_sync = false
@@ -691,8 +692,10 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         },
         .Reset => s.confirm_reset = true,
         .ResetConfirm => {
-            let pk_effs = webauthn_abort_on_lock(mut s)
-            webauthn_emit(mut s, pk_effs, mut c)
+            if webauthn_busy(s) {
+                toast_err(mut s, "Vault save in progress; try again in a moment")
+                return
+            }
             ask_remove(mut c, "local", [KEY_ARCHIVE, KEY_WEBAUTHN_ROLLBACK, KEY_VAULT_NAME, KEY_SECRET], "reset.local")
             ask_remove(mut c, "session", [KEY_UNLOCK, KEY_SEEN], "session.clear")
             let tab_id = s.tab_id

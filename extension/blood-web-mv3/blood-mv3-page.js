@@ -11,6 +11,13 @@
   Object.defineProperty(proto, mark, { value: true });
 
   let port = null;
+  // Per-document random base (32 random bits * 2^20, strictly < Number.MAX_SAFE_INTEGER) so
+  // call IDs never collide across page reloads or navigations.
+  const idBase = (() => {
+    const b = new Uint32Array(1);
+    crypto.getRandomValues(b);
+    return (b[0] || 1) * 1048576;
+  })();
   let seq = 0;
   const waiting = new Map();
   const NAMES = new Set(["NotAllowedError", "InvalidStateError", "SecurityError", "AbortError", "NotSupportedError"]);
@@ -97,7 +104,7 @@
       if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
       const self = this;
       return new Promise((resolve, reject) => {
-        const id = ++seq;
+        const id = idBase + (++seq);
         const abort = () => {
           waiting.delete(id);
           port.postMessage({ id, op: "cancel" });

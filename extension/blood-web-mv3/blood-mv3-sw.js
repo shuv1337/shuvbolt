@@ -4,30 +4,14 @@
 // from the sender, never from the page. Badges the tab and opens the popup for WebAuthn calls.
 const KEY = (tabId) => "bw.capture." + tabId;
 const WEBAUTHN = (tabId) => "bw.webauthn." + tabId;
-const KEY_ARCHIVE = "archive";
-const KEY_WEBAUTHN_ROLLBACK = "webauthn_rollback";
+const WEBAUTHN_TTL_MS = 300000;
 
 // Content scripts never read storage: keep chrome.storage.local (sealed vault, device secret
 // key) out of reach of web renderer processes (Chrome 139+; older Chrome keeps the default).
 const trustedOnly = () => chrome.storage.local.setAccessLevel?.({ accessLevel: "TRUSTED_CONTEXTS" }).catch(() => {});
 trustedOnly();
 chrome.runtime.onInstalled.addListener(trustedOnly);
-
-// Startup reconciliation: if a previous popup closed/crashed with an unresolved WebAuthn rollback
-// marker, restore `archive` from `webauthn_rollback` before removing the marker.
-const reconcileWebAuthnRollback = () => chrome.storage.local.get(KEY_WEBAUTHN_ROLLBACK)
-  .then((got) => {
-    const snap = got[KEY_WEBAUTHN_ROLLBACK];
-    if (typeof snap !== "string" || !snap) return;
-    return chrome.storage.local.set({ [KEY_ARCHIVE]: snap })
-      .then(() => chrome.storage.local.remove(KEY_WEBAUTHN_ROLLBACK));
-  })
-  .catch(() => {});
-
-chrome.runtime.onStartup.addListener(() => {
-  trustedOnly();
-  reconcileWebAuthnRollback();
-});
+chrome.runtime.onStartup.addListener(trustedOnly);
 
 // Per-tab FIFO queue serializing WebAuthn session mutations (new request, cancel, keyed clear)
 // so concurrent callbacks for `(tabId, callId)` cannot interleave or clobber a newer request.
@@ -52,18 +36,19 @@ function topFrame(sender) {
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, send) => {
-  // Conditional WebAuthn cleanup from extension pages (popup), keyed strictly by (tabId, callId).
+  // Conditional WebAuthn cleanup & close authorization from extension pages (popup),
+  // serialized per-tab inside `enqueueTab` and keyed strictly by (tabId, callId).
   if (msg && sender.id === chrome.runtime.id && !sender.tab && msg.bw === "webauthn.clear") {
     const { tabId, callId, clearSession, clearBadge } = msg;
     if (typeof tabId !== "number" || typeof callId !== "number") {
-      send({ cleared: false });
+      send({ ok: false, cleared: false, canClose: false });
       return false;
     }
     enqueueTab(tabId, async () => {
       const key = WEBAUTHN(tabId);
       const got = await chrome.storage.session.get(key);
       const cur = got[key];
-      if (cur && cur.id !== callId) return { cleared: false, activeCallId: cur.id };
+      if (cur && cur.id !== callId) return { ok: true, cleared: false, canClose: false, activeCallId: cur.id };
       let cleared = false;
       if (clearSession && cur && cur.id === callId) {
         await chrome.storage.session.remove(key);
@@ -76,8 +61,23 @@ chrome.runtime.onMessage.addListener((msg, sender, send) => {
           cleared = true;
         }
       }
-      return { cleared };
-    }).then((r) => send(r), () => send({ cleared: false }));
+      return { ok: true, cleared, canClose: true };
+    }).then((r) => send(r), () => send({ ok: false, cleared: false, canClose: false }));
+    return true;
+  }
+
+  if (msg && sender.id === chrome.runtime.id && !sender.tab && msg.bw === "webauthn.can_close") {
+    const { tabId, callId } = msg;
+    if (typeof tabId !== "number" || typeof callId !== "number") {
+      send({ ok: false, canClose: false });
+      return false;
+    }
+    enqueueTab(tabId, async () => {
+      const key = WEBAUTHN(tabId);
+      const cur = (await chrome.storage.session.get(key))[key];
+      if (cur && cur.id !== callId) return { ok: true, canClose: false, activeCallId: cur.id };
+      return { ok: true, canClose: true };
+    }).then((r) => send(r), () => send({ ok: false, canClose: false }));
     return true;
   }
 
@@ -93,19 +93,17 @@ chrome.runtime.onMessage.addListener((msg, sender, send) => {
     enqueueTab(at.tab, async () => {
       const key = WEBAUTHN(at.tab);
       const prev = (await chrome.storage.session.get(key))[key];
-      await chrome.storage.session.set({ [key]: ask });
-      if (prev && typeof prev.id === "number" && prev.id !== msg.id) {
-        chrome.tabs.sendMessage(at.tab, {
-          bw: "webauthn.reply",
-          id: prev.id,
-          origin: prev.origin,
-          ok: false,
-          error: { name: "AbortError", message: "Superseded by a newer WebAuthn request" },
-        }, { frameId: 0 }).catch(() => {});
+      const prevActive = prev && typeof prev.id === "number" && prev.id !== msg.id
+        && (typeof prev.ts !== "number" || Date.now() - prev.ts <= WEBAUTHN_TTL_MS);
+      if (prevActive) {
+        // Never orphan an active WebAuthn request behind the popup's back; reject the duplicate.
+        return { ok: false, error: { name: "AbortError", message: "Another WebAuthn request is already in progress" } };
       }
+      await chrome.storage.session.set({ [key]: ask });
       await chrome.action.setBadgeText({ tabId: at.tab, text: "key" });
       await chrome.action.openPopup({ windowId: sender.tab.windowId }).catch(() => {});
-    }).then(() => send({ queued: true }), () => send({ fallback: true }));
+      return { queued: true };
+    }).then((r) => send(r), () => send({ fallback: true }));
     return true;
   } else if (msg.bw === "webauthn.cancel" && typeof msg.id === "number") {
     enqueueTab(at.tab, async () => {
@@ -120,8 +118,20 @@ chrome.runtime.onMessage.addListener((msg, sender, send) => {
   return false;
 });
 
-// Tab badges reset on navigation, and a login submit usually navigates: re-apply after each load.
+// Clear stale per-tab WebAuthn requests on navigation/reload, and re-apply login capture badges after load.
 chrome.tabs.onUpdated.addListener((tabId, info) => {
+  if (info.status === "loading") {
+    enqueueTab(tabId, async () => {
+      const key = WEBAUTHN(tabId);
+      const cur = (await chrome.storage.session.get(key))[key];
+      if (cur) {
+        await chrome.storage.session.remove(key);
+        const badge = await chrome.action.getBadgeText({ tabId }).catch(() => "");
+        if (badge === "key") await chrome.action.setBadgeText({ tabId, text: "" });
+      }
+    }).catch(() => {});
+    return;
+  }
   if (info.status !== "complete") return;
   chrome.storage.session.get(KEY(tabId))
     .then((got) => { if (got[KEY(tabId)]) return chrome.action.setBadgeText({ tabId, text: "1" }); })
