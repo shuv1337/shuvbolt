@@ -122,6 +122,7 @@ pub struct State {
     pub tab: Tab = .Items
     pub pane: Pane = .List
     pub boot_wait: u32 = 3u32
+    pub boot_error: str = ""
     pub now_ms: i64 = 0i64
 
     /// The vault device (`apps/deadbolt-wasm`) this popup runs.
@@ -192,6 +193,7 @@ pub struct State {
     pub pending_marker_tag: str = ""
     pub pending_marker_kind: str = ""
     pub pending_marker_archive: str = ""
+    pub pending_marker_cancelled: bool = false
     /// Held WebAuthn completion waiting for `KEY_WEBAUTHN_ROLLBACK` clear/update ack before
     /// reporting success to the RP or closing the popup.
     pub pending_marker_reply: PendingWebAuthn = PendingWebAuthn {}
@@ -205,7 +207,10 @@ pub struct State {
     pub net_next: i64 = -1i64
     pub net_tick: u64 = 0u64
     pub sync_again: bool = false
+    pub net_resume: bool = false
+    pub net_aborted: bool = false
     pub deferred_net_events: Vec<DeferredNetEvent> = []
+    pub deferred_net_bytes: u64 = 0u64
     /// Work waiting for a fresh clock reading (blood-web has no synchronous clock, and the
     /// device's link deadlines run on the time each call carries).
     pub want_sync: bool = false

@@ -44,6 +44,7 @@ pub fn dbw_device_dispatch(mut dev: DbwDevice, req: std.json.Value) -> str
     if op == "totp_uri" { return dbw_dop_totp_uri(dev, req)? }
     if op == "net_poll" { return dbw_net_poll(mut dev)? }
     if op == "net_event" { return dbw_net_event(mut dev, req)? }
+    if op == "net_abort" { return dbw_net_abort(mut dev) }
     if op == "sync_status" { return dbw_net_status(dev) }
     if op == "pair" { return dbw_pair_start(mut dev, req)? }
     if dev.sess.len() == 0u64 { fail .Locked }

@@ -4,7 +4,7 @@
 // from the sender, never from the page. Badges the tab and opens the popup for WebAuthn calls.
 const KEY = (tabId) => "bw.capture." + tabId;
 const WEBAUTHN = (tabId) => "bw.webauthn." + tabId;
-const WEBAUTHN_TTL_MS = 300000;
+const WEBAUTHN_TTL_MS = 60000;
 
 // Content scripts never read storage: keep chrome.storage.local (sealed vault, device secret
 // key) out of reach of web renderer processes (Chrome 139+; older Chrome keeps the default).
@@ -93,7 +93,7 @@ chrome.runtime.onMessage.addListener((msg, sender, send) => {
       const key = WEBAUTHN(at.tab);
       const prev = (await chrome.storage.session.get(key))[key];
       const prevActive = prev && typeof prev.id === "number" && prev.id !== msg.id
-        && (typeof prev.ts !== "number" || Date.now() - prev.ts <= WEBAUTHN_TTL_MS);
+        && (typeof prev.ts !== "number" || Date.now() - prev.ts < WEBAUTHN_TTL_MS);
       if (prevActive) {
         // Never orphan an active WebAuthn request behind the popup's back; reject the duplicate.
         return { ok: false, error: { name: "AbortError", message: "Another WebAuthn request is already in progress" } };
@@ -104,15 +104,20 @@ chrome.runtime.onMessage.addListener((msg, sender, send) => {
       return { queued: true };
     }).then((r) => send(r), () => send({ fallback: true }));
     return true;
-  } else if (msg.bw === "webauthn.cancel" && typeof msg.id === "number") {
+  } else if ((msg.bw === "webauthn.cancel" || msg.bw === "webauthn.clear") && typeof (msg.callId ?? msg.id) === "number") {
+    const callId = msg.callId ?? msg.id;
     enqueueTab(at.tab, async () => {
       const key = WEBAUTHN(at.tab);
       const got = await chrome.storage.session.get(key);
-      if (got[key]?.id === msg.id) {
+      if (got[key]?.id === callId) {
         await chrome.storage.session.remove(key);
-        await chrome.action.setBadgeText({ tabId: at.tab, text: "" });
+        const badge = await chrome.action.getBadgeText({ tabId: at.tab }).catch(() => "");
+        if (badge === "key") await chrome.action.setBadgeText({ tabId: at.tab, text: "" });
+        return { ok: true, cleared: true };
       }
-    }).catch(() => {});
+      return { ok: true, cleared: false };
+    }).then((r) => send(r), () => send({ ok: false, cleared: false }));
+    return true;
   }
   return false;
 });

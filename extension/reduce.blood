@@ -18,7 +18,7 @@ pub fn on_mount(mut s: State, env: web.Env, mut c: web.Cmds<Msg>) {
 pub fn listen(s: State, mut sub: web.Subs<Msg>) {
     sub.audio_msg { move t => .Bridge(move t) }
     if s.step is .Some(st) { sub.after("step", std.time.millis(30), .Run(st)) }
-    if !s.totp_uri.is_empty() || s.toast_left > 0u32 { sub.every("tick", std.time.millis(1000), .Tick) }
+    if !s.totp_uri.is_empty() || s.toast_left > 0u32 || !s.webauthn.kind.is_empty() { sub.every("tick", std.time.millis(1000), .Tick) }
     sub.clock("now") { e => .Now(e) }
     net_listen(s, mut sub)
 }
@@ -91,6 +91,7 @@ pub fn enter_main(mut s: State, u: Unlocked, mut c: web.Cmds<Msg>) {
 }
 
 priv fn finish_boot(mut s: State, mut c: web.Cmds<Msg>) {
+    if !s.boot_error.is_empty() { return }
     if s.archive.is_empty() {
         s.screen = .Create
         return
@@ -323,7 +324,16 @@ priv fn on_bridge(mut s: State, text: str, mut c: web.Cmds<Msg>) {
         s.tab_url = t.url.clone()
         if s.tab_id >= 0i64 { ask_get(mut c, "session", [capture_key(s.tab_id), webauthn_key(s.tab_id)], "boot.capture") }
     } else if tag == "boot.local" {
-        let l = decode_or<LocalVals>(r.value)
+        let raw_local = r.value.trim()
+        let decoded: Option<LocalVals> = if r.ok && raw_local.starts_with("{") {
+            match try { std.json.decode<LocalVals>(raw_local)? } { .Ok(v) => .Some(v), .Err(_) => .None }
+        } else { .None }
+        let .Some(l) = decoded else {
+            let why = if !r.ok && !r.error.is_empty() { r.error } else { "browser storage is unreadable" }
+            s.boot_error = "Could not load the vault: ${why}"
+            toast_err(mut s, s.boot_error)
+            return
+        }
         if !l.webauthn_rollback.is_empty() {
             // A previous popup closed/crashed with an unresolved WebAuthn rollback marker:
             // restore KEY_ARCHIVE from KEY_WEBAUTHN_ROLLBACK BEFORE unlocking.
@@ -349,6 +359,7 @@ priv fn on_bridge(mut s: State, text: str, mut c: web.Cmds<Msg>) {
     } else if tag == "boot.capture" {
         s.capture = decode_or<DomCapture>(field_raw(r.value, capture_key(s.tab_id)))
         s.webauthn = decode_or<WebAuthnAsk>(field_raw(r.value, webauthn_key(s.tab_id)))
+        webauthn_emit(mut s, webauthn_expire_if_stale(mut s), mut c)
         compute_offer(mut s)
         load_passkeys(mut s)
         return
@@ -388,7 +399,7 @@ priv fn on_bridge(mut s: State, text: str, mut c: web.Cmds<Msg>) {
         if !r.ok && !r.error.is_empty() { toast_err(mut s, r.error) }
         return
     }
-    if s.screen == Screen.Loading && s.boot_wait > 0u32 {
+    if s.screen == Screen.Loading && s.boot_error.is_empty() && s.boot_wait > 0u32 {
         s.boot_wait -= 1u32
         if s.boot_wait == 0u32 { finish_boot(mut s, mut c) }
     }
@@ -427,7 +438,10 @@ pub fn lock_clear_state(mut s: State) {
     // late local save acks still advance `s.archive` monotonically and fence new WebAuthn saves.
     s.net = NetStatus {}
     s.deferred_net_events = []
+    s.deferred_net_bytes = 0u64
     s.sync_again = false
+    s.net_resume = false
+    s.net_aborted = false
     s.want_sync = false
     s.want_pair = false
     s.screen = .Unlock
@@ -450,10 +464,11 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
         .Tick => {
             if s.toast_left > 0u32 { s.toast_left -= 1u32 }
             if s.toast_left == 0u32 { s.toast = "" }
-            if !s.totp_uri.is_empty() { c.clock("now") }
+            if !s.totp_uri.is_empty() || !s.webauthn.kind.is_empty() { c.clock("now") }
         },
         .Now(e) => {
             if e.epoch_ms > s.now_ms { s.now_ms = e.epoch_ms }
+            webauthn_emit(mut s, webauthn_expire_if_stale(mut s), mut c)
             on_clock(mut s, mut c)
             if !s.totp_uri.is_empty() {
                 match core_totp(mut s.core, mut s.rand, now_u64(s), s.totp_uri) {

@@ -207,6 +207,15 @@ pub fn dbw_net_status_fields(dev: DbwDevice) -> str {
 
 pub fn dbw_net_status(dev: DbwDevice) -> str { dbw_ok_json(dbw_net_status_fields(dev)) }
 
+/// Aborts an active sync session cleanly without touching vault storage or pairing state.
+pub fn dbw_net_abort(mut dev: DbwDevice) -> str {
+    if dev.net.task == DbwTask.Sync {
+        dbw_net_finish(mut dev.net, "idle", "")
+        dev.net.out = Vec.new()
+    }
+    dbw_net_status(dev)
+}
+
 /// Drains queued host actions; `next_ms` is when to send the next `tick` (`-1`: none).
 pub fn dbw_net_poll(mut dev: DbwDevice) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Env, crypto.Crypto } fails { DbwErr } {
     dbw_net_drive(mut dev)?

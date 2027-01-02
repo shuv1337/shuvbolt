@@ -12,6 +12,7 @@
   let token = 0;
 
   // WebAuthn relay. The page hook keeps the first port offered, before any page script runs.
+  const WEBAUTHN_TTL_MS = 60000;
   const calls = new Map();
   const channel = new MessageChannel();
   window.postMessage({ bw: "webauthn-port" }, location.origin === "null" ? "*" : location.origin, [channel.port2]);
@@ -26,8 +27,12 @@
       return;
     }
     if (op !== "create" && op !== "get") return;
-    const ms = Math.min(Math.max(timeout || 300000, 60000), 600000);
-    calls.set(id, setTimeout(() => answer({ id, ok: false, error: { name: "NotAllowedError" } }), ms));
+    const ms = Math.min(Math.max(timeout || WEBAUTHN_TTL_MS, 1000), WEBAUTHN_TTL_MS);
+    calls.set(id, setTimeout(() => {
+      if (!calls.has(id)) return;
+      answer({ id, ok: false, error: { name: "NotAllowedError", message: "The operation timed out." } });
+      try { chrome.runtime.sendMessage({ bw: "webauthn.clear", callId: id, clearSession: true, clearBadge: true }).catch(() => {}); } catch {}
+    }, ms));
     try {
       chrome.runtime.sendMessage({ bw: "webauthn", id, kind: op, options: payload }).then(
         (r) => {

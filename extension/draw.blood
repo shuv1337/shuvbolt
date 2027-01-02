@@ -8,7 +8,7 @@ pub fn draw(s: State, mut v: web.View<Msg>) {
             v.div(class: if s.toast_err { "toast toast-err" } else { "toast toast-ok" }, role: "status") { v => v.text(s.toast) }
         }
         match s.screen {
-            .Loading => v.main(class: "screen") { v => v.p(class: "muted") { v => v.text("Loading…") } },
+            .Loading => v.main(class: "screen") { v => v.p(class: "muted") { v => v.text(if s.boot_error.is_empty() { "Loading…" } else { s.boot_error }) } },
             .Create => draw_create(s, mut v),
             .Kit => draw_kit(s, mut v),
             .Unlock => draw_unlock(s, mut v),
