@@ -426,6 +426,7 @@ pub fn lock_clear_state(mut s: State) {
     // Retain `pending_local_saves`, `archive_write_seq`, and `archive_acked_seq` across Lock so
     // late local save acks still advance `s.archive` monotonically and fence new WebAuthn saves.
     s.net = NetStatus {}
+    s.deferred_net_events = []
     s.sync_again = false
     s.want_sync = false
     s.want_pair = false

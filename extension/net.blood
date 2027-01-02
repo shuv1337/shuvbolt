@@ -61,6 +61,9 @@ pub fn net_pump(mut s: State, mut c: web.Cmds<Msg>) {
 
 pub fn net_event(mut s: State, kind: str, text: str, bin: [u8], mut c: web.Cmds<Msg>) {
     if webauthn_busy(s) && !s.pair.active {
+        if kind != "tick" {
+            s.deferred_net_events.push(DeferredNetEvent { kind: kind.clone(), text: text.clone(), bin: std.slice.to_vec(bin) })
+        }
         s.sync_again = true
         return
     }
@@ -95,6 +98,16 @@ pub fn sync_request(mut s: State, mut c: web.Cmds<Msg>) {
 /// Resumes a deferred or paused sync once `webauthn_busy(s)` clears.
 pub fn sync_resume_if_needed(mut s: State, mut c: web.Cmds<Msg>) {
     if webauthn_busy(s) || s.key.is_empty() { return }
+    if !s.deferred_net_events.is_empty() {
+        let queued = s.deferred_net_events.clone()
+        s.deferred_net_events = []
+        for ev in queued {
+            let _ = core_net_event(mut s.core, mut s.rand, now_u64(s), ev.kind, ev.text, ev.bin.view_of())
+        }
+        s.sync_again = false
+        net_pump(mut s, mut c)
+        return
+    }
     if net_busy(s) {
         s.sync_again = false
         net_pump(mut s, mut c)

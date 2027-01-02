@@ -109,6 +109,14 @@ pub struct PendingLocalSave {
     pub archive: str = ""
 }
 
+/// Socket/RTC event buffered while `webauthn_busy(s)` and replayed FIFO once settled.
+@derive(Eq, Show, Default)
+pub struct DeferredNetEvent {
+    pub kind: str = ""
+    pub text: str = ""
+    pub bin: Vec<u8> = []
+}
+
 pub struct State {
     pub screen: Screen = .Loading
     pub tab: Tab = .Items
@@ -197,6 +205,7 @@ pub struct State {
     pub net_next: i64 = -1i64
     pub net_tick: u64 = 0u64
     pub sync_again: bool = false
+    pub deferred_net_events: Vec<DeferredNetEvent> = []
     /// Work waiting for a fresh clock reading (blood-web has no synchronous clock, and the
     /// device's link deadlines run on the time each call carries).
     pub want_sync: bool = false

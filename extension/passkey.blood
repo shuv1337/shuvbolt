@@ -38,7 +38,7 @@ pub struct PendingWebAuthn {
 /// keyed `(tab_id, call_id)` conditional cleanup.
 @derive(Eq, Show)
 pub enum WebAuthnEffect {
-    SaveLocal { tag: str, archive: str }
+    SaveLocal { tag: str, archive: str, rollback: str }
     SaveRestore { tag: str, archive: str }
     SaveRollbackMarker { tag: str, archive: str }
     ClearRollbackMarker { tag: str }
@@ -441,6 +441,8 @@ priv fn webauthn_stage_persist(mut s: State, a: WebAuthnAsk, reply_ok: str, done
             s.archive_write_seq += 1u64
             let seq = s.archive_write_seq
             let tag = "save.webauthn.${seq}"
+            let rollback = if !s.rollback_archive.is_empty() { s.rollback_archive.clone() } else { s.archive.clone() }
+            if !rollback.is_empty() { s.rollback_archive = rollback.clone() }
             s.pending_webauthn = PendingWebAuthn {
                 tag: tag.clone(),
                 seq,
@@ -451,7 +453,7 @@ priv fn webauthn_stage_persist(mut s: State, a: WebAuthnAsk, reply_ok: str, done
                 done_toast: done_toast.clone(),
                 archive: archive.clone(),
             }
-            [.SaveLocal { tag, archive }]
+            [.SaveLocal { tag, archive, rollback }]
         },
         .Err(e) => {
             let tab_id = s.tab_id
@@ -609,9 +611,6 @@ pub fn webauthn_abort_on_lock(mut s: State) -> Vec<WebAuthnEffect> {
     }
     let matches_active = webauthn_matches_active(s, pw.tab_id, pw.call_id)
     let out: Vec<WebAuthnEffect> = []
-    if !s.rollback_archive.is_empty() && s.pending_marker_tag.is_empty() {
-        out.push(webauthn_start_save_marker(mut s, s.rollback_archive.clone()))
-    }
     if pw.tab_id >= 0i64 {
         out.push(.ReplyTab {
             tab_id: pw.tab_id,
@@ -676,6 +675,7 @@ pub fn webauthn_on_save_ack(mut s: State, r: Reply) -> Vec<WebAuthnEffect> {
         return webauthn_complete_success(mut s, pw)
     }
     webauthn_rollback_core(mut s)
+    if !s.rollback_dirty && s.cancelled_webauthn_tags.is_empty() { s.rollback_archive = "" }
     let why = if !r.error.is_empty() { r.error } else { "storage write failed" }
     toast_err(mut s, "Could not save the vault: ${why}")
     let out: Vec<WebAuthnEffect> = []
@@ -710,9 +710,10 @@ pub fn webauthn_on_save_ack(mut s: State, r: Reply) -> Vec<WebAuthnEffect> {
 pub fn webauthn_emit(mut s: State, effects: Vec<WebAuthnEffect>, mut c: web.Cmds<Msg>) {
     for eff in effects {
         match eff {
-            .SaveLocal { tag, archive } => {
+            .SaveLocal { tag, archive, rollback } => {
                 let j = Jo.new()
                 j.s(KEY_ARCHIVE, archive)
+                if !rollback.is_empty() { j.s(KEY_WEBAUTHN_ROLLBACK, rollback) }
                 ask_set(mut c, "local", j.done(), tag)
             },
             .SaveRestore { tag, archive } => {
@@ -731,7 +732,7 @@ pub fn webauthn_emit(mut s: State, effects: Vec<WebAuthnEffect>, mut c: web.Cmds
             .ClearBadge { tab_id, call_id } => ask_webauthn_clear_badge(mut c, tab_id, call_id),
             .Close { delay_ms, tab_id, call_id } => ask_webauthn_close(mut c, delay_ms, tab_id, call_id),
             .Sync => if !webauthn_busy(s) {
-                if net_busy(s) { net_pump(mut s, mut c) } else { sync_request(mut s, mut c) }
+                if !s.deferred_net_events.is_empty() || net_busy(s) { sync_resume_if_needed(mut s, mut c) } else { sync_request(mut s, mut c) }
             },
         }
     }

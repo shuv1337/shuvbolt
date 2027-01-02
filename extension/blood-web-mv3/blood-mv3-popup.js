@@ -7,6 +7,14 @@
   const entropy = () => { const b = new Uint8Array(32); crypto.getRandomValues(b); const h = hex(b); b.fill(0); return h; };
   const area = (name) => (name === "session" ? chrome.storage.session : chrome.storage.local);
   chrome.storage.local.setAccessLevel?.({ accessLevel: "TRUSTED_CONTEXTS" }).catch(() => {});
+  const latestWebAuthnByTab = new Map();
+  chrome.storage.session?.onChanged?.addListener?.((changes) => {
+    for (const [k, ch] of Object.entries(changes)) {
+      if (!k.startsWith("bw.webauthn.")) continue;
+      const tid = Number(k.slice(12));
+      if (!Number.isNaN(tid)) latestWebAuthnByTab.set(tid, typeof ch.newValue?.id === "number" ? ch.newValue.id : 0);
+    }
+  });
 
   async function tabSend(tabId, msg) {
     const opts = { frameId: 0 };
@@ -78,6 +86,8 @@
               return;
             }
             if (!resp || resp.ok !== true || resp.canClose !== true) return;
+            const latest = latestWebAuthnByTab.get(req.tab) || 0;
+            if (latest !== 0) return;
           }
           window.close();
         }, req.delay ?? 0);

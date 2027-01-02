@@ -75,8 +75,7 @@ chrome.runtime.onMessage.addListener((msg, sender, send) => {
     enqueueTab(tabId, async () => {
       const key = WEBAUTHN(tabId);
       const cur = (await chrome.storage.session.get(key))[key];
-      if (cur && cur.id !== callId) return { ok: true, canClose: false, activeCallId: cur.id };
-      return { ok: true, canClose: true };
+      return { ok: true, canClose: !cur, ...(cur ? { activeCallId: cur.id } : {}) };
     }).then((r) => send(r), () => send({ ok: false, canClose: false }));
     return true;
   }
