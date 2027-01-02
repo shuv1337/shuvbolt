@@ -1113,13 +1113,14 @@ test "r4 #1: failed or undecodable boot.local fails closed on Loading and blocks
 
 test "r4 #2 (astra #2): Lock between SaveLocal and ClearRollbackMarker holds NotAllowedError until SaveRestore succeeds" {
     for late_ok in [true, false] {
-        let (s, _) = tstate_unlocked(true)
+        let (s, cr) = tstate_unlocked(true)
         let arc0 = s.archive.clone()
         s.webauthn = WebAuthnAsk {
             id: 101u64, kind: "create", origin: "https://github.com", ts: 1900i64,
             options: WebAuthnOptions { rp_id: "github.com", rp_name: "GitHub", user_id: "AQID", user_name: "alice", challenge: "Y2hhbGxlbmdl" },
         }
         let tag_s = first_save_tag(webauthn_start_create(mut s).view_of())
+        let tent_arc = s.pending_webauthn.archive.clone()
         let cm_tag = first_clear_marker_tag(webauthn_on_save_ack(mut s, Reply { tag: tag_s, ok: true, error: "", rand: "", now: 2050i64, value: "{}" }).view_of())
         assert !cm_tag.is_empty() && !s.pending_marker_reply.tag.is_empty() && s.archive == arc0
 
@@ -1130,20 +1131,47 @@ test "r4 #2 (astra #2): Lock between SaveLocal and ClearRollbackMarker holds Not
         lock_clear_state(mut s)
         assert !s.pending_cancel_reply.tag.is_empty() && s.pending_marker_cancelled && s.rollback_dirty && s.rollback_archive == arc0 && webauthn_busy(s)
 
-        // Late marker-clear ack triggers SaveRestore(arc0), still emitting ZERO NotAllowedError!
+        // Late marker-clear ack: if ok, re-arm KEY_WEBAUTHN_ROLLBACK BEFORE SaveRestore; else go straight to SaveRestore.
         let late = webauthn_on_save_ack(mut s, Reply { tag: cm_tag, ok: late_ok, error: if late_ok { "" } else { "io" }, rand: "", now: 2100i64, value: "{}" })
-        let rtag = first_restore_tag(late.view_of())
-        assert !rtag.is_empty() && first_restore_archive(late.view_of()) == arc0
         assert !has_reply(late.view_of()) && !s.pending_cancel_reply.tag.is_empty() && s.rollback_dirty && webauthn_busy(s)
+        let rtag = ""
+        if late_ok {
+            let mtag1 = first_save_marker_tag(late.view_of())
+            assert !mtag1.is_empty() && first_restore_tag(late.view_of()).is_empty() && s.rollback_marker_rearm && s.pending_marker_archive == arc0
+            assert webauthn_on_save_ack(mut s, Reply { tag: mtag1.clone(), ok: false, error: "io", rand: "", now: 2105i64, value: "null" }).is_empty()
+            assert s.rollback_marker_rearm && s.rollback_dirty && !s.pending_cancel_reply.tag.is_empty() && webauthn_busy(s)
+            let c_rt = web.Cmds.new<Msg>(); on(mut s, .Tick, mut c_rt); let mtag2 = s.pending_marker_tag.clone()
+            assert c_rt.host_count() == 1u64 && !mtag2.is_empty() && mtag2 != mtag1 && s.pending_marker_kind == "save" && s.pending_marker_archive == arc0
+            let c_dup = web.Cmds.new<Msg>(); on(mut s, .Tick, mut c_dup); assert c_dup.host_count() == 0u64 && s.pending_marker_tag == mtag2
+            let mok = webauthn_on_save_ack(mut s, Reply { tag: mtag2, ok: true, error: "", rand: "", now: 2110i64, value: "{}" })
+            rtag = first_restore_tag(mok.view_of())
+            assert !rtag.is_empty() && first_restore_archive(mok.view_of()) == arc0 && !s.rollback_marker_rearm && !has_reply(mok.view_of())
+        } else {
+            rtag = first_restore_tag(late.view_of())
+            assert !rtag.is_empty() && first_restore_archive(late.view_of()) == arc0 && !s.rollback_marker_rearm
+        }
 
         // Failed SaveRestore STILL holds NotAllowedError and keeps writes fenced!
-        let rfail = webauthn_on_save_ack(mut s, Reply { tag: rtag, ok: false, error: "io err", rand: "", now: 2120i64, value: "null" })
+        let rfail = webauthn_on_save_ack(mut s, Reply { tag: rtag.clone(), ok: false, error: "io err", rand: "", now: 2120i64, value: "null" })
         assert rfail.is_empty() && !s.pending_cancel_reply.tag.is_empty() && s.rollback_dirty && webauthn_busy(s)
+        if late_ok {
+            // Reopening popup after failed SaveRestore sees re-saved KEY_WEBAUTHN_ROLLBACK and forces rollback to arc0!
+            let sr = State { rand: tpool() }; let cb = web.Cmds.new<Msg>()
+            let bl = Jo.new(); bl.s("tag", "boot.local"); bl.b("ok", true); bl.s("rand", "ab"); bl.i("now", 2130i64)
+            let lv = Jo.new(); lv.s(KEY_ARCHIVE, tent_arc); lv.s(KEY_WEBAUTHN_ROLLBACK, arc0.clone()); lv.s(KEY_VAULT_NAME, "Personal")
+            bl.raw("value", lv.done()); on(mut sr, .Bridge(bl.done()), mut cb); let b_rtag = sr.pending_restore_tag.clone()
+            assert sr.boot_reconciling && !b_rtag.is_empty() && sr.archive == arc0 && sr.screen == .Loading
+            on(mut sr, .Bridge("{\"tag\":\"boot.tab\",\"ok\":true,\"rand\":\"cd\",\"now\":2130,\"value\":{\"id\":1,\"url\":\"https://github.com\"}}"), mut cb)
+            on(mut sr, .Bridge("{\"tag\":\"boot.session\",\"ok\":true,\"rand\":\"ef\",\"now\":2130,\"value\":{\"unlock_key\":\"${cr.unlock_key}\",\"seen\":2100}}"), mut cb)
+            on(mut sr, .Bridge("{\"tag\":\"$b_rtag\",\"ok\":true,\"rand\":\"12\",\"now\":2135,\"value\":{}}"), mut cb)
+            let b_cm = sr.pending_marker_tag.clone(); on(mut sr, .Bridge("{\"tag\":\"$b_cm\",\"ok\":true,\"rand\":\"34\",\"now\":2140,\"value\":{}}"), mut cb)
+            assert sr.screen == .Main && sr.archive == arc0 && (core_passkeys(mut sr.core, mut sr.rand, 2145u64, "https://github.com", "github.com").ok() ?? [PasskeyRow {}]).is_empty()
+        }
 
-        // Retried SaveRestore succeeds -> NOW emits NotAllowedError + keyed cleanup + ClearRollbackMarker!
-        let r2_eff = webauthn_start_restore(mut s, arc0.clone())
-        let r2_list: Vec<WebAuthnEffect> = [r2_eff]
-        let rtag2 = first_restore_tag(r2_list.view_of())
+        // Production .Tick retries failed SaveRestore (no dup while in flight) -> succeeds!
+        let c_rr = web.Cmds.new<Msg>(); on(mut s, .Tick, mut c_rr); let rtag2 = s.pending_restore_tag.clone()
+        assert c_rr.host_count() == 1u64 && !rtag2.is_empty() && rtag2 != rtag && s.pending_restore_archive == arc0
+        let c_rdup = web.Cmds.new<Msg>(); on(mut s, .Tick, mut c_rdup); assert c_rdup.host_count() == 0u64 && s.pending_restore_tag == rtag2
         let rok = webauthn_on_save_ack(mut s, Reply { tag: rtag2, ok: true, error: "", rand: "", now: 2150i64, value: "{}" })
         assert has_reply(rok.view_of()) && first_reply_msg(rok.view_of()).contains("\"ok\":false") && first_reply_msg(rok.view_of()).contains("NotAllowedError")
         assert clear_session_call_id(rok.view_of()) == 101u64 && clear_badge_call_id(rok.view_of()) == 101u64
@@ -1157,7 +1185,7 @@ test "r4 #2 (astra #2): Lock between SaveLocal and ClearRollbackMarker holds Not
 
         // Final ClearRollbackMarker ack lifts the fence cleanly.
         assert webauthn_on_save_ack(mut s, Reply { tag: cm2, ok: true, error: "", rand: "", now: 2160i64, value: "{}" }).is_empty()
-        assert s.rollback_archive.is_empty() && !s.rollback_dirty && !webauthn_busy(s) && s.archive == arc0
+        assert s.rollback_archive.is_empty() && !s.rollback_dirty && !s.rollback_marker_rearm && !webauthn_busy(s) && s.archive == arc0
     }
 }
 

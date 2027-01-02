@@ -21,7 +21,7 @@
     const { id, op, payload, timeout } = m.data || {};
     if (typeof id !== "number") return;
     if (op === "cancel") {
-      clearTimeout(calls.get(id));
+      clearTimeout(calls.get(id)?.timer);
       calls.delete(id);
       try { chrome.runtime.sendMessage({ bw: "webauthn.cancel", id }).catch(() => {}); } catch {}
       return;
@@ -30,11 +30,7 @@
     const rawTimeout = Number(timeout);
     const ttlMs = Math.min(Math.max(1000, Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : WEBAUTHN_TTL_MS), WEBAUTHN_TTL_MS);
     const expiresAt = Date.now() + ttlMs;
-    calls.set(id, setTimeout(() => {
-      if (!calls.has(id)) return;
-      answer({ id, ok: false, error: { name: "NotAllowedError", message: "The operation timed out." } });
-      try { chrome.runtime.sendMessage({ bw: "webauthn.clear", callId: id, clearSession: true, clearBadge: true }).catch(() => {}); } catch {}
-    }, ttlMs));
+    calls.set(id, { timer: setTimeout(() => expireCall(id), ttlMs), expiresAt });
     try {
       chrome.runtime.sendMessage({ bw: "webauthn", id, kind: op, ttl_ms: ttlMs, expires_at: expiresAt, options: payload }).then(
         (r) => {
@@ -45,9 +41,19 @@
       );
     } catch { answer({ id, fallback: true }); }
   };
+  function expireCall(id) {
+    const entry = calls.get(id);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    calls.delete(id);
+    pagePort.postMessage({ id, ok: false, error: { name: "NotAllowedError", message: "The operation timed out." } });
+    try { chrome.runtime.sendMessage({ bw: "webauthn.clear", callId: id, clearSession: true, clearBadge: true }).catch(() => {}); } catch {}
+  }
   function answer(reply) {
-    if (!calls.has(reply.id)) return;
-    clearTimeout(calls.get(reply.id));
+    const entry = calls.get(reply.id);
+    if (!entry) return;
+    if (Date.now() >= entry.expiresAt) { expireCall(reply.id); return; }
+    clearTimeout(entry.timer);
     calls.delete(reply.id);
     pagePort.postMessage(reply);
   }

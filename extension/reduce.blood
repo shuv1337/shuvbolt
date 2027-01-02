@@ -18,7 +18,7 @@ pub fn on_mount(mut s: State, env: web.Env, mut c: web.Cmds<Msg>) {
 pub fn listen(s: State, mut sub: web.Subs<Msg>) {
     sub.audio_msg { move t => .Bridge(move t) }
     if s.step is .Some(st) { sub.after("step", std.time.millis(30), .Run(st)) }
-    if !s.totp_uri.is_empty() || s.toast_left > 0u32 || !s.webauthn.kind.is_empty() { sub.every("tick", std.time.millis(1000), .Tick) }
+    if !s.totp_uri.is_empty() || s.toast_left > 0u32 || !s.webauthn.kind.is_empty() || s.rollback_dirty || s.rollback_marker_rearm { sub.every("tick", std.time.millis(1000), .Tick) }
     sub.clock("now") { e => .Now(e) }
     net_listen(s, mut sub)
 }
@@ -389,6 +389,7 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             if s.toast_left > 0u32 { s.toast_left -= 1u32 }
             if s.toast_left == 0u32 { s.toast = "" }
             if !s.totp_uri.is_empty() || !s.webauthn.kind.is_empty() { c.clock("now") }
+            webauthn_emit(mut s, webauthn_retry_recovery(mut s), mut c)
         },
         .Now(e) => {
             if e.epoch_ms > s.now_ms { s.now_ms = e.epoch_ms }

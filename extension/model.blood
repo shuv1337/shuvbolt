@@ -191,6 +191,7 @@ pub struct State {
     /// True once a cancelled WebAuthn write (or startup rollback marker) is known to require
     /// restoring `rollback_archive` into `KEY_ARCHIVE`.
     pub rollback_dirty: bool = false
+    pub rollback_marker_rearm: bool = false
     /// Non-empty while a `SaveRestore` of `rollback_archive` -> `KEY_ARCHIVE` is in flight.
     pub pending_restore_tag: str = ""
     pub pending_restore_seq: u64 = 0u64

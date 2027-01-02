@@ -328,6 +328,7 @@ function makeHarness({ hasSessionOnChanged = true, hasStorageOnChanged = true } 
 
   return {
     getNow: () => now,
+    jumpClockOnly: (ms) => { now += ms; },
     advanceTime,
     flushMicrotasks,
     sessionStore,
@@ -459,4 +460,21 @@ function makeHarness({ hasSessionOnChanged = true, hasStorageOnChanged = true } 
   assert.equal(changed[2].value.ask, null);
 }
 
-console.log("ok: webauthn_mv3_vm.test.mjs (3/3 scenarios passed)");
+// --- Test 4: Delayed content timer — answer() enforces expiresAt and runs keyed timeout cleanup ---
+for (const reply of [
+  { ok: true, result: { credentialId: "AA", clientDataJSON: "AA", authenticatorData: "AA", signature: "AA", userHandle: "" } },
+  { ok: false, fallback: true },
+]) {
+  const h = makeHarness();
+  let err = null, resolved = false;
+  h.credentials.get({ publicKey: { rpId: "github.com", challenge: new Uint8Array([1, 2, 3, 4]), timeout: 1000 } }).then(() => { resolved = true; }, (e) => { err = e; });
+  await h.flushMicrotasks();
+  const stored = h.sessionStore.get("bw.webauthn.7");
+  assert.ok(stored && h.badges.get(7) === "key");
+  h.jumpClockOnly(1000); // Advance wall clock past expiresAt WITHOUT firing the overdue timer.
+  h.sendPopupReq({ op: "tab.send", tab: 7, msg: { bw: "webauthn.reply", id: stored.id, origin: "https://github.com", ...reply }, tag: "webauthn.sent" });
+  await h.flushMicrotasks(24);
+  assert.ok(!resolved && err?.name === "NotAllowedError" && !h.sessionStore.has("bw.webauthn.7") && h.badges.get(7) === "" && h.getNativeCounts().get === 0);
+}
+
+console.log("ok: webauthn_mv3_vm.test.mjs (4/4 scenarios passed)");
