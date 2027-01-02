@@ -11,7 +11,7 @@ priv const DUI_MAX_ACTIVITY: u64 = 100u64
 priv enum Section { Items, Devices, Activity, Health, Trash, Settings }
 
 @derive(Copy, Eq, Show)
-priv enum Modal { None, AddDevice, NewItem, EditItem, Approval, Import, Send, CreateVault, JoinDevice, RecoverVault, Recovery, ResolveConflict, Export, TouchID, Legacy }
+priv enum Modal { None, AddDevice, NewItem, EditItem, Approval, Import, Send, CreateVault, JoinDevice, RecoverVault, Recovery, ResolveConflict, Export, TouchID, Legacy, ChangePassphrase }
 
 @derive(Copy, Eq, Show)
 priv enum DuiVaultMode { Demo, Ready, Failed }
@@ -75,6 +75,7 @@ priv enum PendingOp {
     CreateSend,
     RevokeDevice { id_hex: str },
     ToggleFavorite { id_hex: str, favorite: bool },
+    ChangePassphrase,
 }
 
 @derive(Eq, Copy)
@@ -148,6 +149,7 @@ priv enum Msg {
     EnterSecretKey,
     ToggleTouchID,
     EnableTouchID,
+    ChangePassphrase,
     AddField,
     ExtraChanged { idx: u64, label: bool, change: ui.FieldChange },
     ToggleSecret { idx: u64 },
@@ -236,6 +238,8 @@ priv struct AppState {
     live: DuiJob = .None,
     touch: DuiTouch = DuiTouch {},
     watcher_failed: bool = false,
+    watcher_retry_at_ns: u64 = 0,
+    watcher_backoff_ns: u64 = 0,
     breaches: Vec<DuiExposure> = [],
     picker: DuiPicker = .None,
     shown_picker: DuiPicker = .None,

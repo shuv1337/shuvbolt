@@ -41,11 +41,13 @@ import com.anomaly.deadbolt.ui.theme.Obsidian
 import com.anomaly.deadbolt.ui.theme.SurfaceDark
 import com.anomaly.deadbolt.ui.theme.TextMuted
 import com.anomaly.deadbolt.ui.theme.TextPrimary
+import com.anomaly.deadbolt.ui.theme.Warn
 
 @Composable
 fun DeadboltRoot(controller: VaultController, activity: FragmentActivity) {
     val state by controller.state.collectAsStateWithLifecycle()
     val recoveryKit by controller.recoveryKit.collectAsStateWithLifecycle()
+    val recoveryWarning by controller.recoveryWarning.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
 
     LaunchedEffect(state.message) {
@@ -77,7 +79,7 @@ fun DeadboltRoot(controller: VaultController, activity: FragmentActivity) {
             modifier = Modifier.align(Alignment.BottomCenter).padding(16.dp),
         )
         recoveryKit?.let { kit ->
-            RecoveryKitDialog(kit = kit, onDone = { controller.acknowledgeRecoveryKit() })
+            RecoveryKitDialog(kit = kit, warning = recoveryWarning, onDone = { controller.acknowledgeRecoveryKit() })
         }
     }
 }
@@ -98,7 +100,7 @@ private fun Splash() {
 }
 
 @Composable
-private fun RecoveryKitDialog(kit: String, onDone: () -> Unit) {
+private fun RecoveryKitDialog(kit: String, warning: String? = null, onDone: () -> Unit) {
     val words = remember(kit) { kit.trim().split(Regex("\\s+")).filter { it.isNotBlank() } }
     Dialog(onDismissRequest = {}) {
         Surface(
@@ -120,6 +122,10 @@ private fun RecoveryKitDialog(kit: String, onDone: () -> Unit) {
                     color = TextMuted,
                     fontSize = 13.sp,
                 )
+                if (!warning.isNullOrBlank()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(warning, color = Warn, fontSize = 12.sp)
+                }
                 Spacer(Modifier.height(14.dp))
                 Column(
                     modifier = Modifier

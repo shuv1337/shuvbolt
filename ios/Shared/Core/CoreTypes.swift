@@ -59,6 +59,7 @@ struct MobileVaultInfo: Decodable, Equatable, Hashable, Sendable {
 struct MobileVaultCreated: Decodable, Equatable, Hashable, Sendable {
     var vault: MobileVaultInfo
     var recoveryKit: String
+    var durabilityWarning: String? = nil
 }
 
 struct MobileDeviceInfo: Decodable, Equatable, Hashable, Sendable {

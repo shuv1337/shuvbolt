@@ -1,0 +1,632 @@
+/// Unit and live `AF_UNIX` socketpair tests for the Linux `systemd-logind` D-Bus observer.
+namespace db_os
+
+priv fn os_t_push_str(mut b: std.bytes.Bytes, s: str) {
+    os_pad_bytes(mut b, 4u64)
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+    b.push_byte(0u8)
+}
+
+priv fn os_t_props_changed_body(iface: str, key: str, val_sig: str, val_bytes: [u8], prefix_other: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    os_t_push_str(mut b, iface)
+    let dict = std.bytes.Bytes.new()
+    if prefix_other {
+        os_pad_bytes(mut dict, 8u64)
+        os_t_push_str(mut dict, "IdleHint")
+        dict.push_byte(1u8)
+        dict.push_byte(98u8)
+        dict.push_byte(0u8)
+        os_pad_bytes(mut dict, 4u64)
+        dict.push_u32_le(0u32)
+        os_pad_bytes(mut dict, 8u64)
+        os_t_push_str(mut dict, "State")
+        dict.push_byte(1u8)
+        dict.push_byte(115u8)
+        dict.push_byte(0u8)
+        os_t_push_str(mut dict, "active")
+    }
+    os_pad_bytes(mut dict, 8u64)
+    os_t_push_str(mut dict, key)
+    dict.push_byte(val_sig.len().to_u8())
+    dict.push_str(val_sig)
+    dict.push_byte(0u8)
+    if val_sig == "b" || val_sig == "u" || val_sig == "s" {
+        os_pad_bytes(mut dict, 4u64)
+    }
+    dict.push_bytes(val_bytes)
+    os_pad_bytes(mut b, 4u64)
+    b.push_u32_le(dict.len().to_u32())
+    os_pad_bytes(mut b, 8u64)
+    b.push_bytes(dict.view_of())
+    os_pad_bytes(mut b, 4u64)
+    b.push_u32_le(0u32)
+    b.into_vec()
+}
+
+priv fn os_t_sessions_reply_body(entries: [(str, str)]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(5u8)
+    b.push_str("a(so)")
+    b.push_byte(0u8)
+    os_pad_bytes(mut b, 4u64)
+    let elems = std.bytes.Bytes.new()
+    for entry in entries {
+        let (sid, spath) = entry
+        os_pad_bytes(mut elems, 8u64)
+        os_t_push_str(mut elems, sid)
+        os_t_push_str(mut elems, spath)
+    }
+    b.push_u32_le(elems.len().to_u32())
+    os_pad_bytes(mut b, 8u64)
+    b.push_bytes(elems.view_of())
+    b.into_vec()
+}
+
+priv fn os_t_name_owner_changed_body(name: str, old_o: str, new_o: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    os_t_push_str(mut b, name)
+    os_t_push_str(mut b, old_o)
+    os_t_push_str(mut b, new_o)
+    b.into_vec()
+}
+
+priv fn os_t_send_addmatch_ok(server_fd: i32) needs { std.os.Libc } {
+    let empty: [u8; 0] = []
+    for ser in [2u32, 3u32, 4u32, 5u32] {
+        let r = os_dbus_encode_msg(2u8, 100u32 + ser, ser, "", "", "", "org.freedesktop.DBus", "", empty)
+        let _ = try { std.os.write_raw_all(server_fd, r.view_of())? }
+    }
+}
+
+priv fn os_t_send_locked_hint_reply(server_fd: i32, owner: str, locked: bool) needs { std.os.Libc } {
+    let b: [u8; 8] = [1u8, 98u8, 0u8, 0u8, if locked { 1u8 } else { 0u8 }, 0u8, 0u8, 0u8]
+    let r = os_dbus_encode_msg(2u8, 110u32, 10u32, "", "", "", owner, "v", b)
+    let _ = try { std.os.write_raw_all(server_fd, r.view_of())? }
+}
+
+test "os_dbus_sasl_external_encodes_uid_ascii_hex" {
+    let raw = os_dbus_sasl_external(1000u32)
+    assert raw[0u64] == 0u8
+    let text = std.text.from_utf8_slice(raw.view_of()[1u64..raw.len()])?
+    assert text == "AUTH EXTERNAL 31303030\r\n"
+
+    let root_raw = os_dbus_sasl_external(0u32)
+    let root_text = std.text.from_utf8_slice(root_raw.view_of()[1u64..root_raw.len()])?
+    assert root_text == "AUTH EXTERNAL 30\r\n"
+}
+
+test "os_logind_classify_prepare_for_sleep_lock_and_locked_hint_and_no_wildcard" {
+    let owner = ":1.4"
+    let sess = "/org/freedesktop/login1/session/_34"
+
+    // PrepareForSleep(true) -> Sleep; PrepareForSleep(false) -> None.
+    let sleep_true_wire = os_dbus_encode_msg(
+        4u8, 10u32, 0u32, "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
+        "PrepareForSleep", owner, "b", os_dbus_body_u32(1u32).view_of(),
+    )
+    let OsDbusFrame.Msg { msg: m_sleep_t, consumed: c1 } = os_dbus_try_decode(sleep_true_wire.view_of()) else {
+        assert false; return
+    }
+    assert c1 == sleep_true_wire.len()
+    assert os_logind_classify_signal(m_sleep_t, owner, sess) == Option.Some { value: OsLockEvent.Sleep }
+
+    let sleep_false_wire = os_dbus_encode_msg(
+        4u8, 11u32, 0u32, "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
+        "PrepareForSleep", owner, "b", os_dbus_body_u32(0u32).view_of(),
+    )
+    let OsDbusFrame.Msg { msg: m_sleep_f, .. } = os_dbus_try_decode(sleep_false_wire.view_of()) else {
+        assert false; return
+    }
+    assert os_logind_classify_signal(m_sleep_f, owner, sess) is Option.None
+
+    // Spoofed sender MUST be rejected.
+    let spoofed_wire = os_dbus_encode_msg(
+        4u8, 12u32, 0u32, "/org/freedesktop/login1", "org.freedesktop.login1.Manager",
+        "PrepareForSleep", ":1.999", "b", os_dbus_body_u32(1u32).view_of(),
+    )
+    let OsDbusFrame.Msg { msg: m_spoof, .. } = os_dbus_try_decode(spoofed_wire.view_of()) else {
+        assert false; return
+    }
+    assert os_logind_classify_signal(m_spoof, owner, sess) is Option.None
+    assert os_logind_classify_signal(m_spoof, "", sess) is Option.None
+
+    // Session.Lock on watched session -> ScreenLock; wrong session or empty session_path -> ignored (no wildcard!).
+    let empty: [u8; 0] = []
+    let lock_wire = os_dbus_encode_msg(
+        4u8, 13u32, 0u32, sess, "org.freedesktop.login1.Session", "Lock", owner, "", empty,
+    )
+    let OsDbusFrame.Msg { msg: m_lock, .. } = os_dbus_try_decode(lock_wire.view_of()) else {
+        assert false; return
+    }
+    assert os_logind_classify_signal(m_lock, owner, sess) == Option.Some { value: OsLockEvent.ScreenLock }
+    assert os_logind_classify_signal(m_lock, owner, "/org/freedesktop/login1/session/_99") is Option.None
+    assert os_logind_classify_signal(m_lock, owner, "") is Option.None
+
+    // PropertiesChanged LockedHint=true -> ScreenLock only for exact resolved session_path (never wildcard!).
+    let hint_true_body = os_t_props_changed_body(
+        "org.freedesktop.login1.Session", "LockedHint", "b", os_dbus_body_u32(1u32).view_of(), true,
+    )
+    let hint_true_wire = os_dbus_encode_msg(
+        4u8, 14u32, 0u32, sess, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+        owner, "sa{sv}as", hint_true_body.view_of(),
+    )
+    let OsDbusFrame.Msg { msg: m_hint_t, .. } = os_dbus_try_decode(hint_true_wire.view_of()) else {
+        assert false; return
+    }
+    assert os_logind_classify_signal(m_hint_t, owner, sess) == Option.Some { value: OsLockEvent.ScreenLock }
+    assert os_logind_classify_signal(m_hint_t, owner, "") is Option.None
+    assert os_logind_classify_signal(m_hint_t, owner, "/org/freedesktop/login1/session/_99") is Option.None
+
+    // LockedHint=false, non-Session interface, and non-bool LockedHint -> None.
+    let hint_false_body = os_t_props_changed_body(
+        "org.freedesktop.login1.Session", "LockedHint", "b", os_dbus_body_u32(0u32).view_of(), true,
+    )
+    let hint_false_wire = os_dbus_encode_msg(
+        4u8, 15u32, 0u32, sess, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+        owner, "sa{sv}as", hint_false_body.view_of(),
+    )
+    let OsDbusFrame.Msg { msg: m_hint_f, .. } = os_dbus_try_decode(hint_false_wire.view_of()) else {
+        assert false; return
+    }
+    assert os_logind_classify_signal(m_hint_f, owner, sess) is Option.None
+
+    let wrong_iface_body = os_t_props_changed_body(
+        "org.freedesktop.login1.User", "LockedHint", "b", os_dbus_body_u32(1u32).view_of(), false,
+    )
+    let wrong_iface_wire = os_dbus_encode_msg(
+        4u8, 16u32, 0u32, sess, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+        owner, "sa{sv}as", wrong_iface_body.view_of(),
+    )
+    let OsDbusFrame.Msg { msg: m_wi, .. } = os_dbus_try_decode(wrong_iface_wire.view_of()) else {
+        assert false; return
+    }
+    assert os_logind_classify_signal(m_wi, owner, sess) is Option.None
+
+    let bad_type_body = os_t_props_changed_body(
+        "org.freedesktop.login1.Session", "LockedHint", "s", os_dbus_body_str("yes").view_of(), false,
+    )
+    let bad_type_wire = os_dbus_encode_msg(
+        4u8, 17u32, 0u32, sess, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+        owner, "sa{sv}as", bad_type_body.view_of(),
+    )
+    let OsDbusFrame.Msg { msg: m_bt, .. } = os_dbus_try_decode(bad_type_wire.view_of()) else {
+        assert false; return
+    }
+    assert os_logind_classify_signal(m_bt, owner, sess) is Option.None
+}
+
+@target(os: "linux")
+test "os_logind_unavailable_socket_degrades_cleanly" {
+    provide { std.os.Libc, LogindSys } {
+        let missing = os_logind_connect_path("/nonexistent/deadbolt/system_bus_socket", 1_000u64, "")
+        assert missing is Option.None
+        assert os_logind_connect_path("", 1_000u64, "") is Option.None
+    }
+}
+
+@target(os: "linux")
+test "os_logind_live_socketpair_handshake_signals_and_clean_stop" {
+    provide { std.os.Libc, LogindSys } {
+        let t0: u64 = 10_000_000_000u64
+        let sv = OsSocketPair { a: -1i32, b: -1i32 }
+        let _ = try { LogindSys.socketpair(1i32, 1i32, 0i32, mut sv)? } catch { _ => { assert false; -1i32 } }
+        let server_fd = sv.b
+        defer { if server_fd >= 0i32 { std.sys.close_raw(server_fd) } }
+        let _ = try { std.os.fcntl_nonblocking(server_fd, true)? }
+
+        let Option.Some { value: w } = os_logind_from_fd(sv.a, 1000u32, t0, "") else {
+            std.sys.close_raw(sv.a); assert false; return
+        }
+        defer os_logind_stop(mut w)
+
+        let sbuf: [u8; 256] = [0u8; 256]
+        let n_auth = std.sys.read_raw(server_fd, mut sbuf)?
+        assert n_auth > 10u64 && sbuf[0u64] == 0u8
+
+        let _ = try { std.os.write_raw_all(server_fd, b"OK 0123456789abcdef0123456789abcdef\r\n")? }
+        let ev0 = os_logind_poll(mut w, t0 + 10_000_000u64)
+        assert ev0.len() == 0u64 && w.alive && !w.established
+
+        let drain: [u8; 4096] = [0u8; 4096]
+        let n_start = std.sys.read_raw(server_fd, mut drain)?
+        assert n_start > 64u64
+        // INV-1: Startup must install all 4 AddMatch rules BEFORE GetNameOwner.
+        let pos: u64 = 7u64 // skip "BEGIN\r\n"
+        let members: Vec<str> = []
+        while pos < n_start {
+            let OsDbusFrame.Msg { msg, consumed } = os_dbus_try_decode(drain[pos..n_start]) else { assert false; break }
+            members.push(msg.member)
+            pos += consumed
+        }
+        assert members.len() == 7u64 && members[0u64] == "Hello"
+        assert members[1u64] == "AddMatch" && members[2u64] == "AddMatch" && members[3u64] == "AddMatch" && members[4u64] == "AddMatch"
+        assert members[5u64] == "GetNameOwner" && members[6u64] == "GetSessionByPID"
+
+        let owner = ":1.7"
+        let sess = "/org/freedesktop/login1/session/_42"
+        let r_hello = os_dbus_encode_msg(2u8, 1u32, 1u32, "", "", "", "org.freedesktop.DBus", "s", os_dbus_body_str(":1.42").view_of())
+        let r_owner = os_dbus_encode_msg(2u8, 2u32, 6u32, "", "", "", "org.freedesktop.DBus", "s", os_dbus_body_str(owner).view_of())
+        let r_sess = os_dbus_encode_msg(2u8, 3u32, 7u32, "", "", "", owner, "o", os_dbus_body_str(sess).view_of())
+        let _ = try { std.os.write_raw_all(server_fd, r_hello.view_of())? }
+        os_t_send_addmatch_ok(server_fd)
+        let _ = try { std.os.write_raw_all(server_fd, r_owner.view_of())? }
+        let _ = try { std.os.write_raw_all(server_fd, r_sess.view_of())? }
+        let ev1 = os_logind_poll(mut w, t0 + 20_000_000u64)
+        assert ev1.len() == 0u64 && w.alive && !w.established
+        let n_lh = std.sys.read_raw(server_fd, mut drain)?
+        let OsDbusFrame.Msg { msg: m_lh, .. } = os_dbus_try_decode(drain[0u64..n_lh]) else { assert false; return }
+        assert m_lh.member == "Get" && m_lh.path == sess
+        os_t_send_locked_hint_reply(server_fd, owner, false)
+        let ev1b = os_logind_poll(mut w, t0 + 25_000_000u64)
+        assert ev1b.len() == 0u64 && w.alive && w.established && w.login1_owner == owner && w.session_path == sess
+
+        let s_wake = os_dbus_encode_msg(4u8, 4u32, 0u32, "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "PrepareForSleep", owner, "b", os_dbus_body_u32(0u32).view_of())
+        let s_spoof = os_dbus_encode_msg(4u8, 5u32, 0u32, "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "PrepareForSleep", ":1.evil", "b", os_dbus_body_u32(1u32).view_of())
+        let s_sleep = os_dbus_encode_msg(4u8, 6u32, 0u32, "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "PrepareForSleep", owner, "b", os_dbus_body_u32(1u32).view_of())
+        let hint_f = os_t_props_changed_body("org.freedesktop.login1.Session", "LockedHint", "b", os_dbus_body_u32(0u32).view_of(), true)
+        let s_hf = os_dbus_encode_msg(4u8, 7u32, 0u32, sess, "org.freedesktop.DBus.Properties", "PropertiesChanged", owner, "sa{sv}as", hint_f.view_of())
+        let hint_t = os_t_props_changed_body("org.freedesktop.login1.Session", "LockedHint", "b", os_dbus_body_u32(1u32).view_of(), true)
+        let s_ht = os_dbus_encode_msg(4u8, 8u32, 0u32, sess, "org.freedesktop.DBus.Properties", "PropertiesChanged", owner, "sa{sv}as", hint_t.view_of())
+        let empty: [u8; 0] = []
+        let s_lock = os_dbus_encode_msg(4u8, 9u32, 0u32, sess, "org.freedesktop.login1.Session", "Lock", owner, "", empty)
+        let s_foreign = os_dbus_encode_msg(4u8, 10u32, 0u32, "/org/freedesktop/login1/session/_99", "org.freedesktop.login1.Session", "Lock", owner, "", empty)
+        for frame in [s_wake, s_spoof, s_sleep, s_hf, s_ht, s_lock, s_foreign] {
+            let _ = try { std.os.write_raw_all(server_fd, frame.view_of())? }
+        }
+        let ev2 = os_logind_poll(mut w, t0 + 30_000_000u64)
+        assert ev2.len() == 3u64
+        assert ev2[0u64] == OsLockEvent.Sleep
+        assert ev2[1u64] == OsLockEvent.ScreenLock
+        assert ev2[2u64] == OsLockEvent.ScreenLock
+
+        let closed_fd = w.fd
+        os_logind_stop(mut w)
+        assert !w.alive && w.fd == -1i32
+        os_logind_stop(mut w)
+        let probe: [u8; 4] = [0u8; 4]
+        let probe_err = match try { std.sys.read_raw(closed_fd, mut probe)? } {
+            Result.Ok { .. } => 0i32,
+            Result.Err { error: std.os.Errno { code } } => code,
+        }
+        assert probe_err == std.os.EBADF
+    }
+}
+
+@target(os: "linux")
+test "os_logind_fails_on_addmatch_error_session_error_and_monotonic_deadline" {
+    provide { std.os.Libc, LogindSys } {
+        let t0: u64 = 50_000_000_000u64
+
+        // 1. AddMatch ERROR reply (serial 4) MUST fail the watcher immediately.
+        let sv1 = OsSocketPair { a: -1i32, b: -1i32 }
+        let _ = try { LogindSys.socketpair(1i32, 1i32, 0i32, mut sv1)? }
+        defer { if sv1.b >= 0i32 { std.sys.close_raw(sv1.b) } }
+        let _ = try { std.os.fcntl_nonblocking(sv1.b, true)? }
+        let Option.Some { value: w1 } = os_logind_from_fd(sv1.a, 1000u32, t0, "") else { assert false; return }
+        defer os_logind_stop(mut w1)
+        let tmp: [u8; 4096] = [0u8; 4096]
+        let _ = try { std.sys.read_raw(sv1.b, mut tmp)? }
+        let _ = try { std.os.write_raw_all(sv1.b, b"OK 0123456789abcdef0123456789abcdef\r\n")? }
+        let _ = os_logind_poll(mut w1, t0 + 1_000_000u64)
+        let _ = try { std.sys.read_raw(sv1.b, mut tmp)? }
+        let err_match = os_dbus_encode_msg(3u8, 20u32, 4u32, "", "", "", "org.freedesktop.DBus", "s", os_dbus_body_str("AccessDenied").view_of())
+        let _ = try { std.os.write_raw_all(sv1.b, err_match.view_of())? }
+        let _ = os_logind_poll(mut w1, t0 + 2_000_000u64)
+        assert !w1.alive && !w1.established && w1.fd == -1i32
+
+        // 2. Malformed GetSessionByPID triggers GetUser->Sessions fallback; if GetUser errors, watcher fails cleanly.
+        let sv2 = OsSocketPair { a: -1i32, b: -1i32 }
+        let _ = try { LogindSys.socketpair(1i32, 1i32, 0i32, mut sv2)? }
+        defer { if sv2.b >= 0i32 { std.sys.close_raw(sv2.b) } }
+        let _ = try { std.os.fcntl_nonblocking(sv2.b, true)? }
+        let Option.Some { value: w2 } = os_logind_from_fd(sv2.a, 1000u32, t0, "") else { assert false; return }
+        defer os_logind_stop(mut w2)
+        let _ = try { std.sys.read_raw(sv2.b, mut tmp)? }
+        let _ = try { std.os.write_raw_all(sv2.b, b"OK 0123456789abcdef0123456789abcdef\r\n")? }
+        let _ = os_logind_poll(mut w2, t0 + 1_000_000u64)
+        let _ = try { std.sys.read_raw(sv2.b, mut tmp)? }
+        let r_owner = os_dbus_encode_msg(2u8, 21u32, 6u32, "", "", "", "org.freedesktop.DBus", "s", os_dbus_body_str(":1.7").view_of())
+        let bad_sess = os_dbus_encode_msg(2u8, 22u32, 7u32, "", "", "", ":1.7", "o", os_dbus_body_str("/invalid/path").view_of())
+        let _ = try { std.os.write_raw_all(sv2.b, r_owner.view_of())? }
+        os_t_send_addmatch_ok(sv2.b)
+        let _ = try { std.os.write_raw_all(sv2.b, bad_sess.view_of())? }
+        let _ = os_logind_poll(mut w2, t0 + 2_000_000u64)
+        assert w2.alive && !w2.established && w2.session_path.len() == 0u64
+        // Foreign session lock while session_path == "" MUST NOT fire.
+        let empty: [u8; 0] = []
+        let foreign = os_dbus_encode_msg(4u8, 23u32, 0u32, "/org/freedesktop/login1/session/_99", "org.freedesktop.login1.Session", "Lock", ":1.7", "", empty)
+        let _ = try { std.os.write_raw_all(sv2.b, foreign.view_of())? }
+        assert os_logind_poll(mut w2, t0 + 3_000_000u64).len() == 0u64
+        // GetUser error MUST fail watcher rather than leaving it alive with session_path == "".
+        let err_user = os_dbus_encode_msg(3u8, 24u32, 8u32, "", "", "", ":1.7", "s", os_dbus_body_str("NoSuchUser").view_of())
+        let _ = try { std.os.write_raw_all(sv2.b, err_user.view_of())? }
+        let _ = os_logind_poll(mut w2, t0 + 4_000_000u64)
+        assert !w2.alive && !w2.established
+
+        // 3. Monotonic handshake deadline: 60 rapid polls within < 5s stay alive; >= 5s times out cleanly.
+        let sv3 = OsSocketPair { a: -1i32, b: -1i32 }
+        let _ = try { LogindSys.socketpair(1i32, 1i32, 0i32, mut sv3)? }
+        defer { if sv3.b >= 0i32 { std.sys.close_raw(sv3.b) } }
+        let _ = try { std.os.fcntl_nonblocking(sv3.b, true)? }
+        let Option.Some { value: w3 } = os_logind_from_fd(sv3.a, 1000u32, t0, "") else { assert false; return }
+        defer os_logind_stop(mut w3)
+        for i in 0u64..60u64 {
+            let _ = os_logind_poll(mut w3, t0 + i * 50_000_000u64)
+            assert w3.alive && !w3.established
+        }
+        let _ = os_logind_poll(mut w3, t0 + OS_DBUS_HANDSHAKE_TIMEOUT_NS)
+        assert !w3.alive && w3.fd == -1i32
+
+        // 4. GetUser -> Sessions (unambiguous single session) fallback succeeds and NameOwnerChanged(new_owner="") fails closed.
+        let sv4 = OsSocketPair { a: -1i32, b: -1i32 }
+        let _ = try { LogindSys.socketpair(1i32, 1i32, 0i32, mut sv4)? }
+        defer { if sv4.b >= 0i32 { std.sys.close_raw(sv4.b) } }
+        let _ = try { std.os.fcntl_nonblocking(sv4.b, true)? }
+        let Option.Some { value: w4 } = os_logind_from_fd(sv4.a, 1000u32, t0, "") else { assert false; return }
+        defer os_logind_stop(mut w4)
+        let _ = try { std.sys.read_raw(sv4.b, mut tmp)? }
+        let _ = try { std.os.write_raw_all(sv4.b, b"OK 0123456789abcdef0123456789abcdef\r\n")? }
+        let _ = os_logind_poll(mut w4, t0 + 1_000_000u64)
+        let _ = try { std.sys.read_raw(sv4.b, mut tmp)? }
+        let _ = try { std.os.write_raw_all(sv4.b, r_owner.view_of())? }
+        os_t_send_addmatch_ok(sv4.b)
+        let err_pid = os_dbus_encode_msg(3u8, 30u32, 7u32, "", "", "", ":1.7", "s", os_dbus_body_str("NoSessionForPID").view_of())
+        let _ = try { std.os.write_raw_all(sv4.b, err_pid.view_of())? }
+        let _ = os_logind_poll(mut w4, t0 + 2_000_000u64)
+        let _ = try { std.sys.read_raw(sv4.b, mut tmp)? }
+        let r_user = os_dbus_encode_msg(2u8, 31u32, 8u32, "", "", "", ":1.7", "o", os_dbus_body_str("/org/freedesktop/login1/user/_1000").view_of())
+        let _ = try { std.os.write_raw_all(sv4.b, r_user.view_of())? }
+        let _ = os_logind_poll(mut w4, t0 + 3_000_000u64)
+        let _ = try { std.sys.read_raw(sv4.b, mut tmp)? }
+        let r_sess = os_dbus_encode_msg(2u8, 32u32, 9u32, "", "", "", ":1.7", "v", os_t_sessions_reply_body([("c2", "/org/freedesktop/login1/session/_c2")]).view_of())
+        let _ = try { std.os.write_raw_all(sv4.b, r_sess.view_of())? }
+        let _ = os_logind_poll(mut w4, t0 + 4_000_000u64)
+        assert w4.alive && !w4.established && w4.session_path == "/org/freedesktop/login1/session/_c2"
+        let _ = try { std.sys.read_raw(sv4.b, mut tmp)? }
+        // INV-2: Initial LockedHint == true immediately emits ScreenLock and marks established.
+        os_t_send_locked_hint_reply(sv4.b, ":1.7", true)
+        let ev4 = os_logind_poll(mut w4, t0 + 4_500_000u64)
+        assert ev4.len() == 1u64 && ev4[0u64] == OsLockEvent.ScreenLock && w4.alive && w4.established
+
+        let noc = os_dbus_encode_msg(4u8, 33u32, 0u32, "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameOwnerChanged", "org.freedesktop.DBus", "sss", os_t_name_owner_changed_body("org.freedesktop.login1", ":1.7", "").view_of())
+        let _ = try { std.os.write_raw_all(sv4.b, noc.view_of())? }
+        let _ = os_logind_poll(mut w4, t0 + 5_000_000u64)
+        assert !w4.alive && w4.established
+    }
+}
+
+priv fn os_t_authed_pair(t0: u64, session_id_hint: str) -> Option<(i32, OsLogindWatcher)> needs { std.os.Libc, LogindSys } {
+    let sv = OsSocketPair { a: -1i32, b: -1i32 }
+    let _ = try { LogindSys.socketpair(1i32, 1i32, 0i32, mut sv)? }
+    let _ = try { std.os.fcntl_nonblocking(sv.b, true)? }
+    let Option.Some { value: w } = os_logind_from_fd(sv.a, 1000u32, t0, session_id_hint) else { return Option.None }
+    let tmp: [u8; 4096] = [0u8; 4096]
+    let _ = try { std.sys.read_raw(sv.b, mut tmp)? }
+    let _ = try { std.os.write_raw_all(sv.b, b"OK 0123456789abcdef0123456789abcdef\r\n")? }
+    let _ = os_logind_poll(mut w, t0 + 1_000_000u64)
+    let _ = try { std.sys.read_raw(sv.b, mut tmp)? }
+    Option.Some { value: (sv.b, move w) }
+}
+
+priv fn os_t_drive_to_sessions_query(
+    server_fd: i32, mut w: OsLogindWatcher, t0: u64,
+) -> OsDbusMsg needs { std.os.Libc } {
+    let tmp: [u8; 4096] = [0u8; 4096]
+    let r_owner = os_dbus_encode_msg(2u8, 60u32, 6u32, "", "", "", "org.freedesktop.DBus", "s", os_dbus_body_str(":1.7").view_of())
+    let err_pid = os_dbus_encode_msg(3u8, 61u32, 7u32, "", "", "", ":1.7", "s", os_dbus_body_str("NoSessionForPID").view_of())
+    let _ = try { std.os.write_raw_all(server_fd, r_owner.view_of())? }
+    os_t_send_addmatch_ok(server_fd)
+    let _ = try { std.os.write_raw_all(server_fd, err_pid.view_of())? }
+    let _ = os_logind_poll(mut w, t0 + 2_000_000u64)
+    let _ = try { std.sys.read_raw(server_fd, mut tmp)? }
+    let r_user = os_dbus_encode_msg(2u8, 62u32, 8u32, "", "", "", ":1.7", "o", os_dbus_body_str("/org/freedesktop/login1/user/_1000").view_of())
+    let _ = try { std.os.write_raw_all(server_fd, r_user.view_of())? }
+    let _ = os_logind_poll(mut w, t0 + 3_000_000u64)
+    let n = match try { std.sys.read_raw(server_fd, mut tmp)? } {
+        Result.Ok { value: v } => v,
+        Result.Err { .. } => 0u64,
+    }
+    let OsDbusFrame.Msg { msg, .. } = os_dbus_try_decode(tmp[0u64..n]) else {
+        assert false
+        return OsDbusMsg {
+            msg_type: 0u8, little_endian: true, serial: 0u32, reply_serial: 0u32,
+            path: "", iface: "", member: "", sender: "", sig: "", body: [],
+        }
+    }
+    msg
+}
+
+@target(os: "linux")
+test "os_logind_r4_rejects_malformed_unsolicited_wrong_sender_and_expired" {
+    provide { std.os.Libc, LogindSys } {
+        let t0: u64 = 90_000_000_000u64
+        let tmp: [u8; 4096] = [0u8; 4096]
+        let bad_body: [u8; 12] = [1u8, 98u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8]
+        let vb_wire = os_dbus_encode_msg(2u8, 200u32, 10u32, "", "", "", ":1.7", "vb", bad_body)
+        let OsDbusFrame.Msg { msg: m_vb, .. } = os_dbus_try_decode(vb_wire.view_of()) else { assert false; return }
+        assert os_dbus_decode_bool_variant(m_vb) is Option.None
+        let tr_wire = os_dbus_encode_msg(2u8, 201u32, 10u32, "", "", "", ":1.7", "v", bad_body)
+        let OsDbusFrame.Msg { msg: m_tr, .. } = os_dbus_try_decode(tr_wire.view_of()) else { assert false; return }
+        assert os_dbus_decode_bool_variant(m_tr) is Option.None
+
+        // (a) Malformed `vb` LockedHint reply fails watcher.
+        let Option.Some { value: (s1, w1) } = os_t_authed_pair(t0, "") else { assert false; return }
+        defer { std.sys.close_raw(s1); os_logind_stop(mut w1) }
+        let r_owner = os_dbus_encode_msg(2u8, 40u32, 6u32, "", "", "", "org.freedesktop.DBus", "s", os_dbus_body_str(":1.7").view_of())
+        let r_sess = os_dbus_encode_msg(2u8, 41u32, 7u32, "", "", "", ":1.7", "o", os_dbus_body_str("/org/freedesktop/login1/session/_1").view_of())
+        let _ = try { std.os.write_raw_all(s1, r_owner.view_of())? }
+        os_t_send_addmatch_ok(s1)
+        let _ = try { std.os.write_raw_all(s1, r_sess.view_of())? }
+        let _ = os_logind_poll(mut w1, t0 + 2_000_000u64)
+        let _ = try { std.sys.read_raw(s1, mut tmp)? }
+        let _ = try { std.os.write_raw_all(s1, vb_wire.view_of())? }
+        let _ = os_logind_poll(mut w1, t0 + 3_000_000u64)
+        assert !w1.alive && !w1.established && w1.fd == -1i32
+
+        // (b) Unsolicited/wrong-sender replies rejected; (c) expired handshake fails before late final reply.
+        let Option.Some { value: (s2, w2) } = os_t_authed_pair(t0, "") else { assert false; return }
+        defer { std.sys.close_raw(s2); os_logind_stop(mut w2) }
+        for bad in [
+            os_dbus_encode_msg(2u8, 50u32, 6u32, "", "", "", ":1.evil", "s", os_dbus_body_str(":1.evil").view_of()),
+            os_dbus_encode_msg(2u8, 51u32, 7u32, "", "", "", "", "o", os_dbus_body_str("/org/freedesktop/login1/session/_x").view_of()),
+        ] { let _ = try { std.os.write_raw_all(s2, bad.view_of())? } }
+        os_t_send_locked_hint_reply(s2, ":1.7", true)
+        assert os_logind_poll(mut w2, t0 + 2_000_000u64).len() == 0u64 && w2.alive && !w2.established && w2.login1_owner == "" && w2.session_path == ""
+        let _ = try { std.os.write_raw_all(s2, r_owner.view_of())? }
+        let _ = try { std.os.write_raw_all(s2, os_dbus_encode_msg(2u8, 53u32, 6u32, "", "", "", "org.freedesktop.DBus", "s", os_dbus_body_str(":1.99").view_of()).view_of())? }
+        os_t_send_addmatch_ok(s2)
+        let _ = try { std.os.write_raw_all(s2, os_dbus_encode_msg(2u8, 52u32, 7u32, "", "", "", ":1.evil", "o", os_dbus_body_str("/org/freedesktop/login1/session/_evil").view_of()).view_of())? }
+        let _ = os_logind_poll(mut w2, t0 + 3_000_000u64)
+        assert w2.alive && w2.login1_owner == ":1.7" && w2.session_path == ""
+        let _ = try { std.os.write_raw_all(s2, r_sess.view_of())? }
+        let _ = os_logind_poll(mut w2, t0 + 4_000_000u64)
+        let _ = try { std.sys.read_raw(s2, mut tmp)? }
+        os_t_send_locked_hint_reply(s2, ":1.evil", true)
+        assert os_logind_poll(mut w2, t0 + 5_000_000u64).len() == 0u64 && w2.alive && !w2.established
+        os_t_send_locked_hint_reply(s2, ":1.7", false)
+        assert os_logind_poll(mut w2, t0 + OS_DBUS_HANDSHAKE_TIMEOUT_NS).len() == 0u64 && !w2.alive && !w2.established && w2.fd == -1i32
+    }
+}
+
+test "os_dbus_decode_user_sessions_strict_validation" {
+    let empty_entries: [(str, str); 0] = []
+    let w_empty = os_dbus_encode_msg(2u8, 1u32, 9u32, "", "", "", ":1.7", "v", os_t_sessions_reply_body(empty_entries).view_of())
+    let OsDbusFrame.Msg { msg: m_empty, .. } = os_dbus_try_decode(w_empty.view_of()) else { assert false; return }
+    let Option.Some { value: dec_empty } = os_dbus_decode_user_sessions(m_empty) else { assert false; return }
+    assert dec_empty.len() == 0u64
+
+    // Two entries where entry 0 ends off an 8-byte boundary, verifying 8-byte struct padding.
+    let two_body = os_t_sessions_reply_body([
+        ("1", "/org/freedesktop/login1/session/1"),
+        ("2", "/org/freedesktop/login1/session/2"),
+    ])
+    let w_two = os_dbus_encode_msg(2u8, 2u32, 9u32, "", "", "", ":1.7", "v", two_body.view_of())
+    let OsDbusFrame.Msg { msg: m_two, .. } = os_dbus_try_decode(w_two.view_of()) else { assert false; return }
+    let Option.Some { value: dec_two } = os_dbus_decode_user_sessions(m_two) else { assert false; return }
+    assert dec_two.len() == 2u64
+    let (id0, path0) = dec_two[0u64]
+    let (id1, path1) = dec_two[1u64]
+    assert id0 == "1" && path0 == "/org/freedesktop/login1/session/1"
+    assert id1 == "2" && path1 == "/org/freedesktop/login1/session/2"
+
+    // Wrong outer signature (`vs`) rejected.
+    let w_bad_sig = os_dbus_encode_msg(2u8, 3u32, 9u32, "", "", "", ":1.7", "vs", two_body.view_of())
+    let OsDbusFrame.Msg { msg: m_bad_sig, .. } = os_dbus_try_decode(w_bad_sig.view_of()) else { assert false; return }
+    assert os_dbus_decode_user_sessions(m_bad_sig) is Option.None
+
+    // Trailing bytes after array rejected.
+    let trailing = std.slice.to_vec(two_body.view_of())
+    trailing.push(0u8)
+    let w_trail = os_dbus_encode_msg(2u8, 4u32, 9u32, "", "", "", ":1.7", "v", trailing.view_of())
+    let OsDbusFrame.Msg { msg: m_trail, .. } = os_dbus_try_decode(w_trail.view_of()) else { assert false; return }
+    assert os_dbus_decode_user_sessions(m_trail) is Option.None
+
+    // Invalid session object path fails closed.
+    let bad_path_body = os_t_sessions_reply_body([("1", "/org/freedesktop/login1/user/_1000")])
+    let w_bad_path = os_dbus_encode_msg(2u8, 5u32, 9u32, "", "", "", ":1.7", "v", bad_path_body.view_of())
+    let OsDbusFrame.Msg { msg: m_bad_path, .. } = os_dbus_try_decode(w_bad_path.view_of()) else { assert false; return }
+    assert os_dbus_decode_user_sessions(m_bad_path) is Option.None
+}
+
+@target(os: "linux")
+test "os_logind_sessions_fallback_multi_session_ambiguity_and_xdg_hint" {
+    provide { std.os.Libc, LogindSys } {
+        let t0: u64 = 120_000_000_000u64
+        let tmp: [u8; 4096] = [0u8; 4096]
+        let sess_a = "/org/freedesktop/login1/session/_a"
+        let sess_b = "/org/freedesktop/login1/session/_b"
+        let two_sessions = os_t_sessions_reply_body([("a", sess_a.clone()), ("b", sess_b.clone())])
+        let empty: [u8; 0] = []
+
+        // (a) Two sessions under one UID without XDG_SESSION_ID: refuse establishment (fail closed).
+        let Option.Some { value: (s1, w1) } = os_t_authed_pair(t0, "") else { assert false; return }
+        defer { std.sys.close_raw(s1); os_logind_stop(mut w1) }
+        let req1 = os_t_drive_to_sessions_query(s1, mut w1, t0)
+        assert req1.member == "Get" && req1.path == "/org/freedesktop/login1/user/_1000"
+        assert req1.body == os_dbus_body_two_str("org.freedesktop.login1.User", "Sessions")
+        let r_two1 = os_dbus_encode_msg(2u8, 70u32, 9u32, "", "", "", ":1.7", "v", two_sessions.view_of())
+        let _ = try { std.os.write_raw_all(s1, r_two1.view_of())? }
+        let _ = os_logind_poll(mut w1, t0 + 4_000_000u64)
+        assert !w1.alive && !w1.established && w1.fd == -1i32 && w1.session_path == ""
+
+        // Zero sessions without XDG_SESSION_ID also fails closed.
+        let Option.Some { value: (s0, w0) } = os_t_authed_pair(t0, "") else { assert false; return }
+        defer { std.sys.close_raw(s0); os_logind_stop(mut w0) }
+        let _ = os_t_drive_to_sessions_query(s0, mut w0, t0)
+        let no_sessions: [(str, str); 0] = []
+        let r_zero = os_dbus_encode_msg(2u8, 71u32, 9u32, "", "", "", ":1.7", "v", os_t_sessions_reply_body(no_sessions).view_of())
+        let _ = try { std.os.write_raw_all(s0, r_zero.view_of())? }
+        let _ = os_logind_poll(mut w0, t0 + 4_000_000u64)
+        assert !w0.alive && !w0.established && w0.fd == -1i32
+
+        // (b) One unambiguous session under one UID without XDG_SESSION_ID: adopts sole session,
+        // queries LockedHint, establishes, and locks cleanly on Lock / LockedHint=true.
+        let Option.Some { value: (s2, w2) } = os_t_authed_pair(t0, "") else { assert false; return }
+        defer { std.sys.close_raw(s2); os_logind_stop(mut w2) }
+        let _ = os_t_drive_to_sessions_query(s2, mut w2, t0)
+        let r_one = os_dbus_encode_msg(2u8, 72u32, 9u32, "", "", "", ":1.7", "v", os_t_sessions_reply_body([("a", sess_a.clone())]).view_of())
+        let _ = try { std.os.write_raw_all(s2, r_one.view_of())? }
+        let _ = os_logind_poll(mut w2, t0 + 4_000_000u64)
+        assert w2.alive && !w2.established && w2.session_path == sess_a
+        let n_lh2 = std.sys.read_raw(s2, mut tmp)?
+        let OsDbusFrame.Msg { msg: m_lh2, .. } = os_dbus_try_decode(tmp[0u64..n_lh2]) else { assert false; return }
+        assert m_lh2.member == "Get" && m_lh2.path == sess_a
+        os_t_send_locked_hint_reply(s2, ":1.7", false)
+        assert os_logind_poll(mut w2, t0 + 5_000_000u64).len() == 0u64 && w2.alive && w2.established
+        let lock_a = os_dbus_encode_msg(4u8, 73u32, 0u32, sess_a, "org.freedesktop.login1.Session", "Lock", ":1.7", "", empty)
+        let hint_a = os_dbus_encode_msg(4u8, 74u32, 0u32, sess_a, "org.freedesktop.DBus.Properties", "PropertiesChanged", ":1.7", "sa{sv}as",
+            os_t_props_changed_body("org.freedesktop.login1.Session", "LockedHint", "b", os_dbus_body_u32(1u32).view_of(), false).view_of())
+        let _ = try { std.os.write_raw_all(s2, lock_a.view_of())? }
+        let _ = try { std.os.write_raw_all(s2, hint_a.view_of())? }
+        let ev2 = os_logind_poll(mut w2, t0 + 6_000_000u64)
+        assert ev2.len() == 2u64 && ev2[0u64] == OsLockEvent.ScreenLock && ev2[1u64] == OsLockEvent.ScreenLock
+
+        // (c) Two sessions WITH explicit XDG_SESSION_ID="b": adopts session B, ignores wrong-sender
+        // spoof, establishes, ignores session A signals, and locks cleanly on session B.
+        let Option.Some { value: (s3, w3) } = os_t_authed_pair(t0, "b") else { assert false; return }
+        defer { std.sys.close_raw(s3); os_logind_stop(mut w3) }
+        let _ = os_t_drive_to_sessions_query(s3, mut w3, t0)
+        // Wrong sender reply for Sessions MUST be ignored.
+        let r_spoof = os_dbus_encode_msg(2u8, 75u32, 9u32, "", "", "", ":1.evil", "v", os_t_sessions_reply_body([("b", sess_a.clone())]).view_of())
+        let _ = try { std.os.write_raw_all(s3, r_spoof.view_of())? }
+        let _ = os_logind_poll(mut w3, t0 + 3_500_000u64)
+        assert w3.alive && !w3.established && w3.session_path == ""
+        let r_two3 = os_dbus_encode_msg(2u8, 76u32, 9u32, "", "", "", ":1.7", "v", two_sessions.view_of())
+        let _ = try { std.os.write_raw_all(s3, r_two3.view_of())? }
+        let _ = os_logind_poll(mut w3, t0 + 4_000_000u64)
+        assert w3.alive && !w3.established && w3.session_path == sess_b
+        let n_lh3 = std.sys.read_raw(s3, mut tmp)?
+        let OsDbusFrame.Msg { msg: m_lh3, .. } = os_dbus_try_decode(tmp[0u64..n_lh3]) else { assert false; return }
+        assert m_lh3.member == "Get" && m_lh3.path == sess_b
+        os_t_send_locked_hint_reply(s3, ":1.7", false)
+        assert os_logind_poll(mut w3, t0 + 5_000_000u64).len() == 0u64 && w3.alive && w3.established
+        // Session A lock & LockedHint=true are ignored; session B lock & LockedHint=true trigger ScreenLock.
+        let _ = try { std.os.write_raw_all(s3, lock_a.view_of())? }
+        let _ = try { std.os.write_raw_all(s3, hint_a.view_of())? }
+        assert os_logind_poll(mut w3, t0 + 6_000_000u64).len() == 0u64
+        let lock_b = os_dbus_encode_msg(4u8, 77u32, 0u32, sess_b, "org.freedesktop.login1.Session", "Lock", ":1.7", "", empty)
+        let hint_b = os_dbus_encode_msg(4u8, 78u32, 0u32, sess_b, "org.freedesktop.DBus.Properties", "PropertiesChanged", ":1.7", "sa{sv}as",
+            os_t_props_changed_body("org.freedesktop.login1.Session", "LockedHint", "b", os_dbus_body_u32(1u32).view_of(), false).view_of())
+        let _ = try { std.os.write_raw_all(s3, lock_b.view_of())? }
+        let _ = try { std.os.write_raw_all(s3, hint_b.view_of())? }
+        let ev3 = os_logind_poll(mut w3, t0 + 7_000_000u64)
+        assert ev3.len() == 2u64 && ev3[0u64] == OsLockEvent.ScreenLock && ev3[1u64] == OsLockEvent.ScreenLock
+
+        // (d) Mismatched XDG_SESSION_ID not in this UID's Sessions fails closed.
+        let Option.Some { value: (s4, w4) } = os_t_authed_pair(t0, "foreign-uid-session") else { assert false; return }
+        defer { std.sys.close_raw(s4); os_logind_stop(mut w4) }
+        let _ = os_t_drive_to_sessions_query(s4, mut w4, t0)
+        let r_two4 = os_dbus_encode_msg(2u8, 79u32, 9u32, "", "", "", ":1.7", "v", two_sessions.view_of())
+        let _ = try { std.os.write_raw_all(s4, r_two4.view_of())? }
+        let _ = os_logind_poll(mut w4, t0 + 4_000_000u64)
+        assert !w4.alive && !w4.established && w4.fd == -1i32 && w4.session_path == ""
+        // (e) Duplicate matching XDG_SESSION_ID entries fail closed.
+        let Option.Some { value: (s5, w5) } = os_t_authed_pair(t0, "a") else { assert false; return }
+        defer { std.sys.close_raw(s5); os_logind_stop(mut w5) }
+        let _ = os_t_drive_to_sessions_query(s5, mut w5, t0)
+        let _ = try { std.os.write_raw_all(s5, os_dbus_encode_msg(2u8, 80u32, 9u32, "", "", "", ":1.7", "v", os_t_sessions_reply_body([("a", sess_a.clone()), ("a", sess_b.clone())]).view_of()).view_of())? }
+        assert os_logind_poll(mut w5, t0 + 4_000_000u64).len() == 0u64 && !w5.alive && !w5.established && w5.fd == -1i32 && w5.session_path == ""
+    }
+}

@@ -1,9 +1,10 @@
-/// OS process hardening (`RLIMIT_CORE=0`, Linux Yama-aware `PR_SET_DUMPABLE`, macOS `PT_DENY_ATTACH`).
-/// Zero C sources and zero `unsafe`; binds only the four OS hardening libc syscalls.
+/// OS process hardening (`RLIMIT_CORE=0`, Linux Yama-aware `PR_SET_DUMPABLE`, macOS `PT_DENY_ATTACH`)
+/// and Linux `systemd-logind` D-Bus screen-lock/sleep observer over `AF_UNIX`.
+/// Zero C sources and zero `unsafe`; binds only minimal standard POSIX libc syscalls.
 Package {
     name: "db_os"
     caps: [.Fs]
     test_caps: [.Fs]
-    ffi: .Some { value: Ffi { symbols: ["setrlimit", "getrlimit", "prctl", "ptrace"] } }
+    ffi: .Some { value: Ffi { symbols: ["setrlimit", "getrlimit", "prctl", "ptrace", "connect", "getuid", "socketpair"] } }
     deps: []
 }

@@ -1,0 +1,202 @@
+/// Guarded local device passphrase rotation for CLI, desktop UI, and WASM (prefix `cp_`).
+///
+/// Invariants:
+/// - Validates new passphrase strength (`db_vault.hl_check_passphrase_bytes`) before any mutation.
+/// - Verifies the current passphrase + 2SKD secret key under the exclusive vault lock before
+///   deriving new keys or writing to disk; wrong current passphrase fails with `CliError.Auth`
+///   and zero disk changes.
+/// - Rejects no-op rotation (`new == current`) in constant time after current verification.
+/// - Always uses `VoKdfPolicy` (`VoKdfProd` in production CLI/UI) and fresh random salt + nonce.
+/// - Replaces `bootstrap.dbv` atomically (`bt_write_file_atomic_replace`: `0o600` temp file +
+///   `fsync` + `rename_os` + `sync_dir_os` + `errdefer` temp cleanup); any post-rename error fails
+///   with `CliError.Exists` after purging `touchid.blob` so callers lock and warn persistence is unconfirmed.
+/// - Removes obsolete `<vault>/touchid.blob` enrollment after commit so Touch ID never advertises
+///   stale credentials.
+/// - Volatile-wipes all passphrase and key buffers on both success and failure (including lock close).
+namespace deadbolt
+
+priv fn cp_remove_stale_touchid_blob(vault_dir: str) -> bool needs { std.sys.Fs } {
+    if !enc_has_vault_blob(vault_dir) { return false }
+    match try { std.sys.Fs.remove_os(std.path.OsPath.from_str(hx_join_path(hx_trim_dir(vault_dir), "touchid.blob")))? } {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Verifies `current_password` + `secret_key`, validates `new_password` strength, re-seals
+/// `bootstrap.dbv` atomically under `VoKdfPolicy` with fresh salt and nonce, removes any
+/// obsolete `touchid.blob`, and returns the refreshed `UnlockedVault` and new derived unlock key.
+pub fn cp_change_passphrase(
+    vault_dir: str,
+    move current_password: Vec<u8>,
+    move new_password: Vec<u8>,
+    secret_key: [u8; 32],
+) -> (UnlockedVault, [u8; 32])
+    needs { crypto.Crypto, VoKdfPolicy, std.sys.Fs, std.sys.Random }
+    fails { CliError } {
+    let cur_buf = std.bytes.Bytes.from_vec(move current_password)
+    defer cur_buf.zeroize()
+    let new_buf = std.bytes.Bytes.from_vec(move new_password)
+    defer new_buf.zeroize()
+    let sk: [u8; 32] = secret_key
+    defer db_crypto.wipe_bytes(mut sk)
+
+    let sh = vo_store_handle(vault_dir)?
+    if cur_buf.len() == 0u64 { fail .Auth }
+    let strength = db_vault.hl_check_passphrase_bytes(new_buf.view_of())
+    if !strength.valid { fail .Usage }
+
+    let lock_fd = vo_lock_vault(sh)?
+    let (u_out, new_k_out) = {
+        errdefer vo_unlock_vault_quiet(move lock_fd)
+        let boot = vo_read_bootstrap(sh.root)?
+        let cur_k_unlock = vo_derive_unlock_key(cur_buf.view_of(), boot.salt, boot.kdf, sk)?
+        defer db_crypto.wipe_bytes(mut cur_k_unlock)
+        let u = vo_unlock_derived(sh.root, cur_k_unlock)?
+        errdefer vo_wipe_unlocked(mut u)
+
+        // Reject no-op rotation only after verifying the current passphrase.
+        if db_crypto.ct_eq(cur_buf.view_of(), new_buf.view_of()) { fail .Usage }
+
+        let new_kdf = vo_select_kdf_quiet()
+        let rnd = std.bytes.Bytes.from_vec(hx_rand_bytes(40u64)?)
+        defer rnd.zeroize()
+        let rv: [u8] = rnd.view_of()
+        let new_salt = hx_copy_16(rv, 0u64)
+        let new_nonce24 = hx_copy_24(rv, 16u64)
+
+        let new_k_unlock = vo_derive_unlock_key(new_buf.view_of(), new_salt, new_kdf, sk)?
+        errdefer db_crypto.wipe_bytes(mut new_k_unlock)
+        let seal_k: [u8; 32] = new_k_unlock
+        defer db_crypto.wipe_bytes(mut seal_k)
+
+        let file_bytes = vo_seal_bootstrap_with_key(
+            boot.vault_id,
+            boot.device_id,
+            boot.genesis_epoch_id,
+            boot.genesis_manifest_hash,
+            boot.current_epoch_id,
+            boot.current_manifest_hash,
+            boot.epoch_chain_hashes.view_of(),
+            boot.recovery_key_id,
+            boot.recovery_pk,
+            boot.device_ed_pk,
+            boot.device_kem_pk,
+            boot.device_noise_pk,
+            new_salt,
+            new_kdf,
+            new_nonce24,
+            mut seal_k,
+            u.ed_seed,
+            u.kem_sk,
+            u.noise_sk,
+            u.k_epoch,
+            u.genesis_nonce,
+            u.epoch_keys.view_of(),
+        )?
+        // Decode the exact bootstrap header we are about to commit before rename so no fallible
+        // post-rename re-read can falsely abort a committed rotation.
+        let new_boot = bt_decode_bootstrap(file_bytes.view_of())?
+        let renamed = false
+        let write_res: Result<(), CliError> = try {
+            bt_write_file_atomic_replace_unique(vo_bootstrap_path(sh.root), file_bytes.view_of(), mut renamed)?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        if write_res is .Err(e) {
+            if !renamed { fail e }
+            // Post-rename `sync_dir_os` failed: directory durability is unconfirmed; purge touchid.blob and fail `.Exists`.
+            let _ = cp_remove_stale_touchid_blob(sh.root)
+            fail .Exists
+        } else {
+            let _ = cp_remove_stale_touchid_blob(sh.root)
+        }
+        u.bootstrap = new_boot
+        (move u, new_k_unlock)
+    }
+    errdefer vo_wipe_unlocked(mut u_out)
+    errdefer db_crypto.wipe_bytes(mut new_k_out)
+    vo_unlock_vault(move lock_fd) catch { _ => fail .Exists }
+    (move u_out, new_k_out)
+}
+
+priv fn cp_trim_cr(v: [u8], end: u64) -> u64 {
+    if end > 0u64 && v[end - 1u64] == 13u8 { end - 1u64 } else { end }
+}
+
+priv fn cp_slice_vec(v: [u8], from: u64, to: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(to - from)
+    for i in from..to { out.push(v[i]) }
+    out
+}
+
+priv fn cp_read_stdin_two_lines() -> (Vec<u8>, Vec<u8>) needs { std.sys.Stdio } fails { CliError } {
+    let raw: std.bytes.Bytes = try {
+        std.sys.Stdio.read_all_bytes(HX_PASSWORD_MAX_BYTES * 2u64 + 16u64)?
+    } catch {
+        _ => fail .Io
+    }
+    defer raw.zeroize()
+    let v: [u8] = raw.view_of()
+    let n: u64 = v.len()
+    let nl1: u64 = 0u64
+    while nl1 < n && v[nl1] != 10u8 { nl1 += 1u64 }
+    if nl1 >= n { fail .Usage }
+    let cur_end = cp_trim_cr(v, nl1)
+    let start2 = nl1 + 1u64
+    let nl2 = start2
+    while nl2 < n && v[nl2] != 10u8 { nl2 += 1u64 }
+    let new_end = cp_trim_cr(v, nl2)
+    // Reject extra non-empty trailing lines on stdin.
+    if nl2 < n && nl2 + 1u64 < n { fail .Usage }
+    let cur = cp_slice_vec(v, 0u64, cur_end)
+    errdefer hx_wipe_vec_mut(mut cur)
+    let next = cp_slice_vec(v, start2, new_end)
+    (move cur, move next)
+}
+
+/// CLI handler for `deadbolt change-passphrase` (reads current + new lines from stdin only).
+pub fn cp_change_passphrase_cli(
+    args: Vec<str>,
+    vault_in: str,
+) needs { crypto.Crypto, VoKdfPolicy, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { CliError } {
+    let vault: str = vault_in.clone()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--" {
+            if i + 1u64 < args.len() { fail .Usage }
+            break
+        } else if a == "--vault" {
+            vault = mn_next_arg(args, mut i)?
+        } else if a == "--passphrase-stdin" {
+            // Two-line stdin is the sole non-interactive passphrase input path.
+        } else {
+            fail .Usage
+        }
+        i += 1u64
+    }
+    let sk: [u8; 32] = hx_read_secret_key()?
+    defer db_crypto.wipe_bytes(mut sk)
+    let (cur_pw, new_pw) = cp_read_stdin_two_lines()?
+    let had_touch = enc_has_vault_blob(vault)
+    let (u, new_k) = cp_change_passphrase(vault, move cur_pw, move new_pw, sk) catch {
+        e => {
+            if e == CliError.Exists {
+                let tid = if had_touch && !enc_has_vault_blob(vault) { " (Touch ID disabled)" } else if had_touch { " (warning: stale Touch ID enrollment remains)" } else { "" }
+                std.sys.Stdio.eprintln("passphrase updated$tid, but persistence is unconfirmed (directory sync or cleanup failed); retain both old and new passphrases until resolved")
+            }
+            fail e
+        }
+    }
+    vo_wipe_unlocked(mut u)
+    db_crypto.wipe_bytes(mut new_k)
+    if had_touch && !enc_has_vault_blob(vault) {
+        hx_write_out("passphrase changed (Touch ID disabled; re-enable with `deadbolt touchid enroll`)\n")?
+    } else if had_touch {
+        hx_write_out("passphrase changed (warning: could not remove stale Touch ID enrollment)\n")?
+    } else {
+        hx_write_out("passphrase changed\n")?
+    }
+}

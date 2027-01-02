@@ -65,7 +65,10 @@ pub struct DbfConflict { pub field: str, pub secret: bool, pub values: Vec<str> 
 pub struct DbfDeviceInfo { pub id: str, pub name: Option<str>, pub is_this_device: bool, pub last_seen: Option<u64> }
 
 @derive(std.Json)
-pub struct DbfVaultCreated { pub vault: DbfVaultInfo, pub recovery_kit: str, pub secret_key: str, pub recovery_words: Vec<str> }
+pub struct DbfVaultCreated {
+    pub vault: DbfVaultInfo, pub recovery_kit: str, pub secret_key: str, pub recovery_words: Vec<str>,
+    @std.Json(omit_empty) pub durability_warning: Option<str> = .None,
+}
 
 /// Host-facing kind for a Blood template id or display label.
 pub fn dbf_kind(template: str) -> str {
@@ -208,12 +211,18 @@ pub fn dbf_create_vault(mut s: DbfSession, name: str) -> DbfVaultCreated needs {
         id: res.vault_id_hex.clone(), name: clean.clone(), dir: rel, password: password,
         secret_key: res.secret_key_hex.clone(), is_default: s.ring.vaults.len() == 0u64, recovery_pending: true,
     })
-    dbf_save_ring(s.private_dir, s.k_dev, s.ring)?
+    let durability_warning: Option<str> = {
+        errdefer { let _ = s.ring.vaults.try_pop() }
+        if dbf_save_ring_report_sync(s.private_dir, s.k_dev, s.ring)? is Option.Some { .. } {
+            .Some("vault created, but keyring directory sync failed and persistence is unconfirmed; save this recovery kit now")
+        } else { .None }
+    }
     let idx = s.ring.vaults.len() - 1u64
     DbfVaultCreated {
         vault: dbf_vault_info(s, idx),
         recovery_kit: dbf_recovery_kit(res.vault_id_hex, res.secret_key_hex, res.recovery_words.view_of()),
         secret_key: res.secret_key_hex.clone(), recovery_words: res.recovery_words.clone(),
+        durability_warning: durability_warning,
     }
 }
 

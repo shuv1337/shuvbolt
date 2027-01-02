@@ -27,7 +27,8 @@ class MobileSession private constructor(
         val res = call("vault_create", "name" to name.trim().ifBlank { "personal" }) as JSONObject
         val words = res.getJSONArray("recovery_words")
         val kit = (0 until words.length()).joinToString(" ") { words.getString(it) }
-        val created = MobileVaultCreated(ItemMapping.vault(res.getJSONObject("vault"), 0), kit)
+        val warning = if (res.isNull("durability_warning")) null else res.optString("durability_warning", "").ifBlank { null }
+        val created = MobileVaultCreated(ItemMapping.vault(res.getJSONObject("vault"), 0), kit, warning)
         items[created.vault.id] = emptyList()
         return created
     }

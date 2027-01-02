@@ -50,6 +50,8 @@ class VaultController(internal val app: Application) {
     val totp: StateFlow<MobileTotp?> = totpFlow.asStateFlow()
     private val _recoveryKit = MutableStateFlow<String?>(null)
     val recoveryKit: StateFlow<String?> = _recoveryKit.asStateFlow()
+    private val _recoveryWarning = MutableStateFlow<String?>(null)
+    val recoveryWarning: StateFlow<String?> = _recoveryWarning.asStateFlow()
 
     internal var session: MobileSession? = null
     private var searchJob: Job? = null
@@ -89,7 +91,9 @@ class VaultController(internal val app: Application) {
         val created = withContext(Dispatchers.IO) { s.createVault(vaultName.trim().ifBlank { OnboardingSteps.FIRST_VAULT }) }
         session = s
         _recoveryKit.value = created.recoveryKit
+        _recoveryWarning.value = created.durabilityWarning
         finishUnlock(s)
+        created.durabilityWarning?.let { w -> _state.update { it.copy(error = w) } }
     }
 
     /**
@@ -151,12 +155,15 @@ class VaultController(internal val app: Application) {
         val s = session ?: return@launchAction
         val created = withContext(Dispatchers.IO) { s.createVault(vaultName.trim().ifBlank { OnboardingSteps.FIRST_VAULT }) }
         _recoveryKit.value = created.recoveryKit
+        _recoveryWarning.value = created.durabilityWarning
         refreshVaultsNow(s, select = created.vault.id)
         itemsOps.refreshNow()
+        created.durabilityWarning?.let { w -> _state.update { it.copy(error = w) } }
     }
 
     fun acknowledgeRecoveryKit() {
         _recoveryKit.value = null
+        _recoveryWarning.value = null
     }
 
     fun unlock(passphrase: String) = launchAction {

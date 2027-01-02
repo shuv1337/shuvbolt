@@ -149,6 +149,31 @@ pub fn la_touchid_unenroll(vault_dir: str, vault_id_hex: str) -> str needs { std
     enc_unenroll_vault(vault_dir, vault_id_hex)
 }
 
+/// Rotates this device's vault passphrase atomically under `VoKdfPolicy`, returning a refreshed
+/// `LaSession` and the new derived unlock key (caller must wipe the key).
+pub fn la_change_passphrase_resumable(
+    vault_dir: str, current_password: str, new_password: str, secret_key_hex: str,
+) -> (LaSession, [u8; 32]) needs { crypto.Crypto, VoKdfPolicy, std.sys.Fs, std.sys.Random } fails { CliError } {
+    if current_password.len() == 0u64 { fail .Auth }
+    let sh = vo_store_handle(vault_dir)?
+    let sk: [u8; 32] = try { hx_decode_32(aks_trim_ws(secret_key_hex))? } catch { _ => fail .Usage }
+    defer db_crypto.wipe_bytes(mut sk)
+    let cur_pw = hx_str_to_vec(current_password)
+    let new_pw = hx_str_to_vec(new_password)
+    let (u, key) = cp_change_passphrase(sh.root, move cur_pw, move new_pw, sk)?
+    errdefer db_crypto.wipe_bytes(mut key)
+    (la_session(sh.root, move u, key), key)
+}
+
+/// Rotates this device's vault passphrase atomically under `VoKdfPolicy`, returning a refreshed `LaSession`.
+pub fn la_change_passphrase(
+    vault_dir: str, current_password: str, new_password: str, secret_key_hex: str,
+) -> LaSession needs { crypto.Crypto, VoKdfPolicy, std.sys.Fs, std.sys.Random } fails { CliError } {
+    let (sess, key) = la_change_passphrase_resumable(vault_dir, current_password, new_password, secret_key_hex)?
+    db_crypto.wipe_bytes(mut key)
+    move sess
+}
+
 // --- Live sync & pairing wrappers ---
 
 priv fn la_has_other_device(u: UnlockedVault) -> bool {

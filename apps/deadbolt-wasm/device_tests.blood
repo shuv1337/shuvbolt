@@ -265,3 +265,72 @@ test "device: lock wipes pending credential response after BUFFER_TOO_SMALL" {
         assert dbw_device_free_impl(h) == DBW_OK
     }
 }
+
+test "dbwt_device_change_passphrase_guards_and_rotation" {
+    provide { crypto.Unaudited } {
+        let h = dbw_device_new_impl(0u32)
+        assert h != 0u64
+        let pw1 = "correct horse battery staple"
+        let pw2 = "wasm-rotated-passphrase-2026!"
+        let cr = dbwt_call(h, "{\"op\":\"create\",\"password\":\"$pw1\",\"entropy\":\"$DBWT_ENT\",\"now_ms\":1700000000000}")
+        assert dbwt_ok(cr)
+        let sk = dbwt_str(cr, "secret_key")
+        let add = dbwt_call(h, "{\"op\":\"item_add\",\"title\":\"GitHub\",\"username\":\"alice\",\"password\":\"gh-pw-1\"}")
+        assert dbwt_ok(add)
+        let item_id = dbwt_str(add, "id")
+
+        // Wrong current and weak new rejected.
+        assert !dbwt_ok(dbwt_call(h, "{\"op\":\"change_passphrase\",\"current_password\":\"wrong-passphrase-123\",\"new_password\":\"$pw2\",\"secret_key\":\"$sk\"}"))
+        assert !dbwt_ok(dbwt_call(h, "{\"op\":\"change_passphrase\",\"current_password\":\"$pw1\",\"new_password\":\"weak\",\"secret_key\":\"$sk\"}"))
+
+        // Valid rotation succeeds and returns new unlock_key; old passphrase fails, new unlocks item.
+        let chg = dbwt_call(h, "{\"op\":\"change_passphrase\",\"current_password\":\"$pw1\",\"new_password\":\"$pw2\",\"secret_key\":\"$sk\"}")
+        assert dbwt_ok(chg)
+        assert dbwt_str(chg, "unlock_key").len() == 64u64
+        assert dbwt_ok(dbwt_call(h, "{\"op\":\"lock\"}"))
+        assert !dbwt_ok(dbwt_call(h, "{\"op\":\"unlock\",\"password\":\"$pw1\",\"secret_key\":\"$sk\"}"))
+        assert dbwt_ok(dbwt_call(h, "{\"op\":\"unlock\",\"password\":\"$pw2\",\"secret_key\":\"$sk\"}"))
+        let got = dbwt_call(h, "{\"op\":\"item_get\",\"id\":\"$item_id\"}")
+        assert dbwt_ok(got) && dbwt_str(got, "title") == "GitHub"
+        assert dbw_device_free_impl(h) == DBW_OK
+    }
+}
+
+priv layer DbwtFailSyncDir: std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 5i32 }, path: dir.to_str() ?? "" } }
+    ..
+}
+
+priv fn dbwt_call_sys(h: u64, req: str) -> str
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Stdio, crypto.Crypto }
+{
+    let buf: Vec<u8> = Vec.with_capacity<u8>(65536u64)
+    for _i in 0u64..65536u64 { buf.push(0u8) }
+    let n: u64 = 0u64
+    assert dbw_device_call_sys(h, std.bytes.of_str(req).view_of(), mut buf, mut n) == DBW_OK
+    std.text.from_utf8_slice(buf.view_of()[0u64..n]) ?? ""
+}
+
+test "dbwt_device_change_passphrase_locks_on_post_rename_sync_dir_fault" {
+    provide { crypto.Unaudited, std.sys.Fs = std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Null } {
+        let h = dbw_device_new_impl(1u32)
+        let dir = "/dbwt-cp-fault"
+        assert std.text.contains(dbwt_call_sys(h, "{\"op\":\"load\",\"vault_dir\":\"$dir\"}"), "\"ok\":true")
+        let pw1 = "correct horse battery staple"
+        let pw2 = "wasm-fault-rotated-2026!"
+        let cr_s = dbwt_call_sys(h, "{\"op\":\"create\",\"password\":\"$pw1\"}")
+        let cr = std.json.decode_value_bytes(std.bytes.of_str(cr_s).view_of(), 32u64)?
+        assert dbwt_ok(cr)
+        let sk = dbwt_str(cr, "secret_key")
+        std.sys.Fs.write("$dir/touchid.blob", std.bytes.of_str("c3RhbGU="))?
+        let res = provide { DbwtFailSyncDir } {
+            dbwt_call_sys(h, "{\"op\":\"change_passphrase\",\"current_password\":\"$pw1\",\"new_password\":\"$pw2\",\"secret_key\":\"$sk\"}")
+        }
+        assert std.text.contains(res, "\"ok\":false") && std.text.contains(res, "persistence is unconfirmed") && std.text.contains(res, "both old and new passphrases")
+        assert !(std.sys.Fs.exists("$dir/touchid.blob") ?? true)
+        assert std.text.contains(dbwt_call_sys(h, "{\"op\":\"status\"}"), "\"unlocked\":false")
+        assert std.text.contains(dbwt_call_sys(h, "{\"op\":\"unlock\",\"password\":\"$pw1\",\"secret_key\":\"$sk\"}"), "\"ok\":false")
+        assert std.text.contains(dbwt_call_sys(h, "{\"op\":\"unlock\",\"password\":\"$pw2\",\"secret_key\":\"$sk\"}"), "\"ok\":true")
+        assert dbw_device_free_impl(h) == DBW_OK
+    }
+}
