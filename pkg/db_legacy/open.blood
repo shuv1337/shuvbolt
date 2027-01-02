@@ -76,8 +76,7 @@ priv fn lgo_frames(files: [LgFile], dir: str, vault: [u8; 32], wal: bool) -> Vec
     let out: Vec<LgFrame> = []
     for l in logs {
         for rec in lgf_log_records(files[l.1].bytes)? {
-            let r = try lgf_frame(rec)
-            let .Ok(f) = r else { continue }
+            let f = lgf_frame(rec)?
             if !lgw_eq(f.vault, vault) || (f.kind == 0) == wal {
                 continue
             }
@@ -179,28 +178,51 @@ priv fn lgo_vault(files: [LgFile], vault: [u8; 32], dev: LgDevice) -> LgVault fa
     let keys = lge_unlock(vault, dev, epochs)
     let ds: Vec<LgData> = []
     for f in wal {
+        let auth = lgv_authorized(res, f.epoch)
+        let counted = lgv_counts_data(res, f.author, f.seq)
         if lge_held(keys, f.epoch) is .Some(k) {
+            if auth && counted {
+                ds.push(lgf_open_data(f, k)?)
+                continue
+            }
             let r = try lgf_open_data(f, k)
             if r is .Ok(d) {
                 ds.push(d)
                 continue
             }
+        } else if auth && counted && lgv_removed_at(res, dev.me).is_none() {
+            fail .Corrupt
         }
-        if res.dag.contains(f.epoch.to_vec()) && !lgv_authorized(res, f.epoch) {
+        if res.dag.contains(f.epoch.to_vec()) && !auth {
             ds.push(lgf_unreadable(f))
         }
     }
     let adders = lgk_adders(members, res)
-    let state = lgk_scratch(ds, res)
+    let (state, covered) = lgk_scratch_checked(ds, res)
+    let adopted_pack = false
     if lgo_pack(files, dir, vault, keys) is .Some(pk) {
         if lgk_still_valid(res, pk.meta, adders) {
             if lgk_checkpoint(ds, res, pk) is .Some(cp) {
-                let st = lgk_from_pack(ds, res, move pk)
+                let (st, pk_ok) = lgk_from_pack_checked(ds, res, move pk)
                 if !lgk_disputed(st, res, cp) {
                     state = st
+                    covered = pk_ok
+                    adopted_pack = true
                 }
             }
         }
+    }
+    if !adopted_pack {
+        for f in ds {
+            if f.is_cp && !f.has_meta_mac && lgd_counts(res, f) {
+                if !lgk_scratch_covers_cp(ds, res, f) {
+                    fail .Unsupported
+                }
+            }
+        }
+    }
+    if !covered {
+        fail .Corrupt
     }
     lgo_project(vault, dev, res, epochs, keys, state)?
 }

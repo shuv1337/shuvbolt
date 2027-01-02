@@ -88,6 +88,7 @@ priv struct LgData {
     prev: [u8; 32]
     epoch: [u8; 32]
     is_cp: bool
+    has_meta_mac: bool
     mheads: Vec<[u8; 32]>
     refs: Vec<LgRef>
     ts: u64
@@ -472,8 +473,16 @@ priv fn lgf_open_data(f: LgFrame, k_e: [u8; 32]) -> LgData fails { LgError } {
         }
         d.mheads = lgf_mheads(pt, mut at)?
         d.ts = lgw_u64(pt, mut at)?
-        lgw_need(pt, at, 64)?
-        at += 64
+        lgw_need(pt, at, 32)?
+        at += 32
+        // Pre-#317 checkpoints carry only 32-byte state_mac before pack_hash(32) + pack_len(8).
+        if pt.len() - at == 40 {
+            d.has_meta_mac = false
+        } else {
+            lgw_need(pt, at, 32)?
+            at += 32
+            d.has_meta_mac = true
+        }
         d.pack_hash = lgw_id32(pt, mut at)?
         d.pack_len = lgw_u64(pt, mut at)?
     }
@@ -491,6 +500,7 @@ priv fn lgf_unreadable(f: LgFrame) -> LgData {
         prev: f.prev
         epoch: f.epoch
         is_cp: false
+        has_meta_mac: false
         mheads: []
         refs: []
         ts: 0

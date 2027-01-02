@@ -616,16 +616,24 @@ pub fn rp_open_merged_detail(u: UnlockedVault, slot: rp_ItemSlot) -> db_vault.It
     if slot.overview.deleted { fail .NotFound }
     let count: u64 = slot.delta_details.len()
     if count == 0u64 {
-        return rp_open_detail_for_epoch(u, slot.item_epoch_id, slot.item_id, slot.nonce_dt, slot.sealed_dt.view_of())?
+        let det = rp_open_detail_for_epoch(u, slot.item_epoch_id, slot.item_id, slot.nonce_dt, slot.sealed_dt.view_of())?
+        if slot.overview.kind == db_vault.ItemKind.Passkey { db_vault.pk_resolve_passkey_detail(mut det) }
+        return det
     }
     let first_ref = slot.delta_details[0u64]
     let acc: db_vault.ItemDetail = rp_open_detail_for_epoch(u, first_ref.epoch_id, slot.item_id, first_ref.nonce_dt, first_ref.sealed_dt.view_of())?
-    if count == 1u64 { return acc }
+    if count == 1u64 {
+        if slot.overview.kind == db_vault.ItemKind.Passkey { db_vault.pk_resolve_passkey_detail(mut acc) }
+        return acc
+    }
     errdefer io_wipe_detail(mut acc)
     let i: u64 = 1u64
     while i < count {
         rp_open_and_merge_one(mut acc, u, slot.item_id, slot.delta_details[i])?
         i += 1u64
+    }
+    if slot.overview.kind == db_vault.ItemKind.Passkey {
+        db_vault.pk_resolve_passkey_detail(mut acc)
     }
     acc.fields.sort_by(|a: db_vault.SecretField, b: db_vault.SecretField| -> Ordering {
         rp_cmp_str_ord(a.name, b.name)

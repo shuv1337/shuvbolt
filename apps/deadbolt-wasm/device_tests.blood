@@ -156,3 +156,36 @@ test "autofill scoring" {
     assert dbw_af_score("https://github.com", "chrome://extensions") == 0u64
     assert dbw_af_score("ftp://github.com", "https://github.com") == 0u64
 }
+
+test "passkey_assert preserves linked_login, user_handle, created, and notes" {
+    provide { crypto.Unaudited } {
+        let h = dbw_device_new_impl(0u32)
+        assert h != 0u64
+        assert dbwt_ok(dbwt_call(h, "{\"op\":\"status\",\"entropy\":\"$DBWT_ENT\",\"now_ms\":1700000000000}"))
+        assert dbwt_ok(dbwt_call(h, "{\"op\":\"create\",\"password\":\"pw\"}"))
+        let reg = dbwt_call(h, "{\"op\":\"passkey_register\",\"origin\":\"https://github.com\",\"rp_name\":\"GitHub\",\"user_id\":\"dXNlci0x\",\"user_name\":\"ada\",\"challenge\":\"Y2hhbGxlbmdlLTAxMjM0NTY3ODk\"}")
+        assert dbwt_ok(reg)
+        let id = dbwt_str(reg, "id")
+        let cred = dbwt_str(reg, "credential_id")
+        let g0 = dbwt_raw(h, "{\"op\":\"item_get\",\"id\":\"$id\"}")
+        assert std.text.contains(g0, "\"name\":\"passkey_key\"")
+        // Attach linked_login, user_handle, created, and notes via item_edit while keeping passkey fields.
+        let g0_v = dbwt_call(h, "{\"op\":\"item_get\",\"id\":\"$id\"}")
+        let pk_val: str = ""
+        if dbw_get_opt(g0_v, "fields") is .Some(.List { items }) {
+            for fi in 0u64..items.len() { if dbwt_str(items[fi], "name") == "passkey_key" { pk_val = dbwt_str(items[fi], "value") } }
+        }
+        assert pk_val.len() > 0u64
+        let ed = dbwt_call(h, "{\"op\":\"item_edit\",\"id\":\"$id\",\"template\":\"passkey\",\"title\":\"GitHub\",\"username\":\"ada\",\"url\":\"https://github.com\",\"notes\":\"keep-my-notes\",\"fields\":[{\"name\":\"rp_id\",\"value\":\"github.com\",\"secret\":false},{\"name\":\"rp_name\",\"value\":\"GitHub\",\"secret\":false},{\"name\":\"cred_id\",\"value\":\"$cred\",\"secret\":false},{\"name\":\"passkey_key\",\"value\":\"$pk_val\",\"secret\":true},{\"name\":\"sign_count\",\"value\":\"0\",\"secret\":false},{\"name\":\"linked_login\",\"value\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"secret\":false},{\"name\":\"user_handle\",\"value\":\"dXNlci0x\",\"secret\":false},{\"name\":\"created\",\"value\":\"1700000000\",\"secret\":false}]}")
+        assert dbwt_ok(ed)
+        let asrt = dbwt_call(h, "{\"op\":\"passkey_assert\",\"origin\":\"https://github.com\",\"challenge\":\"Y2hhbGxlbmdlLTAxMjM0NTY3ODk\",\"id\":\"$id\"}")
+        assert dbwt_ok(asrt)
+        let g1 = dbwt_raw(h, "{\"op\":\"item_get\",\"id\":\"$id\"}")
+        assert std.text.contains(g1, "\"name\":\"sign_count\",\"value\":\"1\"")
+        assert std.text.contains(g1, "\"name\":\"linked_login\",\"value\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")
+        assert std.text.contains(g1, "\"name\":\"user_handle\",\"value\":\"dXNlci0x\"")
+        assert std.text.contains(g1, "\"name\":\"created\",\"value\":\"1700000000\"")
+        assert std.text.contains(g1, "\"notes\":\"keep-my-notes\"")
+        assert dbw_device_free_impl(h) == DBW_OK
+    }
+}

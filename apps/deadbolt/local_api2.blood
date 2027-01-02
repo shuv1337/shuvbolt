@@ -140,7 +140,8 @@ pub fn la_empty_trash(sess: LaSession) -> u64 needs { crypto.Crypto, std.sys.Fs,
     count
 }
 
-/// Permanently deletes trashed items with `updated_at + max_age_secs <= now_secs`; returns count.
+/// Permanently deletes trashed items with `updated_at > 0` and `updated_at + max_age_secs <= now_secs`
+/// (legacy-imported trashed items use sentinel `updated_at == 0` and are exempt from auto-purge); returns count.
 pub fn la_purge_expired_trash(
     sess: LaSession, max_age_secs: u64,
 ) -> u64 needs { crypto.Crypto, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { CliError } {
@@ -151,7 +152,7 @@ pub fn la_purge_expired_trash(
     let ids: Vec<str> = []
     for i in 0u64..replay.slots.len() {
         let ov = replay.slots[i].overview
-        if ov.trashed && !ov.deleted && ov.updated_at <= now && now - ov.updated_at >= max_age_secs {
+        if ov.trashed && !ov.deleted && ov.updated_at > 0u64 && ov.updated_at <= now && now - ov.updated_at >= max_age_secs {
             ids.push(hx_encode(replay.slots[i].item_id))
         }
     }
@@ -535,6 +536,47 @@ pub fn la_edit_item_full(
             mut replay.log_idx, replay.next_seq, replay.prev_hash,
             db_vault.DeltaKind.ItemPut, move payload,
         )?
+    }
+    vo_unlock_vault(move lock_fd)?
+}
+
+/// Updates only `passkey_key` and `sign_count` on an active passkey, preserving all other fields,
+/// notes, blobs, tags, and overview metadata. Fails `.Exists` if `head.seq != expected_seq`.
+pub fn la_update_passkey_assertion(
+    sess: LaSession, id_hex: str, expected_seq: u64, passkey_key: str, sign_count: str,
+) needs { crypto.Crypto, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { CliError } {
+    let item_id: [u8; 16] = hx_decode_16(aks_trim_ws(id_hex))?
+    let sh = vo_store_handle(sess.vault_dir)?
+    let u = sess.unlocked
+    let (k_ov, k_dt) = try { db_vault.derive_epoch_subkeys(u.k_epoch)? } catch { _ => fail .Vault }
+    defer db_crypto.wipe_bytes(mut k_ov)
+    defer db_crypto.wipe_bytes(mut k_dt)
+    let lock_fd = vo_lock_vault(sh)?
+    {
+        errdefer vo_unlock_vault_quiet(move lock_fd)
+        la_check_current_epoch(sh, u)?
+        let head = vo_load_head_in_epoch(sh, u.bootstrap, u.manifest)?
+        if head.seq != expected_seq { fail .Exists }
+        let replay: rp_Replay = rp_replay_full(sh, u, head)?
+        let idx: u64 = rp_find_slot(replay.slots.view_of(), item_id)
+        if idx == replay.slots.len() || replay.slots[idx].overview.deleted || replay.slots[idx].overview.trashed { fail .NotFound }
+        let prev = replay.slots[idx].overview
+        if prev.kind != db_vault.ItemKind.Passkey { fail .Usage }
+        let detail: db_vault.ItemDetail = rp_open_merged_detail(u, replay.slots[idx])?
+        defer io_wipe_detail(mut detail)
+        let did = u.bootstrap.device_id
+        la_set_field(mut detail, did, "passkey_key", passkey_key)?
+        la_set_field(mut detail, did, "sign_count", sign_count)?
+        let ov = db_vault.ItemOverview {
+            item_id: item_id, kind: prev.kind, title: prev.title.clone(), subtitle: prev.subtitle.clone(),
+            origins: prev.origins.clone(), favorite: prev.favorite, trashed: false, deleted: false,
+            tags: io_clone_orset(prev.tags), updated_at: la_next_ts(prev.updated_at),
+        }
+        let rnd = std.bytes.Bytes.from_vec(hx_rand_bytes(72u64)?)
+        defer rnd.zeroize()
+        let rv: [u8] = rnd.view_of()
+        let payload = io_seal_put_payload(u, k_ov, k_dt, item_id, hx_copy_24(rv, 0u64), hx_copy_24(rv, 24u64), ov, detail)?
+        rp_append_delta(sh, u.bootstrap, head, u.ed_seed, k_ov, hx_copy_24(rv, 48u64), mut replay.log_idx, replay.next_seq, replay.prev_hash, db_vault.DeltaKind.ItemPut, move payload)?
     }
     vo_unlock_vault(move lock_fd)?
 }

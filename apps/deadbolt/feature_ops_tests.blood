@@ -277,10 +277,19 @@ test "fo_t_passkey_create_list_sign_and_origin_check" {
 
             // Second valid sign increments counter to 2.
             std.sys.Stdio.CaptureControl.clear_stdout()
-            assert mn_dispatch(["passkey", "sign", "--id", item_id, "--origin", "https://example.com", "--challenge", chal, "--vault", "/fo_pk"]) == 0u8
+            assert mn_dispatch(["passkey", "sign", "--id", item_id.clone(), "--origin", "https://example.com", "--challenge", chal.clone(), "--vault", "/fo_pk"]) == 0u8
             let s2: str = std.sys.Stdio.CaptureControl.stdout_text()?
             let s2_b = std.bytes.of_str(s2)
             assert fo_t_json_u64(s2_b.view_of(), "sign_count")? == 2u64
+
+            // Trashed passkey cannot sign until restored.
+            la_trash_item(sess, item_id.clone())?
+            assert mn_dispatch(["passkey", "sign", "--id", item_id.clone(), "--origin", "https://example.com", "--challenge", chal.clone(), "--vault", "/fo_pk"]) != 0u8
+            la_restore_item(sess, item_id.clone())?
+            std.sys.Stdio.CaptureControl.clear_stdout()
+            assert mn_dispatch(["passkey", "sign", "--id", item_id, "--origin", "https://example.com", "--challenge", chal, "--vault", "/fo_pk"]) == 0u8
+            let s3_b = std.bytes.of_str(std.sys.Stdio.CaptureControl.stdout_text()?)
+            assert fo_t_json_u64(s3_b.view_of(), "sign_count")? == 3u64
         }
     }
 }

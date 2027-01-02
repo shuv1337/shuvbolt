@@ -69,7 +69,7 @@ priv fn dbw_pk_attestation(auth: [u8]) -> Vec<u8> {
     out.into_vec()
 }
 
-priv struct DbwPk { id: str, seq: u64, title: str, user: str, url: str, tags: Vec<str>, favorite: bool, cred: str, record: str, rp_name: str }
+priv struct DbwPk { id: str, seq: u64, title: str, user: str, url: str, tags: Vec<str>, favorite: bool, cred: str, record: str, rp_name: str, sign_count: u32 }
 
 priv fn dbw_pk_field(d: deadbolt.LaDetail, name: str) -> str {
     for i in 0u64..d.fields.len() { if d.fields[i].name == name { return d.fields[i].value.clone() } }
@@ -89,6 +89,7 @@ priv fn dbw_pk_all(dev: DbwDevice, rp_id: str) -> Vec<DbwPk> needs { crypto.Cryp
             id: o.id_hex.clone(), seq: o.seq, title: o.title.clone(), user: o.username.clone(), url: o.url.clone(),
             tags: o.tags.clone(), favorite: o.favorite, cred: dbw_pk_field(d, "cred_id"),
             record: dbw_pk_field(d, "passkey_key"), rp_name: dbw_pk_field(d, "rp_name"),
+            sign_count: db_vault.pk_parse_sign_count(dbw_pk_field(d, "sign_count")) ?? 0u32,
         })
     }
     out
@@ -150,7 +151,7 @@ pub fn dbw_pk_register(dev: DbwDevice, req: std.json.Value) -> str
     let raw = db_vault.pk_encode_record(rec)
     let buf = std.bytes.Bytes.from_vec(move raw)
     defer buf.zeroize()
-    let cred: str = dbw_b64u(rec.cred_id[0..32])
+    let cred: str = dbw_b64u(rec.cred_id.view_of())
     let fields = dbw_pk_fields(rp_id, rp_name, cred, dbw_b64u(buf.view_of()), 0u64)
     let tags: Vec<str> = Vec.new()
     let id = try {
@@ -192,14 +193,15 @@ pub fn dbw_pk_assert(dev: DbwDevice, req: std.json.Value) -> str
     defer rec_in.zeroize()
     let rec = try { db_vault.pk_decode_record(rec_in.view_of())? } catch { e => fail dbw_pk_err(e) }
     defer db_vault.pk_wipe_record(mut rec)
+    if p.sign_count > rec.sign_count { rec.sign_count = p.sign_count }
     if rec.rp_id != rp_id || !db_vault.pk_rp_id_matches_origin(rec.rp_id, origin) { fail .Auth }
     let (auth, sig) = try { db_vault.pk_sign_assertion(mut rec, std.bytes.of_str(cd).view_of(), true)? } catch { e => fail dbw_pk_err(e) }
     let next = db_vault.pk_encode_record(rec)
     let nbuf = std.bytes.Bytes.from_vec(move next)
     defer nbuf.zeroize()
-    let fields = dbw_pk_fields(rp_id, p.rp_name, p.cred, dbw_b64u(nbuf.view_of()), rec.sign_count.to_u64())
+    let next_sc: u32 = rec.sign_count
     try {
-        deadbolt.la_edit_item_full(dev.sess[0], p.id, p.seq, p.title, "passkey", p.user, "", p.url, "", p.tags.view_of(), p.favorite, fields.view_of())?
+        deadbolt.la_update_passkey_assertion(dev.sess[0], p.id, p.seq, dbw_b64u(nbuf.view_of()), "$next_sc")?
     } catch { e => fail dbw_cli_err(e) }
     let out: str = "\"id\":${dbw_jstr(p.id)},\"credential_id\":${dbw_jstr(p.cred)}"
     out.push(",\"client_data_json\":${dbw_jstr(dbw_b64u(std.bytes.of_str(cd).view_of()))}")

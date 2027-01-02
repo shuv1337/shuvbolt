@@ -7,11 +7,15 @@ priv const PK_MAGIC_1: u8 = 0x42u8 // 'B'
 priv const PK_MAGIC_2: u8 = 0x50u8 // 'P'
 priv const PK_MAGIC_3: u8 = 0x4bu8 // 'K'
 priv const PK_VERSION: u8 = 1u8
+priv const PK_VERSION_V2: u8 = 2u8
+priv const PK_MIN_CRED_ID: u64 = 1u64
+priv const PK_MAX_CRED_ID: u64 = 1023u64
 priv const PK_MAX_RP_ID: u64 = 253u64
 priv const PK_MAX_LABEL: u64 = 63u64
 priv const PK_MAX_TEXT: u64 = 256u64
 priv const PK_MAX_USER_ID: u64 = 64u64
 priv const PK_MIN_RECORD_BYTES: u64 = 168u64
+priv const PK_MIN_V2_RECORD_BYTES: u64 = 141u64
 priv const PK_MAX_RECORD_BYTES: u64 = 4096u64
 priv const PK_FLAG_UP: u8 = 0x01u8
 priv const PK_FLAG_UV: u8 = 0x04u8
@@ -35,7 +39,7 @@ pub enum PasskeyErr {
 /// Stored WebAuthn/FIDO2 ES256 passkey credential.
 /// Call `pk_wipe_record` before discarding a record holding a live `priv_key`.
 pub struct PasskeyRecord {
-    pub cred_id: [u8; 32],
+    pub cred_id: Vec<u8>,
     pub rp_id: str,
     pub rp_name: str,
     pub user_id: Vec<u8>,
@@ -307,10 +311,10 @@ pub fn pk_create(
     }
     let seed: [u8; 32] = [0u8; 32]
     defer db_crypto.wipe_bytes(mut seed)
-    let cred_id: [u8; 32] = [0u8; 32]
+    let cred_id: Vec<u8> = Vec.with_capacity(32u64)
     for i: u64 in 0..32 {
         seed[i] = rand64[i]
-        cred_id[i] = rand64[32u64 + i]
+        cred_id.push(rand64[32u64 + i])
     }
     let priv_key: [u8; 32] = pk_derive_scalar(seed)?
     defer db_crypto.wipe_bytes(mut priv_key)
@@ -319,14 +323,14 @@ pub fn pk_create(
     let rp_bytes = std.bytes.of_str(rp_id)
     let rp_hash: [u8; 32] = db_crypto.sha256_hash(rp_bytes.view_of())
     let aaguid: [u8; 16] = [0u8; 16]
-    let auth = std.bytes.Bytes.with_capacity(PK_MIN_AUTH_DATA + 16u64 + 2u64 + 32u64 + cose.len())
+    let auth = std.bytes.Bytes.with_capacity(PK_MIN_AUTH_DATA + 16u64 + 2u64 + cred_id.len() + cose.len())
     auth.push_bytes(rp_hash)
     auth.push_byte(PK_FLAG_UP | PK_FLAG_UV | PK_FLAG_AT)
     pk_push_u32_be(mut auth, 0u32)
     auth.push_bytes(aaguid)
-    auth.push_byte(0x00u8)
-    auth.push_byte(0x20u8)
-    auth.push_bytes(cred_id)
+    auth.push_byte(((cred_id.len() >> 8u64) & 0xffu64).to_u8())
+    auth.push_byte((cred_id.len() & 0xffu64).to_u8())
+    auth.push_bytes(cred_id.view_of())
     auth.push_bytes(cose.view_of())
     let uid: Vec<u8> = Vec.with_capacity(user_id.len())
     uid.push_bytes(user_id)
@@ -385,17 +389,26 @@ pub fn pk_verify_assertion(
     db_crypto.p256_verify_digest(pub_key, digest, der_sig)
 }
 
-/// Encodes a `PasskeyRecord` using magic `"DBPK"` v1 binary framing.
+/// Encodes a `PasskeyRecord` using magic `"DBPK"` framing:
+/// v1 (`0x01`) for 32-byte `cred_id` (legacy-compatible) and v2 (`0x02`) with `u32_le` length
+/// prefix for variable-length WebAuthn `cred_id` (1..=1023 B, including 16-byte Rust/Bitwarden IDs).
 pub fn pk_encode_record(rec: PasskeyRecord) -> Vec<u8> {
-    let cap: u64 = PK_MIN_RECORD_BYTES + rec.rp_id.len() + rec.rp_name.len()
+    let is_v1: bool = rec.cred_id.len() == 32u64
+    let cap: u64 = PK_MIN_RECORD_BYTES + rec.cred_id.len() + rec.rp_id.len() + rec.rp_name.len()
         + rec.user_id.len() + rec.user_name.len() + rec.user_display.len()
     let out = std.bytes.Bytes.with_capacity(cap)
     out.push_byte(PK_MAGIC_0)
     out.push_byte(PK_MAGIC_1)
     out.push_byte(PK_MAGIC_2)
     out.push_byte(PK_MAGIC_3)
-    out.push_byte(PK_VERSION)
-    out.push_bytes(rec.cred_id)
+    if is_v1 {
+        out.push_byte(PK_VERSION)
+        out.push_bytes(rec.cred_id.view_of())
+    } else {
+        out.push_byte(PK_VERSION_V2)
+        out.push_u32_le(rec.cred_id.len().to_u32())
+        out.push_bytes(rec.cred_id.view_of())
+    }
     pk_push_str_le(mut out, rec.rp_id)
     pk_push_str_le(mut out, rec.rp_name)
     out.push_u32_le(rec.user_id.len().to_u32())
@@ -411,15 +424,28 @@ pub fn pk_encode_record(rec: PasskeyRecord) -> Vec<u8> {
     out.into_vec()
 }
 
-/// Decodes and validates a `"DBPK"` v1 `PasskeyRecord` (bounded, checks key validity).
+/// Decodes and validates a `"DBPK"` v1 or v2 `PasskeyRecord` (bounded, checks key validity).
 pub fn pk_decode_record(bytes: [u8]) -> PasskeyRecord fails { PasskeyErr } {
-    if bytes.len() < PK_MIN_RECORD_BYTES || bytes.len() > PK_MAX_RECORD_BYTES { fail .Corrupt }
+    if bytes.len() < PK_MIN_V2_RECORD_BYTES || bytes.len() > PK_MAX_RECORD_BYTES { fail .Corrupt }
     if bytes[0] != PK_MAGIC_0 || bytes[1] != PK_MAGIC_1 || bytes[2] != PK_MAGIC_2
-        || bytes[3] != PK_MAGIC_3 || bytes[4] != PK_VERSION {
+        || bytes[3] != PK_MAGIC_3 {
         fail .Corrupt
     }
+    let ver: u8 = bytes[4]
+    if ver != PK_VERSION && ver != PK_VERSION_V2 { fail .Corrupt }
+    if ver == PK_VERSION && bytes.len() < PK_MIN_RECORD_BYTES { fail .Corrupt }
     let r = pk_Reader { at: 5u64, end: bytes.len() }
-    let cred_id: [u8; 32] = pk_read_32(mut r, bytes)?
+    let cred_id: Vec<u8> = if ver == PK_VERSION {
+        let cid32: [u8; 32] = pk_read_32(mut r, bytes)?
+        cid32.to_vec()
+    } else {
+        let cid_len: u64 = pk_read_u32_le(mut r, bytes)?.to_u64()
+        if cid_len < PK_MIN_CRED_ID || cid_len > PK_MAX_CRED_ID { fail .Corrupt }
+        let cid_at: u64 = pk_take(mut r, cid_len)?
+        let out_cid: Vec<u8> = Vec.with_capacity(cid_len)
+        out_cid.push_bytes(bytes[cid_at..cid_at + cid_len])
+        out_cid
+    }
     let rp_id: str = pk_read_str(mut r, bytes, PK_MAX_RP_ID)?
     if !pk_valid_rp_id(rp_id) { fail .Corrupt }
     let rp_name: str = pk_read_str(mut r, bytes, PK_MAX_TEXT)?
@@ -439,6 +465,8 @@ pub fn pk_decode_record(bytes: [u8]) -> PasskeyRecord fails { PasskeyErr } {
     let backup_state: bool = pk_read_bool(mut r, bytes)?
     if r.at != r.end { fail .Corrupt }
     if pub_key[0] != 0x04u8 || !db_crypto.p256_scalar_valid(priv_key) { fail .Corrupt }
+    let derived_pub: [u8; 65] = db_crypto.p256_public_key(priv_key)
+    if !db_crypto.ct_eq(derived_pub, pub_key) { fail .Corrupt }
     PasskeyRecord {
         cred_id: cred_id,
         rp_id: rp_id,
@@ -452,5 +480,223 @@ pub fn pk_decode_record(bytes: [u8]) -> PasskeyRecord fails { PasskeyErr } {
         created_at: created_at,
         backup_eligible: backup_eligible,
         backup_state: backup_state,
+    }
+}
+
+// --- PKCS#8 DER P-256 private key decoding & numeric-max sign_count merge ---
+
+priv const PK_OID_EC_PUBLIC_KEY: [u8; 7] = [0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x02u8, 0x01u8]
+priv const PK_OID_PRIME256V1: [u8; 8] = [0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x03u8, 0x01u8, 0x07u8]
+
+priv fn pk_der_take(mut r: pk_Reader, n: u64) -> u64 fails { PasskeyErr } {
+    if r.end - r.at < n { fail .InvalidKey }
+    let start: u64 = r.at
+    r.at = start + n
+    start
+}
+
+priv fn pk_der_tlv(mut r: pk_Reader, src: [u8], want_tag: u8) -> (u64, u64) fails { PasskeyErr } {
+    let t_at: u64 = pk_der_take(mut r, 1u64)?
+    if src[t_at] != want_tag { fail .InvalidKey }
+    let l0: u8 = src[pk_der_take(mut r, 1u64)?]
+    let len: u64 = if l0 < 0x80u8 {
+        l0.to_u64()
+    } else if l0 == 0x81u8 {
+        let b1: u8 = src[pk_der_take(mut r, 1u64)?]
+        if b1 < 0x80u8 { fail .InvalidKey }
+        b1.to_u64()
+    } else if l0 == 0x82u8 {
+        let b1: u64 = src[pk_der_take(mut r, 1u64)?].to_u64()
+        let b2: u64 = src[pk_der_take(mut r, 1u64)?].to_u64()
+        let n: u64 = (b1 << 8u64) | b2
+        if n < 256u64 { fail .InvalidKey }
+        n
+    } else {
+        fail .InvalidKey
+    }
+    let start: u64 = pk_der_take(mut r, len)?
+    (start, start + len)
+}
+
+/// Strictly parses an RFC 5958 PKCS#8 DER NIST P-256 private key (wrapping RFC 5915 ECPrivateKey)
+/// into `(priv_scalar[32], uncompressed_pub_key[65])`. Rejects non-P-256 OIDs, non-canonical DER,
+/// invalid/zero/out-of-range scalars, and mismatched embedded public keys.
+pub fn pk_parse_pkcs8_p256(der: [u8]) -> ([u8; 32], [u8; 65]) fails { PasskeyErr } {
+    let r = pk_Reader { at: 0u64, end: der.len() }
+    let (seq_s, seq_e) = pk_der_tlv(mut r, der, 0x30u8)?
+    if r.at != r.end { fail .InvalidKey }
+    let outer = pk_Reader { at: seq_s, end: seq_e }
+    let (ver_s, ver_e) = pk_der_tlv(mut outer, der, 0x02u8)?
+    if ver_e - ver_s != 1u64 { fail .InvalidKey }
+    let pkcs8_ver: u8 = der[ver_s]
+    if pkcs8_ver != 0u8 && pkcs8_ver != 1u8 { fail .InvalidKey }
+    let (alg_s, alg_e) = pk_der_tlv(mut outer, der, 0x30u8)?
+    let alg = pk_Reader { at: alg_s, end: alg_e }
+    let (oid1_s, oid1_e) = pk_der_tlv(mut alg, der, 0x06u8)?
+    let (oid2_s, oid2_e) = pk_der_tlv(mut alg, der, 0x06u8)?
+    if alg.at != alg.end { fail .InvalidKey }
+    if !db_crypto.ct_eq(der[oid1_s..oid1_e], PK_OID_EC_PUBLIC_KEY)
+        || !db_crypto.ct_eq(der[oid2_s..oid2_e], PK_OID_PRIME256V1) {
+        fail .InvalidKey
+    }
+    let (oct_s, oct_e) = pk_der_tlv(mut outer, der, 0x04u8)?
+    let inner_wrap = pk_Reader { at: oct_s, end: oct_e }
+    let (ec_s, ec_e) = pk_der_tlv(mut inner_wrap, der, 0x30u8)?
+    if inner_wrap.at != inner_wrap.end { fail .InvalidKey }
+    let ec = pk_Reader { at: ec_s, end: ec_e }
+    let (ev_s, ev_e) = pk_der_tlv(mut ec, der, 0x02u8)?
+    if ev_e - ev_s != 1u64 || der[ev_s] != 1u8 { fail .InvalidKey }
+    let (sk_s, sk_e) = pk_der_tlv(mut ec, der, 0x04u8)?
+    if sk_e - sk_s != 32u64 { fail .InvalidKey }
+    let scalar: [u8; 32] = [0u8; 32]
+    errdefer db_crypto.wipe_bytes(mut scalar)
+    for i: u64 in 0..32 { scalar[i] = der[sk_s + i] }
+    if !db_crypto.p256_scalar_valid(scalar) { fail .InvalidKey }
+    let pub_key: [u8; 65] = db_crypto.p256_public_key(scalar)
+    if ec.at < ec.end && der[ec.at] == 0xa0u8 {
+        let (p_s, p_e) = pk_der_tlv(mut ec, der, 0xa0u8)?
+        let pr = pk_Reader { at: p_s, end: p_e }
+        let (po_s, po_e) = pk_der_tlv(mut pr, der, 0x06u8)?
+        if pr.at != pr.end || !db_crypto.ct_eq(der[po_s..po_e], PK_OID_PRIME256V1) { fail .InvalidKey }
+    }
+    if ec.at < ec.end && der[ec.at] == 0xa1u8 {
+        let (pk_s, pk_e) = pk_der_tlv(mut ec, der, 0xa1u8)?
+        let pkr = pk_Reader { at: pk_s, end: pk_e }
+        let (bs_s, bs_e) = pk_der_tlv(mut pkr, der, 0x03u8)?
+        if pkr.at != pkr.end || bs_e - bs_s != 66u64 || der[bs_s] != 0u8 { fail .InvalidKey }
+        if !db_crypto.ct_eq(der[bs_s + 1u64..bs_e], pub_key) { fail .InvalidKey }
+    }
+    if ec.at != ec.end { fail .InvalidKey }
+    if pkcs8_ver == 1u8 {
+        if outer.at >= outer.end || der[outer.at] != 0x81u8 { fail .InvalidKey }
+        let (bs_s, bs_e) = pk_der_tlv(mut outer, der, 0x81u8)?
+        if bs_e - bs_s != 66u64 || der[bs_s] != 0u8 { fail .InvalidKey }
+        if !db_crypto.ct_eq(der[bs_s + 1u64..bs_e], pub_key) { fail .InvalidKey }
+    }
+    if outer.at != outer.end { fail .InvalidKey }
+    (scalar, pub_key)
+}
+
+/// Strictly parses a base-10 non-negative WebAuthn `sign_count` (`0..=u32::MAX`).
+pub fn pk_parse_sign_count(raw: str) -> Option<u32> {
+    if raw.len() == 0u64 || raw.len() > 10u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..raw.len() {
+        let c: u8 = raw.byte(i)
+        if !pk_is_digit(c) { return .None }
+        acc = acc * 10u64 + (c - 48u8).to_u64()
+        if acc > PK_U32_MAX.to_u64() { return .None }
+    }
+    .Some(acc.to_u32())
+}
+
+priv fn pk_mvr_keep_only(move mvr: Mvr, pick: u64) -> Mvr {
+    let dot: Dot = mvr.entries[pick].dot
+    let val: Vec<u8> = crdt_copy_bytes(mvr.entries[pick].value.view_of())
+    let Mvr { entries, ctx } = move mvr
+    crdt_wipe_mvr_entries(mut entries)
+    entries.push(MvrEntry { dot: dot, value: val })
+    Mvr { entries: entries, ctx: ctx }
+}
+
+/// Resolves concurrent numeric `sign_count` siblings to their numeric maximum (monotonically
+/// non-decreasing), keeping full DVV `ctx`. Ties break deterministically by canonical dot order.
+pub fn pk_resolve_sign_count_mvr(move mvr: Mvr) -> Mvr {
+    if mvr.entries.len() <= 1u64 { return mvr }
+    let best_idx: u64 = 0u64
+    let best_val: u32 = 0u32
+    let have: bool = false
+    for i in 0u64..mvr.entries.len() {
+        let .Ok(s) = try { std.text.from_utf8_slice(mvr.entries[i].value.view_of())? } else { return mvr }
+        let .Some(v) = pk_parse_sign_count(s) else { return mvr }
+        if !have || v >= best_val {
+            best_val = v
+            best_idx = i
+            have = true
+        }
+    }
+    pk_mvr_keep_only(move mvr, best_idx)
+}
+
+/// Resolves concurrent `passkey_key` siblings that belong to the same passkey credential to the
+/// sibling with the numeric-maximum `sign_count`, keeping full DVV `ctx`. Leaves non-DBPK or
+/// differing-key conflicts intact.
+pub fn pk_resolve_passkey_key_mvr(move mvr: Mvr) -> Mvr {
+    if mvr.entries.len() <= 1u64 { return mvr }
+    let best_idx: u64 = 0u64
+    let best_sc: u32 = 0u32
+    let have_base: bool = false
+    let base_rp: str = ""
+    let base_rp_name: str = ""
+    let base_cid: Vec<u8> = []
+    let base_uid: Vec<u8> = []
+    let base_uname: str = ""
+    let base_udisp: str = ""
+    let base_priv: [u8; 32] = [0u8; 32]
+    defer db_crypto.wipe_bytes(mut base_priv)
+    let base_pub: [u8; 65] = [0u8; 65]
+    let base_created: u64 = 0u64
+    let base_be: bool = false
+    let base_bs: bool = false
+    for i in 0u64..mvr.entries.len() {
+        let .Ok(s) = try { std.text.from_utf8_slice(mvr.entries[i].value.view_of())? } else { return mvr }
+        let .Some(raw) = db_crypto.base64url_decode(s) else { return mvr }
+        let raw_b = std.bytes.Bytes.from_vec(move raw)
+        defer raw_b.zeroize()
+        let .Ok(rec) = try { pk_decode_record(raw_b.view_of())? } else { return mvr }
+        defer pk_wipe_record(mut rec)
+        let sc: u32 = rec.sign_count
+        if have_base {
+            let same: bool = base_rp == rec.rp_id
+                && base_rp_name == rec.rp_name
+                && base_cid.len() == rec.cred_id.len()
+                && db_crypto.ct_eq(base_cid.view_of(), rec.cred_id.view_of())
+                && base_uid.len() == rec.user_id.len()
+                && db_crypto.ct_eq(base_uid.view_of(), rec.user_id.view_of())
+                && base_uname == rec.user_name
+                && base_udisp == rec.user_display
+                && db_crypto.ct_eq(base_priv, rec.priv_key)
+                && db_crypto.ct_eq(base_pub, rec.pub_key)
+                && base_created == rec.created_at
+                && base_be == rec.backup_eligible
+                && base_bs == rec.backup_state
+            if !same { return mvr }
+            if sc >= best_sc {
+                best_sc = sc
+                best_idx = i
+            }
+        } else {
+            have_base = true
+            base_rp = rec.rp_id.clone()
+            base_rp_name = rec.rp_name.clone()
+            base_cid = rec.cred_id.clone()
+            base_uid = rec.user_id.clone()
+            base_uname = rec.user_name.clone()
+            base_udisp = rec.user_display.clone()
+            base_priv = rec.priv_key
+            base_pub = rec.pub_key
+            base_created = rec.created_at
+            base_be = rec.backup_eligible
+            base_bs = rec.backup_state
+            best_sc = sc
+            best_idx = i
+        }
+    }
+    pk_mvr_keep_only(move mvr, best_idx)
+}
+
+/// Resolves concurrent `sign_count` and `passkey_key` fields on a merged passkey `ItemDetail`
+/// via numeric-max so offline assertions never move a passkey counter backward.
+pub fn pk_resolve_passkey_detail(mut detail: ItemDetail) {
+    for i in 0u64..detail.fields.len() {
+        if detail.fields[i].name == "sign_count" && detail.fields[i].value.entries.len() > 1u64 {
+            let empty = Mvr { entries: [], ctx: Dvv { entries: [], cloud: [] } }
+            let cur = std.mem.replace(mut detail.fields[i].value, move empty)
+            detail.fields[i].value = pk_resolve_sign_count_mvr(move cur)
+        } else if detail.fields[i].name == "passkey_key" && detail.fields[i].value.entries.len() > 1u64 {
+            let empty = Mvr { entries: [], ctx: Dvv { entries: [], cloud: [] } }
+            let cur = std.mem.replace(mut detail.fields[i].value, move empty)
+            detail.fields[i].value = pk_resolve_passkey_key_mvr(move cur)
+        }
     }
 }

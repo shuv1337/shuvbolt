@@ -146,11 +146,16 @@ test "two devices that imported the same old vault merge into one, edits from bo
             std.sys.Env.TestControl.set("DEADBOLT_KDF", "fast")
             let a = lgo_import_vault(lst_old_vault(), "/a", b"pw-a")?
             let b = lgo_import_vault(lst_old_vault(), "/b", b"pw-b")?
-            assert a.items == 3u64
-            assert b.items == 3u64
+            assert a.items == 4u64
+            assert b.items == 4u64
             let ska = a.init.secret_key_hex.clone()
-            // Same deterministic item ids on both devices, the deleted old item is not imported.
+            // Same deterministic item ids on both devices; trashed old item is preserved in trash.
             assert lst_live("/a", "pw-a", ska)? == lst_live("/b", "pw-b", b.init.secret_key_hex)?
+            assert lst_live("/a", "pw-a", ska)?.len() == 3u64
+            let sa0 = la_unlock("/a", "pw-a", ska)?
+            defer la_wipe(mut sa0)
+            let ta0 = la_list_trash(sa0)?
+            assert ta0.len() == 1u64 && ta0[0u64].id_hex == lst_id(4u8)? && ta0[0u64].title == "Gone"
             // Offline edits on each side before they ever meet.
             lst_set_pw("/a", "pw-a", ska, lst_id(1u8)?, "gh-from-a")?
             lst_set_pw("/b", "pw-b", b.init.secret_key_hex, lst_id(2u8)?, "aws-from-b")?
@@ -159,6 +164,10 @@ test "two devices that imported the same old vault merge into one, edits from bo
             for dir in ["/a", "/b"] {
                 let pw = if dir == "/a" { "pw-a" } else { "pw-b" }
                 assert lst_live(dir, pw, sk)?.len() == 3u64
+                let st = la_unlock(dir, pw, sk)?
+                defer la_wipe(mut st)
+                let tr = la_list_trash(st)?
+                assert tr.len() == 1u64 && tr[0u64].id_hex == lst_id(4u8)? && tr[0u64].title == "Gone"
                 assert lst_values(dir, pw, sk, lst_id(1u8)?, "password")? == ["gh-from-a"]
                 assert lst_values(dir, pw, sk, lst_id(2u8)?, "password")? == ["aws-from-b"]
                 assert lst_values(dir, pw, sk, lst_id(1u8)?, "username")? == ["ada"]
