@@ -302,12 +302,10 @@ pub fn webauthn_abort_on_lock(mut s: State) -> Vec<WebAuthnEffect> {
 /// error and UI toast, and NEVER closes.
 pub fn webauthn_on_save_ack(mut s: State, r: Reply) -> Vec<WebAuthnEffect> {
     if webauthn_take_cancelled(mut s, r.tag) {
-        // Late storage ack after Lock: restore `s.core` from durable `s.archive` and emit nothing.
-        if s.key.is_empty() {
-            let snap = if s.archive.is_empty() { EMPTY_ARCHIVE } else { s.archive.clone() }
-            let _ = core_load(mut s.core, mut s.rand, now_u64(s), snap)
-        } else {
-            webauthn_rollback_core(mut s)
+        // Lock already rolled back `s.core`; never clobber a newer pending request B.
+        // Reconcile `chrome.storage.local` if the cancelled write succeeded and nothing newer is pending.
+        if r.ok && s.pending_webauthn.tag.is_empty() && !s.archive.is_empty() {
+            return [.SaveLocal { tag: "save.webauthn.restore", archive: s.archive.clone() }]
         }
         return []
     }

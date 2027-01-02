@@ -613,11 +613,17 @@ test "webauthn fences PasskeyFallback, Lock with late ack, and newer request B w
     assert has_clear_session(abort_effs.view_of()) && has_clear_badge(abort_effs.view_of())
     lock_clear_state(mut s)
     assert s.pending_webauthn.tag.is_empty() && webauthn_is_cancelled_tag(s, tag_b)
-    // Late ack arriving after Lock MUST emit ZERO commands and leave archive unchanged.
-    let c_late = web.Cmds.new<Msg>()
-    on(mut s, .Bridge("{\"tag\":\"$tag_b\",\"ok\":true,\"rand\":\"ab\",\"now\":2200,\"value\":{}}"), mut c_late)
-    assert c_late.host_count() == 0u64 && s.archive == arc_before_b && !webauthn_is_cancelled_tag(s, tag_b)
-    assert (core_save(mut s.core, mut s.rand, 2200u64).ok() ?? "") == arc_before_b
+    // (b.1) Late ok ack after Lock with no newer pending write reconciles storage via SaveLocal (no RP reply/Close).
+    let late_e = webauthn_on_save_ack(mut s, Reply { tag: tag_b.clone(), ok: true, error: "", rand: "", now: 2200i64, value: "{}" })
+    assert late_e.len() == 1u64 && first_save_tag(late_e.view_of()) == "save.webauthn.restore"
+    assert !has_reply(late_e.view_of()) && !has_close(late_e.view_of()) && s.archive == arc_before_b && !webauthn_is_cancelled_tag(s, tag_b)
+    // (b.2) Late cancelled ack while a newer request C is pending MUST NOT clobber C's live MemoryVolume mutation.
+    let (s3, _) = tstate_unlocked(true)
+    s3.cancelled_webauthn_tags.push("save.webauthn.old")
+    s3.webauthn = WebAuthnAsk { id: 43u64, kind: "create", origin: "https://github.com", ts: 2200i64, options: WebAuthnOptions { rp_id: "github.com", rp_name: "GitHub", user_id: "AQID", user_name: "bob", challenge: "Y2hhbGxlbmdl" } }
+    let _ = webauthn_start_create(mut s3)
+    assert webauthn_on_save_ack(mut s3, Reply { tag: "save.webauthn.old", ok: true, error: "", rand: "", now: 2250i64, value: "{}" }).is_empty()
+    assert (core_passkeys(mut s3.core, mut s3.rand, 2300u64, "https://github.com", "github.com").ok() ?? []).len() == 1u64
 }
 
 test "pair_on_save_ack aborts without COMMIT on storage failure" {
@@ -633,4 +639,17 @@ test "pair_on_save_ack aborts without COMMIT on storage failure" {
     on(mut s, .Bridge("{\"tag\":\"$tag\",\"ok\":false,\"error\":\"quota exceeded\",\"rand\":\"ab\",\"now\":2000,\"value\":null}"), mut c2)
     assert !s.pair.active && s.pending_pair_save_tag.is_empty() && s.pending_pair_archive.is_empty()
     assert s.archive.is_empty() && s.toast_err && s.pair.status.contains("quota exceeded")
+    // INV-3: PairCancel after save ack clears archive and emits local.remove(KEY_ARCHIVE).
+    s.pair.active = true; s.pair_saved_local = true; s.archive = "staged-arc"
+    let c3 = web.Cmds.new<Msg>()
+    on(mut s, .PairCancel, mut c3)
+    assert c3.host_count() == 1u64 && s.archive.is_empty() && !s.pair_saved_local
+    // INV-3: PairCancel while save.pair.* is in flight + late r.ok=true ack emits local.remove(KEY_ARCHIVE).
+    s.pair.active = true; s.pending_pair_save_tag = "save.pair.99"; s.pending_pair_archive = "late-arc"
+    let c4 = web.Cmds.new<Msg>()
+    on(mut s, .PairCancel, mut c4)
+    assert pair_is_cancelled_tag(s, "save.pair.99")
+    let c5 = web.Cmds.new<Msg>()
+    on(mut s, .Bridge("{\"tag\":\"save.pair.99\",\"ok\":true,\"rand\":\"cd\",\"now\":2100,\"value\":{}}"), mut c5)
+    assert c5.host_count() == 1u64 && s.archive.is_empty() && !pair_is_cancelled_tag(s, "save.pair.99")
 }

@@ -384,7 +384,7 @@ priv fn on_bridge(mut s: State, text: str, mut c: web.Cmds<Msg>) {
     } else if tag == "rtc" {
         // The device gives up on the DataChannel by itself and stays on the relay.
         return
-    } else if !s.pending_pair_save_tag.is_empty() && tag == s.pending_pair_save_tag {
+    } else if (!s.pending_pair_save_tag.is_empty() && tag == s.pending_pair_save_tag) || pair_is_cancelled_tag(s, tag) {
         pair_on_save_ack(mut s, r, mut c)
         return
     } else if (!s.pending_webauthn.tag.is_empty() && tag == s.pending_webauthn.tag) || webauthn_is_cancelled_tag(s, tag) {
@@ -453,6 +453,7 @@ pub fn lock_clear_state(mut s: State) {
 
 priv fn lock_now(mut s: State, mut c: web.Cmds<Msg>) {
     let pk_effs = webauthn_abort_on_lock(mut s)
+    pair_cancel_cleanup(mut s, mut c)
     lock_clear_state(mut s)
     webauthn_emit(mut s, pk_effs, mut c)
     ask_remove(mut c, "session", [KEY_UNLOCK, KEY_SEEN], "session.clear")
@@ -741,7 +742,7 @@ pub fn on(mut s: State, move msg: Msg, mut c: web.Cmds<Msg>) {
             s.busy = "Pairing…"
             s.step = .Some(.Pair)
         },
-        .PairCancel => pair_cancel(mut s),
+        .PairCancel => pair_cancel(mut s, mut c),
     }
 }
 

@@ -540,6 +540,14 @@ test "browser pairing gates COMMIT on pair_commit, wipes on pair_abort, and awai
                 let _ = dbw_pair_abort(mut dev_a)
                 assert !dev_a.net.pair_save_pending && dev_a.net.pair_commit_frame.len() == 0u64
                 assert dev_a.sess.len() == 0u64 && !dbw_vault_exists(dev_a) && dev_a.net.phase == "failed"
+                // Failed dbw_pair_commit send (closed link) also rolls back MemoryVolume & session.
+                dev_a.net.task = DbwTask.Pairing; dev_a.net.pair_save_pending = true; dev_a.net.pair_commit_frame = std.slice.to_vec([0x12u8; 33])
+                let closed_l = db_p2p.dp_link_dial(join_ed_seed, host_pub, db_p2p.DP_PROTO_PAIR, [], [0x55u8; 64], 1u64, 1_000_000_000u64)
+                db_p2p.dp_link_on_sig(mut closed_l, db_p2p.SigIn.Reject { from: host_pub, reason: 1u8 }, 2_000_000_000u64)
+                dev_a.net.links.push(closed_l)
+                try { std.sys.Fs.make_dir_all(dev_a.vault_dir)?; std.sys.Fs.write("${dev_a.vault_dir}/bootstrap.dbv", b"x")? } catch { _ => fail DbwErr.Io }
+                assert try { let _ = dbw_pair_commit(mut dev_a)?; false } catch { e => e == DbwErr.Net }
+                assert !dbw_vault_exists(dev_a) && dev_a.sess.len() == 0u64
             }
             std.sys.VolumeSwap.swap(mut dev_a.vol)
             r is .Ok(_)

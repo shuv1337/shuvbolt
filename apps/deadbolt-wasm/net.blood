@@ -511,11 +511,11 @@ pub fn dbw_pair_commit(mut dev: DbwDevice) -> str needs { std.sys.Fs, crypto.Cry
     let ok = db_p2p.dp_link_send(mut dev.net.links[0], dev.net.pair_commit_frame.view_of(), dbw_now_ns(dev))
     dbw_wipe_vec(mut dev.net.pair_commit_frame)
     dev.net.pair_commit_frame = Vec.new()
-    dev.net.pair_save_pending = false
     if !ok {
         dbw_pair_rollback_and_fail(mut dev, "could not send pairing commit")
         fail .Net
     }
+    dev.net.pair_save_pending = false
     dev.net.pair_awaiting_ok = true
     dev.net.phase = "confirming"
     dev.net.deadline_ms = dev.now_ms + 15_000u64
@@ -543,7 +543,7 @@ priv fn dbw_pair_on_frame(mut dev: DbwDevice, frame: [u8]) needs { std.sys.Fs, s
             let pw: str = match try { std.text.from_utf8_slice(dev.net.pair_pw.view_of())? } { .Ok(s) => s, .Err(_) => "" }
             let res = try {
                 dbw_vault_join(dev.vault_dir, bytes.view_of(), dev.net.links[0].peer, dev.net.identity, dev.net.join_kem, dev.net.join_noise, pw)?
-            } catch { e => { dbw_net_finish(mut dev.net, "failed", "could not store the vault: ${dbw_err_msg(e)}"); return } }
+            } catch { e => { dbw_pair_rollback_vault(mut dev); dbw_net_finish(mut dev.net, "failed", "could not store the vault: ${dbw_err_msg(e)}"); return } }
             let commit_frame = match try { db_p2p.dp_pj_commit_frame(dev.net.joiner[0], bytes.view_of())? } {
                 .Ok(f) => f,
                 .Err(_) => { dbw_pair_rollback_vault(mut dev); dbw_net_finish(mut dev.net, "failed", "could not confirm pairing"); return },

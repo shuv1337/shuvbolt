@@ -356,6 +356,12 @@ test "po_host_abort_before_commit_leaves_zero_phantom_members_and_allows_retry" 
             assert u_pre_commit.bootstrap.current_epoch_id == e0 && u_pre_commit.manifest.members.len() == m0
             vo_wipe_unlocked(mut u_pre_commit)
 
+            // INV-1: Joiner rollback on missing COMMIT_OK removes vault files, preserves unrelated files, allows clean retry.
+            std.sys.Fs.make_dir_all("/po-abort-j")?
+            std.sys.Fs.write("/po-abort-j/keep.txt", b"ok")?
+            let _ = ja_join_bundle("/po-abort-j", got_bundle.view_of(), host_pub, ed_j, kem_j, noise_j, b"join-pass-1")?
+            pp_rollback_join_dir("/po-abort-j")
+            assert (std.sys.Fs.exists("/po-abort-j/keep.txt") ?? false) && !(std.sys.Fs.exists(vo_bootstrap_path("/po-abort-j")) ?? true)
             // Joiner verifies & persists bundle, then sends authenticated COMMIT and awaits COMMIT_OK.
             let sk_hex_j = ja_join_bundle("/po-abort-j", got_bundle.view_of(), host_pub, ed_j, kem_j, noise_j, b"join-pass-1")?
             assert sk_hex_j == hx_encode(sk)

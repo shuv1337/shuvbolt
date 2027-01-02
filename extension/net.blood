@@ -127,13 +127,7 @@ priv fn on_net_status(mut s: State, move st: NetStatus, mut c: web.Cmds<Msg>) {
         s.pair.status = if s.net.error.is_empty() { phase_label(s.net.phase) } else { "${phase_label(s.net.phase)} (${s.net.error})" }
         if s.net.phase == "failed" {
             s.pair.active = false
-            s.pending_pair_save_tag = ""
-            s.pending_pair_archive = ""
-            if s.pair_saved_local {
-                s.pair_saved_local = false
-                s.archive = ""
-                ask_remove(mut c, "local", [KEY_ARCHIVE], "pair.rollback")
-            }
+            pair_cancel_cleanup(mut s, mut c)
             s.pair.status = if s.net.error.is_empty() { "Pairing failed" } else { "Pairing failed: ${s.net.error}" }
         }
         return
@@ -208,9 +202,47 @@ pub fn pair_stage_save(mut s: State, mut c: web.Cmds<Msg>) {
     }
 }
 
+pub fn pair_is_cancelled_tag(s: State, tag: str) -> bool {
+    if tag.is_empty() { return false }
+    for t in s.cancelled_pair_save_tags { if t == tag { return true } }
+    false
+}
+
+priv fn pair_take_cancelled(mut s: State, tag: str) -> bool {
+    if tag.is_empty() { return false }
+    let kept: Vec<str> = []
+    let found = false
+    for t in s.cancelled_pair_save_tags {
+        if !found && t == tag { found = true } else { kept.push(t.clone()) }
+    }
+    if found { s.cancelled_pair_save_tags = move kept }
+    found
+}
+
+/// Records any in-flight `save.pair.*` tag as cancelled and removes an unconfirmed local archive.
+pub fn pair_cancel_cleanup(mut s: State, mut c: web.Cmds<Msg>) {
+    if !s.pending_pair_save_tag.is_empty() {
+        s.cancelled_pair_save_tags.push(s.pending_pair_save_tag.clone())
+        s.pending_pair_save_tag = ""
+        s.pending_pair_archive = ""
+    }
+    if s.pair_saved_local {
+        s.pair_saved_local = false
+        s.archive = ""
+        ask_remove(mut c, "local", [KEY_ARCHIVE], "pair.rollback")
+    }
+}
+
 /// Handles `chrome.storage.local.set` acknowledgement for a joined pairing vault:
 /// only on `r.ok` does the browser transmit `COMMIT`; on failure it aborts without `COMMIT`.
 pub fn pair_on_save_ack(mut s: State, r: Reply, mut c: web.Cmds<Msg>) {
+    if pair_take_cancelled(mut s, r.tag) {
+        if r.ok && s.key.is_empty() && !s.pair.active && !s.pair_saved_local {
+            s.archive = ""
+            ask_remove(mut c, "local", [KEY_ARCHIVE], "pair.rollback")
+        }
+        return
+    }
     if s.pending_pair_save_tag.is_empty() || r.tag != s.pending_pair_save_tag { return }
     s.pending_pair_save_tag = ""
     let archive = s.pending_pair_archive.clone()
@@ -233,13 +265,7 @@ pub fn pair_on_save_ack(mut s: State, r: Reply, mut c: web.Cmds<Msg>) {
 
 priv fn pair_abort_save(mut s: State, reason: str, mut c: web.Cmds<Msg>) {
     let _ = core_pair_abort(mut s.core, mut s.rand, now_u64(s))
-    s.pending_pair_save_tag = ""
-    s.pending_pair_archive = ""
-    if s.pair_saved_local {
-        s.pair_saved_local = false
-        s.archive = ""
-        ask_remove(mut c, "local", [KEY_ARCHIVE], "pair.rollback")
-    }
+    pair_cancel_cleanup(mut s, mut c)
     s.pair.active = false
     s.pair.status = "Pairing failed: ${reason}"
     s.net_url = ""
@@ -247,13 +273,11 @@ priv fn pair_abort_save(mut s: State, reason: str, mut c: web.Cmds<Msg>) {
     toast_err(mut s, reason)
 }
 
-pub fn pair_cancel(mut s: State) {
+pub fn pair_cancel(mut s: State, mut c: web.Cmds<Msg>) {
     let _ = core_pair_abort(mut s.core, mut s.rand, now_u64(s))
+    pair_cancel_cleanup(mut s, mut c)
     s.pair.active = false
     s.pair.status = ""
-    s.pending_pair_save_tag = ""
-    s.pending_pair_archive = ""
-    s.pair_saved_local = false
     s.net_url = ""
     s.net_next = -1i64
 }

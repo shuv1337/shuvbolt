@@ -165,6 +165,7 @@ pub struct State {
     // Durable pairing persistence gate (`net.blood`).
     pub pending_pair_save_tag: str = ""
     pub pending_pair_archive: str = ""
+    pub cancelled_pair_save_tags: Vec<str> = []
     pub pair_save_seq: u64 = 0u64
     pub pair_saved_local: bool = false
 

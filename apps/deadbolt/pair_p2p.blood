@@ -238,6 +238,16 @@ priv fn pp_lookup(mut h: NhHost, lookup_pub: [u8; 32], deadline: u64) -> [u8; 32
     fail CliError.NotFound
 }
 
+/// Removes vault files written by a failed/unconfirmed join while preserving unrelated files.
+priv fn pp_rollback_join_dir(vault_dir: str) needs { std.sys.Fs } {
+    for f in ["bootstrap.dbv", "handoffs.dbv", "settings.dbv", ".lock"] {
+        let _ = try { std.sys.Fs.remove_os(std.path.OsPath.from_str(hx_join_path(vault_dir, f)))? }
+    }
+    for d in ["objects", "wal", "packs", "blobs", "heads"] {
+        let _ = try { std.sys.Fs.remove_tree(hx_join_path(vault_dir, d))? }
+    }
+}
+
 priv fn pp_join_loop(
     mut h: NhHost,
     vault_dir: str,
@@ -274,6 +284,7 @@ priv fn pp_join_loop(
     let _ = nh_peer_send(mut h, host_pub, req.view_of())
     let joined_sk: str = ""
     let awaiting_commit_ok: bool = false
+    errdefer { if awaiting_commit_ok { pp_rollback_join_dir(vault_dir) } }
     while nh_now_ns() < deadline {
         nh_pump(mut h, 20u64)?
         while nh_take_sig(mut h) is .Some(_) {}
@@ -296,14 +307,14 @@ priv fn pp_join_loop(
                             fail e
                         }
                     }
+                    joined_sk = sk_hex
+                    awaiting_commit_ok = true
                     let commit_frame = try { db_p2p.dp_pj_commit_frame(pj, b.view_of())? } catch { _ => fail CliError.Crypto }
                     defer hx_wipe_vec_mut(mut commit_frame)
                     if !nh_peer_send(mut h, host_pub, commit_frame.view_of()) {
                         std.sys.Stdio.eprintln("error: host disconnected before commit confirmation")
                         fail CliError.Net
                     }
-                    joined_sk = sk_hex
-                    awaiting_commit_ok = true
                 }
                 .Committed => {
                     if !awaiting_commit_ok || joined_sk.len() == 0u64 { fail CliError.Auth }
