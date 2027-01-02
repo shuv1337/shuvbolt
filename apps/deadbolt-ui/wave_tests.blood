@@ -464,6 +464,10 @@ test "duit_join_job_keeps_pairing_credentials_local_and_ignores_late_replies" {
                     let job_helper: str = deadbolt.hx_join_path(tmp_base, "deadbolt-job-helper-$tag.exe")
                     defer { let _ = try { std.sys.Fs.remove_os(std.path.OsPath.from_str(job_helper.clone()))? } }
                     std.sys.Fs.write(job_helper, std.bytes.of_str("helper-bytes"))?
+                    DuiPairBridge.configure("/test-registry", .Some(job_helper.clone()), .None)
+                    provide { DuiJobEnv } {
+                        assert deadbolt.enc_find_helper() is .None
+                    }
                     DuiPairBridge.configure("/test-registry", .Some(job_helper.clone()), .Some("bad-pin"))
                     provide { DuiJobEnv } {
                         assert std.sys.Env.var("DEADBOLT_ENCLAVE_SHA256") == .Some("bad-pin")
@@ -476,6 +480,10 @@ test "duit_join_job_keeps_pairing_credentials_local_and_ignores_late_replies" {
                 }
             } else {
                 std.sys.Fs.write("/job-helper", std.bytes.of_str("helper-bytes"))?
+                DuiPairBridge.configure("/test-registry", .Some("/job-helper"), .None)
+                provide { DuiJobEnv } {
+                    assert deadbolt.enc_find_helper() is .None
+                }
                 DuiPairBridge.configure("/test-registry", .Some("/job-helper"), .Some("bad-pin"))
                 provide { DuiJobEnv } {
                     assert std.sys.Env.var("DEADBOLT_ENCLAVE_SHA256") == .Some("bad-pin")
@@ -537,19 +545,30 @@ test "duit_touch_prompt_lock_event_settings_and_late_unlock" {
             assert app.form.key.field.value == "" && app.form.password.field.value == ""
             dui_apply_reply(mut app, DuiReply { job: .EnableTouch, message: "Touch ID enabled" })
             assert app.touch.enrolled && app.modal == .None
+            // A Touch ID reply that outlives a lock is discarded, including its session,
+            // and MUST leave any legacy `<vault>/device.sk` untouched until unlock is accepted.
+            deadbolt.bt_write_file_atomic_replace("$dir/device.sk", std.bytes.of_str("$key\n").view_of())?
             duit_dispatch(mut w, mut app, .Lock)
             duit_dispatch(mut w, mut app, .TouchUnlock)
             assert app.live == .TouchUnlock
             duit_dispatch(mut w, mut app, .Lock)
             let fresh = deadbolt.la_unlock(dir, "test passphrase", key)?
-            dui_apply_reply(mut app, DuiReply { job: .TouchUnlock, dir, session: .Some(move fresh) })
-            assert app.locked && app.session is .None && app.live == .None
+            dui_apply_reply(mut app, DuiReply { job: .TouchUnlock, dir: dir.clone(), session: .Some(move fresh) })
+            assert app.locked && app.session is .None && app.live == .None && !app.sk_saved
+            assert std.sys.Fs.exists("$dir/device.sk") ?? false
+            // An accepted Touch ID unlock purges any legacy plaintext `<vault>/device.sk`.
+            duit_dispatch(mut w, mut app, .TouchUnlock)
+            assert app.live == .TouchUnlock
+            let ok_touch = deadbolt.la_unlock(dir, "test passphrase", key)?
+            dui_apply_reply(mut app, DuiReply { job: .TouchUnlock, dir: dir.clone(), session: .Some(move ok_touch) })
+            assert !app.locked && app.session is .Some(_) && app.live == .None
+            assert !(std.sys.Fs.exists("$dir/device.sk") ?? false)
         }
     }
 }
 
 test "duit_sync_worker_refreshes_active_and_trashed_items_without_peers" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, deadbolt.VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs, std.sys.Stdio.Capture,
             std.sys.Env.Test, std.sys.Random = duit_DetRandom,
@@ -612,7 +631,7 @@ test "duit_sync_worker_refreshes_active_and_trashed_items_without_peers" {
 }
 
 test "duit_wave13_recover_lock_switch_otp_and_conflict" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, deadbolt.VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs, std.sys.Stdio.Capture,
             std.sys.Env.Test, std.sys.Clock.Test,

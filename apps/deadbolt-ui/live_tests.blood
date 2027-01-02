@@ -3,7 +3,7 @@
 namespace deadbolt_ui
 
 test "duit_generate_password_and_five_words_in_both_forms" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, deadbolt.VoKdfFast } {
         provide {
             std.sys.Random = duit_DetRandom,
             std.sys.Fs = std.sys.MemFs,
@@ -411,7 +411,7 @@ priv fn duit_check_real_pairing(mut w: ui.Scene<Msg>, mut st: AppState, mut sh: 
 }
 
 test "duit_real_revoke_rotates_epoch_and_reseals_session" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, deadbolt.VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -423,7 +423,6 @@ test "duit_real_revoke_rotates_epoch_and_reseals_session" {
             let password = "test-recovery"
             std.sys.Clock.TestControl.advance(std.time.nanos(1_700_000_000_000_000_000))
             std.sys.Clock.TestControl.set_step(std.time.nanos(1_000_000_000))
-            std.sys.Env.TestControl.set("DEADBOLT_KDF", "fast")
             std.sys.Stdio.CaptureControl.clear_stdout()
             deadbolt.vo_init(dir, deadbolt.hx_str_to_vec(password))?
             let init = std.sys.Stdio.CaptureControl.stdout_text()?

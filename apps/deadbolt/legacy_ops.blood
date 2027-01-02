@@ -65,7 +65,7 @@ pub struct LgoImported {
 /// Creates a new vault in `new_dir` (unlocked by `password`) from old vault `v`: deterministic
 /// items, plus the origin record with the rendezvous secrets.
 pub fn lgo_import_vault(v: db_legacy.LgVault, new_dir: str, password: [u8]) -> LgoImported
-    needs { crypto.Crypto, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { CliError } {
+    needs { crypto.Crypto, VoKdfPolicy, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { CliError } {
     lgo_import_vault_kdf(v, new_dir, password, vo_select_kdf_quiet())?
 }
 
@@ -94,7 +94,7 @@ priv fn lgo_read_line_prompt(env: str, prompt: str) -> Vec<u8> needs { std.sys.E
 }
 
 /// `deadbolt import --legacy [DIR] [--vault NEW] [--old-vault NAME]`.
-pub fn lgo_import_cli(args: Vec<str>) needs { crypto.Crypto, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock } fails { CliError } {
+pub fn lgo_import_cli(args: Vec<str>) needs { crypto.Crypto, VoKdfPolicy, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock } fails { CliError } {
     let _ = lgo_import_run(args, .None)?
 }
 
@@ -128,7 +128,7 @@ priv fn lgo_read_line() -> Option<Vec<u8>> needs { std.sys.Stdio } fails { CliEr
 
 /// Imports the old vaults (as `import --legacy` args say). With `old_pw` set, uses it instead of
 /// asking. Returns each new vault's `(old name, folder)`.
-priv fn lgo_import_run(args: Vec<str>, old_pw_in: Option<Vec<u8>>) -> Vec<(str, str)> needs { crypto.Crypto, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock } fails { CliError } {
+priv fn lgo_import_run(args: Vec<str>, old_pw_in: Option<Vec<u8>>) -> Vec<(str, str)> needs { crypto.Crypto, VoKdfPolicy, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock } fails { CliError } {
     let made: Vec<(str, str)> = []
     let dir_opt: Option<str> = .None
     let vault_opt: Option<str> = .None
@@ -183,7 +183,7 @@ priv fn lgo_import_run(args: Vec<str>, old_pw_in: Option<Vec<u8>>) -> Vec<(str, 
 /// `pair join --code ...` into a vault made from an old vault: join with this device's keys and
 /// merge its items into the joined vault instead of refusing.
 pub fn lgo_pair_join_merge(vault_dir: str, code_in: str, relay_flag: Option<str>, timeout_ms: u64, use_udp: bool)
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto, std.sys.Poll }
+    needs { VoKdfPolicy, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto, std.sys.Poll }
     fails { CliError } {
     let pw_buf = std.bytes.Bytes.from_vec(hx_read_password(.None, "DEADBOLT_PASSWORD")?)
     defer pw_buf.zeroize()
@@ -201,13 +201,13 @@ pub fn lgo_pair_join_merge(vault_dir: str, code_in: str, relay_flag: Option<str>
     nh_close(move h)
     let sk_hex = match res { .Ok(v) => v, .Err(e) => fail e }
     let n = lgm_finish(vault_dir, u, pw_buf.view_of(), sk_hex, origin, origin.created_at)?
-    hx_write_out("paired\nmerged $n items\nsecret_key: $sk_hex\n")?
+    hx_write_out("paired\nmerged $n items\n")?
     std.sys.Stdio.eprintln("run `deadbolt sync` so the other device gets the merged items")
 }
 
 /// `deadbolt legacy detect | listen [--relay R] [--relay-only] [--timeout-ms MS]`.
 pub fn lgo_cli(args: Vec<str>, vault: str, relay: Option<str>, timeout_ms: u64, use_udp: bool)
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto, std.sys.Poll }
+    needs { VoKdfPolicy, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto, std.sys.Poll }
     fails { CliError } {
     if args.len() == 0u64 { fail .Usage }
     if args[0u64] == "detect" {
@@ -224,7 +224,7 @@ pub fn lgo_cli(args: Vec<str>, vault: str, relay: Option<str>, timeout_ms: u64, 
 /// (`--password` / DEADBOLT_PASSWORD); an empty line starts a new, empty vault instead. Imports
 /// every old vault (the first into `vault_dir`), adds each to the vault registry by its old name
 /// and returns true. Returns false when the empty init should go ahead.
-pub fn lgo_init_from_legacy(vault_dir: str, pw_flag_given: bool) -> bool needs { crypto.Crypto, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock } fails { CliError } {
+pub fn lgo_init_from_legacy(vault_dir: str, pw_flag_given: bool) -> bool needs { crypto.Crypto, VoKdfPolicy, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock } fails { CliError } {
     let .Some(dir) = lgo_detect() else { return false }
     let env_pw = std.sys.Env.var(LGO_PASS_ENV) is .Some(_)
     if !env_pw && (pw_flag_given || std.sys.Env.var("DEADBOLT_PASSWORD") is .Some(_)) {

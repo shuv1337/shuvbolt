@@ -226,7 +226,11 @@ pub fn dbf_recover_vault(mut s: DbfSession, name: str, words: str) -> DbfVaultIn
     let tmp_rel = "vaults/rec-${dbf_hex(dbf_rand(8u64)?)}"
     let tmp_dir = dbf_path(s.private_dir, tmp_rel)
     dbf_mkdirs(tmp_dir)?
-    let res = try { deadbolt.la_recover_vault("", tmp_dir, words, password)? } catch { e => fail dbf_cli_fail(e) }
+    // Mobile vaults use a random 256-bit keyring password (never a human passphrase), so the
+    // per-vault KDF is explicitly minimal while the device passphrase uses full Argon2id.
+    let res = provide { deadbolt.VoKdfFast } {
+        try { deadbolt.la_recover_vault("", tmp_dir, words, password)? } catch { e => fail dbf_cli_fail(e) }
+    }
     let rel = "vaults/${res.vault_id_hex}"
     try { std.sys.Fs.rename_os(std.path.OsPath.from_str(tmp_dir), std.path.OsPath.from_str(dbf_path(s.private_dir, rel)))? }
         catch { _ => fail dbf_fail(.Io, "cannot move recovered vault into place") }
@@ -247,7 +251,9 @@ pub fn dbf_join_vault(mut s: DbfSession, name: str, code: str, relay: str) -> Db
     let tmp_dir = dbf_path(s.private_dir, "vaults/join-${dbf_hex(dbf_rand(8u64)?)}")
     dbf_mkdirs(tmp_dir)?
     let relay_flag: Option<str> = if relay.len() > 0u64 { .Some(relay.clone()) } else { .None }
-    let joined = provide { std.sys.Poll.Live } {
+    // Mobile vaults use a random 256-bit keyring password (never a human passphrase), so the
+    // per-vault KDF is explicitly minimal while the device passphrase uses full Argon2id.
+    let joined = provide { std.sys.Poll.Live, deadbolt.VoKdfFast } {
         try deadbolt.pp_pair_join_with_pw(tmp_dir, code, relay_flag, std.bytes.of_str(password), 120_000u64, true)
     }
     let secret_key = match joined {

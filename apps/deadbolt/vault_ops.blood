@@ -52,21 +52,37 @@ pub fn vo_wipe4(mut a: [u8; 32], mut b: [u8; 32], mut c: [u8; 32], mut d: [u8; 3
     db_crypto.wipe_bytes(mut d)
 }
 
-pub fn vo_select_kdf_quiet() -> db_crypto.Argon2Params needs { std.sys.Env } {
-    let is_fast: bool = std.sys.Env.var("DEADBOLT_KDF") is Option.Some { value } && value == "fast"
-    if is_fast {
-        db_crypto.Argon2Params { mem_kib: db_crypto.ARGON2_MIN_MEM_KIB, time_cost: 1u32, lanes: 1u32 }
-    } else {
-        db_crypto.argon2_default()
-    }
+/// KDF parameter policy for vault creation, pairing, recovery, encrypted export, and Send.
+/// Production binaries (`deadbolt-cli`, `deadbolt-ui`) always use `VoKdfProd`
+/// (`argon2_default()`: m=65536, t=3, p=4) and never honor `DEADBOLT_KDF=fast` via
+/// environment variables. Only in-process test fixtures and random-256-bit mobile keyring
+/// callers may explicitly provide `VoKdfFast`.
+pub shareable service VoKdfPolicy default VoKdfProd {
+    fn params() -> db_crypto.Argon2Params;
+    fn is_fast() -> bool;
 }
 
-pub fn vo_select_kdf() -> db_crypto.Argon2Params needs { std.sys.Env, std.sys.Stdio } {
-    let is_fast: bool = std.sys.Env.var("DEADBOLT_KDF") is Option.Some { value } && value == "fast"
-    if is_fast {
-        std.sys.Stdio.eprintln("warning: DEADBOLT_KDF=fast uses reduced Argon2id parameters (for testing only)")
+/// Production KDF policy: always full Argon2id (`m=65536, t=3, p=4`), ignoring env vars.
+pub layer VoKdfProd: VoKdfPolicy {
+    fn params() -> db_crypto.Argon2Params { db_crypto.argon2_default() }
+    fn is_fast() -> bool { false }
+}
+
+/// Fast Argon2id policy strictly for in-process tests and random-256-bit mobile keyring vaults.
+/// Never wired into production CLI/UI entrypoints or reachable via `DEADBOLT_KDF=fast`.
+pub layer VoKdfFast: VoKdfPolicy {
+    fn params() -> db_crypto.Argon2Params {
+        db_crypto.Argon2Params { mem_kib: db_crypto.ARGON2_MIN_MEM_KIB, time_cost: 1u32, lanes: 1u32 }
     }
-    vo_select_kdf_quiet()
+    fn is_fast() -> bool { true }
+}
+
+pub fn vo_select_kdf_quiet() -> db_crypto.Argon2Params needs { VoKdfPolicy } {
+    VoKdfPolicy.params()
+}
+
+pub fn vo_select_kdf() -> db_crypto.Argon2Params needs { VoKdfPolicy } {
+    VoKdfPolicy.params()
 }
 
 priv fn vo_load_manifest_obj(
@@ -347,7 +363,7 @@ pub struct VoInitResult {
 pub fn vo_init_headless(
     vault_dir: str,
     move password: Vec<u8>,
-) -> VoInitResult needs { crypto.Crypto, std.sys.Env, std.sys.Fs, std.sys.Random } fails { CliError } {
+) -> VoInitResult needs { crypto.Crypto, VoKdfPolicy, std.sys.Env, std.sys.Fs, std.sys.Random } fails { CliError } {
     vo_init_headless_kdf(vault_dir, move password, vo_select_kdf_quiet())?
 }
 
@@ -468,7 +484,7 @@ pub fn vo_init_headless_kdf(
 pub fn vo_init(
     vault_dir: str,
     move password: Vec<u8>,
-) needs { crypto.Crypto, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { CliError } {
+) needs { crypto.Crypto, VoKdfPolicy, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { CliError } {
     let res = vo_init_headless(vault_dir, move password)?
     let _ = vo_select_kdf()
     let boot = vo_read_bootstrap(vault_dir)?

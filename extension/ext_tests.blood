@@ -223,3 +223,118 @@ test "net poll replies decode, with and without a paired record" {
     assert b.status.phase == "finishing" && b.next_ms == -1i64
     assert b.status.paired == .Some(Paired { secret_key: "ab", unlock_key: "cd" })
 }
+
+test "lock_clear_state clears saved_secret, unlock_secret, key, and form/passkey secrets" {
+    let s = State {}
+    s.rand = tpool()
+    let cr: Created = match core_create(mut s.core, mut s.rand, 1000u64, "pw-for-tests") {
+        .Ok(v) => v,
+        .Err(e) => { assert e == ""; return },
+    }
+    s.screen = .Main
+    s.key = cr.unlock_key.clone()
+    s.session_key = cr.unlock_key.clone()
+    s.saved_secret = cr.secret_key.clone()
+    s.unlock_secret = cr.secret_key.clone()
+    s.unlock_password = "pw-for-tests"
+    s.create_password = "pw-for-tests"
+    s.kit = Kit { secret_key: cr.secret_key.clone(), recovery_id: cr.recovery_key_id.clone(), recovery_words: "alpha beta" }
+    s.items = [ItemRow { id: "1", title: "GitHub" }]
+    s.devices = [DeviceRow { id: "d1", role: "Admin" }]
+    s.passkeys = [PasskeyRow { id: "pk1", title: "Example", username: "alice", credential_id: "cred1" }]
+    s.detail = ItemFull { id: "1", title: "GitHub", username: "alice", password: "top-secret", notes: "otpauth://totp/x" }
+    s.totp_uri = "otpauth://totp/x"
+    s.totp_code = "123456"
+    s.draft = Draft { id: "1", input: ItemInput { password: "draft-secret" }, tags: "dev" }
+    s.generated = "gen-secret"
+    s.import_text = "csv-secret"
+    s.rec_id = "rec-id"
+    s.rec_words = "word1 word2"
+    s.fill = PendingFill { item_id: "1", origin: "https://example.com", username: "alice", password: "fill-secret" }
+    s.offer = Offer { origin: "https://example.com", username: "alice", password: "offer-secret" }
+    s.capture = DomCapture { origin: "https://example.com", ts: 1i64, fields: [df(0u64, "password", "pw", "captured-secret")] }
+    s.pair = Pairing { code: "pair-code", name: "Chrome", password: "pair-password", active: true, status: "running" }
+    s.net = NetStatus { phase: "finishing", paired: .Some(Paired { secret_key: cr.secret_key.clone(), unlock_key: cr.unlock_key.clone() }) }
+    s.want_sync = true
+    s.want_pair = true
+    s.sync_again = true
+    s.webauthn = WebAuthnAsk { id: 42u64, kind: "get", origin: "https://example.com" }
+
+    lock_clear_state(mut s)
+
+    assert s.screen == .Unlock
+    assert s.key.is_empty()
+    assert s.session_key.is_empty()
+    assert s.saved_secret.is_empty()
+    assert s.unlock_secret.is_empty()
+    assert s.unlock_password.is_empty()
+    assert s.create_password.is_empty()
+    assert s.kit.secret_key.is_empty() && s.kit.recovery_id.is_empty() && s.kit.recovery_words.is_empty()
+    assert s.items.is_empty()
+    assert s.devices.is_empty()
+    assert s.passkeys.is_empty()
+    assert s.detail.password.is_empty() && s.detail.notes.is_empty()
+    assert s.totp_uri.is_empty() && s.totp_code.is_empty()
+    assert s.draft.input.password.is_empty()
+    assert s.generated.is_empty()
+    assert s.import_text.is_empty()
+    assert s.rec_id.is_empty() && s.rec_words.is_empty()
+    assert s.fill.password.is_empty() && s.fill.username.is_empty()
+    assert s.offer.password.is_empty() && s.offer.username.is_empty()
+    assert s.capture.fields.is_empty() && s.capture.origin.is_empty()
+    assert s.pair.code.is_empty() && s.pair.password.is_empty() && !s.pair.active
+    assert s.net.paired is .None && s.net.phase == "idle"
+    assert !s.want_sync && !s.want_pair && !s.sync_again
+    assert s.webauthn.id == 0u64 && s.webauthn.kind.is_empty() && s.webauthn.origin.is_empty()
+    // Core itself must also be locked.
+    assert core_list(mut s.core, mut s.rand, 2000u64) is .Err(_)
+}
+
+test "extension never retains KEY_SECRET on boot, create, unlock, or lock" {
+    let s = State {}
+    s.rand = tpool()
+    let cr: Created = match core_create(mut s.core, mut s.rand, 1000u64, "pw-for-tests") {
+        .Ok(v) => v,
+        .Err(e) => { assert e == ""; return },
+    }
+    let arc: str = core_save(mut s.core, mut s.rand, 1000u64).ok() ?? ""
+    assert !arc.is_empty()
+
+    // Booting with a legacy `secret_key` in chrome.storage.local MUST ignore it and emit local.remove.
+    let s2 = State {}
+    s2.rand = tpool()
+    let c1 = web.Cmds.new<Msg>()
+    let bl = Jo.new()
+    bl.s("tag", "boot.local")
+    bl.b("ok", true)
+    bl.s("rand", "ab")
+    bl.i("now", 2000i64)
+    let lv = Jo.new()
+    lv.s(KEY_ARCHIVE, arc)
+    lv.s(KEY_VAULT_NAME, "Personal")
+    lv.s(KEY_SECRET, cr.secret_key)
+    bl.raw("value", lv.done())
+    on(mut s2, .Bridge(bl.done()), mut c1)
+    assert s2.saved_secret.is_empty() && s2.unlock_secret.is_empty()
+    assert c1.host_count() == 1u64
+
+    // Completing boot with no valid session lands on Unlock with empty unlock_secret and purges KEY_SECRET.
+    let c2 = web.Cmds.new<Msg>()
+    on(mut s2, .Bridge("{\"tag\":\"boot.tab\",\"ok\":true,\"rand\":\"cd\",\"now\":2000,\"value\":{\"id\":1,\"url\":\"https://example.com\"}}"), mut c2)
+    on(mut s2, .Bridge("{\"tag\":\"boot.session\",\"ok\":true,\"rand\":\"ef\",\"now\":2000,\"value\":{}}"), mut c2)
+    assert s2.screen == .Unlock && s2.saved_secret.is_empty() && s2.unlock_secret.is_empty()
+    assert c2.host_count() >= 2u64
+
+    // Unlocking succeeds without persisting saved_secret or leaving unlock_secret populated.
+    s2.unlock_password = "pw-for-tests"
+    s2.unlock_secret = cr.secret_key.clone()
+    let c3 = web.Cmds.new<Msg>()
+    on(mut s2, .Run(.Unlock), mut c3)
+    assert s2.screen == .Main && s2.saved_secret.is_empty() && s2.unlock_secret.is_empty()
+
+    // Locking clears state and emits removals for both session keys and local KEY_SECRET.
+    let c4 = web.Cmds.new<Msg>()
+    on(mut s2, .Lock, mut c4)
+    assert s2.screen == .Unlock && s2.saved_secret.is_empty() && s2.unlock_secret.is_empty()
+    assert c4.host_count() >= 2u64
+}

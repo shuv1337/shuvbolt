@@ -25,7 +25,7 @@ priv layer w11_DetRandom: std.sys.Random {
 
 priv fn w11_setup_env(
     dir: str,
-) -> (str, str) needs { crypto.Crypto,
+) -> (str, str) needs { crypto.Crypto, VoKdfPolicy,
     std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Random,
     std.sys.Clock.TestControl,
 } fails { CliError } {
@@ -48,7 +48,7 @@ priv fn w11_find_field(fields: [LaField], name: str) -> Option<LaField> {
 }
 
 test "w11_init_headless_and_create_vault" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -90,7 +90,7 @@ test "w11_init_headless_and_create_vault" {
 }
 
 test "w11_trash_lifecycle" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Env.Test,
@@ -134,7 +134,7 @@ test "w11_trash_lifecycle" {
 }
 
 test "w11_purge_expired_trash" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Env.Test,
@@ -161,7 +161,7 @@ test "w11_purge_expired_trash" {
 }
 
 test "w11_custom_fields_add_edit" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Env.Test,
@@ -228,7 +228,7 @@ test "w11_custom_fields_add_edit" {
 }
 
 test "w11_export_and_backup_roundtrip" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -334,16 +334,45 @@ test "w11_enclave_available_and_blob" {
             }
         } else {
             std.sys.Env.TestControl.set("DEADBOLT_ENCLAVE", "/w11_helper")
+            // Unset DEADBOLT_ENCLAVE_SHA256 MUST fail closed when ENC_COMPILED_SHA256 is empty.
+            std.sys.Env.TestControl.unset("DEADBOLT_ENCLAVE_SHA256")
+            assert enc_find_helper() is Option.None
+            assert !enc_verify_pin("/w11_helper")
+            // Mismatched, malformed, non-64-hex, whitespace-only, and empty pins all fail closed.
             std.sys.Env.TestControl.set("DEADBOLT_ENCLAVE_SHA256", "0000000000000000000000000000000000000000000000000000000000000000")
             assert enc_find_helper() is Option.None
             std.sys.Env.TestControl.set("DEADBOLT_ENCLAVE_SHA256", "not-hex")
             assert enc_find_helper() is Option.None
+            std.sys.Env.TestControl.set("DEADBOLT_ENCLAVE_SHA256", "0123456789abcdef")
+            assert enc_find_helper() is Option.None
+            std.sys.Env.TestControl.set("DEADBOLT_ENCLAVE_SHA256", "   ")
+            assert enc_find_helper() is Option.None
+            // Exact matching 64-hex pin succeeds for an explicit absolute regular file.
             std.sys.Env.TestControl.set("DEADBOLT_ENCLAVE_SHA256", good_pin.clone())
             assert enc_find_helper() is Option.Some { .. }
+            // PATH-only lookup MUST NEVER succeed even with a valid pin.
+            std.sys.Fs.create_dir_mode("/w11_pathbin", 448u32)?
+            bt_write_file_atomic_replace("/w11_pathbin/deadbolt-enclave", b"fake-helper-bin")?
+            std.sys.Env.TestControl.set("PATH", "/w11_pathbin")
+            std.sys.Env.TestControl.set("DEADBOLT_ENCLAVE", "deadbolt-enclave")
+            assert enc_find_helper() is Option.None
+            std.sys.Env.TestControl.unset("DEADBOLT_ENCLAVE")
+            assert enc_find_helper() is Option.None
+            std.sys.Env.TestControl.set("DEADBOLT_ENCLAVE", "/w11_helper")
             // Explicitly set empty DEADBOLT_ENCLAVE_SHA256 fails closed.
             std.sys.Env.TestControl.set("DEADBOLT_ENCLAVE_SHA256", "")
             assert enc_find_helper() is Option.None
         }
+        // Compiled pin is authoritative and cannot be overridden by $DEADBOLT_ENCLAVE_SHA256.
+        let compiled_pin = "1111111111111111111111111111111111111111111111111111111111111111"
+        let env_override = "2222222222222222222222222222222222222222222222222222222222222222"
+        assert enc_select_pin(compiled_pin, Option.Some { value: env_override.clone() }) == Option.Some { value: compiled_pin.clone() }
+        assert enc_select_pin(compiled_pin, Option.Some { value: "" }) == Option.Some { value: compiled_pin.clone() }
+        assert enc_select_pin(compiled_pin, Option.None) == Option.Some { value: compiled_pin.clone() }
+        assert enc_select_pin("", Option.Some { value: env_override.clone() }) == Option.Some { value: env_override.clone() }
+        assert enc_select_pin("", Option.Some { value: "" }) is Option.None
+        assert enc_select_pin("", Option.None) is Option.None
+
         // Unenroll keeps touchid.blob intact when helper fails or is missing.
         std.sys.Fs.create_dir_mode("/w11_enc_v", 448u32)?
         bt_write_file_atomic_replace("/w11_enc_v/touchid.blob", b"AAAA")?
@@ -367,7 +396,7 @@ test "w11_enclave_available_and_blob" {
 }
 
 test "w13_recover_headless_and_resolve_conflicts" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,

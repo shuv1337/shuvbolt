@@ -1,6 +1,6 @@
-/// A vault brought over from the old app arms the background merge on open and on every unlock
-/// with the passphrase; the UI loop hands it to the merge worker, keeps a joined vault's new key
-/// and forgets everything on lock. Uses the alpha fixture copied into MemFs.
+/// Regression tests for legacy import recovery queues, fail-closed deferral of automatic
+/// background legacy merge, and full lock-state cleanup on failed unlock/refresh.
+/// Uses the alpha fixture copied into MemFs.
 namespace deadbolt_ui
 
 /// The fixture's files as (relative path, bytes), read from the repo.
@@ -32,7 +32,7 @@ priv fn duit_legacy_copy(files: [(str, Vec<u8>)], root: str) needs { std.sys.Fs 
     }
 }
 
-test "duit_brought_over_vault_arms_the_background_merge" {
+test "duit_background_legacy_merge_refuses_fail_closed" {
     let files = provide { std.sys.Host } { duit_legacy_files()? }
     provide { crypto.Unaudited } {
         provide {
@@ -42,15 +42,16 @@ test "duit_brought_over_vault_arms_the_background_merge" {
             std.sys.Clock.Test,
             std.sys.Random = duit_DetRandom,
             DuiLegacyMemory,
+            deadbolt.VoKdfFast,
         } {
             std.sys.Clock.TestControl.advance(std.time.nanos(1_700_000_000_000_000_000))
-            std.sys.Env.TestControl.set("DEADBOLT_KDF", "fast")
             std.sys.Env.TestControl.set("HOME", "/home")
             std.sys.Env.TestControl.set("DEADBOLT_REGISTRY", "/reg/vaults.dbv")
             std.sys.Env.TestControl.set(deadbolt.LGO_HOME_ENV, "/old")
             duit_legacy_copy(files.view_of(), "/old")?
 
             let st = dui_startup_state(.None, false)
+            defer dui_lock_state(mut st)
             assert st.legacy_dir == "/old"
             let w = ui.Scene.open<Msg>(2048u64, DUIT_W, DUIT_H)
             w.prefer(.Instant)
@@ -60,54 +61,159 @@ test "duit_brought_over_vault_arms_the_background_merge" {
             assert st.modal == .Recovery && st.legacy_queue.len() == 1
             let key = st.form.secret_key.clone()
             let dir = st.form.path.value.clone()
-            // Not armed until the vault opens.
-            assert st.merge.dir == "" && st.merge.password == "fixture-alpha-pass"
+            assert st.merge.dir == "" && !st.merge.deferred
+
+            // Opening the imported vault records non-secret deferral state and opens the next sheet.
             duit_dispatch(mut w, mut st, .SavedRecovery)
             duit_dispatch(mut w, mut st, .OpenVault)
             assert !st.locked && st.items.len() > 0 && st.vault_dir_opt is .Some(dir)
-            assert st.merge.dir == dir && st.merge.password == "fixture-alpha-pass" && st.merge.key == key
-            // The next vault's sheet is up; the merge for the open one runs regardless.
+            assert st.merge.dir == dir && st.merge.deferred && st.merge.notice == DUI_LEGACY_MERGE_DEFERRED_NOTE
             assert st.modal == .Recovery
+            // Close the second vault's sheet to verify pump never opens an unattended .Recovery modal.
+            dui_clear_modal(mut st)
+            assert st.modal == .None
 
+            let boot_before = deadbolt.vo_read_bootstrap(dir)?
+            let devs_before = st.devices.len()
+            let items_before = st.items.len()
+
+            // UI pump refuses to enqueue background rendezvous work and never opens .Recovery.
             let input = std.sync.Channel.new<DuiLegacyWork>(1)
             let output = std.sync.Channel.new<DuiLegacyReply>(1)
             let running = ""
-            let _ = dui_legacy_pump(mut st, mut running, input, output, 0u64)
-            assert running == dir
-            assert match input.try_recv() {
-                .Ok(work) => work.dir == dir && work.key == key && work.password == "fixture-alpha-pass"
-                .Err(_) => false
-            }
-            // The worker reports a join: the new key is kept now, the reopen waits for the sheet.
-            let other = "ab".repeat(32)
-            DuiLegacyBridge.publish_secret(other)
             assert !dui_legacy_pump(mut st, mut running, input, output, 0u64)
-            assert st.merge.joined == other && st.merge.key == other && dui_saved_sk(dir) == other
-            assert st.modal == .Recovery && !st.locked
-
-            // Lock cancels the worker and forgets the merge secrets.
-            duit_dispatch(mut w, mut st, .Lock)
-            assert st.locked && st.merge.dir == "" && st.merge.password == "" && st.merge.joined == ""
-            let _ = dui_legacy_pump(mut st, mut running, input, output, 0u64)
-            assert DuiLegacyBridge.cancelled() && running == dir
-            let _ = output.send(DuiLegacyReply { dir: dir.clone() })
-            assert dui_legacy_pump(mut st, mut running, input, output, 0u64) && running == ""
+            assert running == "" && st.modal == .None
+            assert input.try_recv() is .Err(_)
             input.close()
             input.release()
             output.close_drain(|move reply: DuiLegacyReply| { let _ = reply.dir.len() })
+            assert dui_state_sk_hex(st, dir) == key
+            assert !(std.sys.Fs.exists("$dir/device.sk") ?? false)
 
-            // Any later unlock with the passphrase arms it again; a non-imported vault never does.
+            // Even if a work item is sent directly to the background worker, it refuses fail-closed
+            // with zero network dial, zero host membership mutation, and zero disk swap.
+            let work_in = std.sync.Channel.new<DuiLegacyWork>(1)
+            let work_out = std.sync.Channel.new<DuiLegacyReply>(1)
+            assert work_in.send(DuiLegacyWork {
+                dir: dir.clone(), relay: "wss://relay.invalid/ws",
+                password: "fixture-alpha-pass", key: key.clone(),
+            }) is .Ok(_)
+            work_in.close()
+            dui_legacy_worker(work_in, work_out)
+            let got = match work_out.try_recv() {
+                .Ok(r) => r
+                .Err(_) => { assert false; DuiLegacyReply { dir: "" } }
+            }
+            assert got.dir == dir && got.key == "" && got.error == DUI_LEGACY_MERGE_DEFERRED_NOTE
+            work_in.release()
+            work_out.close_drain(|move reply: DuiLegacyReply| { let _ = reply.dir.len() })
+
+            // Direct `deadbolt.lgn_run` also refuses fail-closed before network/membership/disk mutation.
+            let sk_bytes = deadbolt.hx_decode_32(key)?
+            let lgn = try { deadbolt.lgn_run(dir, std.bytes.of_str("fixture-alpha-pass"), sk_bytes, .None, 1000u64, true, false)? }
+            assert lgn is .Err(.Usage)
+
+            // Original vault on disk, membership, items, and original secret key are 100% intact.
+            let boot_after = deadbolt.vo_read_bootstrap(dir)?
+            assert boot_after.vault_id == boot_before.vault_id
+            assert !(std.sys.Fs.exists("$dir.joining") ?? false)
+            assert !(std.sys.Fs.exists("$dir.merged-away") ?? false)
+            assert st.devices.len() == devs_before && st.items.len() == items_before && st.modal == .None
+
+            // Lock clears deferral state and queued sheets; original key still unlocks cleanly.
+            duit_dispatch(mut w, mut st, .Lock)
+            assert st.locked && st.merge.dir == "" && !st.merge.deferred && st.legacy_queue.is_empty()
+
             let next = dui_load_state_from_vault(dir)
+            defer dui_lock_state(mut next)
             dui_exec_unlock(mut next, dir, "fixture-alpha-pass", key)
-            assert !next.locked && next.merge.dir == dir && next.merge.key == key
-            dui_wipe_session(mut next)
+            assert !next.locked && next.items.len() == items_before && next.merge.dir == dir && next.merge.deferred
+
+            // Non-imported vaults never set legacy deferral state.
             let plain = "/home/plain"
             let init = deadbolt.la_create_vault("plain", plain, "pw")?
             let fresh = dui_load_state_from_vault(plain)
+            defer dui_lock_state(mut fresh)
             dui_exec_unlock(mut fresh, plain, "pw", init.secret_key_hex)
-            assert !fresh.locked && fresh.merge.dir == ""
-            dui_wipe_session(mut fresh)
-            dui_wipe_session(mut st)
+            assert !fresh.locked && fresh.merge.dir == "" && !fresh.merge.deferred
+        }
+    }
+}
+
+test "duit_lock_clears_legacy_queue_and_failed_unlock_runs_full_lock_cleanup" {
+    let files = provide { std.sys.Host } { duit_legacy_files()? }
+    provide { crypto.Unaudited } {
+        provide {
+            std.sys.Fs = std.sys.MemFs,
+            std.sys.Stdio.Capture,
+            std.sys.Env.Test,
+            std.sys.Clock.Test,
+            std.sys.Random = duit_DetRandom,
+            DuiLegacyMemory,
+            deadbolt.VoKdfFast,
+        } {
+            std.sys.Clock.TestControl.advance(std.time.nanos(1_700_000_000_000_000_000))
+            std.sys.Env.TestControl.set("HOME", "/home")
+            std.sys.Env.TestControl.set("DEADBOLT_REGISTRY", "/reg/vaults.dbv")
+            std.sys.Env.TestControl.set(deadbolt.LGO_HOME_ENV, "/old")
+            duit_legacy_copy(files.view_of(), "/old")?
+
+            let st = dui_startup_state(.None, false)
+            defer dui_lock_state(mut st)
+            let w = ui.Scene.open<Msg>(2048u64, DUIT_W, DUIT_H)
+            w.prefer(.Instant)
+
+            // 1. P1: Lock during multi-vault import clears legacy_queue; creating a new vault
+            // on the welcome screen must never drain another vault's queued recovery sheet.
+            duit_dispatch(mut w, mut st, .OpenModal { modal: .Legacy })
+            duit_dispatch(mut w, mut st, .FormChanged { field: .Password, change: duit_commit_change("fixture-alpha-pass") })
+            duit_dispatch(mut w, mut st, .ImportLegacy)
+            assert st.modal == .Recovery && st.legacy_queue.len() == 1
+            let dir = st.form.path.value.clone()
+            let old_key = st.form.secret_key.clone()
+            duit_dispatch(mut w, mut st, .Lock)
+            assert st.locked && st.modal == .None && st.legacy_queue.is_empty()
+
+            duit_dispatch(mut w, mut st, .OpenModal { modal: .CreateVault })
+            duit_fill(mut st, .Name, "brand-new")
+            duit_fill(mut st, .Path, "/home/brand-new")
+            duit_fill(mut st, .Password, "fresh-pass-99")
+            duit_fill(mut st, .Confirm, "fresh-pass-99")
+            duit_dispatch(mut w, mut st, .CreateVault)
+            assert st.modal == .Recovery && !st.form.legacy
+            duit_dispatch(mut w, mut st, .SavedRecovery)
+            duit_dispatch(mut w, mut st, .OpenVault)
+            assert !st.locked && st.modal == .None && st.legacy_queue.is_empty()
+
+            // 2. P2 #4: Failed unlock/refresh in `dui_finish_unlock` runs full `dui_lock_state`
+            // cleanup so zero decrypted items, detail, or `remembered_sk` survive in locked state.
+            let m = dui_load_state_from_vault(dir)
+            defer dui_lock_state(mut m)
+            dui_exec_unlock(mut m, dir, "fixture-alpha-pass", old_key)
+            assert !m.locked && m.session is .Some(_) && m.items.len() > 0 && m.detail is .Some(_)
+            assert m.sk_saved && dui_state_sk_hex(m, dir) == old_key
+
+            // Case A: `.Err(msg)` on an unlocked state wipes session, items, detail, and remembered_sk.
+            dui_finish_unlock(mut m, dir, .Err("Invalid password or secret key"))
+            assert m.locked && m.session is .None
+            assert m.items.is_empty() && m.detail is .None && m.devices.is_empty()
+            assert !m.sk_saved && dui_state_sk_hex(m, dir) == ""
+            for b in m.remembered_sk { assert b == 0u8 }
+            assert m.merge.dir == "" && !m.merge.deferred
+            assert m.unlock_error == "Invalid password or secret key"
+
+            // Case B: `.Ok(sess)` followed by item refresh failure wipes everything cleanly too.
+            dui_exec_unlock(mut m, dir, "fixture-alpha-pass", old_key)
+            assert !m.locked && m.items.len() > 0 && m.detail is .Some(_) && m.sk_saved
+            let stale_sess = deadbolt.la_unlock(dir, "fixture-alpha-pass", old_key)?
+            // Remove heads dir so `dui_refresh_real_items` fails inside `dui_finish_unlock`.
+            std.sys.Fs.remove_tree("$dir/heads")?
+            dui_finish_unlock(mut m, dir, .Ok(move stale_sess))
+            assert m.locked && m.session is .None
+            assert m.items.is_empty() && m.detail is .None && m.devices.is_empty()
+            assert !m.sk_saved && dui_state_sk_hex(m, dir) == ""
+            for b in m.remembered_sk { assert b == 0u8 }
+            assert m.unlock_error.len() > 0
         }
     }
 }

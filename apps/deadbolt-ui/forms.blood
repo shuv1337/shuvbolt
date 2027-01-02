@@ -44,6 +44,7 @@ priv fn dui_clear_form(mut s: AppState) {
 
 priv fn dui_begin_form(mut s: AppState, modal: Modal) {
     dui_clear_form(mut s)
+    if modal is .CreateVault | .JoinDevice | .RecoverVault | .Legacy { dui_clear_legacy_queue(mut s) }
     if modal is .CreateVault | .JoinDevice {
         s.form.name.set("personal")
         s.form.focus = .Some(.Name)

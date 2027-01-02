@@ -69,7 +69,7 @@ priv fn at_field(output: str, key: str) -> str {
 
 priv fn at_setup(
     dir: str,
-) -> (str, str, str) needs { crypto.Crypto, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { CliError, std.Malformed } {
+) -> (str, str, str) needs { crypto.Crypto, VoKdfPolicy, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { CliError, std.Malformed } {
     std.sys.Env.TestControl.set("DEADBOLT_KDF", "fast")
     std.sys.Env.TestControl.set("DEADBOLT_PASSWORD", "test-master-pass")
     std.sys.Stdio.CaptureControl.clear_stdout()
@@ -148,8 +148,17 @@ priv fn at_write_head(
     db_store.store_write_head(sh, h)?
 }
 
-test "at_recovery_wrap_and_fast_kdf_warning" {
-    provide { crypto.Unaudited } {
+test "at_recovery_wrap_and_prod_kdf_ignores_fast_env" {
+    // Production KDF policy MUST ignore DEADBOLT_KDF=fast and always return full Argon2id params.
+    provide { std.sys.Env.Test, VoKdfProd } {
+        std.sys.Env.TestControl.set("DEADBOLT_KDF", "fast")
+        let full = db_crypto.argon2_default()
+        assert full.mem_kib == 65536u32 && full.time_cost == 3u32 && full.lanes == 4u32
+        assert vo_select_kdf_quiet() == full
+        assert vo_select_kdf() == full
+        assert !fo_fast_kdf()
+    }
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -158,7 +167,23 @@ test "at_recovery_wrap_and_fast_kdf_warning" {
         } {
             let (sk_hex, rkid_hex, words) = at_setup("/ar1")?
             let err_out: str = std.sys.Stdio.CaptureControl.stderr_text()?
-            assert at_contains(err_out, "warning: DEADBOLT_KDF=fast uses reduced Argon2id parameters (for testing only)")
+            assert err_out.len() == 0u64
+
+            // Verify volatile byte-buffer zeroization wipes all key material in an unlocked session.
+            let u_wipe = at_unlock("/ar1", sk_hex)?
+            let bkey = std.bytes.Bytes.new()
+            bkey.push_bytes([0x5au8; 32])
+            let sess_wipe = LaSession { vault_dir: "/ar1", unlocked: move u_wipe, bootstrap_key: move bkey }
+            la_wipe(mut sess_wipe)
+            for b in sess_wipe.unlocked.ed_seed { assert b == 0u8 }
+            for b in sess_wipe.unlocked.kem_sk { assert b == 0u8 }
+            for b in sess_wipe.unlocked.noise_sk { assert b == 0u8 }
+            for b in sess_wipe.unlocked.k_epoch { assert b == 0u8 }
+            for b in sess_wipe.unlocked.genesis_nonce { assert b == 0u8 }
+            for ek in sess_wipe.unlocked.epoch_keys {
+                for b in ek.1 { assert b == 0u8 }
+            }
+            for b in sess_wipe.bootstrap_key.view_of() { assert b == 0u8 }
 
             let u = at_unlock("/ar1", sk_hex)?
             defer vo_wipe_unlocked(mut u)
@@ -198,7 +223,7 @@ test "at_recovery_wrap_and_fast_kdf_warning" {
 }
 
 test "at_bootstrap_tamper_kdf_dos_and_stale_tmp" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -246,7 +271,7 @@ test "at_bootstrap_tamper_kdf_dos_and_stale_tmp" {
 }
 
 test "at_mid_commit_crash_and_repair" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -294,7 +319,7 @@ test "at_mid_commit_crash_and_repair" {
 }
 
 test "at_torn_committed_wal_refuses_repair" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -316,7 +341,7 @@ test "at_torn_committed_wal_refuses_repair" {
 }
 
 test "at_split_key_isolation_and_notes_location" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -369,7 +394,7 @@ test "at_split_key_isolation_and_notes_location" {
 }
 
 test "at_sanitize_display_and_mvr_conflict" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -442,7 +467,7 @@ test "at_sanitize_display_and_mvr_conflict" {
 }
 
 test "at_cli_hygiene_notfound_and_recover_edges" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -518,7 +543,7 @@ test "at_cli_hygiene_notfound_and_recover_edges" {
 }
 
 test "at_duplicate_wal_replay_and_kind_mismatch" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,

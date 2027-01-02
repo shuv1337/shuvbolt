@@ -11,6 +11,7 @@ pub fn main() -> i32 { 0i32 }
 pub fn dbf_mobile_call(req: [u8]) -> u64 {
     provide {
         crypto.Unaudited,
+        db_mobile.DbfKdfProd,
         std.sys.SystemEnv,
         std.sys.SystemFs,
         std.sys.Random.Live,

@@ -8,7 +8,9 @@ pub fn dbw_vault_join(
 ) -> DbwJoined needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Env, crypto.Crypto } fails { DbwErr } {
     let pw: Vec<u8> = std.bytes.of_str(password)
     defer dbw_wipe_vec(mut pw)
-    let sk = try { deadbolt.ja_join_bundle(vault_dir, bundle, host_pub, ed_seed, kem_sk, noise_sk, pw.view_of())? } catch { e => fail dbw_cli_err(e) }
+    let sk = provide { deadbolt.VoKdfProd } {
+        try { deadbolt.ja_join_bundle(vault_dir, bundle, host_pub, ed_seed, kem_sk, noise_sk, pw.view_of())? } catch { e => fail dbw_cli_err(e) }
+    }
     let (sess, key) = try { deadbolt.la_unlock_resumable(vault_dir, password, sk)? } catch { e => fail dbw_cli_err(e) }
     defer db_crypto.wipe_bytes(mut key)
     DbwJoined { sess: sess, secret_key_hex: sk, unlock_key_hex: dbw_hex_encode(key[0..32]) }

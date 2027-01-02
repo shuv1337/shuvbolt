@@ -175,10 +175,10 @@ priv fn la_map_export_err(err: db_vault.ExportErr) -> CliError {
     }
 }
 
+/// Clears live secret fields (Blood v0.0.28 `str` is immutable; byte buffers use `wipe_bytes`).
 priv fn la_wipe_export_items(mut items: Vec<db_vault.ExportItem>) {
     for i in 0u64..items.len() {
-        items[i].password = ""
-        items[i].totp = ""
+        items[i].password = ""; items[i].totp = ""; items[i].notes = ""
         for fi in 0u64..items[i].extra_fields.len() { items[i].extra_fields[fi] = ("", "") }
         items[i].extra_fields.clear()
     }
@@ -246,7 +246,7 @@ pub fn la_export_csv(sess: LaSession) -> str needs { crypto.Crypto, std.sys.Fs }
 /// Exports all non-deleted items into an authenticated encrypted `DBBK` v1 backup blob.
 pub fn la_export_encrypted(
     sess: LaSession, passphrase: str,
-) -> Vec<u8> needs { crypto.Crypto, std.sys.Env, std.sys.Fs, std.sys.Random } fails { CliError } {
+) -> Vec<u8> needs { crypto.Crypto, VoKdfPolicy, std.sys.Fs, std.sys.Random } fails { CliError } {
     if passphrase.len() == 0u64 { fail .Usage }
     let items = la_collect_export_items(sess)?
     defer la_wipe_export_items(mut items)
@@ -295,7 +295,7 @@ pub fn la_import_backup(
 /// Initializes a new vault at `vault_dir` headlessly and registers `name -> vault_dir`.
 pub fn la_create_vault(
     name: str, vault_dir: str, password: str,
-) -> VoInitResult needs { crypto.Crypto, std.sys.Env, std.sys.Fs, std.sys.Random } fails { CliError } {
+) -> VoInitResult needs { crypto.Crypto, VoKdfPolicy, std.sys.Env, std.sys.Fs, std.sys.Random } fails { CliError } {
     if name.len() == 0u64 || vault_dir.len() == 0u64 || password.len() == 0u64 { fail .Usage }
     let clean_dir: str = hx_trim_dir(vault_dir)
     if !vr_valid_name(name) || !vr_valid_path(clean_dir) { fail .Usage }
@@ -626,7 +626,7 @@ pub fn la_erase_trashed_item(sess: LaSession, id_hex: str) needs { crypto.Crypto
 /// ensures it is registered in the multi-vault registry (ignoring duplicate names).
 pub fn la_recover_vault(
     name: str, vault_dir: str, words_str: str, password: str,
-) -> RcRecoverResult needs { crypto.Crypto, std.sys.Env, std.sys.Fs, std.sys.Random } fails { CliError } {
+) -> RcRecoverResult needs { crypto.Crypto, VoKdfPolicy, std.sys.Env, std.sys.Fs, std.sys.Random } fails { CliError } {
     if vault_dir.len() == 0u64 || words_str.len() == 0u64 || password.len() == 0u64 { fail .Usage }
     let clean_dir: str = hx_trim_dir(vault_dir)
     if !vr_valid_path(clean_dir) { fail .Usage }

@@ -90,7 +90,7 @@ test "device: create, items CRUD, search, totp, autofill, generate" {
 }
 
 test "device: health report and recovery words" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, DbwKdfProd } {
         let h = dbw_device_new_impl(0u32)
         assert h != 0u64
         assert !dbwt_ok(dbwt_call(h, "{\"op\":\"health\",\"entropy\":\"$DBWT_ENT\",\"now_ms\":1700000000000}"))
@@ -186,6 +186,82 @@ test "passkey_assert preserves linked_login, user_handle, created, and notes" {
         assert std.text.contains(g1, "\"name\":\"user_handle\",\"value\":\"dXNlci0x\"")
         assert std.text.contains(g1, "\"name\":\"created\",\"value\":\"1700000000\"")
         assert std.text.contains(g1, "\"notes\":\"keep-my-notes\"")
+        assert dbw_device_free_impl(h) == DBW_OK
+    }
+}
+
+test "device: lock wipes backend net pairing secrets, paired record, and active task" {
+    provide { crypto.Unaudited } {
+        // 1. Lock during active pairing cancels pending task and clears net actions/status via JSON ops.
+        let h = dbw_device_new_impl(0u32)
+        assert h != 0u64
+        assert dbwt_ok(dbwt_call(h, "{\"op\":\"status\",\"entropy\":\"$DBWT_ENT\",\"now_ms\":1700000000000}"))
+        let ps = dbwt_call(h, "{\"op\":\"pair\",\"code\":\"k3Jd9xQ2vLmP7aRt5WcY0g\",\"name\":\"Browser\",\"password\":\"pair-secret-pw\",\"relay\":\"wss://relay.example/ws\"}")
+        assert dbwt_ok(ps)
+        let poll_before = dbwt_raw(h, "{\"op\":\"net_poll\",\"now_ms\":1700000001000}")
+        assert std.text.contains(poll_before, "\"phase\":\"connecting\"") || std.text.contains(poll_before, "\"phase\":\"pairing\"")
+        assert dbwt_ok(dbwt_call(h, "{\"op\":\"lock\"}"))
+        let poll_after = dbwt_raw(h, "{\"op\":\"net_poll\",\"now_ms\":1700000002000}")
+        assert std.text.contains(poll_after, "\"phase\":\"idle\"")
+        assert !std.text.contains(poll_after, "\"paired\"")
+        assert std.text.contains(poll_after, "\"actions\":[]")
+        assert dbw_device_free_impl(h) == DBW_OK
+
+        // 2. Direct inspection of dbw_device_lock after/during pairing verifies byte-level zeroization.
+        let h2 = dbw_device_new_impl(0u32)
+        let .Some(dev) = std.hot.try_box_into_inner<DbwDevice>(h2) else { assert false; return }
+        dev.net.relay_url = "wss://custom.example/ws"
+        dev.net.rtc = true
+        dev.net.task = DbwTask.Pairing
+        dev.net.phase = "finishing"
+        dev.net.identity = [0x11u8; 32]
+        dev.net.pair_lookup = [0x22u8; 32]
+        dev.net.join_kem = [0x33u8; 32]
+        dev.net.join_noise = [0x44u8; 32]
+        dev.net.pair_pw = std.bytes.of_str("secret-pair-pass")
+        dev.net.pair_token = "pair-token-secret"
+        dev.net.paired = "{\"secret_key\":\"aa\",\"unlock_key\":\"bb\"}"
+        dev.net.peers = [[0x55u8; 32]]
+        dev.net.pair_done = true
+        dbw_device_lock(mut dev)
+        assert dev.net.task == DbwTask.Idle
+        assert dev.net.phase == "idle"
+        assert dev.net.paired == ""
+        assert dev.net.pair_token == ""
+        assert dev.net.pair_pw.len() == 0u64
+        assert dev.net.peers.len() == 0u64
+        assert dev.net.links.len() == 0u64
+        assert dev.net.joiner.len() == 0u64
+        assert dev.net.client.len() == 0u64
+        assert !dev.net.pair_done
+        assert dev.net.relay_url == "wss://custom.example/ws" && dev.net.rtc
+        for b in dev.net.identity { assert b == 0u8 }
+        for b in dev.net.pair_lookup { assert b == 0u8 }
+        for b in dev.net.join_kem { assert b == 0u8 }
+        for b in dev.net.join_noise { assert b == 0u8 }
+        dbw_device_destroy(move dev)
+    }
+}
+
+test "device: lock wipes pending credential response after BUFFER_TOO_SMALL" {
+    provide { crypto.Unaudited } {
+        let h = dbw_device_new_impl(0u32)
+        assert h != 0u64
+        assert dbwt_ok(dbwt_call(h, "{\"op\":\"status\",\"entropy\":\"$DBWT_ENT\",\"now_ms\":1700000000000}"))
+        let tiny: [u8; 4] = [0u8; 4]
+        let w1: u64 = 0u64
+        let rc1 = dbw_device_call_impl(h, std.bytes.of_str("{\"op\":\"create\",\"password\":\"pw\"}").view_of(), mut tiny, mut w1)
+        assert rc1 == DBW_BUFFER_TOO_SMALL && w1 > 4u64
+        let ok_buf: [u8; 256] = [0u8; 256]
+        let w2: u64 = 0u64
+        let rc2 = dbw_device_call_impl(h, std.bytes.of_str("{\"op\":\"lock\"}").view_of(), mut ok_buf, mut w2)
+        assert rc2 == DBW_OK && w2 > 0u64
+        let empty_req: [u8; 0] = []
+        let drain: Vec<u8> = Vec.with_capacity<u8>(4096u64)
+        for _i in 0u64..4096u64 { drain.push(0u8) }
+        let w3: u64 = 99u64
+        let rc3 = dbw_device_call_impl(h, empty_req, mut drain, mut w3)
+        assert rc3 == DBW_OK && w3 == 0u64
         assert dbw_device_free_impl(h) == DBW_OK
     }
 }

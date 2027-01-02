@@ -1,6 +1,7 @@
 Workspace {
     toolchain: "0.0.28"
     members: [
+        "pkg/db_os",
         "pkg/db_crypto",
         "pkg/db_vault",
         "pkg/db_store",

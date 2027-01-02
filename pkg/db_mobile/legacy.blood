@@ -91,7 +91,7 @@ priv fn dbf_lg_import_into(mut s: DbfSession, vs: [db_legacy.LgVault]) -> DbfLgI
 
 /// First run with an old store: checks the old passphrase, sets this device up under it, and
 /// imports every old vault.
-priv fn dbf_lg_setup(r: RqLgSetup) -> DbfLgImported needs { crypto.Crypto, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { DbfFail } {
+priv fn dbf_lg_setup(r: RqLgSetup) -> DbfLgImported needs { crypto.Crypto, DbfKdfPolicy, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { DbfFail } {
     let vs = dbf_lg_open(r.legacy_dir, r.legacy_shared_dir, r.passphrase)?
     defer dbf_lg_wipe(mut vs)
     let h = dbf_device_setup(r.private_dir, r.shared_dir, r.passphrase, r.device_name, r.fast_kdf)?
@@ -127,7 +127,9 @@ priv fn dbf_lg_listen(r: RqLgListen) -> DbfLgListen needs { crypto.Crypto, std.s
     defer db_crypto.wipe_bytes(mut sk)
     let rf: Option<str> = if r.relay.trim().len() == 0u64 { .None } else { .Some(r.relay.trim()) }
     let to: u64 = if r.timeout_ms == 0u64 { 60_000u64 } else { r.timeout_ms }
-    let res = provide { std.sys.Poll.Live } {
+    // Mobile vaults use a random 256-bit keyring password (never a human passphrase), so the
+    // per-vault KDF is explicitly minimal while the device passphrase uses full Argon2id.
+    let res = provide { std.sys.Poll.Live, deadbolt.VoKdfFast } {
         try { deadbolt.lgn_run(dir, std.bytes.of_str(password), sk, rf, to, true, false)? }
     }
     let joined = match move res { .Ok(j) => j, .Err(e) => fail dbf_cli_fail(e) }
@@ -146,7 +148,7 @@ priv fn dbf_lg_listen(r: RqLgListen) -> DbfLgListen needs { crypto.Crypto, std.s
     DbfLgListen { joined: did, vault: dbf_vault_info(s, i) }
 }
 
-pub fn dbf_dispatch_legacy(op: str, req: [u8]) -> str needs { crypto.Crypto, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio } fails { DbfFail } {
+pub fn dbf_dispatch_legacy(op: str, req: [u8]) -> str needs { crypto.Crypto, DbfKdfPolicy, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio } fails { DbfFail } {
     if op == "legacy_detect" { return dbf_json_bool(deadbolt.lgo_is_store(dbf_decode<RqLgDetect>(req)?.legacy_dir)) }
     if op == "legacy_setup" { return std.json.encode(dbf_lg_setup(dbf_decode<RqLgSetup>(req)?)?) }
     if op == "legacy_import" { return std.json.encode(dbf_lg_import(dbf_decode<RqLgImport>(req)?)?) }

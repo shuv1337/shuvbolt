@@ -187,7 +187,7 @@ priv fn w3ct_mvr_has(mvr: db_vault.Mvr, want: [u8]) -> bool {
 }
 
 test "w3ct_concurrent_disjoint_fields_converge" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -262,7 +262,7 @@ test "w3ct_concurrent_disjoint_fields_converge" {
 }
 
 test "w3ct_concurrent_same_field_conflict_and_compact" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -353,7 +353,7 @@ test "w3ct_concurrent_same_field_conflict_and_compact" {
 }
 
 test "w3ct_concurrent_delete_wins_deterministically" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,
@@ -389,7 +389,7 @@ test "w3ct_concurrent_delete_wins_deterministically" {
 }
 
 test "w3ct_merge_rejects_new_equivocation_without_advancing_head" {
-    provide { crypto.Unaudited } {
+    provide { crypto.Unaudited, VoKdfFast } {
         provide {
             std.sys.Fs = std.sys.MemFs,
             std.sys.Stdio.Capture,

@@ -377,7 +377,7 @@ pub fn hx_wipe_u16(mut w: [u16]) {
 
 pub fn hx_write_out(s: str) needs { std.sys.Stdio } fails { CliError } {
     try {
-        std.sys.Stdio.write_out(s)?
+        std.sys.Stdio.write_out_no_sigpipe(s)?
     } catch {
         _ => fail .Io
     }

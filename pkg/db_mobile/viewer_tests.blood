@@ -78,3 +78,70 @@ test "AutoFill logins queued before an epoch rotation still open after it" {
         }
     }
 }
+
+test "dbf_wipe_viewer and dbf_wipe_session volatile-zero key buffers and clear live secrets" {
+    let v = DbfViewer {
+        vault_id: "v",
+        vault_dir: "/v",
+        k_outbox: [0x5au8; 32],
+        entries: [DbfViewEntry { item_id: "a", kind: "login", title: "Bank", username: "alice", password: "pw", totp: "123456", notes: "note" }],
+    }
+    dbf_wipe_viewer(mut v)
+    for b in v.k_outbox { assert b == 0u8 }
+    assert v.entries.len() == 0u64
+
+    let s = DbfSession {
+        private_dir: "/p",
+        shared_dir: "/s",
+        k_dev: [0xa5u8; 32],
+        ring: DbfRing {
+            device_name: "Phone",
+            vaults: [DbfRingVault { id: "v1", name: "Main", dir: "vaults/v1", password: "pw", secret_key: "sk" }],
+        },
+        open: [],
+    }
+    dbf_wipe_session(mut s)
+    for b in s.k_dev { assert b == 0u8 }
+    assert s.ring.vaults.len() == 0u64
+}
+
+test "dbf_kdf_prod_policy_ignores_fast_kdf_on_setup_and_change_passphrase" {
+    let prod_params = provide { DbfKdfProd } { dbf_kdf(true) }
+    let def_params = db_crypto.argon2_default()
+    assert prod_params.mem_kib == def_params.mem_kib
+        && prod_params.time_cost == def_params.time_cost
+        && prod_params.lanes == def_params.lanes
+    let fast_params = provide { DbfKdfFast } { dbf_kdf(true) }
+    assert fast_params.mem_kib == db_crypto.ARGON2_MIN_MEM_KIB && fast_params.time_cost == 1u32
+
+    provide {
+        crypto.Unaudited, DbfKdfProd,
+        std.sys.Fs = std.sys.MemFs, std.sys.Env.Test, std.sys.Random.Live,
+        std.sys.Clock.Live, std.sys.Stdio.Capture,
+        std.sys.Net.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Empty,
+    } {
+        let setup_res = try {
+            dbf_dispatch(std.bytes.of_str("{\"op\":\"device_setup\",\"private_dir\":\"/mp\",\"shared_dir\":\"/ms\",\"passphrase\":\"prod-pass-1\",\"device_name\":\"Phone\",\"fast_kdf\":true}"))?
+        }
+        let .Ok(setup_json) = setup_res else { assert false; return }
+        let rs = std.json.decode<RsSession>(setup_json) catch { _ => RsSession { session: "" } }
+        assert rs.session.len() > 0u64
+        let raw1 = std.sys.Fs.read("/mp/device.dbd")?
+        let v1: [u8] = raw1.view_of()
+        assert dbf_get_u32(v1, 5u64) == def_params.mem_kib
+        assert dbf_get_u32(v1, 9u64) == def_params.time_cost
+        assert dbf_get_u32(v1, 13u64) == def_params.lanes
+
+        let chg_res = try {
+            dbf_dispatch(std.bytes.of_str("{\"op\":\"change_passphrase\",\"session\":\"${rs.session}\",\"passphrase\":\"prod-pass-2\",\"fast_kdf\":true}"))?
+        }
+        assert chg_res is .Ok(_)
+        let raw2 = std.sys.Fs.read("/mp/device.dbd")?
+        let v2: [u8] = raw2.view_of()
+        assert dbf_get_u32(v2, 5u64) == def_params.mem_kib
+        assert dbf_get_u32(v2, 9u64) == def_params.time_cost
+        assert dbf_get_u32(v2, 13u64) == def_params.lanes
+
+        let _ = try { dbf_dispatch(std.bytes.of_str("{\"op\":\"lock\",\"session\":\"${rs.session}\"}"))? }
+    }
+}
