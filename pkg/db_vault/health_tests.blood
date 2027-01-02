@@ -204,6 +204,8 @@ test "hl_check_passphrase_enforces_unified_strength_policy" {
         "pass1234",
         "good-pass-1\n",
         "good-pass-1\r",
+        "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+        "😀😎🚀😀😎🚀😀😎🚀😀😎🚀😀😎🚀😀😎🚀😀😎",
     ] {
         let r = hl_check_passphrase(bad)
         assert !r.valid

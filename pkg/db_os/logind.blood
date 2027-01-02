@@ -95,6 +95,7 @@ pub struct OsLogindWatcher {
     rx_buf: Vec<u8>,
     handshake_deadline_ns: u64,
     matches_mask: u8,
+    pending_mask: u16,
     user_queried: bool,
     display_queried: bool,
     locked_hint_queried: bool,
@@ -127,11 +128,14 @@ pub fn os_dbus_decode_name_owner_changed(msg: OsDbusMsg) -> Option<(str, str, st
 }
 
 pub fn os_dbus_decode_bool_variant(msg: OsDbusMsg) -> Option<bool> {
+    if msg.sig != "v" { return Option.None }
     let pos: u64 = 0u64
     let v = msg.body.view_of()
     let Option.Some { value: vsig } = os_read_sig(v, mut pos) else { return Option.None }
     if vsig != "b" { return Option.None }
-    let Option.Some { value: bv } = os_read_u32(v, os_align(pos, 4u64), msg.little_endian) else { return Option.None }
+    let cur = os_align(pos, 4u64)
+    let Option.Some { value: bv } = os_read_u32(v, cur, msg.little_endian) else { return Option.None }
+    if cur + 4u64 != v.len() { return Option.None }
     if bv == 1u32 { Option.Some { value: true } }
     else if bv == 0u32 { Option.Some { value: false } }
     else { Option.None }
@@ -262,7 +266,33 @@ priv fn os_sat_add_u64(a: u64, b: u64) -> u64 {
     if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
 }
 
+priv fn os_serial_bit(serial: u32) -> u16 {
+    if serial >= 1u32 && serial <= 10u32 { 1u16 << serial.to_u16() } else { 0u16 }
+}
+
+priv fn os_logind_reply_sender_ok(w: OsLogindWatcher, msg: OsDbusMsg) -> bool {
+    let rs = msg.reply_serial
+    if rs == OS_SERIAL_HELLO || rs == OS_SERIAL_GET_OWNER
+        || rs == OS_SERIAL_MATCH_SLEEP || rs == OS_SERIAL_MATCH_LOCK
+        || rs == OS_SERIAL_MATCH_PROPS || rs == OS_SERIAL_MATCH_OWNER {
+        return msg.sender == OS_DBUS_BUS
+    }
+    if rs == OS_SERIAL_GET_SESSION_PID || rs == OS_SERIAL_GET_USER
+        || rs == OS_SERIAL_GET_DISPLAY || rs == OS_SERIAL_GET_LOCKED_HINT {
+        if w.login1_owner.len() > 0u64 && msg.sender == w.login1_owner { return true }
+        return msg.msg_type == OS_DBUS_TYPE_ERROR && msg.sender == OS_DBUS_BUS
+    }
+    false
+}
+
 priv fn os_logind_queue_startup(mut w: OsLogindWatcher) {
+    w.pending_mask = os_serial_bit(OS_SERIAL_HELLO)
+        | os_serial_bit(OS_SERIAL_MATCH_SLEEP)
+        | os_serial_bit(OS_SERIAL_MATCH_LOCK)
+        | os_serial_bit(OS_SERIAL_MATCH_PROPS)
+        | os_serial_bit(OS_SERIAL_MATCH_OWNER)
+        | os_serial_bit(OS_SERIAL_GET_OWNER)
+        | os_serial_bit(OS_SERIAL_GET_SESSION_PID)
     os_append_bytes(mut w.tx_buf, b"BEGIN\r\n")
     let empty: [u8; 0] = []
     os_append_bytes(mut w.tx_buf, os_dbus_encode_call(
@@ -315,6 +345,7 @@ priv fn os_logind_query_user_fallback(mut w: OsLogindWatcher) needs { std.os.Lib
         return
     }
     w.user_queried = true
+    w.pending_mask = w.pending_mask | os_serial_bit(OS_SERIAL_GET_USER)
     os_append_bytes(mut w.tx_buf, os_dbus_encode_call(
         OS_SERIAL_GET_USER, OS_LOGIN1_BUS, OS_LOGIN1_PATH, OS_LOGIN1_MGR_IFACE,
         "GetUser", "u", os_dbus_body_u32(w.uid).view_of(),
@@ -328,6 +359,7 @@ priv fn os_logind_update_established(mut w: OsLogindWatcher) {
     }
     if !w.locked_hint_queried {
         w.locked_hint_queried = true
+        w.pending_mask = w.pending_mask | os_serial_bit(OS_SERIAL_GET_LOCKED_HINT)
         os_append_bytes(mut w.tx_buf, os_dbus_encode_call(
             OS_SERIAL_GET_LOCKED_HINT, OS_LOGIN1_BUS, w.session_path, OS_DBUS_PROPS_IFACE,
             "Get", "ss", os_dbus_body_two_str(OS_LOGIN1_SESSION_IFACE, "LockedHint").view_of(),
@@ -394,6 +426,13 @@ priv fn os_logind_drain_rx(mut w: OsLogindWatcher) needs { std.os.Libc } {
 }
 
 priv fn os_logind_handle_msg(mut w: OsLogindWatcher, msg: OsDbusMsg, mut events: Vec<OsLockEvent>) needs { std.os.Libc } {
+    if msg.msg_type == OS_DBUS_TYPE_RETURN || msg.msg_type == OS_DBUS_TYPE_ERROR {
+        let bit = os_serial_bit(msg.reply_serial)
+        if bit == 0u16 || (w.pending_mask & bit) == 0u16 || !os_logind_reply_sender_ok(w, msg) {
+            return
+        }
+        w.pending_mask = w.pending_mask ^ bit
+    }
     if msg.msg_type == OS_DBUS_TYPE_RETURN {
         if msg.reply_serial == OS_SERIAL_GET_OWNER {
             if os_dbus_decode_str_body(msg) is Option.Some { value: owner } && owner.len() > 0u64 {
@@ -421,6 +460,7 @@ priv fn os_logind_handle_msg(mut w: OsLogindWatcher, msg: OsDbusMsg, mut events:
             if !w.display_queried && os_dbus_decode_str_body(msg) is Option.Some { value: upath }
                 && upath.starts_with("/org/freedesktop/login1/user/") {
                 w.display_queried = true
+                w.pending_mask = w.pending_mask | os_serial_bit(OS_SERIAL_GET_DISPLAY)
                 os_append_bytes(mut w.tx_buf, os_dbus_encode_call(
                     OS_SERIAL_GET_DISPLAY, OS_LOGIN1_BUS, upath, OS_DBUS_PROPS_IFACE, "Get", "ss",
                     os_dbus_body_two_str(OS_LOGIN1_USER_IFACE, "Display").view_of(),
@@ -446,17 +486,9 @@ priv fn os_logind_handle_msg(mut w: OsLogindWatcher, msg: OsDbusMsg, mut events:
         return
     }
     if msg.msg_type == OS_DBUS_TYPE_ERROR {
-        if msg.reply_serial == OS_SERIAL_GET_SESSION_PID {
+        if msg.reply_serial == OS_SERIAL_GET_SESSION_PID && msg.sender != OS_DBUS_BUS {
             os_logind_query_user_fallback(mut w)
-        } else if msg.reply_serial == OS_SERIAL_HELLO
-            || msg.reply_serial == OS_SERIAL_GET_OWNER
-            || msg.reply_serial == OS_SERIAL_MATCH_SLEEP
-            || msg.reply_serial == OS_SERIAL_MATCH_LOCK
-            || msg.reply_serial == OS_SERIAL_MATCH_PROPS
-            || msg.reply_serial == OS_SERIAL_MATCH_OWNER
-            || msg.reply_serial == OS_SERIAL_GET_USER
-            || msg.reply_serial == OS_SERIAL_GET_DISPLAY
-            || msg.reply_serial == OS_SERIAL_GET_LOCKED_HINT {
+        } else {
             os_logind_fail(mut w)
         }
         return
@@ -532,6 +564,7 @@ pub fn os_logind_from_fd(fd: i32, uid: u32, now_ns: u64) -> Option<OsLogindWatch
         rx_buf: [],
         handshake_deadline_ns: os_sat_add_u64(now_ns, OS_DBUS_HANDSHAKE_TIMEOUT_NS),
         matches_mask: 0u8,
+        pending_mask: 0u16,
         user_queried: false,
         display_queried: false,
         locked_hint_queried: false,
@@ -586,6 +619,10 @@ pub fn os_logind_connect_default(now_ns: u64) -> Option<OsLogindWatcher> needs {
 pub fn os_logind_poll(mut w: OsLogindWatcher, now_ns: u64) -> Vec<OsLockEvent> needs { std.os.Libc } {
     let events: Vec<OsLockEvent> = []
     if !w.alive || w.fd < 0i32 { return events }
+    if !w.established && now_ns >= w.handshake_deadline_ns {
+        os_logind_fail(mut w)
+        return events
+    }
     os_logind_flush_tx(mut w)
     if !w.alive { return events }
     os_logind_drain_rx(mut w)
@@ -607,9 +644,6 @@ pub fn os_logind_poll(mut w: OsLogindWatcher, now_ns: u64) -> Vec<OsLockEvent> n
             }
         }
         os_logind_flush_tx(mut w)
-    }
-    if w.alive && !w.established && now_ns >= w.handshake_deadline_ns {
-        os_logind_fail(mut w)
     }
     events
 }

@@ -160,12 +160,17 @@ priv fn dbw_dop_change_passphrase(mut dev: DbwDevice, req: std.json.Value) -> st
     let cur = dbw_req_str(req, "current_password")?
     let next = dbw_req_str(req, "new_password")?
     let sk = dbw_req_str(req, "secret_key")?
-    let (sess, key) = provide { deadbolt.VoKdfProd } {
-        try { deadbolt.la_change_passphrase_resumable(dev.vault_dir, cur, next, sk)? } catch {
-            e => {
-                if e is deadbolt.CliError.Exists { dbw_device_lock(mut dev) }
-                fail dbw_cli_err(e)
+    let res: Result<(deadbolt.LaSession, [u8; 32]), deadbolt.CliError> = provide { deadbolt.VoKdfProd } {
+        try { .Ok(deadbolt.la_change_passphrase_resumable(dev.vault_dir, cur, next, sk)?) } catch { e => .Err(e) }
+    }
+    let (sess, key) = match move res {
+        .Ok(v) => v,
+        .Err(e) => {
+            if e is deadbolt.CliError.Exists {
+                dbw_device_lock(mut dev)
+                return dbw_err_json("passphrase changed, but post-commit cleanup failed; unlock with your new passphrase")
             }
+            fail dbw_cli_err(e)
         }
     }
     defer db_crypto.wipe_bytes(mut key)

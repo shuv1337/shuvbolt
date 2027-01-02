@@ -505,22 +505,36 @@ pub fn hl_check_passphrase(pw: str) -> PassphraseCheck {
     let digit = false
     let other = false
     let separators: u64 = 0u64
-    let seen: [bool; 256] = [false; 256]
+    let seen: [u32; 6] = [0u32; 6]
     let distinct: u64 = 0u64
     let i: u64 = lo
     while i < hi {
         let b = pw.byte(i)
-        if (b & 0xc0u8) != 0x80u8 { trimmed_chars += 1u64 }
-        if !seen[b.to_u64()] {
-            seen[b.to_u64()] = true
-            distinct += 1u64
+        let cp: u32 = b.to_u32()
+        let step: u64 = 1u64
+        if b < 0x80u8 {
+            if b >= 97u8 && b <= 122u8 { lower = true }
+            else if b >= 65u8 && b <= 90u8 { upper = true }
+            else if b >= 48u8 && b <= 57u8 { digit = true }
+            else if b == 32u8 || b == 45u8 || b == 95u8 || b == 46u8 { separators += 1u64; other = true }
+            else { other = true }
+        } else {
+            other = true
+            if (b & 0xe0u8) == 0xc0u8 && i + 1u64 < hi {
+                cp = ((b & 0x1fu8).to_u32() << 6u32) | (pw.byte(i + 1u64) & 0x3fu8).to_u32(); step = 2u64
+            } else if (b & 0xf0u8) == 0xe0u8 && i + 2u64 < hi {
+                cp = ((b & 0x0fu8).to_u32() << 12u32) | ((pw.byte(i + 1u64) & 0x3fu8).to_u32() << 6u32) | (pw.byte(i + 2u64) & 0x3fu8).to_u32(); step = 3u64
+            } else if (b & 0xf8u8) == 0xf0u8 && i + 3u64 < hi {
+                cp = ((b & 0x07u8).to_u32() << 18u32) | ((pw.byte(i + 1u64) & 0x3fu8).to_u32() << 12u32) | ((pw.byte(i + 2u64) & 0x3fu8).to_u32() << 6u32) | (pw.byte(i + 3u64) & 0x3fu8).to_u32(); step = 4u64
+            }
         }
-        if b >= 97u8 && b <= 122u8 { lower = true }
-        else if b >= 65u8 && b <= 90u8 { upper = true }
-        else if b >= 48u8 && b <= 57u8 { digit = true }
-        else if b == 32u8 || b == 45u8 || b == 95u8 || b == 46u8 { separators += 1u64; other = true }
-        else { other = true }
-        i += 1u64
+        trimmed_chars += 1u64
+        if distinct < 6u64 {
+            let found = false
+            for j in 0u64..distinct { if seen[j] == cp { found = true; break } }
+            if !found { seen[distinct] = cp; distinct += 1u64 }
+        }
+        i += step
     }
     if trimmed_chars < 8u64 {
         return PassphraseCheck { valid: false, score: 0u8, summary: "At least 8 characters required" }

@@ -388,3 +388,68 @@ test "os_logind_fails_on_addmatch_error_session_error_and_monotonic_deadline" {
         assert !w4.alive && w4.established
     }
 }
+
+priv fn os_t_authed_pair(t0: u64) -> Option<(i32, OsLogindWatcher)> needs { std.os.Libc, LogindSys } {
+    let sv = OsSocketPair { a: -1i32, b: -1i32 }
+    let _ = try { LogindSys.socketpair(1i32, 1i32, 0i32, mut sv)? }
+    let _ = try { std.os.fcntl_nonblocking(sv.b, true)? }
+    let Option.Some { value: w } = os_logind_from_fd(sv.a, 1000u32, t0) else { return Option.None }
+    let tmp: [u8; 4096] = [0u8; 4096]
+    let _ = try { std.sys.read_raw(sv.b, mut tmp)? }
+    let _ = try { std.os.write_raw_all(sv.b, b"OK 0123456789abcdef0123456789abcdef\r\n")? }
+    let _ = os_logind_poll(mut w, t0 + 1_000_000u64)
+    let _ = try { std.sys.read_raw(sv.b, mut tmp)? }
+    Option.Some { value: (sv.b, move w) }
+}
+
+@target(os: "linux")
+test "os_logind_r4_rejects_malformed_unsolicited_wrong_sender_and_expired" {
+    provide { std.os.Libc, LogindSys } {
+        let t0: u64 = 90_000_000_000u64
+        let tmp: [u8; 4096] = [0u8; 4096]
+        let bad_body: [u8; 12] = [1u8, 98u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8]
+        let vb_wire = os_dbus_encode_msg(2u8, 200u32, 10u32, "", "", "", ":1.7", "vb", bad_body)
+        let OsDbusFrame.Msg { msg: m_vb, .. } = os_dbus_try_decode(vb_wire.view_of()) else { assert false; return }
+        assert os_dbus_decode_bool_variant(m_vb) is Option.None
+        let tr_wire = os_dbus_encode_msg(2u8, 201u32, 10u32, "", "", "", ":1.7", "v", bad_body)
+        let OsDbusFrame.Msg { msg: m_tr, .. } = os_dbus_try_decode(tr_wire.view_of()) else { assert false; return }
+        assert os_dbus_decode_bool_variant(m_tr) is Option.None
+
+        // (a) Malformed `vb` LockedHint reply fails watcher.
+        let Option.Some { value: (s1, w1) } = os_t_authed_pair(t0) else { assert false; return }
+        defer { std.sys.close_raw(s1); os_logind_stop(mut w1) }
+        let r_owner = os_dbus_encode_msg(2u8, 40u32, 6u32, "", "", "", "org.freedesktop.DBus", "s", os_dbus_body_str(":1.7").view_of())
+        let r_sess = os_dbus_encode_msg(2u8, 41u32, 7u32, "", "", "", ":1.7", "o", os_dbus_body_str("/org/freedesktop/login1/session/_1").view_of())
+        let _ = try { std.os.write_raw_all(s1, r_owner.view_of())? }
+        os_t_send_addmatch_ok(s1)
+        let _ = try { std.os.write_raw_all(s1, r_sess.view_of())? }
+        let _ = os_logind_poll(mut w1, t0 + 2_000_000u64)
+        let _ = try { std.sys.read_raw(s1, mut tmp)? }
+        let _ = try { std.os.write_raw_all(s1, vb_wire.view_of())? }
+        let _ = os_logind_poll(mut w1, t0 + 3_000_000u64)
+        assert !w1.alive && !w1.established && w1.fd == -1i32
+
+        // (b) Unsolicited/wrong-sender replies rejected; (c) expired handshake fails before late final reply.
+        let Option.Some { value: (s2, w2) } = os_t_authed_pair(t0) else { assert false; return }
+        defer { std.sys.close_raw(s2); os_logind_stop(mut w2) }
+        for bad in [
+            os_dbus_encode_msg(2u8, 50u32, 6u32, "", "", "", ":1.evil", "s", os_dbus_body_str(":1.evil").view_of()),
+            os_dbus_encode_msg(2u8, 51u32, 7u32, "", "", "", "", "o", os_dbus_body_str("/org/freedesktop/login1/session/_x").view_of()),
+        ] { let _ = try { std.os.write_raw_all(s2, bad.view_of())? } }
+        os_t_send_locked_hint_reply(s2, ":1.7", true)
+        assert os_logind_poll(mut w2, t0 + 2_000_000u64).len() == 0u64 && w2.alive && !w2.established && w2.login1_owner == "" && w2.session_path == ""
+        let _ = try { std.os.write_raw_all(s2, r_owner.view_of())? }
+        let _ = try { std.os.write_raw_all(s2, os_dbus_encode_msg(2u8, 53u32, 6u32, "", "", "", "org.freedesktop.DBus", "s", os_dbus_body_str(":1.99").view_of()).view_of())? }
+        os_t_send_addmatch_ok(s2)
+        let _ = try { std.os.write_raw_all(s2, os_dbus_encode_msg(2u8, 52u32, 7u32, "", "", "", ":1.evil", "o", os_dbus_body_str("/org/freedesktop/login1/session/_evil").view_of()).view_of())? }
+        let _ = os_logind_poll(mut w2, t0 + 3_000_000u64)
+        assert w2.alive && w2.login1_owner == ":1.7" && w2.session_path == ""
+        let _ = try { std.os.write_raw_all(s2, r_sess.view_of())? }
+        let _ = os_logind_poll(mut w2, t0 + 4_000_000u64)
+        let _ = try { std.sys.read_raw(s2, mut tmp)? }
+        os_t_send_locked_hint_reply(s2, ":1.evil", true)
+        assert os_logind_poll(mut w2, t0 + 5_000_000u64).len() == 0u64 && w2.alive && !w2.established
+        os_t_send_locked_hint_reply(s2, ":1.7", false)
+        assert os_logind_poll(mut w2, t0 + OS_DBUS_HANDSHAKE_TIMEOUT_NS).len() == 0u64 && !w2.alive && !w2.established && w2.fd == -1i32
+    }
+}

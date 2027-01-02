@@ -12,6 +12,23 @@ priv layer DuipFailLockClose: std.sys.Fs needs { std.sys.Fs } {
     ..
 }
 
+priv layer DuipFailSyncDirAndReadback: std.sys.Fs needs { std.sys.Fs } {
+    let renamed: std.sync.Shared<std.sync.Mutex<bool>> = std.sync.Shared.new_mutex<bool>(false)
+    fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.rename_os(r#from, to)?
+        if (to.to_str() ?? "").ends_with("bootstrap.dbv") { std.sync.Shared.with_mutex<bool, ()>(renamed, |mut r: bool| { r = true }) }
+    }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 5i32 }, path: dir.to_str() ?? "" } }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let after = std.sync.Shared.with_mutex<bool, bool>(renamed, |mut r: bool| { r })
+        if after && (how is std.sys.OpenHow.Read) && (path.to_str() ?? "").ends_with("bootstrap.dbv") {
+            fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 5i32 }, path: path.to_str() ?? "" }
+        }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    ..
+}
+
 priv fn duip_set_secret(mut s: AppState, field: DuiInput, text: str) {
     let cur = match field {
         .CurrentPassword => s.form.current_password.mask.value.len(),
@@ -110,15 +127,17 @@ test "duip_ui_change_passphrase_guards_touchid_invalid_hex_and_prod_kdf" {
             && boot_after.kdf.time_cost == def_kdf.time_cost
             && boot_after.kdf.lanes == def_kdf.lanes
 
-        // 6. Post-commit lock-close error forces full UI lock so UI never retains a stale session.
+        // 6. Combined post-rename fault (sync_dir_os + readback fail): purges touchid.blob and locks UI.
+        std.sys.Fs.write(blob_path, std.bytes.of_str("c3RhbGUtYmxvYg=="))?
+        app.touch.enrolled = true
         dui_on(mut app, .OpenModal { modal: .ChangePassphrase })
         duip_set_secret(mut app, .CurrentPassword, pw2)
         duip_set_secret(mut app, .Password, pw3)
         duip_set_secret(mut app, .Confirm, pw3)
         dui_on(mut app, .ChangePassphrase)
-        let _ = provide { DuipFailLockClose } { dui_drain_pending(mut app) }
-        assert app.locked && app.session is .None && !app.sk_saved
-        assert std.text.contains(app.unlock_error, "Unlock with your new passphrase")
+        let _ = provide { DuipFailSyncDirAndReadback } { dui_drain_pending(mut app) }
+        assert app.locked && app.session is .None && !app.sk_saved && !app.touch.enrolled && !deadbolt.la_touchid_has(dir)
+        assert std.text.contains(app.unlock_error, "Touch ID disabled") && std.text.contains(app.unlock_error, "Unlock with your new passphrase")
 
         // Old passphrases fail; new passphrase unlocks all items and trash cleanly.
         dui_exec_unlock(mut app, dir, pw1, sk)
@@ -128,6 +147,11 @@ test "duip_ui_change_passphrase_guards_touchid_invalid_hex_and_prod_kdf" {
         dui_exec_unlock(mut app, dir, pw3, sk)
         assert !app.locked && app.items.len() == 1u64 && app.trash_items.len() == 1u64
         assert app.items[0u64].id == item_id && app.trash_items[0u64].id == trash_id
+        dui_on(mut app, .OpenModal { modal: .ChangePassphrase })
+        duip_set_secret(mut app, .CurrentPassword, pw3); duip_set_secret(mut app, .Password, pw2); duip_set_secret(mut app, .Confirm, pw2)
+        dui_on(mut app, .ChangePassphrase)
+        let _ = provide { DuipFailLockClose } { dui_drain_pending(mut app) }
+        assert app.locked && app.session is .None && !app.sk_saved
         dui_lock_state(mut app)
     }
 }

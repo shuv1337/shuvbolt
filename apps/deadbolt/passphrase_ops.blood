@@ -97,22 +97,26 @@ pub fn cp_change_passphrase(
         // Decode the exact bootstrap header we are about to commit before rename so no fallible
         // post-rename re-read can falsely abort a committed rotation.
         let new_boot = bt_decode_bootstrap(file_bytes.view_of())?
+        let renamed = false
         let write_res: Result<(), CliError> = try {
-            bt_write_file_atomic_replace(vo_bootstrap_path(sh.root), file_bytes.view_of())?
+            bt_write_file_atomic_replace_unique(vo_bootstrap_path(sh.root), file_bytes.view_of(), mut renamed)?
             .Ok(())
         } catch {
             e => .Err(e)
         }
         if write_res is .Err(e) {
-            // `sync_dir_os` can fail after `rename_os` already committed `file_bytes` on disk.
-            // Reconcile against on-disk bytes so a committed rotation never reports false failure.
+            if !renamed { fail e }
+            // `rename_os` already committed on disk; reconcile post-rename `sync_dir_os` failure
+            // against on-disk bytes, and always purge stale `touchid.blob` before signaling `.Exists`.
             let committed = match try { bt_read_file_bounded(vo_bootstrap_path(sh.root), VO_BOOTSTRAP_MAX_BYTES)? } {
                 .Ok(raw) => db_crypto.ct_eq(raw.view_of(), file_bytes.view_of()),
                 .Err(_) => false,
             }
-            if !committed { fail e }
+            let _ = cp_remove_stale_touchid_blob(sh.root)
+            if !committed { fail .Exists }
+        } else {
+            let _ = cp_remove_stale_touchid_blob(sh.root)
         }
-        let _ = cp_remove_stale_touchid_blob(sh.root)
         u.bootstrap = new_boot
         (move u, new_k_unlock)
     }
@@ -157,15 +161,12 @@ priv fn cp_read_stdin_two_lines() -> (Vec<u8>, Vec<u8>) needs { std.sys.Stdio } 
     (move cur, move next)
 }
 
-/// CLI handler for `deadbolt change-passphrase`.
+/// CLI handler for `deadbolt change-passphrase` (reads current + new lines from stdin only).
 pub fn cp_change_passphrase_cli(
     args: Vec<str>,
     vault_in: str,
 ) needs { crypto.Crypto, VoKdfPolicy, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } fails { CliError } {
     let vault: str = vault_in.clone()
-    let cur_flag: Option<str> = Option.None
-    let new_flag: Option<str> = Option.None
-    let from_stdin: bool = false
     let i: u64 = 0u64
     while i < args.len() {
         let a: str = args[i].clone()
@@ -174,44 +175,26 @@ pub fn cp_change_passphrase_cli(
             break
         } else if a == "--vault" {
             vault = mn_next_arg(args, mut i)?
-        } else if a == "--current-password" {
-            cur_flag = Option.Some { value: mn_next_arg(args, mut i)? }
-        } else if a == "--new-password" {
-            new_flag = Option.Some { value: mn_next_arg(args, mut i)? }
         } else if a == "--passphrase-stdin" {
-            from_stdin = true
+            // Two-line stdin is the sole non-interactive passphrase input path.
         } else {
             fail .Usage
         }
         i += 1u64
     }
-    if from_stdin && (cur_flag is Option.Some { .. } || new_flag is Option.Some { .. }) {
-        fail .Usage
-    }
     let sk: [u8; 32] = hx_read_secret_key()?
     defer db_crypto.wipe_bytes(mut sk)
-    let (cur_pw, new_pw): (Vec<u8>, Vec<u8>) = if from_stdin {
-        cp_read_stdin_two_lines()?
-    } else {
-        let cur_v: Vec<u8> = if cur_flag is Option.Some { value } {
-            hx_str_to_vec(value)
-        } else if std.sys.Env.var("DEADBOLT_CURRENT_PASSWORD") is Option.Some { value } {
-            hx_str_to_vec(value)
-        } else {
-            fail .Usage
-        }
-        errdefer hx_wipe_vec_mut(mut cur_v)
-        let new_v: Vec<u8> = if new_flag is Option.Some { value } {
-            hx_str_to_vec(value)
-        } else if std.sys.Env.var("DEADBOLT_NEW_PASSWORD") is Option.Some { value } {
-            hx_str_to_vec(value)
-        } else {
-            fail .Usage
-        }
-        (move cur_v, move new_v)
-    }
+    let (cur_pw, new_pw) = cp_read_stdin_two_lines()?
     let had_touch = enc_has_vault_blob(vault)
-    let (u, new_k) = cp_change_passphrase(vault, move cur_pw, move new_pw, sk)?
+    let (u, new_k) = cp_change_passphrase(vault, move cur_pw, move new_pw, sk) catch {
+        e => {
+            if e == CliError.Exists {
+                let tid = if had_touch && !enc_has_vault_blob(vault) { " (Touch ID disabled)" } else if had_touch { " (warning: stale Touch ID enrollment remains)" } else { "" }
+                std.sys.Stdio.eprintln("passphrase changed$tid, but post-commit cleanup failed; unlock with your new passphrase")
+            }
+            fail e
+        }
+    }
     vo_wipe_unlocked(mut u)
     db_crypto.wipe_bytes(mut new_k)
     if had_touch && !enc_has_vault_blob(vault) {
