@@ -112,7 +112,9 @@ priv fn finish_boot(mut s: State, mut c: web.Cmds<Msg>) {
     }
     if !s.session_key.is_empty() { ask_remove(mut c, "session", [KEY_UNLOCK, KEY_SEEN], "session.clear") }
     s.session_key = ""
-    s.unlock_secret = s.saved_secret.clone()
+    s.saved_secret = ""
+    s.unlock_secret = ""
+    ask_remove(mut c, "local", [KEY_SECRET], "local.clear_secret")
     s.screen = .Unlock
 }
 
@@ -357,7 +359,9 @@ priv fn on_bridge(mut s: State, text: str, mut c: web.Cmds<Msg>) {
         let l = decode_or<LocalVals>(r.value)
         s.archive = l.archive.clone()
         if !l.vault_name.is_empty() { s.vault_name = l.vault_name.clone() }
-        s.saved_secret = l.secret_key.clone()
+        // Never retain or trust plaintext secret_key in chrome.storage.local; purge any legacy copy.
+        s.saved_secret = ""
+        if !l.secret_key.is_empty() { ask_remove(mut c, "local", [KEY_SECRET], "local.clear_secret") }
         s.relay = l.relay.clone()
     } else if tag == "boot.session" {
         let v = decode_or<SessionVals>(r.value)
@@ -759,11 +763,11 @@ priv fn run_step(mut s: State, st: Step, mut c: web.Cmds<Msg>) {
                 .Ok(cr) => {
                     s.create_password = ""
                     s.vault_name = if s.create_name.trim().is_empty() { "Personal" } else { s.create_name.trim() }
-                    s.saved_secret = cr.secret_key.clone()
+                    s.saved_secret = ""
                     let j = Jo.new()
                     j.s(KEY_VAULT_NAME, s.vault_name)
-                    j.s(KEY_SECRET, cr.secret_key)
                     ask_set(mut c, "local", j.done(), "save.local")
+                    ask_remove(mut c, "local", [KEY_SECRET], "local.clear_secret")
                     persist(mut s, mut c)
                     s.kit = Kit { secret_key: cr.secret_key.clone(), recovery_id: cr.recovery_key_id.clone(), recovery_words: std.text.join(cr.recovery_words, " ") }
                     enter_main(mut s, Unlocked { vault_id: cr.vault_id.clone(), device_id: cr.device_id.clone(), unlock_key: cr.unlock_key.clone() }, mut c)
@@ -777,12 +781,9 @@ priv fn run_step(mut s: State, st: Step, mut c: web.Cmds<Msg>) {
             let pw = s.unlock_password.clone()
             match core_unlock(mut s.core, mut s.rand, now_u64(s), pw, secret) {
                 .Ok(u) => {
-                    if secret != s.saved_secret {
-                        s.saved_secret = secret.clone()
-                        let j = Jo.new()
-                        j.s(KEY_SECRET, secret)
-                        ask_set(mut c, "local", j.done(), "save.local")
-                    }
+                    s.saved_secret = ""
+                    s.unlock_secret = ""
+                    ask_remove(mut c, "local", [KEY_SECRET], "local.clear_secret")
                     enter_main(mut s, u, mut c)
                 },
                 .Err(e) => {

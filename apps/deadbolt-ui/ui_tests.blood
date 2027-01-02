@@ -449,6 +449,14 @@ test "duit_real_vault_unlock_verifies_bootstrap" {
             let again = dui_load_state_from_vault("/real-vault")
             assert !again.sk_saved && again.locked && dui_state_sk_hex(again, "/real-vault") == ""
             assert std.sys.Fs.exists("/real-vault/device.sk") ?? false
+            // Sessionless onboarding open (`created == .None`) must NOT cache `remembered_sk` or delete `device.sk`.
+            again.form.name.set("real-vault")
+            again.form.path.set("/real-vault")
+            dui_show_recovery(mut again, [], sk_hex.clone())
+            again.form.saved = true
+            dui_open_created(mut again)
+            assert again.locked && !again.sk_saved && dui_state_sk_hex(again, "/real-vault") == ""
+            assert std.sys.Fs.exists("/real-vault/device.sk") ?? false
             // Legacy `device.sk` IS purged once unlock succeeds (typed or Touch ID via dui_finish_unlock).
             let touch_sess = deadbolt.la_unlock("/real-vault", "vault-pass-99", sk_hex)?
             dui_finish_unlock(mut again, "/real-vault", .Ok(move touch_sess))

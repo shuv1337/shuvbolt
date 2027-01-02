@@ -196,14 +196,17 @@ test "duit_tour_real_vault_screens" {
             assert app.modal == .Recovery && app.form.words.len() == 24
             duit_tour_shot(mut sh, mut app, shots, "06-recovery")
             let queued = app.legacy_queue.len()
+            let last_key = app.form.secret_key.clone()
             duit_dispatch(mut w, mut app, .SavedRecovery)
             duit_dispatch(mut w, mut app, .OpenVault)
             if queued > 0 {
                 assert app.modal == .Recovery
                 duit_tour_shot(mut sh, mut app, shots, "07-recovery-next")
+                last_key = app.form.secret_key.clone()
                 duit_dispatch(mut w, mut app, .SavedRecovery)
                 duit_dispatch(mut w, mut app, .OpenVault)
                 for _ in 1..queued {
+                    last_key = app.form.secret_key.clone()
                     duit_dispatch(mut w, mut app, .SavedRecovery)
                     duit_dispatch(mut w, mut app, .OpenVault)
                 }
@@ -211,8 +214,10 @@ test "duit_tour_real_vault_screens" {
             assert app.modal == .None && app.vaults.len() == queued + 1
             std.sys.Stdio.eprintln("tour: ${app.vaults.len()} vaults, locked ${app.locked}, sk_saved ${app.sk_saved}")
             if app.locked {
-                duit_tour_shot(mut sh, mut app, shots, "08-locked-passphrase-only")
+                assert !app.sk_saved
+                duit_tour_shot(mut sh, mut app, shots, "08-locked-passphrase-and-key")
                 duit_dispatch(mut w, mut app, .PwChanged { change: duit_commit_change(old_pass) })
+                duit_dispatch(mut w, mut app, .SkChanged { change: duit_commit_change(last_key) })
                 duit_dispatch(mut w, mut app, .Unlock)
             }
             assert !app.locked && app.session is .Some(_)

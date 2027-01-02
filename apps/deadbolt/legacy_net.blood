@@ -111,7 +111,7 @@ priv fn lgn_start_rdv(
 
 priv fn lgn_loop(
     mut h: NhHost, vault_dir: str, sh: db_store.StoreHandle, u: UnlockedVault, origin: LgsOrigin,
-    pw: [u8], sk: [u8; 32], deadline: u64,
+    pw: [u8], sk: [u8; 32], deadline: u64, stage_join: bool,
 ) -> LgnNext needs { VoKdfPolicy, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, crypto.Crypto, std.sys.Poll }
     fails { CliError } {
     let ho = dv_load_handoff_store(sh)?
@@ -208,7 +208,11 @@ priv fn lgn_loop(
                         let b = bytes
                         defer hx_wipe_vec_mut(mut b)
                         std.sys.Stdio.eprintln("${nps_short(key)} holds the vault for this old vault: joining it and merging")
-                        let res = lgm_join_and_merge(vault_dir, u, pw, b.view_of(), key, origin, peer_desc.created_at)?
+                        let res = if stage_join {
+                            lgm_stage_join_and_merge(vault_dir, u, pw, b.view_of(), key, origin, peer_desc.created_at)?
+                        } else {
+                            lgm_join_and_merge(vault_dir, u, pw, b.view_of(), key, origin, peer_desc.created_at)?
+                        }
                         let _ = nh_peer_send(mut h, key, db_p2p.dp_lr_commit_frame().view_of())
                         nh_peer_finish(mut h, key, 3000u64)
                         let n = res.merged_items
@@ -300,6 +304,20 @@ pub fn lgn_listen(vault_dir: str, relay_flag: Option<str>, timeout_ms: u64, use_
 pub fn lgn_run(vault_dir: str, pw: [u8], sk_in: [u8; 32], relay_flag: Option<str>, timeout_ms: u64, use_udp: bool, print_join: bool) -> Option<str>
     needs { VoKdfPolicy, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto, std.sys.Poll }
     fails { CliError } {
+    lgn_run_impl(vault_dir, pw, sk_in, relay_flag, timeout_ms, use_udp, print_join, false)?
+}
+
+/// Staged variant for desktop UI: joins and merges into `<vault_dir>.joining` without swapping
+/// `vault_dir` on disk, returning the replacement secret key so the user must confirm it first.
+pub fn lgn_run_staged(vault_dir: str, pw: [u8], sk_in: [u8; 32], relay_flag: Option<str>, timeout_ms: u64, use_udp: bool, print_join: bool) -> Option<str>
+    needs { VoKdfPolicy, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto, std.sys.Poll }
+    fails { CliError } {
+    lgn_run_impl(vault_dir, pw, sk_in, relay_flag, timeout_ms, use_udp, print_join, true)?
+}
+
+priv fn lgn_run_impl(vault_dir: str, pw: [u8], sk_in: [u8; 32], relay_flag: Option<str>, timeout_ms: u64, use_udp: bool, print_join: bool, stage_join: bool) -> Option<str>
+    needs { VoKdfPolicy, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, crypto.Crypto, std.sys.Poll }
+    fails { CliError } {
     if pw.len() == 0u64 { fail .Usage }
     let sk: [u8; 32] = sk_in
     defer db_crypto.wipe_bytes(mut sk)
@@ -331,7 +349,7 @@ pub fn lgn_run(vault_dir: str, pw: [u8], sk_in: [u8; 32], relay_flag: Option<str
         }
         let me = hx_encode(u.bootstrap.device_ed_pk)
         std.sys.Stdio.eprintln("looking for devices that imported the same old vault as $me on $relay")
-        let res = try { lgn_loop(mut h, sh.root, sh, u, origin, pw, sk, deadline)? }
+        let res = try { lgn_loop(mut h, sh.root, sh, u, origin, pw, sk, deadline, stage_join)? }
         nh_close(move h)
         match move res {
             .Err(e) => fail e,
@@ -340,6 +358,7 @@ pub fn lgn_run(vault_dir: str, pw: [u8], sk_in: [u8; 32], relay_flag: Option<str
                 .Restart => (),
                 .Joined { peer, sk_hex } => {
                     if print_join { hx_write_out("joined vault\nsecret_key: $sk_hex\n")? }
+                    if stage_join { return .Some(sk_hex) }
                     db_crypto.wipe_bytes(mut sk)
                     sk = hx_decode_32(sk_hex)?
                     joined = .Some(sk_hex.clone())

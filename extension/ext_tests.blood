@@ -289,3 +289,52 @@ test "lock_clear_state clears saved_secret, unlock_secret, key, and form/passkey
     // Core itself must also be locked.
     assert core_list(mut s.core, mut s.rand, 2000u64) is .Err(_)
 }
+
+test "extension never retains KEY_SECRET on boot, create, unlock, or lock" {
+    let s = State {}
+    s.rand = tpool()
+    let cr: Created = match core_create(mut s.core, mut s.rand, 1000u64, "pw-for-tests") {
+        .Ok(v) => v,
+        .Err(e) => { assert e == ""; return },
+    }
+    let arc: str = core_save(mut s.core, mut s.rand, 1000u64).ok() ?? ""
+    assert !arc.is_empty()
+
+    // Booting with a legacy `secret_key` in chrome.storage.local MUST ignore it and emit local.remove.
+    let s2 = State {}
+    s2.rand = tpool()
+    let c1 = web.Cmds.new<Msg>()
+    let bl = Jo.new()
+    bl.s("tag", "boot.local")
+    bl.b("ok", true)
+    bl.s("rand", "ab")
+    bl.i("now", 2000i64)
+    let lv = Jo.new()
+    lv.s(KEY_ARCHIVE, arc)
+    lv.s(KEY_VAULT_NAME, "Personal")
+    lv.s(KEY_SECRET, cr.secret_key)
+    bl.raw("value", lv.done())
+    on(mut s2, .Bridge(bl.done()), mut c1)
+    assert s2.saved_secret.is_empty() && s2.unlock_secret.is_empty()
+    assert c1.host_count() == 1u64
+
+    // Completing boot with no valid session lands on Unlock with empty unlock_secret and purges KEY_SECRET.
+    let c2 = web.Cmds.new<Msg>()
+    on(mut s2, .Bridge("{\"tag\":\"boot.tab\",\"ok\":true,\"rand\":\"cd\",\"now\":2000,\"value\":{\"id\":1,\"url\":\"https://example.com\"}}"), mut c2)
+    on(mut s2, .Bridge("{\"tag\":\"boot.session\",\"ok\":true,\"rand\":\"ef\",\"now\":2000,\"value\":{}}"), mut c2)
+    assert s2.screen == .Unlock && s2.saved_secret.is_empty() && s2.unlock_secret.is_empty()
+    assert c2.host_count() >= 2u64
+
+    // Unlocking succeeds without persisting saved_secret or leaving unlock_secret populated.
+    s2.unlock_password = "pw-for-tests"
+    s2.unlock_secret = cr.secret_key.clone()
+    let c3 = web.Cmds.new<Msg>()
+    on(mut s2, .Run(.Unlock), mut c3)
+    assert s2.screen == .Main && s2.saved_secret.is_empty() && s2.unlock_secret.is_empty()
+
+    // Locking clears state and emits removals for both session keys and local KEY_SECRET.
+    let c4 = web.Cmds.new<Msg>()
+    on(mut s2, .Lock, mut c4)
+    assert s2.screen == .Unlock && s2.saved_secret.is_empty() && s2.unlock_secret.is_empty()
+    assert c4.host_count() >= 2u64
+}

@@ -545,19 +545,20 @@ test "duit_touch_prompt_lock_event_settings_and_late_unlock" {
             assert app.form.key.field.value == "" && app.form.password.field.value == ""
             dui_apply_reply(mut app, DuiReply { job: .EnableTouch, message: "Touch ID enabled" })
             assert app.touch.enrolled && app.modal == .None
-            // A Touch ID reply that outlives a lock is discarded, including its session.
+            // A Touch ID reply that outlives a lock is discarded, including its session,
+            // and MUST leave any legacy `<vault>/device.sk` untouched until unlock is accepted.
+            deadbolt.bt_write_file_atomic_replace("$dir/device.sk", std.bytes.of_str("$key\n").view_of())?
             duit_dispatch(mut w, mut app, .Lock)
             duit_dispatch(mut w, mut app, .TouchUnlock)
             assert app.live == .TouchUnlock
             duit_dispatch(mut w, mut app, .Lock)
             let fresh = deadbolt.la_unlock(dir, "test passphrase", key)?
             dui_apply_reply(mut app, DuiReply { job: .TouchUnlock, dir: dir.clone(), session: .Some(move fresh) })
-            assert app.locked && app.session is .None && app.live == .None
+            assert app.locked && app.session is .None && app.live == .None && !app.sk_saved
+            assert std.sys.Fs.exists("$dir/device.sk") ?? false
             // An accepted Touch ID unlock purges any legacy plaintext `<vault>/device.sk`.
             duit_dispatch(mut w, mut app, .TouchUnlock)
             assert app.live == .TouchUnlock
-            deadbolt.bt_write_file_atomic_replace("$dir/device.sk", std.bytes.of_str("$key\n").view_of())?
-            assert std.sys.Fs.exists("$dir/device.sk") ?? false
             let ok_touch = deadbolt.la_unlock(dir, "test passphrase", key)?
             dui_apply_reply(mut app, DuiReply { job: .TouchUnlock, dir: dir.clone(), session: .Some(move ok_touch) })
             assert !app.locked && app.session is .Some(_) && app.live == .None

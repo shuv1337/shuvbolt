@@ -115,47 +115,40 @@ priv fn dui_legacy_disarm(mut s: AppState) {
     s.merge.joined = ""
 }
 
-/// This device joined the other device's copy: the folder now holds that vault, so keep its
-/// secret key and reopen it once no other job holds the session.
-priv fn dui_legacy_joined(mut s: AppState, key: str) needs { std.sys.Fs } {
+/// Background merge staged a joined vault with replacement secret key `key`.
+/// Do NOT overwrite `remembered_sk` or commit the vault swap yet; hold `key` in
+/// `s.merge.joined` until the user explicitly confirms saving it on the recovery sheet.
+priv fn dui_legacy_joined(mut s: AppState, key: str) {
     if key.len() != 64 || key == s.merge.key || s.merge.dir.len() == 0 { return }
-    let _ = dui_remember_sk(mut s, s.merge.dir, key)
-    s.merge.key = key.clone()
     s.merge.joined = key.clone()
 }
 
-priv fn dui_legacy_reopen(mut s: AppState) -> bool needs { crypto.Crypto, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+priv fn dui_legacy_reopen(mut s: AppState) -> bool {
     // A recovery sheet still showing waits: it is the only copy of that vault's key.
     if s.merge.joined.len() == 0 || s.live != .None || s.locked || s.modal == .Recovery { return false }
+    let replacement = move s.merge.joined
     s.merge.joined = ""
     let dir = s.merge.dir.clone()
-    let res: Result<deadbolt.LaSession, str> = try { .Ok(deadbolt.la_unlock(dir, s.merge.password, s.merge.key)?) } catch { e => .Err(deadbolt.la_err_text(e)) }
+    let name = if s.active_vault < s.vaults.len() { s.vaults[s.active_vault].name.clone() } else { dui_basename(dir) }
     if s.modal != .None { dui_clear_modal(mut s) }
-    match move res {
-        .Ok(sess) => {
-            dui_finish_unlock(mut s, dir, .Ok(move sess))
-            if !s.locked {
-                dui_push_activity(mut s, "Devices", "Merged with your other device", true)
-                dui_explain(mut s, "Merged with your other device")
-            }
-        }
-        .Err(msg) => {
-            dui_lock_state(mut s)
-            s.unlock_error = move msg
-        }
-    }
+    s.form = DuiForm {}
+    s.form.merge_commit = true
+    s.form.name.set(name)
+    s.form.path.set(dir)
+    dui_show_recovery(mut s, [], move replacement)
     true
 }
 
 priv fn dui_legacy_wanted(s: AppState, dir: str) -> bool {
     !s.is_demo && !s.locked && s.merge.dir.len() > 0 && s.merge.dir == dir && s.merge.password.len() > 0
+        && s.merge.joined.len() == 0 && !(s.modal == .Recovery && s.form.merge_commit)
 }
 
 /// One step of the background merge from the UI loop. `running` is the folder the worker is
 /// merging, "" when idle. A lock, a vault switch or a quit cancels it.
 priv fn dui_legacy_pump(mut s: AppState, mut running: str, input: std.sync.Channel<DuiLegacyWork>,
     output: std.sync.Channel<DuiLegacyReply>, now: u64) -> bool
-    needs { crypto.Crypto, std.sys.Fs, std.sys.Random, std.sys.Clock, DuiLegacyBridge } {
+    needs { DuiLegacyBridge } {
     let changed = false
     if running.len() > 0 {
         let want = dui_legacy_wanted(s, running)
@@ -193,7 +186,7 @@ priv fn dui_legacy_worker(input: std.sync.Channel<DuiLegacyWork>, output: std.sy
         let res = try {
             provide { DuiLegacyEnv, DuiLegacyOutput, std.sys.Poll.Live } {
                 let sk = deadbolt.hx_decode_32(req.key)?
-                deadbolt.lgn_run(req.dir, pw.view_of(), sk, relay, 0u64, true, true)?
+                deadbolt.lgn_run_staged(req.dir, pw.view_of(), sk, relay, 0u64, true, true)?
             }
         }
         pw.zeroize()

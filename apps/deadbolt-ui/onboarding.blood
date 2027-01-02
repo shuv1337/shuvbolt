@@ -186,7 +186,7 @@ priv fn dui_exec_recover(mut s: AppState) needs { crypto.Crypto, deadbolt.VoKdfP
 }
 
 priv fn dui_copy_recovery(mut s: AppState, key: bool) {
-    if s.modal != .Recovery || s.form.hidden || s.form.words.len() != 24 { return }
+    if s.modal != .Recovery || s.form.hidden || (!key && s.form.words.len() != 24) { return }
     if key {
         let hex = s.form.secret_key.clone()
         let _ = dui_queue_copy(mut s, move hex, true)
@@ -236,6 +236,7 @@ priv fn dui_switch_new(mut s: AppState, name: str, path: str) needs { crypto.Cry
 
 priv fn dui_open_created(mut s: AppState) needs { crypto.Crypto, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     if s.modal != .Recovery || !s.form.saved || s.form.hidden || s.is_demo { return }
+    let merge_commit = s.form.merge_commit
     let created = move s.form.created
     s.form.created = .None
     let name = s.form.name.value.clone()
@@ -243,25 +244,51 @@ priv fn dui_open_created(mut s: AppState) needs { crypto.Crypto, std.sys.Env, st
     let error = s.form.open_error.clone()
     let recovered = s.form.recovered
     let key = s.form.secret_key.clone()
-    let queue = move s.legacy_queue
-    s.legacy_queue = []
     let legacy = s.form.legacy
+    let queue: Vec<DuiLegacyVault> = if legacy {
+        let q = move s.legacy_queue
+        s.legacy_queue = []
+        q
+    } else {
+        dui_clear_legacy_queue(mut s)
+        []
+    }
     let old_pw = move s.merge.password
     s.merge.password = ""
+    if merge_commit {
+        dui_clear_modal(mut s)
+        dui_wipe_session(mut s)
+        dui_wipe_state_sk(mut s)
+        let res: Result<deadbolt.LaSession, str> = try {
+            if deadbolt.lgm_has_staged(dir) { deadbolt.lgm_commit_staged(dir)? }
+            .Ok(deadbolt.la_unlock(dir, old_pw, key)?)
+        } catch { e => .Err(deadbolt.la_err_text(e)) }
+        dui_finish_unlock(mut s, dir, move res)
+        if !s.locked {
+            let _ = dui_remember_sk(mut s, dir, key)
+            dui_legacy_arm(mut s, dir, old_pw, key)
+            dui_push_activity(mut s, "Devices", "Merged with your other device", true)
+            dui_explain(mut s, "Merged with your other device")
+        }
+        return
+    }
     dui_switch_new(mut s, name, dir)
-    let _ = dui_remember_sk(mut s, dir, key)
     if created is .Some(sess) {
         dui_finish_unlock(mut s, dir, .Ok(move sess))
-        if !s.locked { dui_explain(mut s, if recovered { "Vault recovered" } else if queue.len() > 0 || s.form.legacy { "Vault brought over" } else { "Vault created" }) }
-        if legacy { dui_legacy_arm(mut s, dir, old_pw, key) }
+        if !s.locked {
+            let _ = dui_remember_sk(mut s, dir, key)
+            dui_explain(mut s, if recovered { "Vault recovered" } else if queue.len() > 0 || legacy { "Vault brought over" } else { "Vault created" })
+            if legacy { dui_legacy_arm(mut s, dir, old_pw, key) }
+        }
     } else { s.unlock_error = move error }
-    dui_next_legacy(mut s, move queue)
+    if legacy { dui_next_legacy(mut s, move queue) }
 }
 
 priv fn dui_recovery_dialog(p: DuiPalette, s: AppState, mut v: ui.View<Msg>) {
     let joined = s.form.words.is_empty()
     dui_dialog_title(p, mut v, if joined { "Save your secret key" } else { "Save your recovery key" },
         if s.is_demo { "Demo only. These sample words and key won’t unlock a real vault." }
+        else if s.form.merge_commit { "Merged with your other device. Save this new secret key before switching — your old secret key won’t open this vault afterward." }
         else if joined { "This device is paired and remembers this key. Keep a copy to add another device or recover." }
         else if s.form.legacy { "For “${s.form.name.value}”, brought over from the old app. Keep these words in order and the secret key somewhere safe." }
         else { "Keep these words in order and the secret key somewhere safe." })

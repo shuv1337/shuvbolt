@@ -78,17 +78,18 @@ test "duit_brought_over_vault_arms_the_background_merge" {
                 .Ok(work) => work.dir == dir && work.key == key && work.password == "fixture-alpha-pass"
                 .Err(_) => false
             }
-            // The worker reports a join: the new key is kept now, the reopen waits for the sheet.
+            // The worker reports a staged join: original key stays active until user confirms on the recovery sheet.
             let other = "ab".repeat(32)
             DuiLegacyBridge.publish_secret(other)
             assert !dui_legacy_pump(mut st, mut running, input, output, 0u64)
-            assert st.merge.joined == other && st.merge.key == other && dui_state_sk_hex(st, dir) == other
+            assert st.merge.joined == other && st.merge.key == key && dui_state_sk_hex(st, dir) == key
             assert !(std.sys.Fs.exists("$dir/device.sk") ?? false)
             assert st.modal == .Recovery && !st.locked
 
-            // Lock cancels the worker and forgets the merge secrets.
+            // Lock cancels the worker and forgets the merge secrets and queued recovery sheets.
             duit_dispatch(mut w, mut st, .Lock)
             assert st.locked && st.merge.dir == "" && st.merge.password == "" && st.merge.joined == ""
+            assert st.legacy_queue.is_empty()
             let _ = dui_legacy_pump(mut st, mut running, input, output, 0u64)
             assert DuiLegacyBridge.cancelled() && running == dir
             let _ = output.send(DuiLegacyReply { dir: dir.clone() })
@@ -109,6 +110,89 @@ test "duit_brought_over_vault_arms_the_background_merge" {
             assert !fresh.locked && fresh.merge.dir == ""
             dui_wipe_session(mut fresh)
             dui_wipe_session(mut st)
+        }
+    }
+}
+
+test "duit_lock_clears_legacy_queue_and_merge_requires_replacement_key_confirmation" {
+    let files = provide { std.sys.Host } { duit_legacy_files()? }
+    provide { crypto.Unaudited } {
+        provide {
+            std.sys.Fs = std.sys.MemFs,
+            std.sys.Stdio.Capture,
+            std.sys.Env.Test,
+            std.sys.Clock.Test,
+            std.sys.Random = duit_DetRandom,
+            DuiLegacyMemory,
+            deadbolt.VoKdfFast,
+        } {
+            std.sys.Clock.TestControl.advance(std.time.nanos(1_700_000_000_000_000_000))
+            std.sys.Env.TestControl.set("HOME", "/home")
+            std.sys.Env.TestControl.set("DEADBOLT_REGISTRY", "/reg/vaults.dbv")
+            std.sys.Env.TestControl.set(deadbolt.LGO_HOME_ENV, "/old")
+            duit_legacy_copy(files.view_of(), "/old")?
+
+            let st = dui_startup_state(.None, false)
+            defer dui_lock_state(mut st)
+            let w = ui.Scene.open<Msg>(2048u64, DUIT_W, DUIT_H)
+            w.prefer(.Instant)
+
+            // 1. P1: Lock during multi-vault import clears legacy_queue; creating a new vault
+            // on the welcome screen must never drain another vault's queued recovery sheet.
+            duit_dispatch(mut w, mut st, .OpenModal { modal: .Legacy })
+            duit_dispatch(mut w, mut st, .FormChanged { field: .Password, change: duit_commit_change("fixture-alpha-pass") })
+            duit_dispatch(mut w, mut st, .ImportLegacy)
+            assert st.modal == .Recovery && st.legacy_queue.len() == 1
+            let dir = st.form.path.value.clone()
+            let old_key = st.form.secret_key.clone()
+            duit_dispatch(mut w, mut st, .Lock)
+            assert st.locked && st.modal == .None && st.legacy_queue.is_empty()
+
+            duit_dispatch(mut w, mut st, .OpenModal { modal: .CreateVault })
+            duit_fill(mut st, .Name, "brand-new")
+            duit_fill(mut st, .Path, "/home/brand-new")
+            duit_fill(mut st, .Password, "fresh-pass-99")
+            duit_fill(mut st, .Confirm, "fresh-pass-99")
+            duit_dispatch(mut w, mut st, .CreateVault)
+            assert st.modal == .Recovery && !st.form.legacy
+            duit_dispatch(mut w, mut st, .SavedRecovery)
+            duit_dispatch(mut w, mut st, .OpenVault)
+            assert !st.locked && st.modal == .None && st.legacy_queue.is_empty()
+
+            // 2. P2: Staged background merge surfaces replacement secret key for explicit user
+            // confirmation before swapping `<dir>` on disk; lock before confirm never strands `<dir>`.
+            let m = dui_load_state_from_vault(dir)
+            defer dui_lock_state(mut m)
+            dui_exec_unlock(mut m, dir, "fixture-alpha-pass", old_key)
+            assert !m.locked && m.merge.dir == dir
+            let staged_dir = "$dir.joining"
+            let staged = deadbolt.vo_init_headless(staged_dir, deadbolt.hx_str_to_vec("fixture-alpha-pass"))?
+            let new_key = staged.secret_key_hex.clone()
+            assert new_key != old_key
+
+            dui_legacy_joined(mut m, new_key)
+            assert dui_legacy_reopen(mut m)
+            assert m.modal == .Recovery && m.form.merge_commit && m.form.secret_key == new_key
+            // Locking before confirmation leaves `<dir>` untouched so `old_key` still unlocks it.
+            duit_dispatch(mut w, mut m, .Lock)
+            assert m.locked && m.modal == .None && deadbolt.lgm_has_staged(dir)
+            let still_old = deadbolt.la_unlock(dir, "fixture-alpha-pass", old_key)?
+            deadbolt.la_wipe(mut still_old)
+
+            // Re-unlock, trigger replacement-key confirmation, and explicitly confirm swap.
+            dui_exec_unlock(mut m, dir, "fixture-alpha-pass", old_key)
+            dui_legacy_joined(mut m, new_key)
+            assert dui_legacy_reopen(mut m)
+            assert m.modal == .Recovery && m.form.merge_commit && m.form.secret_key == new_key
+            duit_dispatch(mut w, mut m, .SavedRecovery)
+            duit_dispatch(mut w, mut m, .OpenVault)
+            assert !m.locked && m.modal == .None && !deadbolt.lgm_has_staged(dir)
+            assert dui_state_sk_hex(m, dir) == new_key
+            // Lock and re-unlock with the confirmed replacement key succeeds.
+            duit_dispatch(mut w, mut m, .Lock)
+            assert m.locked && !m.sk_saved
+            let merged_ok = deadbolt.la_unlock(dir, "fixture-alpha-pass", new_key)?
+            deadbolt.la_wipe(mut merged_ok)
         }
     }
 }

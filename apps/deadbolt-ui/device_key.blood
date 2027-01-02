@@ -42,9 +42,10 @@ priv fn dui_state_sk_hex(s: AppState, vault_dir: str) -> str {
     deadbolt.hx_encode(s.remembered_sk)
 }
 
-/// Decodes and caches `sk` strictly in volatile-zeroizable process memory on `s` (never on disk),
-/// purging any legacy plaintext `<vault>/device.sk` file if one exists.
-priv fn dui_remember_sk(mut s: AppState, vault_dir: str, sk: str) -> bool needs { std.sys.Fs } {
+/// Decodes and caches `sk` strictly in volatile-zeroizable process memory on `s` (never on disk).
+/// Does not delete `<vault>/device.sk`; legacy file cleanup happens only after a session is
+/// accepted and refreshed in `dui_finish_unlock` (or on explicit `dui_forget_sk`).
+priv fn dui_remember_sk(mut s: AppState, vault_dir: str, sk: str) -> bool {
     let clean = dui_trim_slash(vault_dir)
     let key = deadbolt.hx_trim_line(sk)
     if clean.len() == 0 || !dui_sk_valid(key) { return false }
@@ -53,7 +54,6 @@ priv fn dui_remember_sk(mut s: AppState, vault_dir: str, sk: str) -> bool needs 
     s.remembered_sk = decoded
     s.remembered_sk_dir = clean
     s.sk_saved = true
-    dui_purge_legacy_sk_file(vault_dir)
     true
 }
 

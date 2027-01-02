@@ -105,6 +105,7 @@ priv fn dui_lock_state(mut s: AppState) {
     dui_wipe_session(mut s)
     dui_wipe_state_sk(mut s)
     dui_legacy_disarm(mut s)
+    dui_clear_legacy_queue(mut s)
     dui_reset_sync(mut s)
     s.locked = true
     s.focus_passphrase = true
@@ -356,7 +357,6 @@ priv fn dui_finish_unlock(mut s: AppState, vault_dir: str, move res: Result<dead
         }
         .Ok(sess) => {
             dui_wipe_session(mut s)
-            dui_purge_legacy_sk_file(vault_dir)
             dui_load_settings(mut s, vault_dir)
             s.touch.enrolled = deadbolt.la_touchid_has(vault_dir)
             s.touch.checked = false
@@ -372,6 +372,7 @@ priv fn dui_finish_unlock(mut s: AppState, vault_dir: str, move res: Result<dead
             match dui_refresh_real_items(mut s, .None) {
                 .Ok(_) => {
                     s.locked = false
+                    dui_purge_legacy_sk_file(vault_dir)
                     s.focus_search = s.items.len() > 0
                     s.unlock_error = ""
                     s.status_toast = ""

@@ -182,12 +182,12 @@ pub fn pair_cancel(mut s: State) {
 
 priv fn pair_done(mut s: State, p: Paired, mut c: web.Cmds<Msg>) {
     s.pair = Pairing {}
-    s.saved_secret = p.secret_key.clone()
+    s.saved_secret = ""
     s.vault_name = if s.create_name.trim().is_empty() { "Personal" } else { s.create_name.trim() }
     let j = Jo.new()
-    j.s(KEY_SECRET, p.secret_key)
     j.s(KEY_VAULT_NAME, s.vault_name)
     ask_set(mut c, "local", j.done(), "save.local")
+    ask_remove(mut c, "local", [KEY_SECRET], "local.clear_secret")
     persist(mut s, mut c)
     let u = Unlocked { unlock_key: p.unlock_key.clone() }
     enter_main(mut s, u, mut c)

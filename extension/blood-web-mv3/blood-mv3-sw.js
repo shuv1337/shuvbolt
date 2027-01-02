@@ -65,6 +65,7 @@ const lockNow = () => chrome.storage.session.get("bw.lock_keys")
     const keys = String(got["bw.lock_keys"] || "").split(",").filter(Boolean);
     return chrome.storage.session.remove([...keys, "bw.lock_at", "bw.lock_keys"]);
   })
+  .then(() => chrome.storage.local.remove("secret_key"))
   .then(() => chrome.alarms.clear(LOCK_ALARM))
   .catch(() => {});
 
