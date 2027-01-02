@@ -4,13 +4,41 @@
 // from the sender, never from the page. Badges the tab and opens the popup for WebAuthn calls.
 const KEY = (tabId) => "bw.capture." + tabId;
 const WEBAUTHN = (tabId) => "bw.webauthn." + tabId;
+const KEY_ARCHIVE = "archive";
+const KEY_WEBAUTHN_ROLLBACK = "webauthn_rollback";
 
 // Content scripts never read storage: keep chrome.storage.local (sealed vault, device secret
 // key) out of reach of web renderer processes (Chrome 139+; older Chrome keeps the default).
 const trustedOnly = () => chrome.storage.local.setAccessLevel?.({ accessLevel: "TRUSTED_CONTEXTS" }).catch(() => {});
 trustedOnly();
 chrome.runtime.onInstalled.addListener(trustedOnly);
-chrome.runtime.onStartup.addListener(trustedOnly);
+
+// Startup reconciliation: if a previous popup closed/crashed with an unresolved WebAuthn rollback
+// marker, restore `archive` from `webauthn_rollback` before removing the marker.
+const reconcileWebAuthnRollback = () => chrome.storage.local.get(KEY_WEBAUTHN_ROLLBACK)
+  .then((got) => {
+    const snap = got[KEY_WEBAUTHN_ROLLBACK];
+    if (typeof snap !== "string" || !snap) return;
+    return chrome.storage.local.set({ [KEY_ARCHIVE]: snap })
+      .then(() => chrome.storage.local.remove(KEY_WEBAUTHN_ROLLBACK));
+  })
+  .catch(() => {});
+
+chrome.runtime.onStartup.addListener(() => {
+  trustedOnly();
+  reconcileWebAuthnRollback();
+});
+
+// Per-tab FIFO queue serializing WebAuthn session mutations (new request, cancel, keyed clear)
+// so concurrent callbacks for `(tabId, callId)` cannot interleave or clobber a newer request.
+const tabQueues = new Map();
+function enqueueTab(tabId, fn) {
+  const prev = tabQueues.get(tabId) || Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  const tail = next.finally(() => { if (tabQueues.get(tabId) === tail) tabQueues.delete(tabId); });
+  tabQueues.set(tabId, tail);
+  return next;
+}
 
 // The document's real origin is sender.origin; a sandboxed page (CSP sandbox) on victim.com has
 // URL https://victim.com/... but origin "null", and must not be credited with victim.com.
@@ -24,6 +52,35 @@ function topFrame(sender) {
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, send) => {
+  // Conditional WebAuthn cleanup from extension pages (popup), keyed strictly by (tabId, callId).
+  if (msg && sender.id === chrome.runtime.id && !sender.tab && msg.bw === "webauthn.clear") {
+    const { tabId, callId, clearSession, clearBadge } = msg;
+    if (typeof tabId !== "number" || typeof callId !== "number") {
+      send({ cleared: false });
+      return false;
+    }
+    enqueueTab(tabId, async () => {
+      const key = WEBAUTHN(tabId);
+      const got = await chrome.storage.session.get(key);
+      const cur = got[key];
+      if (cur && cur.id !== callId) return { cleared: false, activeCallId: cur.id };
+      let cleared = false;
+      if (clearSession && cur && cur.id === callId) {
+        await chrome.storage.session.remove(key);
+        cleared = true;
+      }
+      if (clearBadge) {
+        const badge = cur ? "key" : await chrome.action.getBadgeText({ tabId }).catch(() => "");
+        if ((cur && cur.id === callId) || (!cur && badge === "key")) {
+          await chrome.action.setBadgeText({ tabId, text: "" });
+          cleared = true;
+        }
+      }
+      return { cleared };
+    }).then((r) => send(r), () => send({ cleared: false }));
+    return true;
+  }
+
   const at = msg && topFrame(sender);
   if (!at) return false;
   if (msg.bw === "capture" && Array.isArray(msg.fields)) {
@@ -33,14 +90,31 @@ chrome.runtime.onMessage.addListener((msg, sender, send) => {
       .catch(() => {});
   } else if (msg.bw === "webauthn" && typeof msg.id === "number" && (msg.kind === "create" || msg.kind === "get")) {
     const ask = { id: msg.id, kind: msg.kind, origin: at.origin, ts: Date.now(), options: msg.options || {} };
-    chrome.storage.session.set({ [WEBAUTHN(at.tab)]: ask })
-      .then(() => chrome.action.setBadgeText({ tabId: at.tab, text: "key" }))
-      .then(() => chrome.action.openPopup({ windowId: sender.tab.windowId }).catch(() => {}))
-      .then(() => send({ queued: true }), () => send({ fallback: true }));
+    enqueueTab(at.tab, async () => {
+      const key = WEBAUTHN(at.tab);
+      const prev = (await chrome.storage.session.get(key))[key];
+      await chrome.storage.session.set({ [key]: ask });
+      if (prev && typeof prev.id === "number" && prev.id !== msg.id) {
+        chrome.tabs.sendMessage(at.tab, {
+          bw: "webauthn.reply",
+          id: prev.id,
+          origin: prev.origin,
+          ok: false,
+          error: { name: "AbortError", message: "Superseded by a newer WebAuthn request" },
+        }, { frameId: 0 }).catch(() => {});
+      }
+      await chrome.action.setBadgeText({ tabId: at.tab, text: "key" });
+      await chrome.action.openPopup({ windowId: sender.tab.windowId }).catch(() => {});
+    }).then(() => send({ queued: true }), () => send({ fallback: true }));
     return true;
-  } else if (msg.bw === "webauthn.cancel") {
-    chrome.storage.session.get(WEBAUTHN(at.tab)).then((got) => {
-      if (got[WEBAUTHN(at.tab)]?.id === msg.id) return chrome.storage.session.remove(WEBAUTHN(at.tab)).then(() => chrome.action.setBadgeText({ tabId: at.tab, text: "" }));
+  } else if (msg.bw === "webauthn.cancel" && typeof msg.id === "number") {
+    enqueueTab(at.tab, async () => {
+      const key = WEBAUTHN(at.tab);
+      const got = await chrome.storage.session.get(key);
+      if (got[key]?.id === msg.id) {
+        await chrome.storage.session.remove(key);
+        await chrome.action.setBadgeText({ tabId: at.tab, text: "" });
+      }
     }).catch(() => {});
   }
   return false;
@@ -54,7 +128,9 @@ chrome.tabs.onUpdated.addListener((tabId, info) => {
     .catch(() => {});
 });
 
-chrome.tabs.onRemoved.addListener((tabId) => { chrome.storage.session.remove([KEY(tabId), WEBAUTHN(tabId)]).catch(() => {}); });
+chrome.tabs.onRemoved.addListener((tabId) => {
+  enqueueTab(tabId, () => chrome.storage.session.remove([KEY(tabId), WEBAUTHN(tabId)])).catch(() => {});
+});
 
 // Auto-lock: an extension page that writes session keys `bw.lock_at` (epoch ms) and `bw.lock_keys`
 // (comma-separated session keys) gets those keys removed at that time, or as soon as the OS

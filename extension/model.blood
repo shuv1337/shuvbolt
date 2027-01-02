@@ -101,6 +101,14 @@ pub struct Pairing {
     pub status: str = ""
 }
 
+/// An in-flight non-WebAuthn `KEY_ARCHIVE` write awaiting `chrome.storage.local.set` ack.
+@derive(Eq, Show, Default)
+pub struct PendingLocalSave {
+    pub seq: u64 = 0u64
+    pub tag: str = ""
+    pub archive: str = ""
+}
+
 pub struct State {
     pub screen: Screen = .Loading
     pub tab: Tab = .Items
@@ -119,6 +127,7 @@ pub struct State {
 
     // Session (chrome.storage.session) and decrypted view.
     pub key: str = ""
+    pub user_verified: bool = false
     pub vault_id: str = ""
     pub device_id: str = ""
     pub items: Vec<ItemRow> = []
@@ -156,6 +165,22 @@ pub struct State {
     pub fill: PendingFill = PendingFill {}
     pub pair: Pairing = Pairing {}
     pub webauthn: WebAuthnAsk = WebAuthnAsk {}
+    pub pending_webauthn: PendingWebAuthn = PendingWebAuthn {}
+    pub cancelled_webauthn_tags: Vec<str> = []
+    pub archive_write_seq: u64 = 0u64
+    pub archive_acked_seq: u64 = 0u64
+    pub pending_local_saves: Vec<PendingLocalSave> = []
+    /// Known-good pre-mutation archive retained durably under `KEY_WEBAUTHN_ROLLBACK` until a
+    /// restore or newer confirmed WebAuthn save succeeds.
+    pub rollback_archive: str = ""
+    /// True once a cancelled WebAuthn write (or startup rollback marker) is known to require
+    /// restoring `rollback_archive` into `KEY_ARCHIVE`.
+    pub rollback_dirty: bool = false
+    /// Non-empty while a `SaveRestore` of `rollback_archive` -> `KEY_ARCHIVE` is in flight.
+    pub pending_restore_tag: str = ""
+    pub pending_restore_seq: u64 = 0u64
+    pub pending_restore_archive: str = ""
+    pub boot_reconciling: bool = false
     pub passkeys: Vec<PasskeyRow> = []
 
     // Relay socket and sync pump (`net.blood`).

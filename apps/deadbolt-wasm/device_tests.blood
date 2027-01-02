@@ -334,3 +334,92 @@ test "dbwt_device_change_passphrase_locks_on_post_rename_sync_dir_fault" {
         assert dbw_device_free_impl(h) == DBW_OK
     }
 }
+
+priv fn dbwt_auth_flags(v: std.json.Value) -> u8 {
+    let b64 = dbwt_str(v, "authenticator_data")
+    let raw = match db_crypto.base64url_decode(b64) { .Some { value } => value, .None => [] }
+    assert raw.len() >= 37u64
+    raw[32u64]
+}
+
+test "passkey UV enforcement: interactive unlock vs cached session resume (WebAuthn 7.2)" {
+    provide { crypto.Unaudited } {
+        let h = dbw_device_new_impl(0u32)
+        assert h != 0u64
+        let cr = dbwt_call(h, "{\"op\":\"create\",\"password\":\"pw-uv\",\"entropy\":\"$DBWT_ENT\",\"now_ms\":1700000000000}")
+        assert dbwt_ok(cr)
+        let sk = dbwt_str(cr, "secret_key")
+        let uk = dbwt_str(cr, "unlock_key")
+        assert std.text.contains(dbwt_raw(h, "{\"op\":\"status\"}"), "\"user_verified\":true")
+
+        // Interactive create session: user_verification=required sets UV=true (0x04) and UP=true (0x01).
+        let reg1 = dbwt_call(h, "{\"op\":\"passkey_register\",\"origin\":\"https://github.com\",\"rp_name\":\"GitHub\",\"user_id\":\"dXNlci0x\",\"user_name\":\"ada\",\"challenge\":\"Y2hhbGxlbmdlLTAxMjM0NTY3ODk\",\"user_verification\":\"required\"}")
+        assert dbwt_ok(reg1)
+        let id1 = dbwt_str(reg1, "id")
+        let f_reg1 = dbwt_auth_flags(reg1)
+        assert (f_reg1 & 0x01u8) != 0u8 && (f_reg1 & 0x04u8) != 0u8
+
+        let asrt1 = dbwt_call(h, "{\"op\":\"passkey_assert\",\"origin\":\"https://github.com\",\"challenge\":\"Y2hhbGxlbmdlLTAxMjM0NTY3ODk\",\"id\":\"$id1\",\"user_verification\":\"required\"}")
+        assert dbwt_ok(asrt1)
+        let f_asrt1 = dbwt_auth_flags(asrt1)
+        assert (f_asrt1 & 0x01u8) != 0u8 && (f_asrt1 & 0x04u8) != 0u8
+
+        // Save vault and resume in a fresh device using ONLY cached unlock_key (no fresh UV).
+        let arc = dbwt_str(dbwt_call(h, "{\"op\":\"save\"}"), "archive")
+        assert dbw_device_free_impl(h) == DBW_OK
+
+        let h2 = dbw_device_new_impl(0u32)
+        assert dbwt_ok(dbwt_call(h2, "{\"op\":\"load\",\"archive\":\"$arc\",\"entropy\":\"$DBWT_ENT\",\"now_ms\":1700000005000}"))
+        let res_u = dbwt_raw(h2, "{\"op\":\"unlock\",\"unlock_key\":\"$uk\"}")
+        assert std.text.contains(res_u, "\"ok\":true") && std.text.contains(res_u, "\"user_verified\":false")
+
+        // On session-resumed unlock: user_verification=required MUST be rejected with zero mutation.
+        let rej_reg = dbwt_call(h2, "{\"op\":\"passkey_register\",\"origin\":\"https://github.com\",\"rp_name\":\"GitHub\",\"user_id\":\"dXNlci0y\",\"user_name\":\"bob\",\"challenge\":\"Y2hhbGxlbmdlLTAxMjM0NTY3ODk\",\"user_verification\":\"required\"}")
+        assert !dbwt_ok(rej_reg)
+        assert dbwt_len(dbwt_call(h2, "{\"op\":\"passkey_list\",\"origin\":\"https://github.com\"}"), "passkeys") == 1u64
+
+        let rej_asrt = dbwt_call(h2, "{\"op\":\"passkey_assert\",\"origin\":\"https://github.com\",\"challenge\":\"Y2hhbGxlbmdlLTAxMjM0NTY3ODk\",\"id\":\"$id1\",\"user_verification\":\"required\"}")
+        assert !dbwt_ok(rej_asrt)
+        assert std.text.contains(dbwt_raw(h2, "{\"op\":\"item_get\",\"id\":\"$id1\"}"), "\"name\":\"sign_count\",\"value\":\"1\"")
+
+        // On session-resumed unlock: preferred and discouraged succeed with UV=false (0x04 == 0), UP=true.
+        let reg_pref = dbwt_call(h2, "{\"op\":\"passkey_register\",\"origin\":\"https://github.com\",\"rp_name\":\"GitHub\",\"user_id\":\"dXNlci0y\",\"user_name\":\"bob\",\"challenge\":\"Y2hhbGxlbmdlLTAxMjM0NTY3ODk\",\"user_verification\":\"preferred\"}")
+        assert dbwt_ok(reg_pref)
+        let f_rp = dbwt_auth_flags(reg_pref)
+        assert (f_rp & 0x01u8) != 0u8 && (f_rp & 0x04u8) == 0u8
+
+        let reg_disc = dbwt_call(h2, "{\"op\":\"passkey_register\",\"origin\":\"https://github.com\",\"rp_name\":\"GitHub\",\"user_id\":\"dXNlci0z\",\"user_name\":\"carol\",\"challenge\":\"Y2hhbGxlbmdlLTAxMjM0NTY3ODk\",\"user_verification\":\"discouraged\"}")
+        assert dbwt_ok(reg_disc)
+        let f_rd = dbwt_auth_flags(reg_disc)
+        assert (f_rd & 0x01u8) != 0u8 && (f_rd & 0x04u8) == 0u8
+
+        let asrt_pref = dbwt_call(h2, "{\"op\":\"passkey_assert\",\"origin\":\"https://github.com\",\"challenge\":\"Y2hhbGxlbmdlLTAxMjM0NTY3ODk\",\"id\":\"$id1\",\"user_verification\":\"preferred\"}")
+        assert dbwt_ok(asrt_pref)
+        let f_ap = dbwt_auth_flags(asrt_pref)
+        assert (f_ap & 0x01u8) != 0u8 && (f_ap & 0x04u8) == 0u8
+
+        let asrt_disc = dbwt_call(h2, "{\"op\":\"passkey_assert\",\"origin\":\"https://github.com\",\"challenge\":\"Y2hhbGxlbmdlLTAxMjM0NTY3ODk\",\"id\":\"$id1\",\"user_verification\":\"discouraged\"}")
+        assert dbwt_ok(asrt_disc)
+        let f_ad = dbwt_auth_flags(asrt_disc)
+        assert (f_ad & 0x01u8) != 0u8 && (f_ad & 0x04u8) == 0u8
+
+        // Invalid user_verification value rejected.
+        assert !dbwt_ok(dbwt_call(h2, "{\"op\":\"passkey_assert\",\"origin\":\"https://github.com\",\"challenge\":\"Y2hhbGxlbmdlLTAxMjM0NTY3ODk\",\"id\":\"$id1\",\"user_verification\":\"always\"}"))
+
+        // Challenges > 1KB (e.g. 2048 B) work up to DBW_PK_MAX_CHALLENGE; > 8192 chars rejected.
+        let long_raw: Vec<u8> = Vec.with_capacity<u8>(2048u64)
+        for _i in 0u64..2048u64 { long_raw.push(0x42u8) }
+        let long_chal = db_crypto.base64url_encode(long_raw.view_of())
+        assert long_chal.len() > 1366u64 && long_chal.len() <= 8192u64
+        assert dbwt_ok(dbwt_call(h2, "{\"op\":\"passkey_assert\",\"origin\":\"https://github.com\",\"challenge\":\"$long_chal\",\"id\":\"$id1\",\"user_verification\":\"preferred\"}"))
+
+        // Interactive passphrase+secret_key unlock restores UV=true.
+        let re_u = dbwt_raw(h2, "{\"op\":\"unlock\",\"password\":\"pw-uv\",\"secret_key\":\"$sk\"}")
+        assert std.text.contains(re_u, "\"ok\":true") && std.text.contains(re_u, "\"user_verified\":true")
+        let asrt_uv = dbwt_call(h2, "{\"op\":\"passkey_assert\",\"origin\":\"https://github.com\",\"challenge\":\"Y2hhbGxlbmdlLTAxMjM0NTY3ODk\",\"id\":\"$id1\",\"user_verification\":\"required\"}")
+        assert dbwt_ok(asrt_uv)
+        let f_uv = dbwt_auth_flags(asrt_uv)
+        assert (f_uv & 0x01u8) != 0u8 && (f_uv & 0x04u8) != 0u8
+        assert dbw_device_free_impl(h2) == DBW_OK
+    }
+}

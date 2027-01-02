@@ -54,11 +54,28 @@
       case "badge":
         await chrome.action.setBadgeText({ tabId: req.tab, text: req.text });
         return {};
+      case "webauthn.clear_session":
+        return (await chrome.runtime.sendMessage({
+          bw: "webauthn.clear", tabId: req.tab, callId: req.call_id, clearSession: true, clearBadge: false,
+        })) ?? { cleared: false };
+      case "webauthn.clear_badge":
+        return (await chrome.runtime.sendMessage({
+          bw: "webauthn.clear", tabId: req.tab, callId: req.call_id, clearSession: false, clearBadge: true,
+        })) ?? { cleared: false };
       case "rtc":
         await rtc(req.cmd);
         return {};
       case "close":
-        setTimeout(() => window.close(), req.delay ?? 0);
+        setTimeout(async () => {
+          if (typeof req.tab === "number" && typeof req.call_id === "number") {
+            try {
+              const key = "bw.webauthn." + req.tab;
+              const cur = (await chrome.storage.session.get(key))[key];
+              if (cur && cur.id !== req.call_id) return;
+            } catch {}
+          }
+          window.close();
+        }, req.delay ?? 0);
         return {};
       default:
         throw new Error("unknown op " + req.op);

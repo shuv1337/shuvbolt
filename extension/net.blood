@@ -97,7 +97,7 @@ pub fn on_clock(mut s: State, mut c: web.Cmds<Msg>) {
 /// Starts a sync with the vault's other devices, or queues one behind the running one.
 pub fn sync_start(mut s: State, mut c: web.Cmds<Msg>) {
     if s.key.is_empty() { return }
-    if net_busy(s) {
+    if webauthn_busy(s) || net_busy(s) {
         s.sync_again = true
         return
     }
@@ -127,11 +127,15 @@ priv fn on_net_status(mut s: State, move st: NetStatus, mut c: web.Cmds<Msg>) {
         return
     }
     if (merged_more || finished_sync) && !s.key.is_empty() {
-        persist(mut s, mut c)
-        refresh_items(mut s)
-        compute_offer(mut s)
+        if webauthn_busy(s) {
+            s.sync_again = true
+        } else {
+            persist(mut s, mut c)
+            refresh_items(mut s)
+            compute_offer(mut s)
+        }
     }
-    if !net_busy(s) && s.sync_again {
+    if !net_busy(s) && !webauthn_busy(s) && s.sync_again {
         s.sync_again = false
         sync_request(mut s, mut c)
     }
