@@ -198,12 +198,23 @@ priv fn lgo_vault(files: [LgFile], vault: [u8; 32], dev: LgDevice) -> LgVault fa
     }
     let adders = lgk_adders(members, res)
     let state = lgk_scratch(ds, res)
+    let adopted_pack = false
     if lgo_pack(files, dir, vault, keys) is .Some(pk) {
         if lgk_still_valid(res, pk.meta, adders) {
             if lgk_checkpoint(ds, res, pk) is .Some(cp) {
                 let st = lgk_from_pack(ds, res, move pk)
                 if !lgk_disputed(st, res, cp) {
                     state = st
+                    adopted_pack = true
+                }
+            }
+        }
+    }
+    if !adopted_pack {
+        for f in ds {
+            if f.is_cp && !f.has_meta_mac && lgd_counts(res, f) {
+                if !lgk_scratch_covers_cp(ds, res, f) {
+                    fail .Unsupported
                 }
             }
         }

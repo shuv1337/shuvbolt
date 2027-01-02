@@ -251,3 +251,25 @@ priv fn lgk_disputed(st: LgState, res: LgRes, cp: [u8; 32]) -> bool {
     }
     false
 }
+
+/// True iff folding `ds` from genesis covers `cp` itself and every counted `(dev, seq, id)`
+/// pin in `cp.frontier`. When false (e.g. a compacted/late-joiner store whose pre-#317 pack
+/// cannot be adopted without `meta_mac`), folding from scratch would silently omit history.
+priv fn lgk_scratch_covers_cp(ds: [LgData], res: LgRes, cp: LgData) -> bool {
+    let none: Vec<LgStart> = []
+    let chains = lgd_chains(ds, res, none)
+    let .Some(aci) = lgd_chain_of(chains, cp.author) else { return false }
+    if cp.seq >= chains[aci].closures.len() || !lgw_eq(ds[chains[aci].raw[cp.seq]].id, cp.id) {
+        return false
+    }
+    for pin in cp.frontier {
+        if !lgv_counts_data(res, pin.dev, pin.seq) {
+            continue
+        }
+        let .Some(ci) = lgd_chain_of(chains, pin.dev) else { return false }
+        if pin.seq >= chains[ci].closures.len() || !lgw_eq(ds[chains[ci].raw[pin.seq]].id, pin.id) {
+            return false
+        }
+    }
+    true
+}

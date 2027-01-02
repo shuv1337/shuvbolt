@@ -464,3 +464,256 @@ test "corrupt authorized WAL frame fails loud instead of silently dropping histo
         }
     }
 }
+
+/// Builds a valid 0-item `gen-1.pack` whose frontier commits to `(dev, front_seq, front_id)`.
+priv fn lgt_build_pack(
+    vault: [u8; 32],
+    epoch: [u8; 32],
+    k_e: [u8; 32],
+    gen: u64,
+    dev: [u8; 32],
+    front_seq: u64,
+    front_id: [u8; 32],
+) -> Vec<u8> fails { LgError } {
+    // Meta plaintext: domain + empty meta/cards/disputes + 1 frontier + 0 dots/tombs/mheads/adders/seen/epochs + 0 items.
+    let meta: Vec<u8> = std.bytes.of_str("deadbolt/v2 pack meta")
+    meta.push(0u8)
+    lgt_push_u32_be(mut meta, 0u32) // vault meta reg
+    lgt_push_u32_be(mut meta, 0u32) // cards
+    lgt_push_u32_be(mut meta, 0u32) // disputes
+    lgt_push_u32_be(mut meta, 1u32) // frontier len = 1
+    std.Vec.push_bytes(mut meta, dev)
+    lgw_push_u64(mut meta, front_seq)
+    std.Vec.push_bytes(mut meta, front_id)
+    lgt_push_u32_be(mut meta, 1u32) // frontier clock = [(dev, front_seq + 1)]
+    std.Vec.push_bytes(mut meta, dev)
+    lgw_push_u64(mut meta, front_seq + 1u64)
+    lgt_push_u32_be(mut meta, 0u32) // dots
+    lgt_push_u32_be(mut meta, 0u32) // tombs
+    lgt_push_u32_be(mut meta, 0u32) // mheads
+    lgt_push_u32_be(mut meta, 0u32) // adders
+    lgt_push_u32_be(mut meta, 0u32) // seen_by
+    lgt_push_u32_be(mut meta, 1u32) // epochs = [epoch]
+    std.Vec.push_bytes(mut meta, epoch)
+    lgt_push_u32_be(mut meta, 0u32) // item_count = 0
+
+    let index_pt: Vec<u8> = [0u8; 4].to_vec()
+    let meta_rec_len: u64 = 4u64 + 24u64 + meta.len() + 16u64
+    let index_off: u64 = LGP_HDR + meta_rec_len
+    let index_rec_len: u64 = 4u64 + 24u64 + index_pt.len() + 16u64
+    let hdr: Vec<u8> = [0x44u8, 0x42u8, 0x50u8, 0x4bu8, 2u8, 0u8, 0u8, 0u8]
+    std.Vec.push_bytes(mut hdr, vault)
+    for _ in 0u64..40 { hdr.push(0u8) } // pad to offset 80
+    std.Vec.push_bytes(mut hdr, epoch)
+    lgw_push_u64(mut hdr, gen)
+    lgt_push_u32_be(mut hdr, 2u32) // record count = 2 (meta + index)
+    lgw_push_u64(mut hdr, index_off)
+    lgt_push_u32_be(mut hdr, index_rec_len.to_u32())
+    assert hdr.len() == LGP_HDR
+
+    let pid = lgw_hash(hdr)?
+    let km = k_e.to_vec()
+    std.Vec.push_bytes(mut km, vault)
+    std.Vec.push_bytes(mut km, epoch)
+    std.Vec.push_bytes(mut km, pid)
+    let k_pack = lgw_kdf("deadbolt/v2 epoch pack", km)?
+
+    let aad0 = pid.to_vec()
+    lgt_push_u32_be(mut aad0, 0u32)
+    aad0.push(0u8)
+    let s0 = lgt_seal(k_pack, [0x41u8; 24], aad0, meta)?
+    let aad1 = pid.to_vec()
+    lgt_push_u32_be(mut aad1, 1u32)
+    aad1.push(1u8)
+    let s1 = lgt_seal(k_pack, [0x42u8; 24], aad1, index_pt)?
+
+    let out = hdr
+    lgt_push_u32_be(mut out, s0.len().to_u32())
+    std.Vec.push_bytes(mut out, s0)
+    lgt_push_u32_be(mut out, s1.len().to_u32())
+    std.Vec.push_bytes(mut out, s1)
+    let tr = lgw_hash(out)?
+    std.Vec.push_bytes(mut out, tr)
+    out
+}
+
+test "pre-#317 checkpoint with matching pack: full WAL skips pack, compacted WAL fails loud" {
+    provide { crypto.Unaudited } {
+        let seed: [u8; 32] = [0x14u8; 32]
+        let k_e: [u8; 32] = [0x77u8; 32]
+        let pass = b"synthetic-pass"
+        let dev = lgu_keys(seed)?
+        let dev_file = lgt_build_device_file(seed, pass)?
+        let (vault, eid, mem_rec) = lgt_build_genesis_member(dev, k_e)?
+        let item_a: [u8; 16] = [0x0au8; 16]
+        let z32: [u8; 32] = [0u8; 32]
+        let pt0 = lgt_data_payload_put_login(eid, item_a, "Alpha", "v1", [])
+        let (f0_wire, f0_id) = lgt_seal_data_frame(1u8, vault, dev.me, 0u64, z32, eid, k_e, [0x30u8; 24], pt0)?
+        // Matching valid 0-item gen-1.pack whose frontier pins (dev.me, 0, f0_id).
+        let pack_bytes = lgt_build_pack(vault, eid, k_e, 1u64, dev.me, 0u64, f0_id)?
+        let pack_hash = lgw_hash(pack_bytes)?
+        // Sanity: the pack itself opens cleanly with k_e.
+        let _ = lgp_open(pack_bytes, vault, k_e)?
+        // Pre-#317 checkpoint (32-byte state_mac, no meta_mac) committing to pack_bytes.
+        let pt1 = lgt_cp_payload(dev.me, 0u64, f0_id, eid, 32u64, pack_hash, pack_bytes.len())
+        let (f1_wire, f1_id) = lgt_seal_data_frame(2u8, vault, dev.me, 1u64, f0_id, eid, k_e, [0x31u8; 24], pt1)?
+        let pt2 = lgt_data_payload_put_login(eid, [0x0bu8; 16], "Beta", "v2", [LgRef { dev: dev.me, n: 2u64 }])
+        let (f2_wire, _) = lgt_seal_data_frame(1u8, vault, dev.me, 2u64, f1_id, eid, k_e, [0x32u8; 24], pt2)?
+        let vhex = std.enc.hex_str(vault)
+
+        // 1. Full WAL + matching 0-item pack: pre-#317 checkpoint is NOT adopted as pack base,
+        // so scratch fold retains item_a from seq 0 AND item_b from seq 2.
+        let wal_full = lgt_dblg_record(f0_wire)?
+        std.Vec.push_bytes(mut wal_full, lgt_dblg_record(f1_wire)?)
+        std.Vec.push_bytes(mut wal_full, lgt_dblg_record(f2_wire)?)
+        let files_full: Vec<LgFile> = [
+            dev_file.clone(),
+            LgFile { path: "v/$vhex/members.log", bytes: mem_rec.clone() },
+            LgFile { path: "v/$vhex/wal-0.log", bytes: wal_full },
+            LgFile { path: "v/$vhex/gen-1.pack", bytes: pack_bytes.clone() },
+        ]
+        let vaults = lg_open(files_full, pass)?
+        assert vaults.len() == 1u64 && vaults[0u64].items.len() == 2u64
+
+        // 2. Compacted WAL (seq 0 pruned) + matching pre-#317 pack: fails loud with Unsupported
+        // instead of silently omitting pre-checkpoint history!
+        let wal_compacted = lgt_dblg_record(f1_wire)?
+        std.Vec.push_bytes(mut wal_compacted, lgt_dblg_record(f2_wire)?)
+        let files_compacted: Vec<LgFile> = [
+            dev_file,
+            LgFile { path: "v/$vhex/members.log", bytes: mem_rec },
+            LgFile { path: "v/$vhex/wal-0.log", bytes: wal_compacted },
+            LgFile { path: "v/$vhex/gen-1.pack", bytes: pack_bytes },
+        ]
+        let r_compacted = try lg_open(files_compacted, pass)
+        assert match r_compacted {
+            .Err(e) => e == LgError.Unsupported,
+            .Ok(_) => false,
+        }
+    }
+}
+
+test "missing held key for counted authorized frame fails loud, but removed device is exempt" {
+    provide { crypto.Unaudited } {
+        let seed_a: [u8; 32] = [0x15u8; 32]
+        let seed_b: [u8; 32] = [0x16u8; 32]
+        let k_e1: [u8; 32] = [0x81u8; 32]
+        let k_e2: [u8; 32] = [0x82u8; 32]
+        let pass = b"synthetic-pass"
+        let root = lgu_keys([0x01u8; 32])?
+        let dev_a = lgu_keys(seed_a)?
+        let dev_b = lgu_keys(seed_b)?
+        let dev_file_a = lgt_build_device_file(seed_a, pass)?
+        let (vault, eid1, mem_rec_base) = lgt_build_genesis_member(dev_a, k_e1)?
+        let item_a: [u8; 16] = [0x0au8; 16]
+        let z32: [u8; 32] = [0u8; 32]
+        let pt0 = lgt_data_payload_put_login(eid1, item_a, "Pre", "p1", [])
+        let (f0_wire, f0_id) = lgt_seal_data_frame(1u8, vault, dev_a.me, 0u64, z32, eid1, k_e1, [0x50u8; 24], pt0)?
+        let vhex = std.enc.hex_str(vault)
+
+        // 1. Non-removed device with corrupted wrap in members.log (cannot unwrap authorized eid1):
+        // hits missing-held-key fail-loud branch with LgError.Corrupt.
+        let bad_mem = mem_rec_base.clone()
+        // Corrupt the 80-byte wrap inside the second member record (Add+Rewrap to dev_a).
+        let recs = lgf_log_records(bad_mem)?
+        assert recs.len() == 2u64
+        let bad_add = recs[1u64].clone()
+        bad_add[LGF_HDR + 350u64] = bad_add[LGF_HDR + 350u64] ^ 0xffu8
+        let bad_mem_log = lgt_dblg_record(recs[0u64])?
+        std.Vec.push_bytes(mut bad_mem_log, lgt_dblg_record(bad_add)?)
+        let files_nokey: Vec<LgFile> = [
+            dev_file_a.clone(),
+            LgFile { path: "v/$vhex/members.log", bytes: bad_mem_log },
+            LgFile { path: "v/$vhex/wal-0.log", bytes: lgt_dblg_record(f0_wire)? },
+        ]
+        let r_nokey = try lg_open(files_nokey, pass)
+        assert match r_nokey {
+            .Err(e) => e == LgError.Corrupt,
+            .Ok(_) => false,
+        }
+
+        // 2. Removed device exemption: root adds dev_b (seq 2), removes dev_a (seq 3, last_seen=0)
+        // and rotates to eid2 wrapped only to root + dev_b; dev_b writes a counted frame in eid2.
+        // dev_a (removed) does not hold eid2, yet lg_open succeeds with removed == true and item_a intact.
+        let add_a_id = lgf_frame(recs[1u64])?.id
+        // seq 2: root adds dev_b (without rewrap; rotate happens on seq 3)
+        let body2: Vec<u8> = []
+        lgt_push_u32_be(mut body2, 1u32)
+        std.Vec.push_bytes(mut body2, add_a_id)
+        body2.push(1u8) // has op
+        body2.push(1u8) // Add
+        std.Vec.push_bytes(mut body2, dev_b.me)
+        std.Vec.push_bytes(mut body2, dev_b.kem_pk)
+        for _ in 0u64..160 { body2.push(0u8) }
+        body2.push(0u8) // no rewrap
+        body2.push(0u8) // no rotate
+        let (wire2, add_b_id) = lgt_make_frame(0u8, vault, root.me, 2u64, add_a_id, z32, body2)?
+
+        // seq 3: root removes dev_a (last_seen=Some(0), pinned=None, card=None) + rotates to eid2 wrapped to root & dev_b
+        let cmat2 = k_e2.to_vec()
+        std.Vec.push_bytes(mut cmat2, vault)
+        std.Vec.push_bytes(mut cmat2, root.me)
+        lgw_push_u64(mut cmat2, 3u64)
+        let commit2 = lgw_kdf("deadbolt/v2 epoch commit", cmat2)?
+        // Sort wrap recipients ascending by device id.
+        let first_is_root = lgw_lt(root.me, dev_b.me)
+        let to0 = if first_is_root { root.me } else { dev_b.me }
+        let kem0 = if first_is_root { root.kem_pk } else { dev_b.kem_pk }
+        let to1 = if first_is_root { dev_b.me } else { root.me }
+        let kem1 = if first_is_root { dev_b.kem_pk } else { root.kem_pk }
+        // body3 length: deps(4+32) + has_op(1)+op(1)+dev(32)+last_seen(1+8)+pinned(1)+card(1) + has_rot(1)+suite(1)+np(4+32)+commit(32)+nb(4)+nw(4+2*(32+80)) = 383
+        let body3_len: u32 = 383u32
+        let hdr3: Vec<u8> = [0x44u8, 0x42u8, 0x46u8, 0x32u8, 0u8]
+        std.Vec.push_bytes(mut hdr3, vault)
+        std.Vec.push_bytes(mut hdr3, root.me)
+        lgw_push_u64(mut hdr3, 3u64)
+        std.Vec.push_bytes(mut hdr3, add_b_id)
+        std.Vec.push_bytes(mut hdr3, z32)
+        lgt_push_u32_be(mut hdr3, body3_len)
+        let w2_0 = lgt_wrap_key(vault, root.me, 3u64, to0, kem0, [0x23u8; 32], hdr3, k_e2)?
+        let w2_1 = lgt_wrap_key(vault, root.me, 3u64, to1, kem1, [0x24u8; 32], hdr3, k_e2)?
+        let body3: Vec<u8> = []
+        lgt_push_u32_be(mut body3, 1u32)
+        std.Vec.push_bytes(mut body3, add_b_id)
+        body3.push(1u8) // has op
+        body3.push(2u8) // Remove
+        std.Vec.push_bytes(mut body3, dev_a.me)
+        body3.push(1u8) // has last_seen
+        lgw_push_u64(mut body3, 0u64)
+        body3.push(0u8) // no pinned_data
+        body3.push(0u8) // no card
+        body3.push(1u8) // has rotate
+        body3.push(1u8) // suite = X25519Wrap
+        lgt_push_u32_be(mut body3, 1u32) // parents = [eid1]
+        std.Vec.push_bytes(mut body3, eid1)
+        std.Vec.push_bytes(mut body3, commit2)
+        lgt_push_u32_be(mut body3, 0u32) // back = 0
+        lgt_push_u32_be(mut body3, 2u32) // wraps = 2
+        std.Vec.push_bytes(mut body3, to0)
+        std.Vec.push_bytes(mut body3, w2_0)
+        std.Vec.push_bytes(mut body3, to1)
+        std.Vec.push_bytes(mut body3, w2_1)
+        assert body3.len() == body3_len.to_u64()
+        let (wire3, eid2) = lgt_make_frame(0u8, vault, root.me, 3u64, add_b_id, z32, body3)?
+
+        // dev_b writes a counted frame under eid2 (which removed dev_a does not hold).
+        let pt_b = lgt_data_payload_put_login(eid2, [0x0cu8; 16], "AfterRemoval", "p2", [])
+        let (fb_wire, _) = lgt_seal_data_frame(1u8, vault, dev_b.me, 0u64, z32, eid2, k_e2, [0x51u8; 24], pt_b)?
+
+        let mem_rm = mem_rec_base
+        std.Vec.push_bytes(mut mem_rm, lgt_dblg_record(wire2)?)
+        std.Vec.push_bytes(mut mem_rm, lgt_dblg_record(wire3)?)
+        let wal_rm = lgt_dblg_record(f0_wire)?
+        std.Vec.push_bytes(mut wal_rm, lgt_dblg_record(fb_wire)?)
+        let files_rm: Vec<LgFile> = [
+            dev_file_a,
+            LgFile { path: "v/$vhex/members.log", bytes: mem_rm },
+            LgFile { path: "v/$vhex/wal-0.log", bytes: wal_rm },
+        ]
+        let vaults_rm = lg_open(files_rm, pass)?
+        assert vaults_rm.len() == 1u64
+        assert vaults_rm[0u64].removed
+        assert vaults_rm[0u64].items.len() == 1u64
+        assert vaults_rm[0u64].items[0u64].name == "Pre"
+    }
+}

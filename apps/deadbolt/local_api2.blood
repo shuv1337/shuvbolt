@@ -140,7 +140,9 @@ pub fn la_empty_trash(sess: LaSession) -> u64 needs { crypto.Crypto, std.sys.Fs,
     count
 }
 
-/// Permanently deletes trashed items with `updated_at + max_age_secs <= now_secs`; returns count.
+/// Permanently deletes trashed items with `updated_at > LGI_IMPORT_UPDATED_AT` and
+/// `updated_at + max_age_secs <= now_secs` (deterministic imported legacy trash uses sentinel
+/// `updated_at == LGI_IMPORT_UPDATED_AT` and is exempt from age-based auto-purge); returns count.
 pub fn la_purge_expired_trash(
     sess: LaSession, max_age_secs: u64,
 ) -> u64 needs { crypto.Crypto, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { CliError } {
@@ -151,7 +153,7 @@ pub fn la_purge_expired_trash(
     let ids: Vec<str> = []
     for i in 0u64..replay.slots.len() {
         let ov = replay.slots[i].overview
-        if ov.trashed && !ov.deleted && ov.updated_at <= now && now - ov.updated_at >= max_age_secs {
+        if ov.trashed && !ov.deleted && ov.updated_at > LGI_IMPORT_UPDATED_AT && ov.updated_at <= now && now - ov.updated_at >= max_age_secs {
             ids.push(hx_encode(replay.slots[i].item_id))
         }
     }

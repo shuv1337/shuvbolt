@@ -235,18 +235,51 @@ test "legacy synthetic semantic inventory and passkey self-verification" {
             // 3. Passkey #2 (32-byte cred_id, numeric-max sign_count=12).
             lgt_verify_passkey_item(sess, want_pk32_id, "example.org", cred32, pub32, 12u32)?
 
-            // 4. Trashed item preserved as trashed with full detail intact.
+            // 4. Trashed item preserved as trashed with full detail intact AND exempt from auto-purge.
             assert trash[0u64].id_hex == want_trash_id && trash[0u64].title == "Old Bank"
             assert trash[0u64].tags == ["Archive"]
             let td = la_get_item(sess, want_trash_id)?
             assert lgt_detail_field(td, "username") == "ada-old"
             assert lgt_detail_field(td, "password") == "archived-pw"
+            assert la_purge_expired_trash(sess, 2_592_000u64)? == 0u64
+            assert la_purge_expired_trash(sess, 0u64)? == 0u64
+            let trash_after = la_list_trash(sess)?
+            assert trash_after.len() == 1u64 && trash_after[0u64].id_hex == want_trash_id
 
             // 5. Concurrent field conflict preserved.
             let conf_vals = lst_values("/syn", "syn-pw", imp.init.secret_key_hex, want_conf_id, "password")?
             assert conf_vals.len() == 2u64
 
-            // 6. Invalid PKCS#8 (zero scalar) and bad linked-login hex fail loud.
+            // 6. Uppercase / whitespace rp-id is normalized identically in stored rp_id field, DBPK, and origins.
+            let mixed_rp_pk = db_legacy.LgItem {
+                id: [0x65u8; 16], item_type: "passkey", name: "MixedRP", label: "MixedRP",
+                fields: [
+                    db_legacy.LgField {
+                        name: "rp-id",
+                        values: [
+                            db_legacy.LgValue { kind: "text", value: hx_str_to_vec(" Example.COM ") },
+                            db_legacy.LgValue { kind: "text", value: hx_str_to_vec("example.com") },
+                        ],
+                    },
+                    lgt_field("credential-id", "text", db_crypto.base64url_encode(cred16)),
+                    lgt_field("private-key", "secret", lgt_pkcs8_b64(sk16, true)),
+                    lgt_field("user-handle", "text", db_crypto.base64url_encode(b"u")),
+                ],
+                tags: [], favorite: false, deleted: false, password_changed: "",
+            }
+            let (mixed_ov, mixed_dt) = lgi_build_item(vid, mixed_rp_pk)?
+            defer io_wipe_detail(mut mixed_dt)
+            assert mixed_ov.origins == ["https://example.com"]
+            let rp_fi = lgi_find_field(mixed_dt.fields.view_of(), "rp_id")
+            assert rp_fi < mixed_dt.fields.len()
+            assert io_read_mvr_at(mixed_dt.fields[rp_fi].value, 0u64)? == "example.com"
+            let pk_fi = lgi_find_field(mixed_dt.fields.view_of(), "passkey_key")
+            let .Some(mixed_raw) = db_crypto.base64url_decode(io_read_mvr_at(mixed_dt.fields[pk_fi].value, 0u64)?) else { assert false; return () }
+            let mixed_rec = db_vault.pk_decode_record(mixed_raw.view_of())?
+            defer db_vault.pk_wipe_record(mut mixed_rec)
+            assert mixed_rec.rp_id == "example.com"
+
+            // 7. Invalid PKCS#8, bad linked-login hex, and concurrent distinct passkey key/cred_id/rp_id fail loud.
             let bad_pk = db_legacy.LgItem {
                 id: [0x66u8; 16], item_type: "passkey", name: "Bad", label: "Bad",
                 fields: [
@@ -270,6 +303,57 @@ test "legacy synthetic semantic inventory and passkey self-verification" {
                 tags: [], favorite: false, deleted: false, password_changed: "",
             }
             assert (try { lgi_build_item(vid, bad_link)? }) is Result.Err { error: .Corrupt }
+            let conf_sk = db_legacy.LgItem {
+                id: [0x68u8; 16], item_type: "passkey", name: "ConfSK", label: "ConfSK",
+                fields: [
+                    lgt_field("rp-id", "text", "example.com"),
+                    lgt_field("credential-id", "text", db_crypto.base64url_encode(cred16)),
+                    db_legacy.LgField {
+                        name: "private-key",
+                        values: [
+                            db_legacy.LgValue { kind: "secret", value: hx_str_to_vec(lgt_pkcs8_b64(sk16, false)) },
+                            db_legacy.LgValue { kind: "secret", value: hx_str_to_vec(lgt_pkcs8_b64(sk32, false)) },
+                        ],
+                    },
+                    lgt_field("user-handle", "text", db_crypto.base64url_encode(b"u")),
+                ],
+                tags: [], favorite: false, deleted: false, password_changed: "",
+            }
+            assert (try { lgi_build_item(vid, conf_sk)? }) is Result.Err { error: .Corrupt }
+            let conf_cid = db_legacy.LgItem {
+                id: [0x69u8; 16], item_type: "passkey", name: "ConfCID", label: "ConfCID",
+                fields: [
+                    lgt_field("rp-id", "text", "example.com"),
+                    db_legacy.LgField {
+                        name: "credential-id",
+                        values: [
+                            db_legacy.LgValue { kind: "text", value: hx_str_to_vec(db_crypto.base64url_encode(cred16)) },
+                            db_legacy.LgValue { kind: "text", value: hx_str_to_vec(db_crypto.base64url_encode(cred32)) },
+                        ],
+                    },
+                    lgt_field("private-key", "secret", lgt_pkcs8_b64(sk16, false)),
+                    lgt_field("user-handle", "text", db_crypto.base64url_encode(b"u")),
+                ],
+                tags: [], favorite: false, deleted: false, password_changed: "",
+            }
+            assert (try { lgi_build_item(vid, conf_cid)? }) is Result.Err { error: .Corrupt }
+            let conf_rp = db_legacy.LgItem {
+                id: [0x6au8; 16], item_type: "passkey", name: "ConfRP", label: "ConfRP",
+                fields: [
+                    db_legacy.LgField {
+                        name: "rp-id",
+                        values: [
+                            db_legacy.LgValue { kind: "text", value: hx_str_to_vec("example.com") },
+                            db_legacy.LgValue { kind: "text", value: hx_str_to_vec("other.example.com") },
+                        ],
+                    },
+                    lgt_field("credential-id", "text", db_crypto.base64url_encode(cred16)),
+                    lgt_field("private-key", "secret", lgt_pkcs8_b64(sk16, false)),
+                    lgt_field("user-handle", "text", db_crypto.base64url_encode(b"u")),
+                ],
+                tags: [], favorite: false, deleted: false, password_changed: "",
+            }
+            assert (try { lgi_build_item(vid, conf_rp)? }) is Result.Err { error: .Corrupt }
         }
     }
 }

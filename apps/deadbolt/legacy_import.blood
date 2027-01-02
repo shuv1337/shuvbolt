@@ -198,19 +198,50 @@ priv fn lgi_passkey_sign_count(item: db_legacy.LgItem) -> u32 fails { CliError }
     best
 }
 
-priv fn lgi_build_passkey_key(item: db_legacy.LgItem, sign_count: u32) -> (str, str) fails { CliError } {
-    let rp_id: str = std.text.ascii_lower_str(aks_trim_ws(lgi_first_text(item, "rp-id")))
+priv fn lgi_strip_b64_pad(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '=' { end -= 1u64 }
+    s[0u64..end].clone()
+}
+
+/// Returns the single canonical standing value for `field`, failing `.Corrupt` if multiple
+/// distinct standing values (or an empty/invalid-UTF-8 standing value) exist.
+priv fn lgi_unique_field_text(item: db_legacy.LgItem, field: str, lower: bool, strip_pad: bool) -> str fails { CliError } {
+    let have: bool = false
+    let first: str = ""
+    for i in 0u64..item.fields.len() {
+        let f = item.fields[i]
+        if f.name != field { continue }
+        for k in 0u64..f.values.len() {
+            let text: str = try { std.text.from_utf8_slice(f.values[k].value.view_of())? } catch { _ => fail .Corrupt }
+            let norm: str = aks_trim_ws(text)
+            if lower { norm = std.text.ascii_lower_str(norm) }
+            if strip_pad { norm = lgi_strip_b64_pad(norm) }
+            if norm.len() == 0u64 { fail .Corrupt }
+            if !have {
+                first = norm
+                have = true
+            } else if norm != first {
+                fail .Corrupt
+            }
+        }
+    }
+    first
+}
+
+priv fn lgi_build_passkey_key(item: db_legacy.LgItem, sign_count: u32) -> (str, str, str) fails { CliError } {
+    let rp_id: str = lgi_unique_field_text(item, "rp-id", true, false)?
     if rp_id.len() == 0u64 { fail .Corrupt }
     let rp_name0: str = lgi_first_text(item, "rp-name")
     let rp_name: str = if rp_name0.len() > 0u64 { rp_name0 } else if item.name.len() > 0u64 { item.name.clone() } else { rp_id.clone() }
-    let cred_b64: str = lgi_first_text(item, "credential-id")
+    let cred_b64: str = lgi_unique_field_text(item, "credential-id", false, true)?
     if cred_b64.len() == 0u64 { fail .Corrupt }
     let cred_id: Vec<u8> = lgi_unb64url(cred_b64)?
     if cred_id.len() == 0u64 || cred_id.len() > 1023u64 { fail .Corrupt }
     let user_name: str = lgi_first_text(item, "username")
     let disp0: str = lgi_first_text(item, "display-name")
     let user_display: str = if disp0.len() > 0u64 { disp0 } else { user_name.clone() }
-    let uh_b64: str = lgi_first_text(item, "user-handle")
+    let uh_b64: str = lgi_unique_field_text(item, "user-handle", false, true)?
     let user_id: Vec<u8> = if uh_b64.len() > 0u64 {
         lgi_unb64url(uh_b64)?
     } else if user_name.len() > 0u64 {
@@ -219,7 +250,7 @@ priv fn lgi_build_passkey_key(item: db_legacy.LgItem, sign_count: u32) -> (str, 
         fail .Corrupt
     }
     if user_id.len() == 0u64 || user_id.len() > 64u64 { fail .Corrupt }
-    let pk_b64: str = lgi_first_text(item, "private-key")
+    let pk_b64: str = lgi_unique_field_text(item, "private-key", false, true)?
     if pk_b64.len() == 0u64 { fail .Corrupt }
     let der: Vec<u8> = lgi_unb64url(pk_b64)?
     defer hx_wipe_vec_mut(mut der)
@@ -228,7 +259,7 @@ priv fn lgi_build_passkey_key(item: db_legacy.LgItem, sign_count: u32) -> (str, 
     let created_at: u64 = lgi_parse_u64(aks_trim_ws(lgi_first_text(item, "created"))) ?? 0u64
     let rec = db_vault.PasskeyRecord {
         cred_id: cred_id,
-        rp_id: rp_id,
+        rp_id: rp_id.clone(),
         rp_name: rp_name,
         user_id: user_id,
         user_name: user_name,
@@ -247,7 +278,7 @@ priv fn lgi_build_passkey_key(item: db_legacy.LgItem, sign_count: u32) -> (str, 
         let check = db_vault.pk_decode_record(raw.view_of())?
         db_vault.pk_wipe_record(mut check)
     } catch { _ => fail .Corrupt }
-    (db_crypto.base64url_encode(raw.view_of()), db_crypto.base64url_encode(rec.cred_id.view_of()))
+    (db_crypto.base64url_encode(raw.view_of()), db_crypto.base64url_encode(rec.cred_id.view_of()), rp_id)
 }
 
 /// Deterministic new `(overview, detail)` for one old item.
@@ -257,7 +288,7 @@ pub fn lgi_build_item(old_vault: [u8; 32], item: db_legacy.LgItem) -> (db_vault.
     let kind = lgi_kind(tpl)
     let is_passkey: bool = item.item_type == "passkey"
     let pk_sc: u32 = if is_passkey { lgi_passkey_sign_count(item)? } else { 0u32 }
-    let (pk_dbpk_b64, pk_cred_b64): (str, str) = if is_passkey { lgi_build_passkey_key(item, pk_sc)? } else { ("", "") }
+    let (pk_dbpk_b64, pk_cred_b64, pk_rp_id): (str, str, str) = if is_passkey { lgi_build_passkey_key(item, pk_sc)? } else { ("", "", "") }
     let notes = try { db_vault.mvr_new()? } catch { _ => fail .Vault }
     let detail = db_vault.ItemDetail { fields: [], notes: notes, blobs: [] }
     errdefer io_wipe_detail(mut detail)
@@ -269,6 +300,8 @@ pub fn lgi_build_item(old_vault: [u8; 32], item: db_legacy.LgItem) -> (db_vault.
             vals.push(hx_str_to_vec(pk_dbpk_b64))
         } else if is_passkey && f.name == "credential-id" {
             vals.push(hx_str_to_vec(pk_cred_b64))
+        } else if is_passkey && f.name == "rp-id" {
+            vals.push(hx_str_to_vec(pk_rp_id))
         } else if is_passkey && f.name == "sign-count" {
             vals.push(hx_str_to_vec("$pk_sc"))
         } else if is_passkey && f.name == "linked-login" {
@@ -305,9 +338,8 @@ pub fn lgi_build_item(old_vault: [u8; 32], item: db_legacy.LgItem) -> (db_vault.
     let origins: Vec<str> = []
     if url.len() > 0u64 && !la_totp_uri(url) && (url.starts_with("https://") || url.starts_with("http://")) {
         origins.push(url.clone())
-    } else if is_passkey {
-        let rp = std.text.ascii_lower_str(aks_trim_ws(lgi_first_text(item, "rp-id")))
-        if rp.len() > 0u64 { origins.push("https://$rp") }
+    } else if is_passkey && pk_rp_id.len() > 0u64 {
+        origins.push("https://$pk_rp_id")
     }
     let title = if item.name.len() > 0u64 { item.name.clone() } else { item.label.clone() }
     let subtitle = if kind == db_vault.ItemKind.Note && tpl != "secure_note" { "template:$tpl" } else { username.clone() }

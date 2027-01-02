@@ -444,6 +444,46 @@ test "pk_parse_pkcs8_p256_valid_and_rejections" {
     with_tail.push(0x00u8)
     assert pk_t_pkcs8_err(with_tail.view_of())
     assert pk_t_pkcs8_err(d_min[0..d_min.len() - 1u64])
+
+    // Overlong non-canonical DER lengths: 1-byte long form for <128 and 2-byte long form for <256.
+    // Encode inner scalar OCTET STRING length 32 as `04 81 20` instead of `04 20`.
+    let noncanon_scalar: Vec<u8> = [0x02u8, 0x01u8, 0x01u8, 0x04u8, 0x81u8, 0x20u8]
+    for i in 0u64..32 { noncanon_scalar.push(scalar[i]) }
+    let nc_ec_seq: Vec<u8> = [0x30u8, noncanon_scalar.len().to_u8()]
+    std.Vec.push_bytes(mut nc_ec_seq, noncanon_scalar)
+    let nc_pki: Vec<u8> = [
+        0x02u8, 0x01u8, 0x00u8,
+        0x30u8, 0x13u8,
+        0x06u8, 0x07u8, 0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x02u8, 0x01u8,
+        0x06u8, 0x08u8, 0x2au8, 0x86u8, 0x48u8, 0xceu8, 0x3du8, 0x03u8, 0x01u8, 0x07u8,
+        0x04u8, nc_ec_seq.len().to_u8(),
+    ]
+    std.Vec.push_bytes(mut nc_pki, nc_ec_seq)
+    let nc_der1: Vec<u8> = [0x30u8, nc_pki.len().to_u8()]
+    std.Vec.push_bytes(mut nc_der1, nc_pki)
+    assert pk_t_pkcs8_err(nc_der1.view_of())
+
+    // Outer SEQUENCE length <128 encoded with `0x81 <len>` and `<256` encoded with `0x82 0x00 <len>`.
+    let outer_body = d_min[2..d_min.len()].to_vec()
+    let nc_der2: Vec<u8> = [0x30u8, 0x81u8, outer_body.len().to_u8()]
+    std.Vec.push_bytes(mut nc_der2, outer_body)
+    assert pk_t_pkcs8_err(nc_der2.view_of())
+    let nc_der3: Vec<u8> = [0x30u8, 0x82u8, 0x00u8, outer_body.len().to_u8()]
+    std.Vec.push_bytes(mut nc_der3, outer_body)
+    assert pk_t_pkcs8_err(nc_der3.view_of())
+}
+
+test "pk_parse_sign_count_bounds_and_rejections" {
+    assert pk_parse_sign_count("0") == .Some(0u32)
+    assert pk_parse_sign_count("42") == .Some(42u32)
+    assert pk_parse_sign_count("4294967295") == .Some(0xffff_ffffu32)
+    assert pk_parse_sign_count("") == .None
+    assert pk_parse_sign_count("-1") == .None
+    assert pk_parse_sign_count("+1") == .None
+    assert pk_parse_sign_count("12a") == .None
+    assert pk_parse_sign_count(" 42 ") == .None
+    assert pk_parse_sign_count("4294967296") == .None
+    assert pk_parse_sign_count("99999999999") == .None
 }
 
 test "pk_numeric_max_sign_count_merge" {
@@ -485,11 +525,35 @@ test "pk_numeric_max_sign_count_merge" {
     defer pk_wipe_record(mut dec_win)
     assert dec_win.sign_count == 12u32
 
-    // Different private keys must NOT silently resolve.
+    // Different private keys must NOT silently resolve, including through pk_resolve_passkey_detail.
     let (rec_other, _) = pk_create("example.com", "Example", b"u", "a", "A", 1u64, pk_t_rand64(0x88u8))?
     defer pk_wipe_record(mut rec_other)
     let pk_c = mvr_new()?
     let _ = mvr_set(mut pk_c, dev_b, std.bytes.of_str(db_crypto.base64url_encode(pk_encode_record(rec_other).view_of())))?
     let pk_conflict = pk_resolve_passkey_key_mvr(mvr_merge(pk_a, pk_c)?)
     assert pk_conflict.entries.len() == 2u64
+
+    let det = ItemDetail {
+        fields: [
+            SecretField { name: "passkey_key", value: mvr_merge(pk_a, pk_c)? },
+            SecretField { name: "sign_count", value: mvr_merge(ma, mb)? },
+        ],
+        notes: mvr_new()?,
+        blobs: [],
+    }
+    pk_resolve_passkey_detail(mut det)
+    assert det.fields[0u64].value.entries.len() == 2u64
+    assert det.fields[1u64].value.entries.len() == 1u64
+    assert std.text.from_utf8_slice(det.fields[1u64].value.entries[0u64].value.view_of())? == "12"
+
+    // Non-numeric sign_count conflict is preserved intact.
+    let bad_sc = mvr_new()?
+    let _ = mvr_set(mut bad_sc, dev_b, b"not-a-number")?
+    let det_bad = ItemDetail {
+        fields: [SecretField { name: "sign_count", value: mvr_merge(ma, bad_sc)? }],
+        notes: mvr_new()?,
+        blobs: [],
+    }
+    pk_resolve_passkey_detail(mut det_bad)
+    assert det_bad.fields[0u64].value.entries.len() == 2u64
 }
