@@ -29,12 +29,6 @@ JOB_PUBLISH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("push-homebrew.sh", re.compile(r"\bpush-homebrew\.sh\b")),
     ("anoma.ly/release", re.compile(r"anoma\.ly/release")),
     ("environment: release", re.compile(r"^\s*environment\s*:\s*.*release\b", re.IGNORECASE)),
-    ("npm/pnpm/yarn/bun publish", re.compile(r"\b(?:npm|pnpm|yarn|bun)\s+publish\b")),
-    ("gh release", re.compile(r"\bgh\s+release\s+(?:create|upload|edit|delete)\b")),
-    ("wrangler deploy/publish", re.compile(r"\bwrangler\s+(?:deploy|publish|pages\s+deploy)\b")),
-    ("brew bump", re.compile(r"\bbrew\s+bump(?:-[a-z0-9-]+)?\b")),
-    ("cargo publish", re.compile(r"\bcargo\s+publish\b")),
-    ("twine upload", re.compile(r"\btwine\s+upload\b")),
     ("softprops/action-gh-release", re.compile(r"softprops/action-gh-release\b", re.IGNORECASE)),
     ("cloudflare/wrangler-action", re.compile(r"cloudflare/wrangler-action\b", re.IGNORECASE)),
     ("actions/attest-build-provenance", re.compile(r"actions/attest-build-provenance\b", re.IGNORECASE)),
@@ -42,8 +36,20 @@ JOB_PUBLISH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("JS-DevTools/npm-publish", re.compile(r"JS-DevTools/npm-publish\b", re.IGNORECASE)),
     ("aws-actions/configure-aws-credentials", re.compile(r"aws-actions/configure-aws-credentials\b", re.IGNORECASE)),
     ("homebrew-tap", re.compile(r"\bhomebrew-tap\b")),
-    ("xcrun notarytool", re.compile(r"\bxcrun\s+notarytool\b")),
-    ("fastlane release/deploy", re.compile(r"\bfastlane\s+(?:release|pilot|deliver|deploy)\b")),
+)
+
+# Command-segment patterns matched after YAML folding, `\` continuation joining, and shell splitting.
+JOB_CMD_PUBLISH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("npm/pnpm/yarn/bun publish", re.compile(r"\b(?:npm|pnpm|yarn|bun)\b.*\bpublish\b")),
+    ("gh release", re.compile(r"\bgh\b.*\brelease\s+(?:create|upload|edit|delete)\b")),
+    ("wrangler deploy/publish", re.compile(r"\bwrangler\b.*\b(?:deploy|publish)\b")),
+    ("brew bump", re.compile(r"\bbrew\b.*\bbump(?:-[a-z0-9-]+)?\b")),
+    ("cargo publish", re.compile(r"\bcargo\b.*\bpublish\b")),
+    ("twine upload", re.compile(r"\btwine\b.*\bupload\b")),
+    ("docker/gem push", re.compile(r"\b(?:docker|gem)\b.*\bpush\b")),
+    ("poetry/uv publish", re.compile(r"\b(?:poetry|uv)\b.*\bpublish\b")),
+    ("xcrun notarytool", re.compile(r"\bxcrun\b.*\bnotarytool\b")),
+    ("fastlane release/deploy", re.compile(r"\bfastlane\b.*\b(?:release|pilot|deliver|deploy)\b")),
 )
 
 FORBIDDEN_ACTIVE_UPDATER_TOKENS = (
@@ -223,8 +229,70 @@ def is_if_false(expr: str) -> bool:
     return re.fullmatch(r"\$\{\{\s*false\s*\}\}", norm) is not None
 
 
+def _extract_cmd_segments(body_lines: list[str]) -> list[str]:
+    """Normalize YAML folded/block scalars and shell `\\` continuations into command segments."""
+    chunks: list[str] = []
+    cur: list[str] = []
+    cur_folded = False
+    run_indent: int | None = None
+
+    def flush() -> None:
+        nonlocal cur, cur_folded, run_indent
+        if not cur:
+            return
+        if cur_folded:
+            text = " ".join(cur)
+        else:
+            joined: list[str] = []
+            for ln in cur:
+                if joined and joined[-1].endswith("\\"):
+                    joined[-1] = joined[-1][:-1].rstrip() + " " + ln
+                else:
+                    joined.append(ln)
+            text = "\n".join(joined)
+        chunks.append(text)
+        cur = []
+        cur_folded = False
+        run_indent = None
+
+    for raw in body_lines:
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(raw.lstrip(" "))
+        m_run = re.match(r"^(?:-\s+)?run\s*:\s*(.*)$", stripped)
+        if m_run and (run_indent is None or indent <= run_indent):
+            flush()
+            run_indent = indent + (2 if stripped.startswith("-") else 0)
+            val = strip_yaml_comment(m_run.group(1))
+            if re.fullmatch(r">[+-]?\d*", val):
+                cur_folded = True
+            elif re.fullmatch(r"\|[+-]?\d*", val):
+                cur_folded = False
+            else:
+                cur_folded = True
+                if val:
+                    cur.append(val)
+            continue
+        if run_indent is not None:
+            if indent > run_indent:
+                cur.append(stripped)
+                continue
+            flush()
+        chunks.append(stripped)
+    flush()
+
+    segments: list[str] = []
+    for chunk in chunks:
+        for seg in re.split(r"&&|\|\||[;|\n]", chunk):
+            s = re.sub(r"\s+", " ", seg).strip()
+            if s and not s.startswith("#"):
+                segments.append(s)
+    return segments
+
+
 def find_publish_hits(body_lines: list[str]) -> list[str]:
-    """Return names of publishing patterns matched by active lines of a job."""
+    """Return names of publishing patterns matched by active lines or commands of a job."""
     hits: list[str] = []
     seen: set[str] = set()
     for raw in body_lines:
@@ -233,6 +301,11 @@ def find_publish_hits(body_lines: list[str]) -> list[str]:
             continue
         for label, pat in JOB_PUBLISH_PATTERNS:
             if label not in seen and pat.search(raw):
+                seen.add(label)
+                hits.append(label)
+    for seg in _extract_cmd_segments(body_lines):
+        for label, pat in JOB_CMD_PUBLISH_PATTERNS:
+            if label not in seen and pat.search(seg):
                 seen.add(label)
                 hits.append(label)
     return hits
@@ -262,7 +335,7 @@ def check_workflows(root: Path) -> list[str]:
         except ValueError as exc:
             errors.append(f"{rel}: {exc}")
             continue
-        if is_release_named and not jobs:
+        if not jobs:
             errors.append(f"{rel}: no jobs found under jobs:")
             continue
         for job_id, job in jobs.items():
@@ -719,7 +792,39 @@ pub fn fo_update_cli(_args: Vec<str>) needs { std.sys.Stdio } fails { CliError }
         errs = check_repo(td)
         assert any("fo_update_cli" in e for e in errs), f"expected fo_update_cli call-in-arg failure, got: {errs}"
 
-    print("ok: check-fork-blood self-test (12/12 cases passed)")
+    # 13. Quoted `"jobs":` and flow-style `jobs: { ... }` in non-release workflow fail closed.
+    for wf_body in (
+        'name: CI\n"jobs":\n  sneaky:\n    runs-on: ubuntu-latest\n    steps:\n      - run: npm publish\n',
+        'name: CI\njobs: { sneaky: { runs-on: ubuntu-latest, steps: [{ run: npm publish }] } }\n',
+    ):
+        with tempfile.TemporaryDirectory(prefix="check-fork-blood-empty-jobs-") as d:
+            td = Path(d)
+            make_base(td)
+            _write_fixture(td, ".github/workflows/ci.yml", wf_body)
+            errs = check_repo(td)
+            assert any("ci.yml: no jobs found" in e for e in errs), f"expected empty-jobs failure, got: {errs}"
+
+    # 14. Folded YAML `run: >-`, shell `\` continuation, and flag-bearing `npm --registry ... publish` fail in ci.yml.
+    for snippet in (
+        "      - run: >-\n          npm\n          publish\n",
+        "      - run: |\n          npm \\\n            publish\n",
+        "      - run: npm --registry https://registry.npmjs.org publish --access public\n",
+    ):
+        with tempfile.TemporaryDirectory(prefix="check-fork-blood-folded-pub-") as d:
+            td = Path(d)
+            make_base(td)
+            _write_fixture(
+                td,
+                ".github/workflows/ci.yml",
+                valid_ci + "\n  sneaky:\n    runs-on: ubuntu-latest\n    steps:\n" + snippet,
+            )
+            errs = check_repo(td)
+            assert any(
+                "ci.yml" in e and "sneaky" in e and "npm/pnpm/yarn/bun publish" in e
+                for e in errs
+            ), f"expected folded/flag publish failure for {snippet!r}, got: {errs}"
+
+    print("ok: check-fork-blood self-test (14/14 cases passed)")
     return 0
 
 
