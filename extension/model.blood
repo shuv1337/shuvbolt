@@ -158,8 +158,15 @@ pub struct State {
     pub pair: Pairing = Pairing {}
     pub webauthn: WebAuthnAsk = WebAuthnAsk {}
     pub pending_webauthn: PendingWebAuthn = PendingWebAuthn {}
+    pub cancelled_webauthn_tags: Vec<str> = []
     pub webauthn_save_seq: u64 = 0u64
     pub passkeys: Vec<PasskeyRow> = []
+
+    // Durable pairing persistence gate (`net.blood`).
+    pub pending_pair_save_tag: str = ""
+    pub pending_pair_archive: str = ""
+    pub pair_save_seq: u64 = 0u64
+    pub pair_saved_local: bool = false
 
     // Relay socket and sync pump (`net.blood`).
     pub net: NetStatus = NetStatus {}

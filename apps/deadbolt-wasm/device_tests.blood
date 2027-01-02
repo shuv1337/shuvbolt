@@ -423,3 +423,172 @@ test "passkey UV enforcement: interactive unlock vs cached session resume (WebAu
         assert dbw_device_free_impl(h2) == DBW_OK
     }
 }
+
+test "browser pairing gates COMMIT on pair_commit, wipes on pair_abort, and awaits COMMIT_OK" {
+    provide { crypto.Unaudited } {
+        // Build a valid onboarding bundle using a host vault in MemFs.
+        let (host_ed_seed, host_pub, bundle_bytes, join_ed_seed, join_kem, join_noise) = {
+            provide { std.sys.Fs = std.sys.MemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Null, deadbolt.VoKdfFast } {
+                let init = deadbolt.vo_init_headless("/host-pair-v", std.bytes.of_str("host-pw"))?
+                let sk = deadbolt.hx_decode_32(init.secret_key_hex)?
+                let u = deadbolt.vo_unlock("/host-pair-v", std.bytes.of_str("host-pw"), sk)?
+                let j_ed: [u8; 32] = [0x41u8; 32]
+                let j_kem: [u8; 32] = [0x42u8; 32]
+                let j_noise: [u8; 32] = [0x43u8; 32]
+                let j_ed_pk = db_crypto.ed25519_public(j_ed)
+                let j_kem_pk = db_crypto.x25519_public(j_kem)
+                let j_noise_pk = db_crypto.x25519_public(j_noise)
+                let j_did = db_vault.device_id_from_keys(db_vault.KEM_ID_X25519, db_vault.SIG_ID_ED25519, j_ed_pk, j_kem_pk, j_noise_pk)?
+                let jr = db_vault.DeviceRecord { device_id: j_did, role: db_vault.MemberRole.Admin, ed_pk: j_ed_pk, kem_lr_pk: j_kem_pk, noise_pk: j_noise_pk, active: true }
+                // Build child manifest + bundle via vault primitives.
+                let k_next: [u8; 32] = [0x77u8; 32]
+                let members: Vec<db_vault.DeviceRecord> = u.manifest.members.clone()
+                members.push(jr)
+                // Sort members by device_id (ascending).
+                if members.len() > 1u64 {
+                    let i: u64 = 1u64
+                    while i < members.len() {
+                        let key = members[i]
+                        let j: u64 = i
+                        while j > 0u64 && deadbolt.hx_cmp_bytes32(members[j - 1u64].device_id.bytes, key.device_id.bytes) > 0 {
+                            members[j] = members[j - 1u64]
+                            j -= 1u64
+                        }
+                        members[j] = key
+                        i += 1u64
+                    }
+                }
+                let child = db_vault.EpochManifest {
+                    version: db_vault.VAULT_VERSION, vault_id: u.bootstrap.vault_id, genesis_nonce: u.genesis_nonce,
+                    seq: u.manifest.seq + 1u64, parents: [u.bootstrap.current_epoch_id], members: move members,
+                    key_cmt: db_vault.epoch_key_commitment(k_next)?, wrapped_keys: [], signer: u.bootstrap.device_id, sig: [0u8; 64],
+                }
+                let new_eid = db_vault.epoch_id(child)?
+                let idx_a: u64 = 0u64
+                for m in child.members {
+                    if m.active {
+                        let w = db_vault.epoch_wrap_key_x25519(
+                            u.bootstrap.vault_id, new_eid, m.device_id, db_vault.EPOCH_PREKEY_LAST_RESORT,
+                            m.kem_lr_pk, k_next, [(idx_a + 10u64).to_u8(); 32],
+                        )?
+                        child.wrapped_keys.push(w)
+                        idx_a += 1u64
+                    }
+                }
+                db_vault.epoch_sign(mut child, u.ed_seed)?
+                let m0 = db_store.store_get_object(deadbolt.vo_store_handle("/host-pair-v")?, u.bootstrap.genesis_manifest_hash)?
+                let m1 = deadbolt.bt_encode_manifest(child)?
+                let h1 = db_vault.BlobHash { bytes: db_crypto.blake3_hash(m1.view_of())? }
+                // Encode po_Bundle wire format v1 directly.
+                let b = std.bytes.Bytes.new()
+                b.push_byte(1u8)
+                b.push_bytes(u.bootstrap.vault_id.bytes)
+                b.push_bytes(u.bootstrap.genesis_epoch_id.bytes)
+                b.push_bytes(u.bootstrap.genesis_manifest_hash.bytes)
+                b.push_bytes(new_eid.bytes)
+                b.push_bytes(h1.bytes)
+                b.push_bytes(u.bootstrap.recovery_key_id)
+                b.push_bytes(u.bootstrap.recovery_pk)
+                b.push_bytes(sk)
+                b.push_u16_le(2u16)
+                b.push_u32_le(m0.len().to_u32()); b.push_bytes(m0.view_of())
+                b.push_u32_le(m1.len().to_u32()); b.push_bytes(m1.view_of())
+                b.push_u16_le(1u16)
+                b.push_bytes(u.bootstrap.genesis_epoch_id.bytes)
+                b.push_bytes(u.k_epoch)
+                let hpk = db_crypto.ed25519_public(u.ed_seed)
+                let hseed = u.ed_seed
+                deadbolt.vo_wipe_unlocked(mut u)
+                (hseed, hpk, b.into_vec(), j_ed, j_kem, j_noise)
+            }
+        }
+        let join_pub = db_crypto.ed25519_public(join_ed_seed)
+        let j_keys = db_p2p.JoinKeys { kem_pk: db_crypto.x25519_public(join_kem), noise_pk: db_crypto.x25519_public(join_noise) }
+
+        // Helper: drive a browser DbwDevice up through receiving the bundle on an in-memory link.
+        // Sub-case A: storage write fails -> pair_abort sends ZERO COMMIT and wipes MemoryVolume.
+        let tok_a = db_p2p.dp_pair_new_token([0x11u8; 16])
+        let ph_a = db_p2p.dp_ph_new(tok_a, host_ed_seed, 0u64, 0u64)?
+        let (pj_a, req_a) = db_p2p.dp_pj_start(db_p2p.dp_pair_keys(tok_a)?, join_ed_seed, host_pub, j_keys, "Browser", "browser", [0x51u8; 64])?
+        let hs1 = db_p2p.dp_ph_on_frame(mut ph_a, join_pub, req_a.view_of(), [0x52u8; 64], "", 1u64)
+        let js1 = db_p2p.dp_pj_on_frame(mut pj_a, hs1.send[0].view_of())
+        let hs2 = db_p2p.dp_ph_on_frame(mut ph_a, join_pub, js1.send[0].view_of(), [0x53u8; 64], "", 2u64)
+        assert hs2.need is .Bundle { .. }
+        let bframes_a = db_p2p.dp_ph_bundle_frames(mut ph_a, bundle_bytes.view_of())?
+        let link_a = db_p2p.dp_link_dial(join_ed_seed, host_pub, db_p2p.DP_PROTO_PAIR, [], [0x54u8; 64], 1u64, 1_000_000_000u64)
+        let h_a = dbw_device_new_impl(0u32)
+        let .Some(dev_a) = std.hot.try_box_into_inner<DbwDevice>(h_a) else { assert false; return }
+        dev_a.now_ms = 1_000u64
+        dev_a.net.task = DbwTask.Pairing
+        dev_a.net.identity = join_ed_seed
+        dev_a.net.join_kem = join_kem
+        dev_a.net.join_noise = join_noise
+        dev_a.net.pair_pw = std.bytes.of_str("browser-pw-1")
+        dev_a.net.links.push(link_a)
+        dev_a.net.joiner.push(pj_a)
+        let ok_a: bool = provide { std.sys.MemFs(), std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Null } {
+            std.sys.VolumeSwap.swap(mut dev_a.vol)
+            let r = try {
+                for bf in bframes_a { dbw_pair_on_frame(mut dev_a, bf.view_of())? }
+                // MUST hold COMMIT in pair_commit_frame with pair_save_pending=true, paired="".
+                assert dev_a.net.pair_save_pending && !dev_a.net.pair_awaiting_ok && !dev_a.net.pair_done
+                assert dev_a.net.pair_commit_frame.len() == 33u64 && dev_a.net.paired == ""
+                assert dev_a.sess.len() == 1u64 && dbw_vault_exists(dev_a)
+                let st_save = dbw_net_status(dev_a)
+                assert std.text.contains(st_save, "\"pair_save_pending\":true") && !std.text.contains(st_save, "\"paired\"")
+                // Abort on storage failure: wipes COMMIT frame (ZERO COMMIT sent) and wipes MemoryVolume.
+                let _ = dbw_pair_abort(mut dev_a)
+                assert !dev_a.net.pair_save_pending && dev_a.net.pair_commit_frame.len() == 0u64
+                assert dev_a.sess.len() == 0u64 && !dbw_vault_exists(dev_a) && dev_a.net.phase == "failed"
+            }
+            std.sys.VolumeSwap.swap(mut dev_a.vol)
+            r is .Ok(_)
+        }
+        dbw_device_destroy(move dev_a)
+        assert ok_a
+
+        // Sub-case B: storage write succeeds -> pair_commit sends COMMIT, host confirms COMMIT_OK,
+        // and only AFTER COMMIT_OK does browser report paired.
+        let tok_b = db_p2p.dp_pair_new_token([0x22u8; 16])
+        let ph_b = db_p2p.dp_ph_new(tok_b, host_ed_seed, 0u64, 0u64)?
+        let (pj_b, req_b) = db_p2p.dp_pj_start(db_p2p.dp_pair_keys(tok_b)?, join_ed_seed, host_pub, j_keys, "Browser", "browser", [0x61u8; 64])?
+        let hs1b = db_p2p.dp_ph_on_frame(mut ph_b, join_pub, req_b.view_of(), [0x62u8; 64], "", 1u64)
+        let js1b = db_p2p.dp_pj_on_frame(mut pj_b, hs1b.send[0].view_of())
+        let hs2b = db_p2p.dp_ph_on_frame(mut ph_b, join_pub, js1b.send[0].view_of(), [0x63u8; 64], "", 2u64)
+        assert hs2b.need is .Bundle { .. }
+        let bframes_b = db_p2p.dp_ph_bundle_frames(mut ph_b, bundle_bytes.view_of())?
+        let link_b = db_p2p.dp_link_dial(join_ed_seed, host_pub, db_p2p.DP_PROTO_PAIR, [], [0x64u8; 64], 1u64, 1_000_000_000u64)
+        let h_b = dbw_device_new_impl(0u32)
+        let .Some(dev_b) = std.hot.try_box_into_inner<DbwDevice>(h_b) else { assert false; return }
+        dev_b.now_ms = 1_000u64
+        dev_b.net.task = DbwTask.Pairing
+        dev_b.net.identity = join_ed_seed
+        dev_b.net.join_kem = join_kem
+        dev_b.net.join_noise = join_noise
+        dev_b.net.pair_pw = std.bytes.of_str("browser-pw-2")
+        dev_b.net.links.push(link_b)
+        dev_b.net.joiner.push(pj_b)
+        let ok_b: bool = provide { std.sys.MemFs(), std.sys.Random.Live, std.sys.Clock.Live, std.sys.Env.Empty, std.sys.Stdio.Null } {
+            std.sys.VolumeSwap.swap(mut dev_b.vol)
+            let r = try {
+                for bf in bframes_b { dbw_pair_on_frame(mut dev_b, bf.view_of())? }
+                assert dev_b.net.pair_save_pending && dev_b.net.pair_commit_frame.len() == 33u64
+                let commit_copy = dev_b.net.pair_commit_frame.clone()
+                let st_c = dbw_pair_commit(mut dev_b)?
+                assert !dev_b.net.pair_save_pending && dev_b.net.pair_awaiting_ok && !dev_b.net.pair_done
+                assert dev_b.net.pair_commit_frame.len() == 0u64
+                assert std.text.contains(st_c, "\"phase\":\"confirming\"") && !std.text.contains(st_c, "\"paired\"")
+                // Host validates COMMIT and replies COMMIT_OK (0x13).
+                let hc = db_p2p.dp_ph_on_frame(mut ph_b, join_pub, commit_copy.view_of(), [0x65u8; 64], "", 3u64)
+                assert hc.need is .Committed
+                dbw_pair_on_frame(mut dev_b, db_p2p.dp_pair_commit_ok_frame().view_of())?
+                assert dev_b.net.pair_done && !dev_b.net.pair_awaiting_ok && dev_b.net.paired.len() > 0u64
+                assert std.text.contains(dbw_net_status(dev_b), "\"paired\":{")
+            }
+            std.sys.VolumeSwap.swap(mut dev_b.vol)
+            r is .Ok(_)
+        }
+        dbw_device_destroy(move dev_b)
+        assert ok_b
+    }
+}

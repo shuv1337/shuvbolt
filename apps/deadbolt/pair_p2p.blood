@@ -1,7 +1,7 @@
 /// `deadbolt pair host` / `deadbolt pair join` over `blood-p2p` (prefix `pp_`): the host
 /// publishes a one-time pairing token on the relay, the joiner proves it with
-/// `opencode-pair-token/1` on a `deadbolt-pair/2` link pinned to both device keys, and
-/// receives the onboarding bundle.
+/// `opencode-pair-token/1` on a `deadbolt-pair/3` link pinned to both device keys, receives the
+/// staged onboarding bundle, persists and sends `COMMIT`, and waits for the host's `COMMIT_OK`.
 namespace deadbolt
 
 pub const PP_DEFAULT_TIMEOUT_MS: u64 = 300_000u64
@@ -91,6 +91,7 @@ priv fn pp_host_on_frame(
             for i in 0u64..hs.staged.len() { po_wipe_staged(mut hs.staged[i]) }
             hs.staged = []
             hs.committed = true
+            out.push(db_p2p.dp_pair_commit_ok_frame())
             std.sys.Stdio.eprintln("enrolled ${hs.staged_name} as ${hs.staged_id}")
         }
         .Failed { reason } => {
@@ -271,6 +272,8 @@ priv fn pp_join_loop(
     let (pj, req) = move start
     defer db_p2p.dp_pj_wipe(mut pj)
     let _ = nh_peer_send(mut h, host_pub, req.view_of())
+    let joined_sk: str = ""
+    let awaiting_commit_ok: bool = false
     while nh_now_ns() < deadline {
         nh_pump(mut h, 20u64)?
         while nh_take_sig(mut h) is .Some(_) {}
@@ -295,14 +298,26 @@ priv fn pp_join_loop(
                     }
                     let commit_frame = try { db_p2p.dp_pj_commit_frame(pj, b.view_of())? } catch { _ => fail CliError.Crypto }
                     defer hx_wipe_vec_mut(mut commit_frame)
-                    let _ = nh_peer_send(mut h, host_pub, commit_frame.view_of())
+                    if !nh_peer_send(mut h, host_pub, commit_frame.view_of()) {
+                        std.sys.Stdio.eprintln("error: host disconnected before commit confirmation")
+                        fail CliError.Net
+                    }
+                    joined_sk = sk_hex
+                    awaiting_commit_ok = true
+                }
+                .Committed => {
+                    if !awaiting_commit_ok || joined_sk.len() == 0u64 { fail CliError.Auth }
                     nh_peer_finish(mut h, host_pub, 3000u64)
-                    return sk_hex
+                    return joined_sk
                 }
             }
         }
         if nh_peer_closed(h, host_pub) is .Some(_) {
-            std.sys.Stdio.eprintln("error: host disconnected")
+            if awaiting_commit_ok {
+                std.sys.Stdio.eprintln("error: host closed connection without confirming pairing commit")
+            } else {
+                std.sys.Stdio.eprintln("error: host disconnected")
+            }
             fail CliError.Net
         }
     }

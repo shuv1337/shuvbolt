@@ -14,6 +14,7 @@ priv fn dpt_token(seed: u8) -> str {
 
 test "token pairing delivers the bundle to the joiner" {
     provide { crypto.Unaudited } {
+        assert DP_PROTO_PAIR == "deadbolt-pair/3"
         let token = dpt_token(1u8)
         assert token.len() == 22u64
         assert (dp_pair_parse_token("  $token\n") ?? "") == token
@@ -31,6 +32,7 @@ test "token pairing delivers the bundle to the joiner" {
         let bundle: Vec<u8> = []
         for i in 0u64..70000u64 { bundle.push((i % 251u64).to_u8()) }
         let committed = false
+        let joiner_committed = false
         let got_bundle = false
         for _ in 0u64..20u64 {
             let to_join: Vec<Vec<u8>> = []
@@ -44,7 +46,10 @@ test "token pairing delivers the bundle to the joiner" {
                         assert name == "laptop"
                         for bf in move dp_ph_bundle_frames(mut host, bundle.view_of())? { to_join.push(move bf) }
                     }
-                    .Committed => { committed = true }
+                    .Committed => {
+                        committed = true
+                        to_join.push(dp_pair_commit_ok_frame())
+                    }
                     .Failed { reason } => { assert reason == "" }
                     .None => (),
                 }
@@ -59,6 +64,7 @@ test "token pairing delivers the bundle to the joiner" {
                         got_bundle = true
                         to_host.push(dp_pj_commit_frame(joiner, bytes.view_of())?)
                     }
+                    .Committed => { joiner_committed = true }
                     .Failed { reason } => { assert reason == "" }
                     .None => (),
                 }
@@ -66,6 +72,30 @@ test "token pairing delivers the bundle to the joiner" {
         }
         assert got_bundle
         assert committed
+        assert joiner_committed
+    }
+}
+
+test "joiner rejects non-COMMIT_OK frame after bundle" {
+    provide { crypto.Unaudited } {
+        let token = dpt_token(19u8)
+        let host_seed: [u8; 32] = [11u8; 32]
+        let join_seed: [u8; 32] = [22u8; 32]
+        let host_pub = p2p_core.mc_ed25519_public(host_seed)
+        let join_pub = p2p_core.mc_ed25519_public(join_seed)
+        let host = dp_ph_new(token, host_seed, 0u64, 0u64)?
+        let tk = dp_pair_keys(token)?
+        let keys = JoinKeys { kem_pk: [3u8; 32], noise_pk: [4u8; 32] }
+        let (joiner, req) = dp_pj_start(tk, join_seed, host_pub, keys, "laptop", "linux", dpt_rnd64(5u8))?
+        let s1 = dp_ph_on_frame(mut host, join_pub, req.view_of(), dpt_rnd64(6u8), "", 1u64)
+        let j1 = dp_pj_on_frame(mut joiner, s1.send[0].view_of())
+        let _ = dp_ph_on_frame(mut host, join_pub, j1.send[0].view_of(), dpt_rnd64(7u8), "", 2u64)
+        let frames = dp_ph_bundle_frames(mut host, b"bundle-ok")?
+        let jb = dp_pj_on_frame(mut joiner, frames[0].view_of())
+        assert jb.need is .Bundle { .. }
+        // Wrong frame instead of COMMIT_OK (0x13) MUST fail the joiner.
+        let bad = dp_pj_on_frame(mut joiner, [0x99u8])
+        assert bad.need is .Failed { .. }
     }
 }
 

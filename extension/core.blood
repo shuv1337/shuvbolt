@@ -135,6 +135,7 @@ pub struct NetStatus {
     pub path: str = ""
     /// Messages the last sync moved over a direct WebRTC DataChannel.
     pub direct: u64 = 0u64
+    pub pair_save_pending: bool = false
     pub paired: Option<Paired> = .None
 }
 
@@ -394,6 +395,14 @@ pub fn core_pair(mut core: Core, mut p: Pool, now: u64, code: str, password: str
     j.s("name", name.trim())
     if !relay.is_empty() { j.s("relay", relay) }
     match core.call<CoreStatus>(move j, mut p, now) { .Ok(_) => .Ok(()), .Err(e) => .Err(e) }
+}
+
+pub fn core_pair_commit(mut core: Core, mut p: Pool, now: u64) -> Result<(), str> {
+    match core.call<CoreStatus>(op("pair_commit"), mut p, now) { .Ok(_) => .Ok(()), .Err(e) => .Err(e) }
+}
+
+pub fn core_pair_abort(mut core: Core, mut p: Pool, now: u64) -> Result<(), str> {
+    match core.call<CoreStatus>(op("pair_abort"), mut p, now) { .Ok(_) => .Ok(()), .Err(e) => .Err(e) }
 }
 
 pub fn core_sync(mut core: Core, mut p: Pool, now: u64, relay: str) -> Result<(), str> {

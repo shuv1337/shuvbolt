@@ -42,6 +42,10 @@ pub struct DbwNet {
     pub join_kem: [u8; 32],
     pub join_noise: [u8; 32],
     pub paired: str,
+    pub pair_pending_json: str,
+    pub pair_commit_frame: Vec<u8>,
+    pub pair_save_pending: bool,
+    pub pair_awaiting_ok: bool,
     pub path: str,
     pub lookup_ms: u64,
     pub pair_done: bool,
@@ -64,13 +68,19 @@ pub fn dbw_net_new() -> DbwNet {
         task: DbwTask.Idle, phase: "idle", last_error: "", last_sync_ms: 0u64, deadline_ms: 0u64,
         links: Vec.new(), joiner: Vec.new(), client: Vec.new(), peers: Vec.new(), peer_ok: 0u64, peer_fail: 0u64,
         sent: 0u64, recv: 0u64, merged: 0u64, pair_token: "", pair_name: "Browser", pair_pw: Vec.new(), pair_lookup: [0u8; 32],
-        join_kem: [0u8; 32], join_noise: [0u8; 32], paired: "", path: "", lookup_ms: 0u64, pair_done: false,
+        join_kem: [0u8; 32], join_noise: [0u8; 32], paired: "", pair_pending_json: "", pair_commit_frame: Vec.new(),
+        pair_save_pending: false, pair_awaiting_ok: false, path: "", lookup_ms: 0u64, pair_done: false,
         rtc: false, rtc_id: 0u64, direct: 0u64, sig_out: 0u64, sig_stale: 0u64, hops: 0u64,
     }
 }
 
 priv fn dbw_net_drop_session(mut n: DbwNet) {
     n.pair_done = false
+    n.pair_save_pending = false
+    n.pair_awaiting_ok = false
+    n.pair_pending_json = ""
+    dbw_wipe_vec(mut n.pair_commit_frame)
+    n.pair_commit_frame = Vec.new()
     for i in 0u64..n.links.len() {
         // Last messages still go out (the peer acknowledges the end of a sync), then the
         // host's peer connection is closed.
@@ -200,7 +210,7 @@ pub fn dbw_net_status_fields(dev: DbwDevice) -> str {
     let left: u64 = n.peers.len()
     let out: str = "\"phase\":${dbw_jstr(n.phase)},\"error\":${dbw_jstr(n.last_error)},\"last_sync_ms\":${n.last_sync_ms}"
     out.push(",\"peers_ok\":$ok,\"peers_failed\":$fail,\"peers_left\":$left,\"sent\":${n.sent},\"recv\":${n.recv},\"merged\":${n.merged}")
-    out.push(",\"path\":${dbw_jstr(n.path)},\"direct\":${n.direct}")
+    out.push(",\"path\":${dbw_jstr(n.path)},\"direct\":${n.direct},\"pair_save_pending\":${dbw_jbool(n.pair_save_pending)}")
     if n.paired.len() > 0u64 { out.push(",\"paired\":${n.paired}") }
     out
 }
@@ -369,7 +379,7 @@ priv fn dbw_net_drive(mut dev: DbwDevice) needs { std.sys.Fs, std.sys.Random, st
             dev.net.last_error = "a peer device did not answer"
             dbw_sync_next_peer(mut dev)?
         } else {
-            dbw_net_finish(mut dev.net, "failed", "pairing timed out")
+            dbw_pair_rollback_and_fail(mut dev, "pairing timed out")
         }
         return
     }
@@ -390,7 +400,8 @@ priv fn dbw_net_drive(mut dev: DbwDevice) needs { std.sys.Fs, std.sys.Random, st
                 dbw_net_finish(mut dev.net, "paired", "")
                 dev.net.last_error = ""
             } else {
-                dbw_net_finish(mut dev.net, "failed", "the other device closed the connection")
+                let why = if dev.net.pair_awaiting_ok { "host did not confirm pairing commit" } else { "the other device closed the connection" }
+                dbw_pair_rollback_and_fail(mut dev, why)
             }
             continue
         }
@@ -472,13 +483,60 @@ priv fn dbw_pair_connect(mut dev: DbwDevice, host_pub: [u8; 32]) needs { std.sys
     dev.net.phase = "pairing"
 }
 
+priv fn dbw_pair_rollback_vault(mut dev: DbwDevice) needs { std.sys.Fs } {
+    dbw_device_clear_sessions(mut dev)
+    if !dev.native {
+        let exists = match try { std.sys.Fs.exists(dev.vault_dir)? } { .Ok(b) => b, .Err(_) => false }
+        if exists {
+            let _ = try { std.sys.Fs.remove_tree(dev.vault_dir)? }
+        }
+    }
+}
+
+priv fn dbw_pair_rollback_and_fail(mut dev: DbwDevice, reason: str) needs { std.sys.Fs } {
+    if dev.net.pair_save_pending || dev.net.pair_awaiting_ok {
+        dbw_pair_rollback_vault(mut dev)
+    }
+    dbw_net_finish(mut dev.net, "failed", reason)
+}
+
+/// Transmits the staged `COMMIT` frame ONLY after the host has durably persisted the joined
+/// vault archive (e.g. `chrome.storage.local.set` acknowledged).
+pub fn dbw_pair_commit(mut dev: DbwDevice) -> str needs { std.sys.Fs, crypto.Crypto } fails { DbwErr } {
+    if dev.net.task != DbwTask.Pairing || !dev.net.pair_save_pending
+        || dev.net.links.len() == 0u64 || dev.net.pair_commit_frame.len() == 0u64
+    {
+        fail .InvalidInput
+    }
+    let ok = db_p2p.dp_link_send(mut dev.net.links[0], dev.net.pair_commit_frame.view_of(), dbw_now_ns(dev))
+    dbw_wipe_vec(mut dev.net.pair_commit_frame)
+    dev.net.pair_commit_frame = Vec.new()
+    dev.net.pair_save_pending = false
+    if !ok {
+        dbw_pair_rollback_and_fail(mut dev, "could not send pairing commit")
+        fail .Net
+    }
+    dev.net.pair_awaiting_ok = true
+    dev.net.phase = "confirming"
+    dev.net.deadline_ms = dev.now_ms + 15_000u64
+    dbw_net_status(dev)
+}
+
+/// Aborts an in-flight pairing without sending `COMMIT`, wiping any staged in-memory joined vault.
+pub fn dbw_pair_abort(mut dev: DbwDevice) -> str needs { std.sys.Fs } {
+    if dev.net.task == DbwTask.Pairing || dev.net.task == DbwTask.PairLookup || dev.net.pair_save_pending || dev.net.pair_awaiting_ok {
+        dbw_pair_rollback_and_fail(mut dev, "pairing aborted")
+    }
+    dbw_net_status(dev)
+}
+
 priv fn dbw_pair_on_frame(mut dev: DbwDevice, frame: [u8]) needs { std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Env, crypto.Crypto } fails { DbwErr } {
     if dev.net.joiner.len() == 0u64 { return }
     let step = db_p2p.dp_pj_on_frame(mut dev.net.joiner[0], frame)
     for f in step.send { let _ = db_p2p.dp_link_send(mut dev.net.links[0], f.view_of(), dbw_now_ns(dev)) }
     match move step.need {
         .None => (),
-        .Failed { reason } => dbw_net_finish(mut dev.net, "failed", reason),
+        .Failed { reason } => dbw_pair_rollback_and_fail(mut dev, reason),
         .Bundle { bytes } => {
             let bytes = bytes
             defer dbw_wipe_vec(mut bytes)
@@ -488,14 +546,30 @@ priv fn dbw_pair_on_frame(mut dev: DbwDevice, frame: [u8]) needs { std.sys.Fs, s
             } catch { e => { dbw_net_finish(mut dev.net, "failed", "could not store the vault: ${dbw_err_msg(e)}"); return } }
             let commit_frame = match try { db_p2p.dp_pj_commit_frame(dev.net.joiner[0], bytes.view_of())? } {
                 .Ok(f) => f,
-                .Err(_) => { dbw_net_finish(mut dev.net, "failed", "could not confirm pairing"); return },
+                .Err(_) => { dbw_pair_rollback_vault(mut dev); dbw_net_finish(mut dev.net, "failed", "could not confirm pairing"); return },
             }
-            defer dbw_wipe_vec(mut commit_frame)
-            let _ = db_p2p.dp_link_send(mut dev.net.links[0], commit_frame.view_of(), dbw_now_ns(dev))
+            // Hold COMMIT in memory without transmitting until the host persists the joined vault
+            // durably (e.g. `chrome.storage.local.set` ack) and calls `op: "pair_commit"`.
             dbw_device_clear_sessions(mut dev)
             dev.sess.push(res.sess)
             dev.user_verified = true
-            dev.net.paired = "{\"secret_key\":${dbw_jstr(res.secret_key_hex)},\"unlock_key\":${dbw_jstr(res.unlock_key_hex)}}"
+            dbw_wipe_vec(mut dev.net.pair_commit_frame)
+            dev.net.pair_commit_frame = move commit_frame
+            dev.net.pair_pending_json = "{\"secret_key\":${dbw_jstr(res.secret_key_hex)},\"unlock_key\":${dbw_jstr(res.unlock_key_hex)}}"
+            dev.net.pair_save_pending = true
+            dev.net.pair_awaiting_ok = false
+            dev.net.pair_done = false
+            dev.net.deadline_ms = dev.now_ms + 30_000u64
+            dev.net.phase = "saving"
+        },
+        .Committed => {
+            if !dev.net.pair_awaiting_ok || dev.net.pair_save_pending {
+                dbw_pair_rollback_and_fail(mut dev, "unexpected pairing commit confirmation")
+                return
+            }
+            dev.net.paired = dev.net.pair_pending_json.clone()
+            dev.net.pair_pending_json = ""
+            dev.net.pair_awaiting_ok = false
             dev.net.pair_done = true
             dev.net.deadline_ms = dev.now_ms + 3_000u64
             dev.net.phase = "finishing"

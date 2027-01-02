@@ -1,15 +1,17 @@
-/// Device onboarding over `deadbolt-pair/2` (prefix `dp_ph_` host, `dp_pj_` joiner): the host
+/// Device onboarding over `deadbolt-pair/3` (prefix `dp_ph_` host, `dp_pj_` joiner): the host
 /// shows a one-time 22-character pairing token; the joiner's first frame is an
 /// `opencode-pair-token/1` `TokenReq` (its Ed25519 link identity proven under the token) and the
-/// host answers with a `TokenResp` signed by its own identity. The joiner then sends its vault keys
-/// and the host returns the onboarding bundle. Every frame rides one `p2p_conn` stream pinned to
-/// both identities. Pure sans-IO.
+/// host answers with a `TokenResp` signed by its own identity. The joiner then sends its vault keys,
+/// the host stages the onboarding bundle, the joiner persists and sends an authenticated `COMMIT`,
+/// and the host commits membership and replies `COMMIT_OK`. Every frame rides one `p2p_conn` stream
+/// pinned to both identities. Pure sans-IO.
 namespace db_p2p
 
 pub const DP_PAIR_ROLE: str = "deadbolt"
 priv const DP_PJ_JOIN: u8 = 0x10u8
 priv const DP_PJ_BUNDLE: u8 = 0x11u8
 priv const DP_PJ_COMMIT: u8 = 0x12u8
+priv const DP_PJ_COMMIT_OK: u8 = 0x13u8
 priv const DP_PJ_COMMIT_DOMAIN: str = "deadbolt.v1.pair-commit"
 priv const DP_PJ_COMMIT_LEN: u64 = 33u64
 priv const DP_PJ_MAX_BUNDLE: u64 = 4 * 1024 * 1024u64
@@ -44,7 +46,7 @@ priv fn dp_pj_join_frame(k: JoinKeys) -> Vec<u8> {
     out.into_vec()
 }
 
-/// Splits `bundle` into `deadbolt-pair/2` bundle frames.
+/// Splits `bundle` into `deadbolt-pair/3` bundle frames.
 pub fn dp_pair_bundle_frames(bundle: [u8]) -> Vec<Vec<u8>> {
     let out: Vec<Vec<u8>> = []
     let total = bundle.len()
@@ -82,6 +84,9 @@ pub fn dp_pair_commit_frame(host_pub: [u8; 32], join_pub: [u8; 32], bundle: [u8]
     out.push_bytes(tag)
     out.into_vec()
 }
+
+/// Host acknowledgment sent ONLY after the host durably commits membership on disk.
+pub fn dp_pair_commit_ok_frame() -> Vec<u8> { [DP_PJ_COMMIT_OK] }
 
 priv fn dp_u32_le(b: [u8], at: u64) -> u64 {
     b[at].to_u64() | (b[at + 1u64].to_u64() << 8u64) | (b[at + 2u64].to_u64() << 16u64) | (b[at + 3u64].to_u64() << 24u64)
@@ -143,7 +148,7 @@ pub fn dp_ph_wipe(mut h: PairHost) {
     db_crypto.wipe_bytes(mut h.commit_tag)
 }
 
-/// Arms `COMMIT` verification for the staged `bundle` and returns its `deadbolt-pair/2` frames.
+/// Arms `COMMIT` verification for the staged `bundle` and returns its `deadbolt-pair/3` frames.
 /// Must be called once after `PhNeed.Bundle` before accepting any `COMMIT` frame.
 pub fn dp_ph_bundle_frames(mut h: PairHost, bundle: [u8]) -> Vec<Vec<u8>> fails { db_crypto.CryptoError } {
     if h.stage != .WaitBundle || bundle.len() == 0u64 || bundle.len() > DP_PJ_MAX_BUNDLE {
@@ -217,8 +222,11 @@ pub fn dp_ph_on_frame(mut h: PairHost, remote_id: [u8; 32], frame: [u8], rnd: [u
 
 pub enum PjNeed {
     None
-    /// Full onboarding bundle received: verify and store it, then send `dp_pair_commit_frame`.
+    /// Full onboarding bundle received: verify and durably store it, then send
+    /// `dp_pj_commit_frame` and wait for `Committed` (`COMMIT_OK` from the host).
     Bundle { bytes: Vec<u8> }
+    /// Host confirmed durable membership commit with `COMMIT_OK` (`0x13`).
+    Committed
     Failed { reason: str }
 }
 
@@ -228,7 +236,7 @@ pub struct PjStep {
 }
 
 @derive(Copy, Eq)
-priv enum PjStage { Resp, Bundle, Finished }
+priv enum PjStage { Resp, Bundle, CommitOk, Finished }
 
 pub struct PairJoiner {
     priv sess: p2p_pair.TokenJoiner
@@ -293,9 +301,17 @@ pub fn dp_pj_on_frame(mut j: PairJoiner, frame: [u8]) -> PjStep needs { crypto.C
         if total != j.total || off != j.buf.len() || off + (frame.len() - 9u64) > total { return dp_pj_fail(mut j, "bad bundle frame") }
         j.buf.push_bytes(frame[9..frame.len()])
         if j.buf.len() < j.total { return dp_pj_step([], .None) }
-        j.stage = .Finished
+        j.stage = .CommitOk
         let bytes = std.mem.replace(mut j.buf, std.bytes.Bytes.new()).into_vec()
         return dp_pj_step([], .Bundle { bytes })
+    }
+    if j.stage == .CommitOk {
+        if frame.len() == 1u64 && frame[0] == DP_PJ_COMMIT_OK {
+            j.stage = .Finished
+            dp_pj_wipe(mut j)
+            return dp_pj_step([], .Committed)
+        }
+        return dp_pj_fail(mut j, "host did not confirm pairing commit")
     }
     dp_pj_step([], .None)
 }

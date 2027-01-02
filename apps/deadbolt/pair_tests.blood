@@ -356,12 +356,15 @@ test "po_host_abort_before_commit_leaves_zero_phantom_members_and_allows_retry" 
             assert u_pre_commit.bootstrap.current_epoch_id == e0 && u_pre_commit.manifest.members.len() == m0
             vo_wipe_unlocked(mut u_pre_commit)
 
-            // Joiner verifies & persists bundle, then sends authenticated COMMIT.
+            // Joiner verifies & persists bundle, then sends authenticated COMMIT and awaits COMMIT_OK.
             let sk_hex_j = ja_join_bundle("/po-abort-j", got_bundle.view_of(), host_pub, ed_j, kem_j, noise_j, b"join-pass-1")?
             assert sk_hex_j == hx_encode(sk)
             let commit_frame = try { db_p2p.dp_pj_commit_frame(pj2, got_bundle.view_of())? } catch { _ => fail CliError.Crypto }
-            let _ = pp_host_on_frame(mut hs2, sh, u0, b"pair-pass-1", sk, join_pub, commit_frame.view_of(), po_test_rnd64(7u8), "", 3u64)?
+            let ack_frames = pp_host_on_frame(mut hs2, sh, u0, b"pair-pass-1", sk, join_pub, commit_frame.view_of(), po_test_rnd64(7u8), "", 3u64)?
             assert hs2.committed && hs2.staged.len() == 0u64
+            assert ack_frames.len() == 1u64 && ack_frames[0u64] == db_p2p.dp_pair_commit_ok_frame()
+            let j_done = db_p2p.dp_pj_on_frame(mut pj2, ack_frames[0u64].view_of())
+            assert j_done.need is .Committed
 
             // Host and joiner now share the exact member list and epoch.
             let uh_done = vo_unlock("/po-abort-h", hx_str_to_vec("pair-pass-1"), sk)?
@@ -548,6 +551,96 @@ test "po_host_commit_handles_concurrent_item_writes_drift_and_syncs_cleanly" {
                 if it.id_hex == item_post { found_post = true }
             }
             assert found_pre && found_post
+        }
+    }
+}
+
+priv layer po_test_FailBootstrapRename: std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(src: std.path.OsPath, dst: std.path.OsPath) fails { std.sys.IoError } {
+        let ds = dst.to_str() ?? ""
+        if ds.ends_with("bootstrap.dbv") {
+            fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 5i32 }, path: ds }
+        }
+        std.sys.Fs.rename_os(src, dst)?
+    }
+    ..
+}
+
+test "po_host_commit_preserves_8_entry_handoff_fifo_on_bootstrap_replace_failure" {
+    provide { crypto.Unaudited, VoKdfFast } {
+        provide {
+            std.sys.Fs = std.sys.MemFs,
+            std.sys.Stdio.Capture,
+            std.sys.Env.Test,
+            std.sys.Clock.Test,
+            std.sys.Random = po_test_DetRandom,
+        } {
+            std.sys.Clock.TestControl.advance(std.time.nanos(1_700_000_000_000_000_000u64))
+            std.sys.Clock.TestControl.set_step(std.time.nanos(1_000_000_000u64))
+            std.sys.Env.TestControl.set("DEADBOLT_KDF", "fast")
+            std.sys.Env.TestControl.set("DEADBOLT_PASSWORD", "fifo-pass-1")
+            std.sys.Stdio.CaptureControl.clear_stdout()
+            vo_init("/po-fifo-h", hx_str_to_vec("fifo-pass-1"))?
+            let out = std.sys.Stdio.CaptureControl.stdout_text()?
+            let sk = hx_decode_32(po_test_field(out, "secret_key"))?
+            defer db_crypto.wipe_bytes(mut sk)
+            let sh = vo_store_handle("/po-fifo-h")?
+            let u0 = vo_unlock("/po-fifo-h", hx_str_to_vec("fifo-pass-1"), sk)?
+            defer vo_wipe_unlocked(mut u0)
+            let e0 = u0.bootstrap.current_epoch_id
+            let (rec_j, ed_j, _, _) = po_test_make_dev(0xaau8)?
+            let join_pub = rec_j.ed_pk
+            let keys_j = db_p2p.JoinKeys { kem_pk: rec_j.kem_lr_pk, noise_pk: rec_j.noise_pk }
+            let host_pub = db_crypto.ed25519_public(u0.ed_seed)
+
+            // Pre-populate a full 8-entry handoff FIFO on disk.
+            let hs_init = db_sync.ho_new()
+            let seed_froms: Vec<db_vault.EpochId> = []
+            for k in 0u64..8u64 {
+                let from_id = db_vault.EpochId { bytes: [(k + 1u64).to_u8(); 32] }
+                let next_id = db_vault.EpochId { bytes: [(k + 0x20u64).to_u8(); 32] }
+                seed_froms.push(from_id)
+                db_sync.ho_put(mut hs_init, from_id, next_id, [(k + 0x40u64).to_u8(); 48])?
+            }
+            dv_save_handoff_store(sh, hs_init)?
+            assert db_sync.ho_len(dv_load_handoff_store(sh)?) == 8u64
+
+            // Stage via pp_HostSession, then inject bootstrap.dbv rename failure during COMMIT.
+            let tok = po_test_token(33u8)
+            let hs = pp_host_session_new(tok, u0.ed_seed, 60_000u64, 0u64)?
+            defer pp_host_session_wipe(mut hs)
+            let (pj, req) = try { db_p2p.dp_pj_start(db_p2p.dp_pair_keys(tok)?, ed_j, host_pub, keys_j, "fifo", "linux", po_test_rnd64(33u8))? } catch { _ => fail CliError.Crypto }
+            defer db_p2p.dp_pj_wipe(mut pj)
+            let r1 = pp_host_on_frame(mut hs, sh, u0, b"fifo-pass-1", sk, join_pub, req.view_of(), po_test_rnd64(34u8), "", 1u64)?
+            let j1 = db_p2p.dp_pj_on_frame(mut pj, r1[0u64].view_of())
+            let bf = pp_host_on_frame(mut hs, sh, u0, b"fifo-pass-1", sk, join_pub, j1.send[0u64].view_of(), po_test_rnd64(35u8), "", 2u64)?
+            let got: Vec<u8> = []
+            for f in bf {
+                let stj = db_p2p.dp_pj_on_frame(mut pj, f.view_of())
+                if stj.need is .Bundle { bytes } { got = bytes }
+            }
+            defer hx_wipe_vec_mut(mut got)
+            pp_host_wipe_frames(mut bf)
+            let commit_frame = try { db_p2p.dp_pj_commit_frame(pj, got.view_of())? } catch { _ => fail CliError.Crypto }
+
+            let commit_failed: bool = provide { po_test_FailBootstrapRename } {
+                try {
+                    let _ = pp_host_on_frame(mut hs, sh, u0, b"fifo-pass-1", sk, join_pub, commit_frame.view_of(), po_test_rnd64(36u8), "", 3u64)?
+                    false
+                } catch { e => e == CliError.Io || e == CliError.Store }
+            }
+            assert commit_failed && !hs.committed
+
+            // All 8 prior handoff FIFO entries MUST still be intact (no oldest-entry eviction!),
+            // and bootstrap.dbv MUST still point to e0.
+            let hs_after = dv_load_handoff_store(sh)?
+            assert db_sync.ho_len(hs_after) == 8u64
+            for k in 0u64..8u64 {
+                assert db_sync.ho_get(hs_after, seed_froms[k]) is Option.Some { .. }
+            }
+            let u_after = vo_unlock("/po-fifo-h", hx_str_to_vec("fifo-pass-1"), sk)?
+            assert u_after.bootstrap.current_epoch_id == e0
+            vo_wipe_unlocked(mut u_after)
         }
     }
 }

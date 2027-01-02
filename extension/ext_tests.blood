@@ -471,8 +471,12 @@ test "webauthn storage-save failure emits ZERO RP success reply and ZERO Close" 
     let rmsg1 = first_reply_msg(f1.view_of())
     assert !rmsg1.contains("\"ok\":true") && rmsg1.contains("\"ok\":false") && rmsg1.contains("QUOTA_BYTES exceeded")
     assert s.toast_err && s.archive == orig_arc && s.pending_webauthn.tag.is_empty()
+    // MemoryVolume MUST be rolled back to `orig_arc` byte-for-byte: failed passkey absent.
+    let pks_after_fail = core_passkeys(mut s.core, mut s.rand, 2200u64, "https://github.com", "github.com").ok() ?? [PasskeyRow {}]
+    assert pks_after_fail.is_empty()
+    assert (core_save(mut s.core, mut s.rand, 2200u64).ok() ?? "") == orig_arc
 
-    // 2. getAssertion storage failure
+    // 2. getAssertion storage failure rolls back incremented sign_count in MemoryVolume byte-for-byte.
     let (s2, _) = tstate_unlocked(true)
     let o = WebAuthnOptions { rp_id: "github.com", rp_name: "GitHub", user_id: "AQID", user_name: "alice", challenge: "Y2hhbGxlbmdl" }
     let made = core_passkey_create(mut s2.core, mut s2.rand, 1500u64, "https://github.com", o).ok() ?? PasskeyResult {}
@@ -491,6 +495,12 @@ test "webauthn storage-save failure emits ZERO RP success reply and ZERO Close" 
     let rmsg2 = first_reply_msg(f2.view_of())
     assert !rmsg2.contains("\"ok\":true") && rmsg2.contains("\"ok\":false") && rmsg2.contains("disk full")
     assert s2.toast_err && s2.archive == arc_before && s2.pending_webauthn.tag.is_empty()
+    // MemoryVolume MUST match `arc_before` byte-for-byte and sign_count MUST still be "0".
+    assert (core_save(mut s2.core, mut s2.rand, 2200u64).ok() ?? "") == arc_before
+    let detail_after = core_get(mut s2.core, mut s2.rand, 2200u64, ItemRow { id: made.id.clone() }).ok() ?? ItemFull {}
+    let sc_after: str = ""
+    for f in detail_after.extra { if f.name == "sign_count" { sc_after = f.value.clone() } }
+    assert sc_after == "0"
 }
 
 test "webauthn UV enforcement in extension: resumed session rejects required and clears UV bit" {
@@ -552,4 +562,75 @@ test "webauthn UV enforcement in extension: resumed session rejects required and
     let asrt_uv = core_passkey_get(mut s.core, mut s.rand, 2200u64, "https://github.com", req_opts, made.id.clone()).ok() ?? PasskeyResult {}
     let get_auth_uv = db_crypto.base64url_decode(asrt_uv.authenticator_data) ?? []
     assert get_auth_uv.len() >= 37u64 && (get_auth_uv[32u64] & 0x01u8) != 0u8 && (get_auth_uv[32u64] & 0x04u8) != 0u8
+}
+
+priv fn has_clear_session(effs: [WebAuthnEffect]) -> bool {
+    for e in effs { if e is .ClearSession { .. } { return true } }
+    false
+}
+
+priv fn has_clear_badge(effs: [WebAuthnEffect]) -> bool {
+    for e in effs { if e is .ClearBadge { .. } { return true } }
+    false
+}
+
+test "webauthn fences PasskeyFallback, Lock with late ack, and newer request B while A save is pending" {
+    // (a) PasskeyFallback is ignored while a WebAuthn storage save is pending.
+    let (s, _) = tstate_unlocked(true)
+    s.webauthn = WebAuthnAsk {
+        id: 41u64, kind: "create", origin: "https://github.com", ts: 1900i64,
+        options: WebAuthnOptions { rp_id: "github.com", rp_name: "GitHub", user_id: "AQID", user_name: "alice", challenge: "Y2hhbGxlbmdl" },
+    }
+    let e_stage = webauthn_start_create(mut s)
+    let tag_a = first_save_tag(e_stage.view_of())
+    assert !tag_a.is_empty() && s.pending_webauthn.call_id == 41u64
+    let c_fb = web.Cmds.new<Msg>()
+    on(mut s, .PasskeyFallback, mut c_fb)
+    assert c_fb.host_count() == 0u64 && s.pending_webauthn.tag == tag_a
+
+    // (c) Newer request B arrives in the same tab while A's save is still pending.
+    // A's ack MUST reply for A only and MUST NOT clear B's session/badge or Close the popup!
+    s.webauthn = WebAuthnAsk {
+        id: 42u64, kind: "get", origin: "https://github.com", ts: 2050i64,
+        options: WebAuthnOptions { rp_id: "github.com", challenge: "b3RoZXI" },
+    }
+    let e_ack_a = webauthn_on_save_ack(mut s, Reply { tag: tag_a, ok: true, error: "", rand: "", now: 2100i64, value: "{}" })
+    assert has_reply(e_ack_a.view_of())
+    assert first_reply_msg(e_ack_a.view_of()).contains("\"id\":41") && first_reply_msg(e_ack_a.view_of()).contains("\"ok\":true")
+    assert !has_clear_session(e_ack_a.view_of()) && !has_clear_badge(e_ack_a.view_of()) && !has_close(e_ack_a.view_of())
+    assert s.webauthn.id == 42u64 && s.webauthn.kind == "get" && s.passkeys.len() == 1u64
+
+    // (b) Lock while request B's assertion save is pending emits terminal NotAllowedError,
+    // rolls back MemoryVolume, and ignores a late storage ack with ZERO second RP reply.
+    let arc_before_b = s.archive.clone()
+    let pk_id = s.passkeys[0u64].id.clone()
+    let e_b = webauthn_start_use(mut s, pk_id)
+    let tag_b = first_save_tag(e_b.view_of())
+    assert !tag_b.is_empty() && s.pending_webauthn.call_id == 42u64
+    let abort_effs = webauthn_abort_on_lock(mut s)
+    assert has_reply(abort_effs.view_of()) && !has_close(abort_effs.view_of())
+    assert first_reply_msg(abort_effs.view_of()).contains("\"id\":42") && first_reply_msg(abort_effs.view_of()).contains("\"ok\":false")
+    assert has_clear_session(abort_effs.view_of()) && has_clear_badge(abort_effs.view_of())
+    lock_clear_state(mut s)
+    assert s.pending_webauthn.tag.is_empty() && webauthn_is_cancelled_tag(s, tag_b)
+    // Late ack arriving after Lock MUST emit ZERO commands and leave archive unchanged.
+    let c_late = web.Cmds.new<Msg>()
+    on(mut s, .Bridge("{\"tag\":\"$tag_b\",\"ok\":true,\"rand\":\"ab\",\"now\":2200,\"value\":{}}"), mut c_late)
+    assert c_late.host_count() == 0u64 && s.archive == arc_before_b && !webauthn_is_cancelled_tag(s, tag_b)
+    assert (core_save(mut s.core, mut s.rand, 2200u64).ok() ?? "") == arc_before_b
+}
+
+test "pair_on_save_ack aborts without COMMIT on storage failure" {
+    let s = State {}
+    s.rand = tpool()
+    let _ = core_create(mut s.core, mut s.rand, 1000u64, "pw-for-tests")
+    s.pair.active = true
+    let c1 = web.Cmds.new<Msg>()
+    pair_stage_save(mut s, mut c1)
+    assert !s.pending_pair_save_tag.is_empty() && !s.pending_pair_archive.is_empty() && c1.host_count() >= 1u64
+    let tag = s.pending_pair_save_tag.clone()
+    let c2 = web.Cmds.new<Msg>()
+    on(mut s, .Bridge("{\"tag\":\"$tag\",\"ok\":false,\"error\":\"quota exceeded\",\"rand\":\"ab\",\"now\":2000,\"value\":null}"), mut c2)
+    assert !s.pair.active && s.pending_pair_save_tag.is_empty() && s.pending_pair_archive.is_empty()
+    assert s.archive.is_empty() && s.toast_err && s.pair.status.contains("quota exceeded")
 }

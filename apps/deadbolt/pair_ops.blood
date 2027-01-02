@@ -262,6 +262,7 @@ priv fn po_host_stage_joiner(
             bundle: move out_bundle,
         }
     }
+    errdefer po_wipe_staged(mut staged)
     vo_unlock_vault(move lock_fd)?
     staged
 }
@@ -289,6 +290,12 @@ priv fn po_host_commit_joiner(
         if cur_head.seq == std.u64.MAX { fail .Corrupt }
         let new_head = dv_bump_head_epoch(cur_head, st.new_eid, boot_now.device_id, u.ed_seed)?
 
+        let handoff_path = dv_handoff_path(sh.root)
+        let prev_handoff_opt: Option<Vec<u8>> = try {
+            Option.Some { value: bt_read_file_bounded(handoff_path, DV_HANDOFF_MAX_BYTES)? }
+        } catch {
+            err => if err == CliError.NotFound { Option.None } else { fail err }
+        }
         let hs = dv_load_handoff_store(sh)?
         try {
             db_sync.ho_put(mut hs, boot_now.current_epoch_id, st.new_eid, st.sealed_handoff.view_of())?
@@ -297,7 +304,19 @@ priv fn po_host_commit_joiner(
         let put_hash = try { db_store.store_put_object(sh, st.child_bytes.view_of())? } catch { err => fail hx_map_store_err(err) }
         if put_hash != st.child_hash { fail .Crypto }
         dv_save_handoff_store(sh, hs)?
-        bt_write_file_atomic_replace(vo_bootstrap_path(sh.root), st.boot_bytes.view_of())?
+        {
+            errdefer {
+                match prev_handoff_opt {
+                    Option.Some { value: prev_bytes } => {
+                        let _ = try { bt_write_file_atomic_replace(handoff_path, prev_bytes.view_of())? }
+                    }
+                    Option.None => {
+                        let _ = try { std.sys.Fs.remove_os(std.path.OsPath.from_str(handoff_path))? }
+                    }
+                }
+            }
+            bt_write_file_atomic_replace(vo_bootstrap_path(sh.root), st.boot_bytes.view_of())?
+        }
         try { db_store.store_write_head(sh, new_head)? } catch { err => fail hx_map_store_err(err) }
     }
     vo_unlock_vault(move lock_fd)?

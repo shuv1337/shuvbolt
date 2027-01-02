@@ -112,7 +112,12 @@ priv fn on_net_status(mut s: State, move st: NetStatus, mut c: web.Cmds<Msg>) {
     let merged_more = st.merged > s.net.merged
     let finished_sync = s.net.phase == "syncing" && st.phase == "synced"
     let paired: Option<Paired> = st.paired.clone()
+    let save_pending = st.pair_save_pending
     s.net = move st
+    if save_pending && s.pair.active {
+        if s.pending_pair_save_tag.is_empty() { pair_stage_save(mut s, mut c) }
+        return
+    }
     if paired is .Some(p) {
         // The device repeats `paired` until its pairing task winds down: take it once.
         if s.pair.active { pair_done(mut s, p, mut c) }
@@ -122,6 +127,13 @@ priv fn on_net_status(mut s: State, move st: NetStatus, mut c: web.Cmds<Msg>) {
         s.pair.status = if s.net.error.is_empty() { phase_label(s.net.phase) } else { "${phase_label(s.net.phase)} (${s.net.error})" }
         if s.net.phase == "failed" {
             s.pair.active = false
+            s.pending_pair_save_tag = ""
+            s.pending_pair_archive = ""
+            if s.pair_saved_local {
+                s.pair_saved_local = false
+                s.archive = ""
+                ask_remove(mut c, "local", [KEY_ARCHIVE], "pair.rollback")
+            }
             s.pair.status = if s.net.error.is_empty() { "Pairing failed" } else { "Pairing failed: ${s.net.error}" }
         }
         return
@@ -141,6 +153,8 @@ pub fn phase_label(phase: str) -> str {
     if phase == "connecting" { return "Connecting to the relay…" }
     if phase == "looking up code" { return "Looking for the other device…" }
     if phase == "pairing" { return "Pairing…" }
+    if phase == "saving" { return "Saving vault…" }
+    if phase == "confirming" { return "Waiting for host confirmation…" }
     if phase == "finishing" { return "Finishing…" }
     if phase == "syncing" { return "Syncing…" }
     if phase == "synced" { return "Up to date" }
@@ -163,6 +177,9 @@ pub fn pair_start(mut s: State, mut c: web.Cmds<Msg>) {
         s.pair.status = "Waiting for browser entropy, try again"
         return
     }
+    s.pending_pair_save_tag = ""
+    s.pending_pair_archive = ""
+    s.pair_saved_local = false
     match core_pair(mut s.core, mut s.rand, now_u64(s), s.pair.code, s.pair.password, s.pair.name, s.relay) {
         .Ok(_) => {
             s.pair.active = true
@@ -173,22 +190,85 @@ pub fn pair_start(mut s: State, mut c: web.Cmds<Msg>) {
     }
 }
 
+/// Persists the joined vault archive to `chrome.storage.local` BEFORE transmitting `COMMIT`.
+pub fn pair_stage_save(mut s: State, mut c: web.Cmds<Msg>) {
+    match core_save(mut s.core, mut s.rand, now_u64(s)) {
+        .Ok(archive) => {
+            s.pair_save_seq += 1u64
+            let tag = "save.pair.${s.pair_save_seq}"
+            s.pending_pair_save_tag = tag.clone()
+            s.pending_pair_archive = archive.clone()
+            s.pair.status = "Saving vault…"
+            let j = Jo.new()
+            j.s(KEY_ARCHIVE, archive)
+            ask_set(mut c, "local", j.done(), tag)
+            ask_remove(mut c, "local", [KEY_SECRET], "local.clear_secret")
+        },
+        .Err(e) => pair_abort_save(mut s, "Could not save the vault: ${e}", mut c),
+    }
+}
+
+/// Handles `chrome.storage.local.set` acknowledgement for a joined pairing vault:
+/// only on `r.ok` does the browser transmit `COMMIT`; on failure it aborts without `COMMIT`.
+pub fn pair_on_save_ack(mut s: State, r: Reply, mut c: web.Cmds<Msg>) {
+    if s.pending_pair_save_tag.is_empty() || r.tag != s.pending_pair_save_tag { return }
+    s.pending_pair_save_tag = ""
+    let archive = s.pending_pair_archive.clone()
+    s.pending_pair_archive = ""
+    if !r.ok {
+        let why = if !r.error.is_empty() { r.error } else { "storage write failed" }
+        pair_abort_save(mut s, "Could not save the vault: ${why}", mut c)
+        return
+    }
+    s.archive = archive
+    s.pair_saved_local = true
+    match core_pair_commit(mut s.core, mut s.rand, now_u64(s)) {
+        .Ok(_) => {
+            s.pair.status = "Waiting for host confirmation…"
+            net_pump(mut s, mut c)
+        },
+        .Err(e) => pair_abort_save(mut s, "Could not confirm pairing: ${e}", mut c),
+    }
+}
+
+priv fn pair_abort_save(mut s: State, reason: str, mut c: web.Cmds<Msg>) {
+    let _ = core_pair_abort(mut s.core, mut s.rand, now_u64(s))
+    s.pending_pair_save_tag = ""
+    s.pending_pair_archive = ""
+    if s.pair_saved_local {
+        s.pair_saved_local = false
+        s.archive = ""
+        ask_remove(mut c, "local", [KEY_ARCHIVE], "pair.rollback")
+    }
+    s.pair.active = false
+    s.pair.status = "Pairing failed: ${reason}"
+    s.net_url = ""
+    s.net_next = -1i64
+    toast_err(mut s, reason)
+}
+
 pub fn pair_cancel(mut s: State) {
+    let _ = core_pair_abort(mut s.core, mut s.rand, now_u64(s))
     s.pair.active = false
     s.pair.status = ""
+    s.pending_pair_save_tag = ""
+    s.pending_pair_archive = ""
+    s.pair_saved_local = false
     s.net_url = ""
     s.net_next = -1i64
 }
 
 priv fn pair_done(mut s: State, p: Paired, mut c: web.Cmds<Msg>) {
     s.pair = Pairing {}
+    s.pending_pair_save_tag = ""
+    s.pending_pair_archive = ""
+    s.pair_saved_local = false
     s.saved_secret = ""
     s.vault_name = if s.create_name.trim().is_empty() { "Personal" } else { s.create_name.trim() }
     let j = Jo.new()
     j.s(KEY_VAULT_NAME, s.vault_name)
     ask_set(mut c, "local", j.done(), "save.local")
     ask_remove(mut c, "local", [KEY_SECRET], "local.clear_secret")
-    persist(mut s, mut c)
     let u = Unlocked { unlock_key: p.unlock_key.clone() }
     enter_main(mut s, u, mut c)
     s.kit = Kit { secret_key: p.secret_key.clone() }

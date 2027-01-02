@@ -207,13 +207,14 @@ priv fn draw_webauthn(s: State, mut v: web.View<Msg>) {
     if !webauthn_live(s) { return }
     let a = s.webauthn
     let rp = ask_rp(a)
+    let busy_pk = !s.pending_webauthn.tag.is_empty()
     v.section(class: "card offer stack", key: "webauthn") { v =>
         if a.kind == "create" {
             let who = if a.options.user_name.is_empty() { "" } else { " for ${a.options.user_name}" }
             v.p { v => v.text("Create a passkey${who} on ${rp}?") }
             v.div(class: "row") { v =>
-                v.button("passkey-create", "Create passkey", .PasskeyCreate, class: "btn btn-xs btn-primary")
-                v.button("passkey-fallback", "Use another device", .PasskeyFallback, class: "btn btn-xs btn-ghost")
+                v.button("passkey-create", "Create passkey", .PasskeyCreate, class: "btn btn-xs btn-primary", disabled: busy_pk)
+                v.button("passkey-fallback", "Use another device", .PasskeyFallback, class: "btn btn-xs btn-ghost", disabled: busy_pk)
             }
         } else {
             v.p { v => v.text(if s.passkeys.is_empty() { "No Deadbolt passkey for ${rp}." } else { "Sign in to ${rp} with a passkey" }) }
@@ -221,10 +222,10 @@ priv fn draw_webauthn(s: State, mut v: web.View<Msg>) {
                 let pk_key = "pk-${p.id}"
                 v.div(class: "item-row", key: pk_key) { v =>
                     v.span(class: "item-title") { v => v.text(if p.username.is_empty() { p.title } else { p.username }) }
-                    v.button("passkey-use", "Sign in", .PasskeyUse(p.id.clone()), class: "btn btn-xs btn-primary item-fill")
+                    v.button("passkey-use", "Sign in", .PasskeyUse(p.id.clone()), class: "btn btn-xs btn-primary item-fill", disabled: busy_pk)
                 }
             }
-            v.button("passkey-fallback", "Use another device", .PasskeyFallback, class: "btn btn-xs btn-ghost")
+            v.button("passkey-fallback", "Use another device", .PasskeyFallback, class: "btn btn-xs btn-ghost", disabled: busy_pk)
         }
     }
 }
