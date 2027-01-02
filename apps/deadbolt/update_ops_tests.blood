@@ -339,3 +339,23 @@ test "up_pick_backup_path_never_clobbers_existing" {
         }
     }
 }
+
+test "up_disabled_in_shuvbolt_without_net_or_fs" {
+    provide { std.sys.Stdio.Capture } {
+        assert try { up_run(false, "stable", "")?; false } catch { e => e == CliError.NotFound }
+        assert try { up_run(true, "dev", "http://127.0.0.1:1")?; false } catch { e => e == CliError.NotFound }
+        assert try {
+            up_run_to(false, "stable", "http://127.0.0.1:1", Option.Some { value: "/nonexistent/deadbolt" })?
+            false
+        } catch { e => e == CliError.NotFound }
+        assert try { fo_update_cli([])?; false } catch { e => e == CliError.NotFound }
+        assert try { fo_update_cli(["--check"])?; false } catch { e => e == CliError.NotFound }
+        assert try {
+            fo_update_cli(["--channel", "stable", "--url", "https://example.invalid"])?
+            false
+        } catch { e => e == CliError.NotFound }
+        let err_out = std.sys.Stdio.CaptureControl.stderr_text()?
+        assert err_out.contains(UP_DISABLED_MESSAGE)
+        assert std.sys.Stdio.CaptureControl.stdout_text()? == ""
+    }
+}

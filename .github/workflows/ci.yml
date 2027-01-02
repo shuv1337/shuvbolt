@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [dev, main]
+    branches: [dev, main, shuv/blood]
   pull_request:
-    branches: [dev, main]
+    branches: [dev, main, shuv/blood]
   workflow_dispatch:
 
 concurrency:
@@ -15,7 +15,19 @@ permissions:
   contents: read
 
 jobs:
+  fork-guard:
+    name: Fork boundary guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run check:fork self-tests and boundary guard
+        run: |
+          python3 scripts/check-fork-blood.py --self-test
+          python3 scripts/check-fork-blood.py
+
   blood-linux:
+    needs: fork-guard
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -64,6 +76,7 @@ jobs:
         run: blood --no-color run tools.main -- hygiene
 
   deadbolt-ui-linux:
+    needs: fork-guard
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -107,6 +120,7 @@ jobs:
           ls -l .build/deadbolt-ui
 
   extension-e2e:
+    needs: fork-guard
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -146,6 +160,7 @@ jobs:
           CHROME_BIN="$(ls -d "$PLAYWRIGHT_BROWSERS_PATH"/chromium-*/chrome-linux*/chrome | head -1)" blood --no-color run deadbolt_e2e.main -- --relay dev
 
   blood-macos-ui:
+    needs: fork-guard
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -187,6 +202,7 @@ jobs:
         run: blood --no-color run tools.main -- package-app && codesign --verify --deep --strict .build/Deadbolt.app
 
   blood-windows:
+    needs: fork-guard
     runs-on: windows-2025
     timeout-minutes: 60
     defaults:
@@ -297,6 +313,7 @@ jobs:
           Remove-Item -LiteralPath $s -Recurse -Force
 
   android:
+    needs: fork-guard
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
