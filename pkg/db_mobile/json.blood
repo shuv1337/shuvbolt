@@ -147,8 +147,55 @@ pub fn dbf_read(path: str, max: u64) -> std.bytes.Bytes needs { std.sys.Fs } fai
     try { std.sys.Fs.read_regular_bounded(path, max)? } catch { _ => fail dbf_fail(.Io, "cannot read ${path}") }
 }
 
-pub fn dbf_write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { DbfFail } {
-    try { deadbolt.bt_write_file_atomic_replace(path, bytes)? } catch { _ => fail dbf_fail(.Io, "cannot write ${path}") }
+priv fn dbf_remove_os_quiet(path: std.path.OsPath) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_os(path)? }
+}
+
+/// Atomically writes `bytes` to `path` via a unique `0o600` staging file (`CreateNew`),
+/// `fsync`, `rename_os`, and `sync_dir_os` with `errdefer` cleanup so concurrent writers
+/// never collide on a shared temp filename and post-rename `sync_dir_os` errors reconcile
+/// against on-disk bytes rather than falsely reporting failure after commit.
+pub fn dbf_write(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Random } fails { DbfFail } {
+    let path_os = std.path.OsPath.from_str(path)
+    let dest_st: Option<std.sys.Stat> = try { Option.Some { value: std.sys.Fs.stat_os(path_os)? } }
+        catch { e => if e.kind is std.sys.IoKind.NotFound { Option.None } else { fail dbf_fail(.Io, "cannot stat ${path}") } }
+    if dest_st is Option.Some { value: st } && !(st.kind is std.sys.FileKind.File) {
+        fail dbf_fail(.Io, "cannot replace non-file ${path}")
+    }
+    let rnd = dbf_rand(16u64)?
+    defer db_crypto.wipe_bytes(mut rnd)
+    let suffix = dbf_hex(rnd.view_of())
+    let dir = deadbolt.hx_parent_dir(path)
+    let sync_dir: str = if dir.len() == 0u64 { "." } else { dir.clone() }
+    let base = deadbolt.hx_basename(path)
+    let tmp_str: str = if dir.len() == 0u64 { ".$base.$suffix.tmp" } else { dbf_path(dir, ".$base.$suffix.tmp") }
+    let tmp_os = std.path.OsPath.from_str(tmp_str)
+
+    let fd = try { std.sys.Fs.open_mode_os(tmp_os, std.sys.OpenHow.CreateNew, 384u32)? }
+        catch { _ => fail dbf_fail(.Io, "cannot stage ${path}") }
+    errdefer dbf_remove_os_quiet(tmp_os)
+    {
+        errdefer std.sys.Fs.close_quiet(move fd)
+        try {
+            std.sys.Fs.write_all(fd, bytes)?
+            std.sys.Fs.sync(fd, std.os.SyncMode.Stable)?
+        } catch { _ => fail dbf_fail(.Io, "cannot write ${path}") }
+    }
+    try { std.sys.Fs.close(move fd)? } catch { _ => fail dbf_fail(.Io, "cannot close ${path}") }
+    try { std.sys.Fs.rename_os(tmp_os, path_os)? } catch { _ => fail dbf_fail(.Io, "cannot commit ${path}") }
+    let sync_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(sync_dir))?
+        .Ok(())
+    } catch { e => .Err(e) }
+    if sync_res is .Err(_) {
+        // Reconcile post-rename `sync_dir_os` failure: if `bytes` is already committed on disk,
+        // succeed rather than falsely reporting failure after atomic commit.
+        let committed = match try { std.sys.Fs.read_regular_bounded(path, bytes.len() + 1u64)? } {
+            .Ok(raw) => db_crypto.ct_eq(raw.view_of(), bytes),
+            .Err(_) => false,
+        }
+        if !committed { fail dbf_fail(.Io, "cannot sync directory for ${path}") }
+    }
 }
 
 pub fn dbf_mkdirs(path: str) needs { std.sys.Fs } fails { DbfFail } {

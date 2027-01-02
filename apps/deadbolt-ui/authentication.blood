@@ -60,9 +60,31 @@ priv fn dui_enroll_touch(dir: str, password: str, key: str) -> str needs { crypt
     ""
 }
 
+priv const DUI_WATCHER_BACKOFF_MIN_NS: u64 = 2_000_000_000u64
+priv const DUI_WATCHER_BACKOFF_MAX_NS: u64 = 30_000_000_000u64
+
 priv enum DuiLockWatcher {
     Mac { handle: deadbolt.EncLockWatcher },
     Linux { handle: db_os.OsLogindWatcher },
+}
+
+priv fn dui_reset_watcher_backoff(mut s: AppState) {
+    s.watcher_failed = false
+    s.watcher_retry_at_ns = 0u64
+    s.watcher_backoff_ns = 0u64
+}
+
+priv fn dui_schedule_watcher_retry(mut s: AppState, now_ns: u64) {
+    let next = if s.watcher_backoff_ns == 0u64 {
+        DUI_WATCHER_BACKOFF_MIN_NS
+    } else if s.watcher_backoff_ns >= DUI_WATCHER_BACKOFF_MAX_NS / 2u64 {
+        DUI_WATCHER_BACKOFF_MAX_NS
+    } else {
+        s.watcher_backoff_ns * 2u64
+    }
+    s.watcher_backoff_ns = next
+    s.watcher_retry_at_ns = if now_ns > std.u64.MAX - next { std.u64.MAX } else { now_ns + next }
+    s.watcher_failed = true
 }
 
 priv fn dui_stop_watcher(mut watcher: Option<DuiLockWatcher>) needs { std.os.Libc, std.sys.ProcSys } {
@@ -82,11 +104,11 @@ priv fn dui_stop_watcher(mut watcher: Option<DuiLockWatcher>) needs { std.os.Lib
     }
 }
 
-priv fn dui_spawn_lock_watcher() -> Option<DuiLockWatcher>
+priv fn dui_spawn_lock_watcher(now_ns: u64) -> Option<DuiLockWatcher>
     needs { db_os.LogindSys, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.os.Libc } {
     if std.os.target() is .Linux {
         std.sys.Process.ignore_sigpipe()
-        match db_os.os_logind_connect_default() {
+        match db_os.os_logind_connect_default(now_ns) {
             .Some(handle) => .Some(DuiLockWatcher.Linux { handle: move handle }),
             .None => .None,
         }
@@ -100,18 +122,22 @@ priv fn dui_spawn_lock_watcher() -> Option<DuiLockWatcher>
     }
 }
 
-priv fn dui_poll_lock_watcher(move watcher: DuiLockWatcher) -> (DuiLockWatcher, Vec<str>, bool) needs { std.os.Libc } {
+priv fn dui_poll_lock_watcher(move watcher: DuiLockWatcher, now_ns: u64) -> (DuiLockWatcher, Vec<str>, bool, bool, bool)
+    needs { std.os.Libc } {
     match move watcher {
         .Mac { handle } => {
             let h = move handle
+            let was_est = h.alive
             let events = deadbolt.enc_poll_lock_events(mut h)
             let alive = h.alive
-            (DuiLockWatcher.Mac { handle: move h }, move events, alive)
+            (DuiLockWatcher.Mac { handle: move h }, move events, alive, was_est, alive)
         }
         .Linux { handle } => {
             let h = move handle
-            let raw = db_os.os_logind_poll(mut h)
+            let was_est = h.established
+            let raw = db_os.os_logind_poll(mut h, now_ns)
             let alive = h.alive
+            let is_est = h.established
             let events: Vec<str> = Vec.with_capacity<str>(raw.len())
             for ev in raw {
                 match ev {
@@ -119,7 +145,7 @@ priv fn dui_poll_lock_watcher(move watcher: DuiLockWatcher) -> (DuiLockWatcher, 
                     db_os.OsLockEvent.ScreenLock => events.push("screen_lock"),
                 }
             }
-            (DuiLockWatcher.Linux { handle: move h }, move events, alive)
+            (DuiLockWatcher.Linux { handle: move h }, move events, alive, was_est, is_est)
         }
     }
 }
@@ -128,24 +154,31 @@ priv fn dui_lock_event(s: AppState, event: str) -> bool {
     (event == "sleep" && s.settings.lock_on_sleep) || (event == "screen_lock" && s.settings.lock_on_screen_lock)
 }
 
-priv fn dui_watch_lock(mut watcher: Option<DuiLockWatcher>, mut s: AppState) -> bool
+priv fn dui_watch_lock(mut watcher: Option<DuiLockWatcher>, mut s: AppState, now_ns: u64) -> bool
     needs { db_os.LogindSys, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.os.Libc } {
     let watch = !s.is_demo && (!s.locked || s.modal == .Recovery)
         && (s.settings.lock_on_sleep || s.settings.lock_on_screen_lock)
     if !watch {
         dui_stop_watcher(mut watcher)
-        s.watcher_failed = false
+        dui_reset_watcher_backoff(mut s)
         return false
     }
     if watcher is .None {
-        if s.watcher_failed { return false }
-        watcher = dui_spawn_lock_watcher()
-        if watcher is .None { s.watcher_failed = true; return true }
+        if s.watcher_failed && now_ns < s.watcher_retry_at_ns { return false }
+        let was_failed = s.watcher_failed
+        watcher = dui_spawn_lock_watcher(now_ns)
+        if watcher is .None {
+            dui_schedule_watcher_retry(mut s, now_ns)
+            return !was_failed
+        }
     }
     let current = move watcher
     watcher = .None
     let .Some(value) = current else { return false }
-    let (handle, events, alive) = dui_poll_lock_watcher(move value)
+    let (handle, events, alive, was_est, is_est) = dui_poll_lock_watcher(move value, now_ns)
+    if is_est && alive && s.watcher_failed {
+        dui_reset_watcher_backoff(mut s)
+    }
     for event in events {
         if dui_lock_event(s, event) {
             dui_on(mut s, Msg.Lock)
@@ -157,7 +190,14 @@ priv fn dui_watch_lock(mut watcher: Option<DuiLockWatcher>, mut s: AppState) -> 
     if !alive {
         let stop_opt: Option<DuiLockWatcher> = .Some(move handle)
         dui_stop_watcher(mut stop_opt)
-        s.watcher_failed = true
+        if was_est || is_est {
+            // A previously established watcher lost logind / D-Bus while the vault was unlocked:
+            // fail closed by locking immediately; unlocking again will cleanly re-establish.
+            dui_on(mut s, Msg.Lock)
+            s.unlock_error = "Screen lock monitor disconnected; vault locked."
+            return true
+        }
+        dui_schedule_watcher_retry(mut s, now_ns)
         return true
     }
     watcher = .Some(move handle)

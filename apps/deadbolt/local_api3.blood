@@ -156,7 +156,7 @@ pub fn la_change_passphrase_resumable(
 ) -> (LaSession, [u8; 32]) needs { crypto.Crypto, VoKdfPolicy, std.sys.Fs, std.sys.Random } fails { CliError } {
     if current_password.len() == 0u64 { fail .Auth }
     let sh = vo_store_handle(vault_dir)?
-    let sk: [u8; 32] = try { hx_decode_32(aks_trim_ws(secret_key_hex))? } catch { _ => fail .Auth }
+    let sk: [u8; 32] = try { hx_decode_32(aks_trim_ws(secret_key_hex))? } catch { _ => fail .Usage }
     defer db_crypto.wipe_bytes(mut sk)
     let cur_pw = hx_str_to_vec(current_password)
     let new_pw = hx_str_to_vec(new_password)

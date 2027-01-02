@@ -238,6 +238,8 @@ priv struct AppState {
     live: DuiJob = .None,
     touch: DuiTouch = DuiTouch {},
     watcher_failed: bool = false,
+    watcher_retry_at_ns: u64 = 0,
+    watcher_backoff_ns: u64 = 0,
     breaches: Vec<DuiExposure> = [],
     picker: DuiPicker = .None,
     shown_picker: DuiPicker = .None,

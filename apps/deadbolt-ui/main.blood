@@ -601,7 +601,7 @@ priv fn dui_run(
         let busy = false
         let discard = false
         while open {
-            if dui_watch_lock(mut watcher, mut app) { w.invalidate() }
+            if dui_watch_lock(mut watcher, mut app, std.sys.Clock.now()) { w.invalidate() }
             if dui_drain_pending_live(mut app) { w.invalidate() }
             if dui_touch_status(mut app) { w.invalidate() }
             if busy {
@@ -663,7 +663,7 @@ priv fn dui_run(
             let count = sh.poll_window(wait_ms, mut into, mut w, text)
             // Enforce the deadline before accepting a late input after a long wait.
             let input_ns = std.sys.Clock.now()
-            if dui_watch_lock(mut watcher, mut app) { w.invalidate() }
+            if dui_watch_lock(mut watcher, mut app, input_ns) { w.invalidate() }
             if dui_idle_lock(mut app, input_ns) { w.invalidate() }
             for i in 0..count {
                 // Lock and a new unlock request can share a single input batch.

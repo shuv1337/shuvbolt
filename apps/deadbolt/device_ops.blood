@@ -202,7 +202,14 @@ priv fn dv_boot_matches(a: Bootstrap, b: Bootstrap) -> bool {
     if a.vault_id != b.vault_id || a.device_id != b.device_id
         || a.current_epoch_id != b.current_epoch_id
         || a.current_manifest_hash != b.current_manifest_hash
-        || a.epoch_chain_hashes.len() != b.epoch_chain_hashes.len() {
+        || a.epoch_chain_hashes.len() != b.epoch_chain_hashes.len()
+        || !db_crypto.ct_eq(a.salt, b.salt)
+        || a.kdf.mem_kib != b.kdf.mem_kib
+        || a.kdf.time_cost != b.kdf.time_cost
+        || a.kdf.lanes != b.kdf.lanes
+        || !db_crypto.ct_eq(a.nonce24, b.nonce24)
+        || !db_crypto.ct_eq(a.header_aad.view_of(), b.header_aad.view_of())
+        || !db_crypto.ct_eq(a.sealed_secrets.view_of(), b.sealed_secrets.view_of()) {
         return false
     }
     for i: u64 in 0..a.epoch_chain_hashes.len() {

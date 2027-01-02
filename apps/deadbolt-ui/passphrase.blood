@@ -30,7 +30,13 @@ priv fn dui_start_change_passphrase(mut s: AppState) {
         s.modal_error = chk.summary
         return
     }
-    if !(s.form.key.field.value.len() == 64u64 || (s.sk_saved && s.form.key.field.value.len() == 0u64)) {
+    let typed_sk = deadbolt.hx_trim_line(s.form.key.field.value)
+    if typed_sk.len() > 0u64 {
+        if !dui_sk_valid(typed_sk) {
+            s.modal_error = "Secret key must be 64 hexadecimal characters."
+            return
+        }
+    } else if !s.sk_saved {
         s.modal_error = "Enter your 64-character secret key."
         return
     }
@@ -45,12 +51,12 @@ priv fn dui_exec_change_passphrase(mut s: AppState)
     let dir = vdir.clone()
     let cur = s.form.current_password.field.value.clone()
     let next = s.form.password.field.value.clone()
-    let typed_sk = s.form.key.field.value.clone()
+    let typed_sk = deadbolt.hx_trim_line(s.form.key.field.value)
     let sk = if typed_sk.len() > 0u64 { typed_sk.clone() } else { dui_state_sk_hex(s, dir) }
     if cur.len() == 0u64 { s.modal_error = "Enter your current passphrase."; return }
     let chk = db_vault.hl_check_passphrase(next)
     if !chk.valid { s.modal_error = chk.summary; return }
-    if sk.len() != 64u64 { s.modal_error = "Enter your 64-character secret key."; return }
+    if !dui_sk_valid(sk) { s.modal_error = "Secret key must be 64 hexadecimal characters."; return }
 
     // Clear masked input fields immediately so plaintext passphrases do not linger in UI state.
     s.form.current_password = DuiSecret {}
@@ -58,6 +64,7 @@ priv fn dui_exec_change_passphrase(mut s: AppState)
     s.form.confirm = DuiSecret {}
     s.form.key = DuiSecret {}
 
+    let had_touch = s.touch.enrolled || deadbolt.la_touchid_has(dir)
     let res: Result<deadbolt.LaSession, deadbolt.CliError> = try {
         .Ok(deadbolt.la_change_passphrase(dir, cur, next, sk)?)
     } catch {
@@ -67,18 +74,29 @@ priv fn dui_exec_change_passphrase(mut s: AppState)
         .Ok(new_sess) => {
             dui_wipe_session(mut s)
             s.session = .Some(move new_sess)
+            s.touch.enrolled = deadbolt.la_touchid_has(dir)
             if typed_sk.len() > 0u64 { let _ = dui_remember_sk(mut s, dir, typed_sk) }
             dui_clear_modal(mut s)
             dui_push_activity(mut s, "Security", "Changed device passphrase", true)
-            dui_explain(mut s, "Passphrase changed")
+            if had_touch {
+                dui_explain(mut s, "Passphrase changed · Touch ID disabled (re-enable in Settings)")
+            } else {
+                dui_explain(mut s, "Passphrase changed")
+            }
         }
         .Err(e) => {
-            s.modal_error = if e == .Auth {
-                "Current passphrase is incorrect."
+            if e == .Exists {
+                // On-disk bootstrap.dbv changed (e.g. post-commit lock close error): lock cleanly
+                // so the UI never continues operating with stale credentials.
+                dui_lock_state(mut s)
+                s.touch.enrolled = deadbolt.la_touchid_has(dir)
+                s.unlock_error = "Passphrase changed, but cleanup failed. Unlock with your new passphrase."
+            } else if e == .Auth {
+                s.modal_error = "Current passphrase is incorrect."
             } else if e == .Usage {
-                "Choose a stronger new passphrase that differs from your current one."
+                s.modal_error = "Choose a stronger new passphrase that differs from your current one."
             } else {
-                deadbolt.la_err_text(e)
+                s.modal_error = deadbolt.la_err_text(e)
             }
         }
     }

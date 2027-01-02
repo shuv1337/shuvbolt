@@ -8,13 +8,22 @@
 /// - Rejects no-op rotation (`new == current`) in constant time after current verification.
 /// - Always uses `VoKdfPolicy` (`VoKdfProd` in production CLI/UI) and fresh random salt + nonce.
 /// - Replaces `bootstrap.dbv` atomically (`bt_write_file_atomic_replace`: `0o600` temp file +
-///   `fsync` + `rename_os` + `sync_dir_os` + `errdefer` temp cleanup).
-/// - Volatile-wipes all passphrase and key buffers on both success and failure.
+///   `fsync` + `rename_os` + `sync_dir_os` + `errdefer` temp cleanup), reconciling post-rename
+///   `sync_dir_os` errors against on-disk bytes so committed rotations never report false failure.
+/// - Removes obsolete `<vault>/touchid.blob` enrollment after commit so Touch ID never advertises
+///   stale credentials.
+/// - Volatile-wipes all passphrase and key buffers on both success and failure (including lock close).
 namespace deadbolt
 
+priv fn cp_remove_stale_touchid_blob(vault_dir: str) -> bool needs { std.sys.Fs } {
+    if !enc_has_vault_blob(vault_dir) { return false }
+    let _ = try { std.sys.Fs.remove_os(std.path.OsPath.from_str(hx_join_path(hx_trim_dir(vault_dir), "touchid.blob")))? }
+    true
+}
+
 /// Verifies `current_password` + `secret_key`, validates `new_password` strength, re-seals
-/// `bootstrap.dbv` atomically under `VoKdfPolicy` with fresh salt and nonce, and returns the
-/// refreshed `UnlockedVault` and new derived unlock key.
+/// `bootstrap.dbv` atomically under `VoKdfPolicy` with fresh salt and nonce, removes any
+/// obsolete `touchid.blob`, and returns the refreshed `UnlockedVault` and new derived unlock key.
 pub fn cp_change_passphrase(
     vault_dir: str,
     move current_password: Vec<u8>,
@@ -83,11 +92,31 @@ pub fn cp_change_passphrase(
             u.genesis_nonce,
             u.epoch_keys.view_of(),
         )?
-        bt_write_file_atomic_replace(vo_bootstrap_path(sh.root), file_bytes.view_of())?
-        u.bootstrap = vo_read_bootstrap(sh.root)?
+        // Decode the exact bootstrap header we are about to commit before rename so no fallible
+        // post-rename re-read can falsely abort a committed rotation.
+        let new_boot = bt_decode_bootstrap(file_bytes.view_of())?
+        let write_res: Result<(), CliError> = try {
+            bt_write_file_atomic_replace(vo_bootstrap_path(sh.root), file_bytes.view_of())?
+            .Ok(())
+        } catch {
+            e => .Err(e)
+        }
+        if write_res is .Err(e) {
+            // `sync_dir_os` can fail after `rename_os` already committed `file_bytes` on disk.
+            // Reconcile against on-disk bytes so a committed rotation never reports false failure.
+            let committed = match try { bt_read_file_bounded(vo_bootstrap_path(sh.root), VO_BOOTSTRAP_MAX_BYTES)? } {
+                .Ok(raw) => db_crypto.ct_eq(raw.view_of(), file_bytes.view_of()),
+                .Err(_) => false,
+            }
+            if !committed { fail e }
+        }
+        let _ = cp_remove_stale_touchid_blob(sh.root)
+        u.bootstrap = new_boot
         (move u, new_k_unlock)
     }
-    vo_unlock_vault(move lock_fd)?
+    errdefer vo_wipe_unlocked(mut u_out)
+    errdefer db_crypto.wipe_bytes(mut new_k_out)
+    vo_unlock_vault(move lock_fd) catch { _ => fail .Exists }
     (move u_out, new_k_out)
 }
 
@@ -179,8 +208,13 @@ pub fn cp_change_passphrase_cli(
         }
         (move cur_v, move new_v)
     }
+    let had_touch = enc_has_vault_blob(vault)
     let (u, new_k) = cp_change_passphrase(vault, move cur_pw, move new_pw, sk)?
     vo_wipe_unlocked(mut u)
     db_crypto.wipe_bytes(mut new_k)
-    hx_write_out("passphrase changed\n")?
+    if had_touch {
+        hx_write_out("passphrase changed (Touch ID disabled; re-enable with `deadbolt touchid enroll`)\n")?
+    } else {
+        hx_write_out("passphrase changed\n")?
+    }
 }

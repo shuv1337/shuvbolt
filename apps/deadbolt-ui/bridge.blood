@@ -124,6 +124,8 @@ priv fn dui_lock_state(mut s: AppState) {
     dui_clear_form(mut s)
     s.live = .None
     s.watcher_failed = false
+    s.watcher_retry_at_ns = 0
+    s.watcher_backoff_ns = 0
     s.copied = .None
     dui_wipe_unlock_inputs(mut s)
     dui_reset_filter(mut s)
