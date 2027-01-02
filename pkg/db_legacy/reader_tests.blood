@@ -700,7 +700,7 @@ test "missing held key for counted authorized frame fails loud, but removed devi
         let pt_b = lgt_data_payload_put_login(eid2, [0x0cu8; 16], "AfterRemoval", "p2", [])
         let (fb_wire, _) = lgt_seal_data_frame(1u8, vault, dev_b.me, 0u64, z32, eid2, k_e2, [0x51u8; 24], pt_b)?
 
-        let mem_rm = mem_rec_base
+        let mem_rm = mem_rec_base.clone()
         std.Vec.push_bytes(mut mem_rm, lgt_dblg_record(wire2)?)
         std.Vec.push_bytes(mut mem_rm, lgt_dblg_record(wire3)?)
         let wal_rm = lgt_dblg_record(f0_wire)?
@@ -715,5 +715,20 @@ test "missing held key for counted authorized frame fails loud, but removed devi
         assert vaults_rm[0u64].removed
         assert vaults_rm[0u64].items.len() == 1u64
         assert vaults_rm[0u64].items[0u64].name == "Pre"
+
+        // 3. Stray uncounted WAL frame (author not in membership) with corrupt ciphertext in
+        // authorized eid1 is ignored instead of aborting vault opening.
+        let stray_pt = lgt_data_payload_put_login(eid1, [0x0du8; 16], "Stray", "x", [])
+        let (stray_wire, _) = lgt_seal_data_frame(1u8, vault, [0x99u8; 32], 0u64, z32, eid1, k_e1, [0x52u8; 24], stray_pt)?
+        stray_wire[LGF_HDR + 30u64] = stray_wire[LGF_HDR + 30u64] ^ 0xffu8
+        let wal_stray = lgt_dblg_record(f0_wire)?
+        std.Vec.push_bytes(mut wal_stray, lgt_dblg_record(stray_wire)?)
+        let files_stray: Vec<LgFile> = [
+            lgt_build_device_file(seed_a, pass)?,
+            LgFile { path: "v/$vhex/members.log", bytes: mem_rec_base },
+            LgFile { path: "v/$vhex/wal-0.log", bytes: wal_stray },
+        ]
+        let vaults_stray = lg_open(files_stray, pass)?
+        assert vaults_stray.len() == 1u64 && vaults_stray[0u64].items.len() == 1u64
     }
 }

@@ -231,17 +231,20 @@ priv fn lgi_unique_field_text(item: db_legacy.LgItem, field: str, lower: bool, s
 
 priv fn lgi_build_passkey_key(item: db_legacy.LgItem, sign_count: u32) -> (str, str, str) fails { CliError } {
     let rp_id: str = lgi_unique_field_text(item, "rp-id", true, false)?
-    if rp_id.len() == 0u64 { fail .Corrupt }
+    let cred_b64: str = lgi_unique_field_text(item, "credential-id", false, true)?
+    let uh_b64: str = lgi_unique_field_text(item, "user-handle", false, true)?
+    let pk_b64: str = lgi_unique_field_text(item, "private-key", false, true)?
+    if item.deleted && (pk_b64.len() == 0u64 || cred_b64.len() == 0u64 || rp_id.len() == 0u64) {
+        return ("", cred_b64, rp_id)
+    }
+    if rp_id.len() == 0u64 || cred_b64.len() == 0u64 || pk_b64.len() == 0u64 { fail .Corrupt }
     let rp_name0: str = lgi_first_text(item, "rp-name")
     let rp_name: str = if rp_name0.len() > 0u64 { rp_name0 } else if item.name.len() > 0u64 { item.name.clone() } else { rp_id.clone() }
-    let cred_b64: str = lgi_unique_field_text(item, "credential-id", false, true)?
-    if cred_b64.len() == 0u64 { fail .Corrupt }
     let cred_id: Vec<u8> = lgi_unb64url(cred_b64)?
     if cred_id.len() == 0u64 || cred_id.len() > 1023u64 { fail .Corrupt }
     let user_name: str = lgi_first_text(item, "username")
     let disp0: str = lgi_first_text(item, "display-name")
     let user_display: str = if disp0.len() > 0u64 { disp0 } else { user_name.clone() }
-    let uh_b64: str = lgi_unique_field_text(item, "user-handle", false, true)?
     let user_id: Vec<u8> = if uh_b64.len() > 0u64 {
         lgi_unb64url(uh_b64)?
     } else if user_name.len() > 0u64 {
@@ -250,8 +253,6 @@ priv fn lgi_build_passkey_key(item: db_legacy.LgItem, sign_count: u32) -> (str, 
         fail .Corrupt
     }
     if user_id.len() == 0u64 || user_id.len() > 64u64 { fail .Corrupt }
-    let pk_b64: str = lgi_unique_field_text(item, "private-key", false, true)?
-    if pk_b64.len() == 0u64 { fail .Corrupt }
     let der: Vec<u8> = lgi_unb64url(pk_b64)?
     defer hx_wipe_vec_mut(mut der)
     let (priv_key, pub_key) = try { db_vault.pk_parse_pkcs8_p256(der.view_of())? } catch { _ => fail .Corrupt }
@@ -297,10 +298,11 @@ pub fn lgi_build_item(old_vault: [u8; 32], item: db_legacy.LgItem) -> (db_vault.
         let name = lgi_field_name(item.item_type, f.name)
         let vals: Vec<Vec<u8>> = []
         if is_passkey && f.name == "private-key" {
+            if pk_dbpk_b64.len() == 0u64 { continue }
             vals.push(hx_str_to_vec(pk_dbpk_b64))
-        } else if is_passkey && f.name == "credential-id" {
+        } else if is_passkey && f.name == "credential-id" && pk_cred_b64.len() > 0u64 {
             vals.push(hx_str_to_vec(pk_cred_b64))
-        } else if is_passkey && f.name == "rp-id" {
+        } else if is_passkey && f.name == "rp-id" && pk_rp_id.len() > 0u64 {
             vals.push(hx_str_to_vec(pk_rp_id))
         } else if is_passkey && f.name == "sign-count" {
             vals.push(hx_str_to_vec("$pk_sc"))
@@ -319,7 +321,7 @@ pub fn lgi_build_item(old_vault: [u8; 32], item: db_legacy.LgItem) -> (db_vault.
             detail.fields.push(db_vault.SecretField { name: name.clone(), value: lgi_mvr(old_vault, item_id, name, vals.view_of())? })
         }
     }
-    if is_passkey && lgi_find_field(detail.fields.view_of(), "sign_count") == detail.fields.len() {
+    if is_passkey && pk_dbpk_b64.len() > 0u64 && lgi_find_field(detail.fields.view_of(), "sign_count") == detail.fields.len() {
         let sc_v: Vec<Vec<u8>> = [hx_str_to_vec("$pk_sc")]
         detail.fields.push(db_vault.SecretField { name: "sign_count", value: lgi_mvr(old_vault, item_id, "sign_count", sc_v.view_of())? })
     }
@@ -345,7 +347,8 @@ pub fn lgi_build_item(old_vault: [u8; 32], item: db_legacy.LgItem) -> (db_vault.
     let subtitle = if kind == db_vault.ItemKind.Note && tpl != "secure_note" { "template:$tpl" } else { username.clone() }
     let overview = db_vault.ItemOverview {
         item_id: item_id, kind: kind, title: title, subtitle: subtitle, origins: origins,
-        favorite: item.favorite, trashed: item.deleted, deleted: false, tags: tags, updated_at: LGI_IMPORT_UPDATED_AT,
+        favorite: item.favorite, trashed: item.deleted, deleted: false, tags: tags,
+        updated_at: if item.deleted { 0u64 } else { LGI_IMPORT_UPDATED_AT },
     }
     (overview, detail)
 }

@@ -354,6 +354,21 @@ test "legacy synthetic semantic inventory and passkey self-verification" {
                 tags: [], favorite: false, deleted: false, password_changed: "",
             }
             assert (try { lgi_build_item(vid, conf_rp)? }) is Result.Err { error: .Corrupt }
+
+            // 8. Cleared, trashed passkey (no standing private-key) imports cleanly as trashed
+            // with updated_at == 0 (exempt from auto-purge), while an active passkey missing key fails loud.
+            let cleared_trash_pk = db_legacy.LgItem {
+                id: [0x6bu8; 16], item_type: "passkey", name: "ClearedTrashPK", label: "ClearedTrashPK",
+                fields: [lgt_field("rp-id", "text", "Example.COM")],
+                tags: [], favorite: false, deleted: true, password_changed: "",
+            }
+            let (ct_ov, ct_dt) = lgi_build_item(vid, cleared_trash_pk)?
+            defer io_wipe_detail(mut ct_dt)
+            assert ct_ov.trashed && !ct_ov.deleted && ct_ov.updated_at == 0u64
+            assert lgi_find_field(ct_dt.fields.view_of(), "passkey_key") == ct_dt.fields.len()
+            assert io_read_mvr_at(ct_dt.fields[lgi_find_field(ct_dt.fields.view_of(), "rp_id")].value, 0u64)? == "example.com"
+            let active_missing_pk = db_legacy.LgItem { deleted: false, ..cleared_trash_pk }
+            assert (try { lgi_build_item(vid, active_missing_pk)? }) is Result.Err { error: .Corrupt }
         }
     }
 }

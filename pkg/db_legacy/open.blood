@@ -179,8 +179,9 @@ priv fn lgo_vault(files: [LgFile], vault: [u8; 32], dev: LgDevice) -> LgVault fa
     let ds: Vec<LgData> = []
     for f in wal {
         let auth = lgv_authorized(res, f.epoch)
+        let counted = lgv_counts_data(res, f.author, f.seq)
         if lge_held(keys, f.epoch) is .Some(k) {
-            if auth {
+            if auth && counted {
                 ds.push(lgf_open_data(f, k)?)
                 continue
             }
@@ -189,7 +190,7 @@ priv fn lgo_vault(files: [LgFile], vault: [u8; 32], dev: LgDevice) -> LgVault fa
                 ds.push(d)
                 continue
             }
-        } else if auth && lgv_removed_at(res, dev.me).is_none() && lgv_counts_data(res, f.author, f.seq) {
+        } else if auth && counted && lgv_removed_at(res, dev.me).is_none() {
             fail .Corrupt
         }
         if res.dag.contains(f.epoch.to_vec()) && !auth {
