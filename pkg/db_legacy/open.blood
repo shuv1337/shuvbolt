@@ -198,14 +198,15 @@ priv fn lgo_vault(files: [LgFile], vault: [u8; 32], dev: LgDevice) -> LgVault fa
         }
     }
     let adders = lgk_adders(members, res)
-    let state = lgk_scratch(ds, res)
+    let (state, covered) = lgk_scratch_checked(ds, res)
     let adopted_pack = false
     if lgo_pack(files, dir, vault, keys) is .Some(pk) {
         if lgk_still_valid(res, pk.meta, adders) {
             if lgk_checkpoint(ds, res, pk) is .Some(cp) {
-                let st = lgk_from_pack(ds, res, move pk)
+                let (st, pk_ok) = lgk_from_pack_checked(ds, res, move pk)
                 if !lgk_disputed(st, res, cp) {
                     state = st
+                    covered = pk_ok
                     adopted_pack = true
                 }
             }
@@ -219,6 +220,9 @@ priv fn lgo_vault(files: [LgFile], vault: [u8; 32], dev: LgDevice) -> LgVault fa
                 }
             }
         }
+    }
+    if !covered {
+        fail .Corrupt
     }
     lgo_project(vault, dev, res, epochs, keys, state)?
 }

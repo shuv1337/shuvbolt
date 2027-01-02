@@ -234,10 +234,10 @@ priv fn lgi_build_passkey_key(item: db_legacy.LgItem, sign_count: u32) -> (str, 
     let cred_b64: str = lgi_unique_field_text(item, "credential-id", false, true)?
     let uh_b64: str = lgi_unique_field_text(item, "user-handle", false, true)?
     let pk_b64: str = lgi_unique_field_text(item, "private-key", false, true)?
-    if item.deleted && (pk_b64.len() == 0u64 || cred_b64.len() == 0u64 || rp_id.len() == 0u64) {
+    if item.deleted && pk_b64.len() == 0u64 {
         return ("", cred_b64, rp_id)
     }
-    if rp_id.len() == 0u64 || cred_b64.len() == 0u64 || pk_b64.len() == 0u64 { fail .Corrupt }
+    if rp_id.len() == 0u64 || cred_b64.len() == 0u64 || pk_b64.len() == 0u64 || uh_b64.len() == 0u64 { fail .Corrupt }
     let rp_name0: str = lgi_first_text(item, "rp-name")
     let rp_name: str = if rp_name0.len() > 0u64 { rp_name0 } else if item.name.len() > 0u64 { item.name.clone() } else { rp_id.clone() }
     let cred_id: Vec<u8> = lgi_unb64url(cred_b64)?
@@ -245,13 +245,7 @@ priv fn lgi_build_passkey_key(item: db_legacy.LgItem, sign_count: u32) -> (str, 
     let user_name: str = lgi_first_text(item, "username")
     let disp0: str = lgi_first_text(item, "display-name")
     let user_display: str = if disp0.len() > 0u64 { disp0 } else { user_name.clone() }
-    let user_id: Vec<u8> = if uh_b64.len() > 0u64 {
-        lgi_unb64url(uh_b64)?
-    } else if user_name.len() > 0u64 {
-        hx_str_to_vec(user_name)
-    } else {
-        fail .Corrupt
-    }
+    let user_id: Vec<u8> = lgi_unb64url(uh_b64)?
     if user_id.len() == 0u64 || user_id.len() > 64u64 { fail .Corrupt }
     let der: Vec<u8> = lgi_unb64url(pk_b64)?
     defer hx_wipe_vec_mut(mut der)
@@ -269,8 +263,8 @@ priv fn lgi_build_passkey_key(item: db_legacy.LgItem, sign_count: u32) -> (str, 
         pub_key: pub_key,
         sign_count: sign_count,
         created_at: created_at,
-        backup_eligible: false,
-        backup_state: false,
+        backup_eligible: true,
+        backup_state: true,
     }
     defer db_vault.pk_wipe_record(mut rec)
     let raw: Vec<u8> = db_vault.pk_encode_record(rec)

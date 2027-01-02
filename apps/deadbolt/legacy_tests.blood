@@ -101,9 +101,10 @@ priv fn lgt_verify_passkey_item(
     assert rec.cred_id.len() == want_cred.len() && db_crypto.ct_eq(rec.cred_id.view_of(), want_cred)
     assert db_crypto.ct_eq(rec.pub_key, want_pub)
     assert rec.sign_count == want_sc
+    assert rec.backup_eligible && rec.backup_state
     let cd = std.bytes.of_str("{\"type\":\"webauthn.get\",\"challenge\":\"dGVzdA\",\"origin\":\"https://$want_rp\"}")
     let (auth, sig) = db_vault.pk_sign_assertion(mut rec, cd.view_of(), true)?
-    assert rec.sign_count == want_sc + 1u32
+    assert rec.sign_count == want_sc + 1u32 && auth[32] == 0x1du8
     assert db_vault.pk_verify_assertion(want_pub, auth.view_of(), cd.view_of(), sig.view_of())
 }
 
@@ -369,6 +370,25 @@ test "legacy synthetic semantic inventory and passkey self-verification" {
             assert io_read_mvr_at(ct_dt.fields[lgi_find_field(ct_dt.fields.view_of(), "rp_id")].value, 0u64)? == "example.com"
             let active_missing_pk = db_legacy.LgItem { deleted: false, ..cleared_trash_pk }
             assert (try { lgi_build_item(vid, active_missing_pk)? }) is Result.Err { error: .Corrupt }
+            // Trashed passkey with surviving private-key but missing rp-id/credential-id fails loud (never drop key).
+            let trash_surviving_key = db_legacy.LgItem {
+                id: [0x6cu8; 16], item_type: "passkey", name: "IncompleteTrashPK", label: "IncompleteTrashPK",
+                fields: [lgt_field("private-key", "secret", lgt_pkcs8_b64(sk16, false))],
+                tags: [], favorite: false, deleted: true, password_changed: "",
+            }
+            assert (try { lgi_build_item(vid, trash_surviving_key)? }) is Result.Err { error: .Corrupt }
+            // Active passkey missing user-handle must fail loud (never synthesize user_id from username).
+            let missing_uh = db_legacy.LgItem {
+                id: [0x6du8; 16], item_type: "passkey", name: "NoUH", label: "NoUH",
+                fields: [
+                    lgt_field("rp-id", "text", "example.com"),
+                    lgt_field("credential-id", "text", db_crypto.base64url_encode(cred16)),
+                    lgt_field("private-key", "secret", lgt_pkcs8_b64(sk16, false)),
+                    lgt_field("username", "text", "ada"),
+                ],
+                tags: [], favorite: false, deleted: false, password_changed: "",
+            }
+            assert (try { lgi_build_item(vid, missing_uh)? }) is Result.Err { error: .Corrupt }
         }
     }
 }
@@ -513,9 +533,10 @@ test "legacy golden fixture end-to-end import verifies real Rust passkey and pre
             let rec = db_vault.pk_decode_record(raw.view_of())?
             defer db_vault.pk_wipe_record(mut rec)
             assert rec.cred_id.len() == 16u64 && rec.rp_id == "example.com" && rec.sign_count == 0u32
+            assert rec.backup_eligible && rec.backup_state
             let cd = b"{\"type\":\"webauthn.get\",\"challenge\":\"gold\",\"origin\":\"https://example.com\"}"
             let (auth, sig) = db_vault.pk_sign_assertion(mut rec, cd, true)?
-            assert rec.sign_count == 1u32
+            assert rec.sign_count == 1u32 && auth[32] == 0x1du8
             assert db_vault.pk_verify_assertion(rec.pub_key, auth.view_of(), cd, sig.view_of())
         }
         assert pk_count == 1u64

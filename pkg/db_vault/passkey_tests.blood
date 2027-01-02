@@ -471,6 +471,27 @@ test "pk_parse_pkcs8_p256_valid_and_rejections" {
     let nc_der3: Vec<u8> = [0x30u8, 0x82u8, 0x00u8, outer_body.len().to_u8()]
     std.Vec.push_bytes(mut nc_der3, outer_body)
     assert pk_t_pkcs8_err(nc_der3.view_of())
+
+    // RFC 5958 §2: v1 (OneAsymmetricKey) without outer [1] publicKey is rejected; [0] attributes rejected;
+    // valid v1 with outer [1] publicKey matching derived key succeeds.
+    let v1_no_pk = d_min.clone()
+    v1_no_pk[4] = 0x01u8
+    assert pk_t_pkcs8_err(v1_no_pk.view_of())
+    let v1_body: Vec<u8> = v1_no_pk[2..v1_no_pk.len()].to_vec()
+    let v1_attr_body = v1_body.clone()
+    v1_attr_body.push(0xa0u8); v1_attr_body.push(0x00u8)
+    v1_attr_body.push(0x81u8); v1_attr_body.push(0x42u8); v1_attr_body.push(0x00u8)
+    for i in 0u64..65 { v1_attr_body.push(want_pub[i]) }
+    let v1_attr: Vec<u8> = [0x30u8, 0x81u8, v1_attr_body.len().to_u8()]
+    std.Vec.push_bytes(mut v1_attr, v1_attr_body)
+    assert pk_t_pkcs8_err(v1_attr.view_of())
+    v1_body.push(0x81u8); v1_body.push(0x42u8); v1_body.push(0x00u8)
+    for i in 0u64..65 { v1_body.push(want_pub[i]) }
+    let v1_ok: Vec<u8> = [0x30u8, 0x81u8, v1_body.len().to_u8()]
+    std.Vec.push_bytes(mut v1_ok, v1_body)
+    let (sk3, pk3) = pk_parse_pkcs8_p256(v1_ok.view_of())?
+    defer db_crypto.wipe_bytes(mut sk3)
+    assert db_crypto.ct_eq(sk3, scalar) && db_crypto.ct_eq(pk3, want_pub)
 }
 
 test "pk_parse_sign_count_bounds_and_rejections" {
@@ -545,6 +566,25 @@ test "pk_numeric_max_sign_count_merge" {
     assert det.fields[0u64].value.entries.len() == 2u64
     assert det.fields[1u64].value.entries.len() == 1u64
     assert std.text.from_utf8_slice(det.fields[1u64].value.entries[0u64].value.view_of())? == "12"
+
+    // Different user_id or backup flags must also stay unresolved (only sign_count may differ).
+    let rec_uid = PasskeyRecord { user_id: b"other-u".to_vec(), ..rec_hi.clone() }
+    defer pk_wipe_record(mut rec_uid)
+    let pk_uid = mvr_new()?
+    let _ = mvr_set(mut pk_uid, dev_b, std.bytes.of_str(db_crypto.base64url_encode(pk_encode_record(rec_uid).view_of())))?
+    assert pk_resolve_passkey_key_mvr(mvr_merge(pk_a, pk_uid)?).entries.len() == 2u64
+
+    let rec_be = PasskeyRecord { backup_eligible: true, ..rec_hi.clone() }
+    defer pk_wipe_record(mut rec_be)
+    let pk_be = mvr_new()?
+    let _ = mvr_set(mut pk_be, dev_b, std.bytes.of_str(db_crypto.base64url_encode(pk_encode_record(rec_be).view_of())))?
+    assert pk_resolve_passkey_key_mvr(mvr_merge(pk_a, pk_be)?).entries.len() == 2u64
+
+    let rec_bs = PasskeyRecord { backup_state: true, ..rec_hi.clone() }
+    defer pk_wipe_record(mut rec_bs)
+    let pk_bs = mvr_new()?
+    let _ = mvr_set(mut pk_bs, dev_b, std.bytes.of_str(db_crypto.base64url_encode(pk_encode_record(rec_bs).view_of())))?
+    assert pk_resolve_passkey_key_mvr(mvr_merge(pk_a, pk_bs)?).entries.len() == 2u64
 
     // Non-numeric sign_count conflict is preserved intact.
     let bad_sc = mvr_new()?

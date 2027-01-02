@@ -568,14 +568,10 @@ pub fn pk_parse_pkcs8_p256(der: [u8]) -> ([u8; 32], [u8; 65]) fails { PasskeyErr
     }
     if ec.at != ec.end { fail .InvalidKey }
     if pkcs8_ver == 1u8 {
-        if outer.at < outer.end && der[outer.at] == 0xa0u8 {
-            let _ = pk_der_tlv(mut outer, der, 0xa0u8)?
-        }
-        if outer.at < outer.end && der[outer.at] == 0x81u8 {
-            let (bs_s, bs_e) = pk_der_tlv(mut outer, der, 0x81u8)?
-            if bs_e - bs_s != 66u64 || der[bs_s] != 0u8 { fail .InvalidKey }
-            if !db_crypto.ct_eq(der[bs_s + 1u64..bs_e], pub_key) { fail .InvalidKey }
-        }
+        if outer.at >= outer.end || der[outer.at] != 0x81u8 { fail .InvalidKey }
+        let (bs_s, bs_e) = pk_der_tlv(mut outer, der, 0x81u8)?
+        if bs_e - bs_s != 66u64 || der[bs_s] != 0u8 { fail .InvalidKey }
+        if !db_crypto.ct_eq(der[bs_s + 1u64..bs_e], pub_key) { fail .InvalidKey }
     }
     if outer.at != outer.end { fail .InvalidKey }
     (scalar, pub_key)
@@ -631,10 +627,17 @@ pub fn pk_resolve_passkey_key_mvr(move mvr: Mvr) -> Mvr {
     let best_sc: u32 = 0u32
     let have_base: bool = false
     let base_rp: str = ""
+    let base_rp_name: str = ""
     let base_cid: Vec<u8> = []
+    let base_uid: Vec<u8> = []
+    let base_uname: str = ""
+    let base_udisp: str = ""
     let base_priv: [u8; 32] = [0u8; 32]
     defer db_crypto.wipe_bytes(mut base_priv)
     let base_pub: [u8; 65] = [0u8; 65]
+    let base_created: u64 = 0u64
+    let base_be: bool = false
+    let base_bs: bool = false
     for i in 0u64..mvr.entries.len() {
         let .Ok(s) = try { std.text.from_utf8_slice(mvr.entries[i].value.view_of())? } else { return mvr }
         let .Some(raw) = db_crypto.base64url_decode(s) else { return mvr }
@@ -645,10 +648,18 @@ pub fn pk_resolve_passkey_key_mvr(move mvr: Mvr) -> Mvr {
         let sc: u32 = rec.sign_count
         if have_base {
             let same: bool = base_rp == rec.rp_id
+                && base_rp_name == rec.rp_name
                 && base_cid.len() == rec.cred_id.len()
                 && db_crypto.ct_eq(base_cid.view_of(), rec.cred_id.view_of())
+                && base_uid.len() == rec.user_id.len()
+                && db_crypto.ct_eq(base_uid.view_of(), rec.user_id.view_of())
+                && base_uname == rec.user_name
+                && base_udisp == rec.user_display
                 && db_crypto.ct_eq(base_priv, rec.priv_key)
                 && db_crypto.ct_eq(base_pub, rec.pub_key)
+                && base_created == rec.created_at
+                && base_be == rec.backup_eligible
+                && base_bs == rec.backup_state
             if !same { return mvr }
             if sc >= best_sc {
                 best_sc = sc
@@ -657,9 +668,16 @@ pub fn pk_resolve_passkey_key_mvr(move mvr: Mvr) -> Mvr {
         } else {
             have_base = true
             base_rp = rec.rp_id.clone()
+            base_rp_name = rec.rp_name.clone()
             base_cid = rec.cred_id.clone()
+            base_uid = rec.user_id.clone()
+            base_uname = rec.user_name.clone()
+            base_udisp = rec.user_display.clone()
             base_priv = rec.priv_key
             base_pub = rec.pub_key
+            base_created = rec.created_at
+            base_be = rec.backup_eligible
+            base_bs = rec.backup_state
             best_sc = sc
             best_idx = i
         }

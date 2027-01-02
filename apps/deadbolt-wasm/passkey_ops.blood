@@ -199,9 +199,9 @@ pub fn dbw_pk_assert(dev: DbwDevice, req: std.json.Value) -> str
     let next = db_vault.pk_encode_record(rec)
     let nbuf = std.bytes.Bytes.from_vec(move next)
     defer nbuf.zeroize()
-    let fields = dbw_pk_fields(rp_id, p.rp_name, p.cred, dbw_b64u(nbuf.view_of()), rec.sign_count.to_u64())
+    let next_sc: u32 = rec.sign_count
     try {
-        deadbolt.la_edit_item_full(dev.sess[0], p.id, p.seq, p.title, "passkey", p.user, "", p.url, "", p.tags.view_of(), p.favorite, fields.view_of())?
+        deadbolt.la_update_passkey_assertion(dev.sess[0], p.id, p.seq, dbw_b64u(nbuf.view_of()), "$next_sc")?
     } catch { e => fail dbw_cli_err(e) }
     let out: str = "\"id\":${dbw_jstr(p.id)},\"credential_id\":${dbw_jstr(p.cred)}"
     out.push(",\"client_data_json\":${dbw_jstr(dbw_b64u(std.bytes.of_str(cd).view_of()))}")

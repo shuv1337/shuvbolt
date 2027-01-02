@@ -395,7 +395,7 @@ test "pre-#317 32-byte MAC checkpoint preserves chain continuity and post-checkp
         let vhex = std.enc.hex_str(vault)
         let files: Vec<LgFile> = [
             dev_file,
-            LgFile { path: "v/$vhex/members.log", bytes: mem_rec },
+            LgFile { path: "v/$vhex/members.log", bytes: mem_rec.clone() },
             LgFile { path: "v/$vhex/wal-0.log", bytes: wal },
         ]
         let vaults = lg_open(files, pass)?
@@ -415,6 +415,23 @@ test "pre-#317 32-byte MAC checkpoint preserves chain continuity and post-checkp
             }
         }
         assert saw_a && saw_b
+
+        // WAL gap after pre-#317 checkpoint: data 0 -> cp 1 -> missing 2 -> counted edit 3 must fail loud.
+        let pt3 = lgt_data_payload_put_login(eid, [0x0cu8; 16], "AfterGap", "pw3", [LgRef { dev: dev.me, n: 3u64 }])
+        let (f3_wire, _) = lgt_seal_data_frame(1u8, vault, dev.me, 3u64, _f2_id, eid, k_e, [0x13u8; 24], pt3)?
+        let wal_gap = lgt_dblg_record(f0_wire)?
+        std.Vec.push_bytes(mut wal_gap, lgt_dblg_record(f1_wire)?)
+        std.Vec.push_bytes(mut wal_gap, lgt_dblg_record(f3_wire)?)
+        let files_gap: Vec<LgFile> = [
+            lgt_build_device_file(seed, pass)?,
+            LgFile { path: "v/$vhex/members.log", bytes: mem_rec },
+            LgFile { path: "v/$vhex/wal-0.log", bytes: wal_gap },
+        ]
+        let r_gap = try lg_open(files_gap, pass)
+        assert match r_gap {
+            .Err(e) => e == LgError.Corrupt,
+            .Ok(_) => false,
+        }
     }
 }
 

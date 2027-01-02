@@ -381,7 +381,7 @@ priv fn fo_pk_sign(
         let head = vo_load_head_in_epoch(sh, u.bootstrap, u.manifest)?
         let replay: rp_Replay = rp_replay_full(sh, u, head)?
         let idx: u64 = rp_find_slot(replay.slots.view_of(), item_id)
-        if idx == replay.slots.len() || replay.slots[idx].overview.deleted { fail .NotFound }
+        if idx == replay.slots.len() || replay.slots[idx].overview.deleted || replay.slots[idx].overview.trashed { fail .NotFound }
         if replay.slots[idx].overview.kind != db_vault.ItemKind.Passkey { fail .Usage }
         let detail: db_vault.ItemDetail = rp_open_merged_detail(u, replay.slots[idx])?
         defer io_wipe_detail(mut detail)

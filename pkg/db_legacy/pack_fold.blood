@@ -198,24 +198,47 @@ priv fn lgk_starts(meta: LgMeta) -> Vec<LgStart> {
     out
 }
 
-/// Folds every counted frame from genesis.
-priv fn lgk_scratch(ds: [LgData], res: LgRes) -> LgState {
+/// True iff every counted authorized frame in `ds` is either covered by `starts` (adopted pack
+/// frontier) or reached in `chains` (with no missing intermediate `prev`/`seq` gap).
+priv fn lgk_chains_cover_all(ds: [LgData], res: LgRes, starts: [LgStart], chains: [LgChain]) -> bool {
+    for f in ds {
+        if !lgd_counts(res, f) { continue }
+        let next: u64 = if lgd_start(starts, f.author) is .Some(si) { starts[si].next } else { 0u64 }
+        if f.seq < next { continue }
+        let .Some(ci) = lgd_chain_of(chains, f.author) else { return false }
+        let idx: u64 = f.seq - next
+        if idx >= chains[ci].closures.len() { return false }
+        // Below a removal pin, a discarded competing fork sibling may share `f.seq`; the pinned chain
+        // already verified continuity through `pin.seq`.
+        let pinned_below: bool = match lgv_pin_seq(res, f.author) {
+            .Some(ps) => f.seq <= ps,
+            .None => false,
+        }
+        if !pinned_below && !lgw_eq(ds[chains[ci].raw[idx]].id, f.id) { return false }
+    }
+    true
+}
+
+/// Folds every counted frame from genesis, also reporting whether all counted frames were reached.
+priv fn lgk_scratch_checked(ds: [LgData], res: LgRes) -> (LgState, bool) {
     let none: Vec<LgStart> = []
     let chains = lgd_chains(ds, res, none)
+    let ok = lgk_chains_cover_all(ds, res, none, chains)
     let st = lgd_state()
     let book = LgBook { at: Map.new(), closures: [], seen_by: Map.new() }
     lgd_apply_chains(mut st, mut book, ds, res, chains)
-    st
+    (st, ok)
 }
 
-/// Folds the frames past the pack's frontier onto it.
-priv fn lgk_from_pack(ds: [LgData], res: LgRes, move pk: LgPack) -> LgState {
+/// Folds the frames past the pack's frontier onto it, reporting whether all counted frames were reached.
+priv fn lgk_from_pack_checked(ds: [LgData], res: LgRes, move pk: LgPack) -> (LgState, bool) {
     let starts = lgk_starts(pk.meta)
     let chains = lgd_chains(ds, res, starts)
+    let ok = lgk_chains_cover_all(ds, res, starts, chains)
     let st = pk.state
     let book = LgBook { at: Map.new(), closures: [], seen_by: pk.meta.seen_by }
     lgd_apply_chains(mut st, mut book, ds, res, chains)
-    st
+    (st, ok)
 }
 
 /// The counted checkpoint frame that commits to `pk`: same frontier, and its pack hash and
