@@ -3,7 +3,7 @@
 namespace deadbolt_ui
 
 @derive(Copy, Eq)
-priv enum DuiInput { Name, Path, Password, Confirm, Key, Code }
+priv enum DuiInput { Name, Path, CurrentPassword, Password, Confirm, Key, Code }
 
 priv struct DuiSecret {
     field: ui.TextField = ui.TextField {},
@@ -13,6 +13,7 @@ priv struct DuiSecret {
 priv struct DuiForm {
     name: ui.TextField = ui.TextField {},
     path: ui.TextField = ui.TextField {},
+    current_password: DuiSecret = DuiSecret {},
     password: DuiSecret = DuiSecret {},
     confirm: DuiSecret = DuiSecret {},
     key: DuiSecret = DuiSecret {},
@@ -61,6 +62,7 @@ priv fn dui_begin_form(mut s: AppState, modal: Modal) {
     }
     if modal == .Export { s.form.focus = .Some(.Path) }
     if modal is .TouchID | .Legacy { s.form.focus = .Some(.Password) }
+    if modal == .ChangePassphrase { s.form.focus = .Some(.CurrentPassword) }
     if modal == .Send {
         s.send.offline_only = s.settings.relay_url.len() == 0
         if s.detail is .Some(d) { s.send.id = d.id.clone() }
@@ -71,6 +73,7 @@ priv fn dui_input_key(field: DuiInput) -> str {
     match field {
         .Name => "name"
         .Path => "destination"
+        .CurrentPassword => "current_password"
         .Password => "password"
         .Confirm => "confirm"
         .Key => "key"
@@ -87,7 +90,7 @@ priv fn dui_input_id(field: DuiInput) -> ui.Id {
 }
 
 priv fn dui_modal_secret(id: ui.Id) -> bool {
-    id == dui_input_id(.Password) || id == dui_input_id(.Confirm)
+    id == dui_input_id(.CurrentPassword) || id == dui_input_id(.Password) || id == dui_input_id(.Confirm)
         || id == dui_input_id(.Key) || id == dui_input_id(.Code)
 }
 
@@ -96,13 +99,14 @@ priv fn dui_form_secret(mut secret: DuiSecret, change: ui.FieldChange) {
 }
 
 priv fn dui_form_changed(mut s: AppState, field: DuiInput, change: ui.FieldChange) {
-    if !(s.modal is .CreateVault | .JoinDevice | .RecoverVault | .Export | .TouchID | .Send | .Import | .AddDevice | .Legacy) { return }
+    if !(s.modal is .CreateVault | .JoinDevice | .RecoverVault | .Export | .TouchID | .Send | .Import | .AddDevice | .Legacy | .ChangePassphrase) { return }
     if s.modal == .Send && (s.send.offline_only || s.send.link.len() > 0) { return }
     if s.modal == .Import && !s.incoming.backup { return }
     if s.modal == .Export && s.form.csv && field != .Path { return }
     match field {
         .Name => { let _ = s.form.name.apply_change(change) }
         .Path => { let _ = s.form.path.apply_change(change) }
+        .CurrentPassword => dui_form_secret(mut s.form.current_password, change)
         .Password => dui_form_secret(mut s.form.password, change)
         .Confirm => dui_form_secret(mut s.form.confirm, change)
         .Key => dui_form_secret(mut s.form.key, change)
@@ -113,6 +117,7 @@ priv fn dui_form_changed(mut s: AppState, field: DuiInput, change: ui.FieldChang
 
 priv fn dui_on_form_name(move change: ui.FieldChange) -> Msg { .FormChanged { field: .Name, change: move change } }
 priv fn dui_on_form_path(move change: ui.FieldChange) -> Msg { .FormChanged { field: .Path, change: move change } }
+priv fn dui_on_form_cur_pass(move change: ui.FieldChange) -> Msg { .FormChanged { field: .CurrentPassword, change: move change } }
 priv fn dui_on_form_pass(move change: ui.FieldChange) -> Msg { .FormChanged { field: .Password, change: move change } }
 priv fn dui_on_form_confirm(move change: ui.FieldChange) -> Msg { .FormChanged { field: .Confirm, change: move change } }
 priv fn dui_on_form_key(move change: ui.FieldChange) -> Msg { .FormChanged { field: .Key, change: move change } }
@@ -124,6 +129,7 @@ priv fn dui_form_input(p: DuiPalette, s: AppState, mut v: ui.View<Msg>, field: D
     match field {
         .Name => dui_input(p, s, mut v, "input", hint, s.form.name, dui_on_form_name)
         .Path => dui_input(p, s, mut v, "input", hint, s.form.path, dui_on_form_path)
+        .CurrentPassword => dui_input(p, s, mut v, "input", hint, s.form.current_password.mask, dui_on_form_cur_pass)
         .Password => dui_input(p, s, mut v, "input", hint, s.form.password.mask, dui_on_form_pass)
         .Confirm => dui_input(p, s, mut v, "input", hint, s.form.confirm.mask, dui_on_form_confirm)
         .Key => dui_input(p, s, mut v, "input", hint, s.form.key.mask, dui_on_form_key)

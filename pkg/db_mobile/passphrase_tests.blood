@@ -1,0 +1,154 @@
+/// Guarded `change_passphrase` regression & fault-injection tests for `db_mobile` (prefix `dbfpt_`).
+namespace db_mobile
+
+priv layer DbfptFailWriteAll: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 5i32 }, path: ".device.dbd.tmp" }
+    }
+    ..
+}
+
+priv layer DbfptFailSync: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 5i32 }, path: ".device.dbd.tmp" }
+    }
+    ..
+}
+
+priv layer DbfptFailRename: std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if (to.to_str() ?? "").ends_with("device.dbd") {
+            fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 5i32 }, path: to.to_str() ?? "" }
+        }
+        std.sys.Fs.rename_os(r#from, to)?
+    }
+    ..
+}
+
+priv fn dbfpt_call(json: str) -> Result<str, DbfFail>
+    needs { crypto.Crypto, DbfKdfPolicy, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio } {
+    try { dbf_dispatch(std.bytes.of_str(json))? }
+}
+
+test "dbfpt_change_passphrase_guards_faults_biometrics_and_lossless_vaults" {
+    provide {
+        crypto.Unaudited, DbfKdfFast,
+        std.sys.Fs = std.sys.MemFs, std.sys.Env.Test, std.sys.Random.Live,
+        std.sys.Clock.Live, std.sys.Stdio.Capture,
+        std.sys.Net.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Empty,
+    } {
+        let pdir = "/mob-cp-priv"
+        let sdir = "/mob-cp-shared"
+        let pw1 = "mobile-pass-one-2026"
+        let pw2 = "mobile-pass-two-2026!"
+
+        // Setup device, enroll biometrics, create a vault with an active item + trashed item.
+        let .Ok(setup_js) = dbfpt_call("{\"op\":\"device_setup\",\"private_dir\":\"$pdir\",\"shared_dir\":\"$sdir\",\"passphrase\":\"$pw1\",\"device_name\":\"Phone\",\"fast_kdf\":true}") else {
+            assert false; return
+        }
+        let rs = std.json.decode<RsSession>(setup_js) catch { _ => RsSession { session: "" } }
+        assert rs.session.len() > 0u64
+
+        let .Ok(bio_js) = dbfpt_call("{\"op\":\"biometric_enroll\",\"session\":\"${rs.session}\"}") else {
+            assert false; return
+        }
+        let bio_k = std.json.decode<RsKey>(bio_js) catch { _ => RsKey { wrapping_key: "" } }
+        assert bio_k.wrapping_key.len() == 64u64
+
+        let .Ok(vc_js) = dbfpt_call("{\"op\":\"vault_create\",\"session\":\"${rs.session}\",\"name\":\"Main\"}") else {
+            assert false; return
+        }
+        let vinfo = std.json.decode<DbfVaultCreated>(vc_js) catch { _ => { assert false; return } }
+        let vid = vinfo.vault.id.clone()
+        let .Ok(it1_js) = dbfpt_call("{\"op\":\"item_create\",\"session\":\"${rs.session}\",\"vault\":\"$vid\",\"kind\":\"login\",\"title\":\"Email\",\"fields\":[{\"name\":\"username\",\"value\":\"alice\"},{\"name\":\"password\",\"value\":\"secret-99!\"}]}") else {
+            assert false; return
+        }
+        let it1 = std.json.decode<RsId>(it1_js) catch { _ => RsId { id: "" } }
+        let .Ok(it2_js) = dbfpt_call("{\"op\":\"item_create\",\"session\":\"${rs.session}\",\"vault\":\"$vid\",\"kind\":\"login\",\"title\":\"Old\",\"fields\":[{\"name\":\"password\",\"value\":\"old-pw\"}]}") else {
+            assert false; return
+        }
+        let it2 = std.json.decode<RsId>(it2_js) catch { _ => RsId { id: "" } }
+        assert dbfpt_call("{\"op\":\"item_trash\",\"session\":\"${rs.session}\",\"vault\":\"$vid\",\"id\":\"${it2.id}\"}") is .Ok(_)
+
+        let dev_path = "$pdir/device.dbd"
+        let tmp_path = "$pdir/.device.dbd.tmp"
+        let before = std.sys.Fs.read(dev_path)?
+
+        // 1. Missing or wrong current_passphrase -> WrongPassphrase, device.dbd untouched.
+        let r_missing = dbfpt_call("{\"op\":\"change_passphrase\",\"session\":\"${rs.session}\",\"passphrase\":\"$pw2\",\"fast_kdf\":true}")
+        assert r_missing is .Err(DbfFail { code: .WrongPassphrase, .. })
+        let r_wrong = dbfpt_call("{\"op\":\"change_passphrase\",\"session\":\"${rs.session}\",\"current_passphrase\":\"wrong-pass-1234\",\"passphrase\":\"$pw2\",\"fast_kdf\":true}")
+        assert r_wrong is .Err(DbfFail { code: .WrongPassphrase, .. })
+        assert db_crypto.ct_eq(std.sys.Fs.read(dev_path)?.view_of(), before.view_of())
+
+        // 2. Weak/empty/common/same new passphrase -> InvalidInput, device.dbd untouched.
+        for weak in ["", "        ", "short", "password123", "aaaaaaaaaaaa", pw1.clone()] {
+            let r_w = dbfpt_call("{\"op\":\"change_passphrase\",\"session\":\"${rs.session}\",\"current_passphrase\":\"$pw1\",\"passphrase\":\"$weak\",\"fast_kdf\":true}")
+            assert r_w is .Err(DbfFail { code: .InvalidInput, .. })
+            assert db_crypto.ct_eq(std.sys.Fs.read(dev_path)?.view_of(), before.view_of())
+        }
+
+        // 3. Injected I/O faults during write_all, fsync, and rename_os leave device.dbd intact & no temp file.
+        let r_fw = provide { DbfptFailWriteAll } {
+            dbfpt_call("{\"op\":\"change_passphrase\",\"session\":\"${rs.session}\",\"current_passphrase\":\"$pw1\",\"passphrase\":\"$pw2\",\"fast_kdf\":true}")
+        }
+        assert r_fw is .Err(DbfFail { code: .Io, .. })
+        assert !(std.sys.Fs.exists(tmp_path) ?? true)
+        assert db_crypto.ct_eq(std.sys.Fs.read(dev_path)?.view_of(), before.view_of())
+
+        let r_fs = provide { DbfptFailSync } {
+            dbfpt_call("{\"op\":\"change_passphrase\",\"session\":\"${rs.session}\",\"current_passphrase\":\"$pw1\",\"passphrase\":\"$pw2\",\"fast_kdf\":true}")
+        }
+        assert r_fs is .Err(DbfFail { code: .Io, .. })
+        assert !(std.sys.Fs.exists(tmp_path) ?? true)
+        assert db_crypto.ct_eq(std.sys.Fs.read(dev_path)?.view_of(), before.view_of())
+
+        let r_fr = provide { DbfptFailRename } {
+            dbfpt_call("{\"op\":\"change_passphrase\",\"session\":\"${rs.session}\",\"current_passphrase\":\"$pw1\",\"passphrase\":\"$pw2\",\"fast_kdf\":true}")
+        }
+        assert r_fr is .Err(DbfFail { code: .Io, .. })
+        assert !(std.sys.Fs.exists(tmp_path) ?? true)
+        assert db_crypto.ct_eq(std.sys.Fs.read(dev_path)?.view_of(), before.view_of())
+
+        // 4. Successful rotation under DbfKdfProd enforces Prod Argon2id params even with fast_kdf:true.
+        let r_ok = provide { DbfKdfProd } {
+            dbfpt_call("{\"op\":\"change_passphrase\",\"session\":\"${rs.session}\",\"current_passphrase\":\"$pw1\",\"passphrase\":\"$pw2\",\"fast_kdf\":true}")
+        }
+        assert r_ok is .Ok(_)
+        assert !(std.sys.Fs.exists(tmp_path) ?? true)
+        let after = std.sys.Fs.read(dev_path)?
+        let av: [u8] = after.view_of()
+        let def_p = db_crypto.argon2_default()
+        assert dbf_get_u32(av, 5u64) == def_p.mem_kib
+            && dbf_get_u32(av, 9u64) == def_p.time_cost
+            && dbf_get_u32(av, 13u64) == def_p.lanes
+
+        // Lock, verify old passphrase fails, new passphrase unlocks & preserves items + trash, and biometrics still work.
+        assert dbfpt_call("{\"op\":\"lock\",\"session\":\"${rs.session}\"}") is .Ok(_)
+        let r_old = dbfpt_call("{\"op\":\"unlock\",\"private_dir\":\"$pdir\",\"shared_dir\":\"$sdir\",\"passphrase\":\"$pw1\"}")
+        assert r_old is .Err(DbfFail { code: .WrongPassphrase, .. })
+
+        let .Ok(u2_js) = dbfpt_call("{\"op\":\"unlock\",\"private_dir\":\"$pdir\",\"shared_dir\":\"$sdir\",\"passphrase\":\"$pw2\"}") else {
+            assert false; return
+        }
+        let rs2 = std.json.decode<RsSession>(u2_js) catch { _ => RsSession { session: "" } }
+        assert rs2.session.len() > 0u64
+        let .Ok(got_js) = dbfpt_call("{\"op\":\"item_get\",\"session\":\"${rs2.session}\",\"vault\":\"$vid\",\"id\":\"${it1.id}\"}") else {
+            assert false; return
+        }
+        assert std.text.contains(got_js, "secret-99!")
+        let .Ok(trash_js) = dbfpt_call("{\"op\":\"items\",\"session\":\"${rs2.session}\",\"vault\":\"$vid\",\"trash\":true}") else {
+            assert false; return
+        }
+        assert std.text.contains(trash_js, it2.id)
+        assert dbfpt_call("{\"op\":\"lock\",\"session\":\"${rs2.session}\"}") is .Ok(_)
+
+        // Biometric slot still unlocks the same k_dev after passphrase rotation.
+        let .Ok(ubio_js) = dbfpt_call("{\"op\":\"unlock\",\"private_dir\":\"$pdir\",\"shared_dir\":\"$sdir\",\"wrapping_key\":\"${bio_k.wrapping_key}\"}") else {
+            assert false; return
+        }
+        let rs3 = std.json.decode<RsSession>(ubio_js) catch { _ => RsSession { session: "" } }
+        assert rs3.session.len() > 0u64
+        assert dbfpt_call("{\"op\":\"lock\",\"session\":\"${rs3.session}\"}") is .Ok(_)
+    }
+}

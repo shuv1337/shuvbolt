@@ -137,8 +137,8 @@ final class MobileSession: @unchecked Sendable {
         try mobileClearBiometric(dataDir: privateDir)
     }
 
-    func changePassphrase(passphrase: String) throws {
-        try run("change_passphrase", ["passphrase": passphrase])
+    func changePassphrase(currentPassphrase: String, newPassphrase: String) throws {
+        try run("change_passphrase", ["current_passphrase": currentPassphrase, "passphrase": newPassphrase])
     }
 
     // Vaults

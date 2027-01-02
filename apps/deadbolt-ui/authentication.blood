@@ -60,12 +60,67 @@ priv fn dui_enroll_touch(dir: str, password: str, key: str) -> str needs { crypt
     ""
 }
 
-priv fn dui_stop_watcher(mut watcher: Option<deadbolt.EncLockWatcher>) needs { std.os.Libc, std.sys.ProcSys } {
+priv enum DuiLockWatcher {
+    Mac { handle: deadbolt.EncLockWatcher },
+    Linux { handle: db_os.OsLogindWatcher },
+}
+
+priv fn dui_stop_watcher(mut watcher: Option<DuiLockWatcher>) needs { std.os.Libc, std.sys.ProcSys } {
     let old = move watcher
     watcher = .None
     if old is .Some(w) {
-        let handle = move w
-        deadbolt.enc_stop_lock_watcher(mut handle)
+        match move w {
+            .Mac { handle } => {
+                let h = move handle
+                deadbolt.enc_stop_lock_watcher(mut h)
+            }
+            .Linux { handle } => {
+                let h = move handle
+                db_os.os_logind_stop(mut h)
+            }
+        }
+    }
+}
+
+priv fn dui_spawn_lock_watcher() -> Option<DuiLockWatcher>
+    needs { db_os.LogindSys, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.os.Libc } {
+    if std.os.target() is .Linux {
+        std.sys.Process.ignore_sigpipe()
+        match db_os.os_logind_connect_default() {
+            .Some(handle) => .Some(DuiLockWatcher.Linux { handle: move handle }),
+            .None => .None,
+        }
+    } else if std.os.target() is .MacOs {
+        match deadbolt.enc_spawn_lock_watcher() {
+            .Some(handle) => .Some(DuiLockWatcher.Mac { handle: move handle }),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn dui_poll_lock_watcher(move watcher: DuiLockWatcher) -> (DuiLockWatcher, Vec<str>, bool) needs { std.os.Libc } {
+    match move watcher {
+        .Mac { handle } => {
+            let h = move handle
+            let events = deadbolt.enc_poll_lock_events(mut h)
+            let alive = h.alive
+            (DuiLockWatcher.Mac { handle: move h }, move events, alive)
+        }
+        .Linux { handle } => {
+            let h = move handle
+            let raw = db_os.os_logind_poll(mut h)
+            let alive = h.alive
+            let events: Vec<str> = Vec.with_capacity<str>(raw.len())
+            for ev in raw {
+                match ev {
+                    db_os.OsLockEvent.Sleep => events.push("sleep"),
+                    db_os.OsLockEvent.ScreenLock => events.push("screen_lock"),
+                }
+            }
+            (DuiLockWatcher.Linux { handle: move h }, move events, alive)
+        }
     }
 }
 
@@ -73,8 +128,8 @@ priv fn dui_lock_event(s: AppState, event: str) -> bool {
     (event == "sleep" && s.settings.lock_on_sleep) || (event == "screen_lock" && s.settings.lock_on_screen_lock)
 }
 
-priv fn dui_watch_lock(mut watcher: Option<deadbolt.EncLockWatcher>, mut s: AppState) -> bool
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.os.Libc } {
+priv fn dui_watch_lock(mut watcher: Option<DuiLockWatcher>, mut s: AppState) -> bool
+    needs { db_os.LogindSys, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.os.Libc } {
     let watch = !s.is_demo && (!s.locked || s.modal == .Recovery)
         && (s.settings.lock_on_sleep || s.settings.lock_on_screen_lock)
     if !watch {
@@ -84,23 +139,24 @@ priv fn dui_watch_lock(mut watcher: Option<deadbolt.EncLockWatcher>, mut s: AppS
     }
     if watcher is .None {
         if s.watcher_failed { return false }
-        watcher = deadbolt.enc_spawn_lock_watcher()
+        watcher = dui_spawn_lock_watcher()
         if watcher is .None { s.watcher_failed = true; return true }
     }
     let current = move watcher
     watcher = .None
     let .Some(value) = current else { return false }
-    let handle = move value
-    let events = deadbolt.enc_poll_lock_events(mut handle)
+    let (handle, events, alive) = dui_poll_lock_watcher(move value)
     for event in events {
         if dui_lock_event(s, event) {
             dui_on(mut s, Msg.Lock)
-            deadbolt.enc_stop_lock_watcher(mut handle)
+            let stop_opt: Option<DuiLockWatcher> = .Some(move handle)
+            dui_stop_watcher(mut stop_opt)
             return true
         }
     }
-    if !handle.alive {
-        deadbolt.enc_stop_lock_watcher(mut handle)
+    if !alive {
+        let stop_opt: Option<DuiLockWatcher> = .Some(move handle)
+        dui_stop_watcher(mut stop_opt)
         s.watcher_failed = true
         return true
     }

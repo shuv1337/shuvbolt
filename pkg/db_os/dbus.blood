@@ -1,0 +1,375 @@
+/// Pure-Blood D-Bus wire protocol v1 encoder, decoder, and bounded value skipper (prefix `os_`).
+/// Compiled and tested on every platform; zero host I/O, zero `unsafe`.
+namespace db_os
+
+priv const OS_DBUS_MAX_FRAME: u64 = 65_536u64
+priv const OS_DBUS_MAX_FIELDS: u64 = 16_384u64
+priv const OS_DBUS_MAX_SKIP_DEPTH: u64 = 8u64
+
+pub const OS_DBUS_TYPE_CALL: u8 = 1u8
+pub const OS_DBUS_TYPE_RETURN: u8 = 2u8
+pub const OS_DBUS_TYPE_ERROR: u8 = 3u8
+pub const OS_DBUS_TYPE_SIGNAL: u8 = 4u8
+
+/// Decoded D-Bus wire message header and raw body slice.
+pub struct OsDbusMsg {
+    pub msg_type: u8,
+    pub little_endian: bool,
+    pub serial: u32,
+    pub reply_serial: u32,
+    pub path: str,
+    pub iface: str,
+    pub member: str,
+    pub sender: str,
+    pub sig: str,
+    pub body: Vec<u8>,
+}
+
+/// Result of attempting to frame one D-Bus message from a byte buffer.
+pub enum OsDbusFrame {
+    NeedMore,
+    Msg { msg: OsDbusMsg, consumed: u64 },
+    Invalid,
+}
+
+priv fn os_align(pos: u64, align: u64) -> u64 {
+    let rem = pos % align
+    if rem == 0u64 { pos } else { pos + (align - rem) }
+}
+
+priv fn os_pad_bytes(mut b: std.bytes.Bytes, align: u64) {
+    let target = os_align(b.len(), align)
+    while b.len() < target { b.push_byte(0u8) }
+}
+
+priv fn os_read_u32(src: [u8], pos: u64, le: bool) -> Option<u32> {
+    if pos > src.len() || src.len() - pos < 4u64 { return Option.None }
+    let b0 = src[pos].to_u32()
+    let b1 = src[pos + 1u64].to_u32()
+    let b2 = src[pos + 2u64].to_u32()
+    let b3 = src[pos + 3u64].to_u32()
+    if le {
+        Option.Some { value: b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32) }
+    } else {
+        Option.Some { value: (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3 }
+    }
+}
+
+priv fn os_read_str(src: [u8], mut pos: u64, le: bool) -> Option<str> {
+    let p = os_align(pos, 4u64)
+    let Option.Some { value: n32 } = os_read_u32(src, p, le) else { return Option.None }
+    let n = n32.to_u64()
+    let start = p + 4u64
+    if start > src.len() || src.len() - start < n + 1u64 { return Option.None }
+    if src[start + n] != 0u8 { return Option.None }
+    let Result.Ok { value: s } = (try { std.text.from_utf8_slice(src[start..start + n])? }) else {
+        return Option.None
+    }
+    pos = start + n + 1u64
+    Option.Some { value: s }
+}
+
+priv fn os_read_sig(src: [u8], mut pos: u64) -> Option<str> {
+    if pos >= src.len() { return Option.None }
+    let n = src[pos].to_u64()
+    let start = pos + 1u64
+    if start > src.len() || src.len() - start < n + 1u64 { return Option.None }
+    if src[start + n] != 0u8 { return Option.None }
+    let Result.Ok { value: s } = (try { std.text.from_utf8_slice(src[start..start + n])? }) else {
+        return Option.None
+    }
+    pos = start + n + 1u64
+    Option.Some { value: s }
+}
+
+priv fn os_dbus_push_str(mut b: std.bytes.Bytes, s: str) {
+    os_pad_bytes(mut b, 4u64)
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+    b.push_byte(0u8)
+}
+
+priv fn os_dbus_push_sig(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte(s.len().to_u8())
+    b.push_str(s)
+    b.push_byte(0u8)
+}
+
+priv fn os_dbus_push_hdr_str(mut f: std.bytes.Bytes, code: u8, sig_char: u8, val: str) {
+    os_pad_bytes(mut f, 8u64)
+    f.push_byte(code)
+    f.push_byte(1u8)
+    f.push_byte(sig_char)
+    f.push_byte(0u8)
+    os_dbus_push_str(mut f, val)
+}
+
+priv fn os_dbus_push_hdr_sig(mut f: std.bytes.Bytes, sig: str) {
+    os_pad_bytes(mut f, 8u64)
+    f.push_byte(8u8)
+    f.push_byte(1u8)
+    f.push_byte(103u8)
+    f.push_byte(0u8)
+    os_dbus_push_sig(mut f, sig)
+}
+
+priv fn os_dbus_push_hdr_u32(mut f: std.bytes.Bytes, code: u8, val: u32) {
+    os_pad_bytes(mut f, 8u64)
+    f.push_byte(code)
+    f.push_byte(1u8)
+    f.push_byte(117u8)
+    f.push_byte(0u8)
+    os_pad_bytes(mut f, 4u64)
+    f.push_u32_le(val)
+}
+
+/// Encodes a little-endian D-Bus v1 `METHOD_CALL` message.
+pub fn os_dbus_encode_call(
+    serial: u32, dest: str, path: str, iface: str, member: str, sig: str, body: [u8],
+) -> Vec<u8> {
+    let fields = std.bytes.Bytes.with_capacity(128u64)
+    os_dbus_push_hdr_str(mut fields, 1u8, 111u8, path)
+    os_dbus_push_hdr_str(mut fields, 2u8, 115u8, iface)
+    os_dbus_push_hdr_str(mut fields, 3u8, 115u8, member)
+    os_dbus_push_hdr_str(mut fields, 6u8, 115u8, dest)
+    if sig.len() > 0u64 { os_dbus_push_hdr_sig(mut fields, sig) }
+    let out = std.bytes.Bytes.with_capacity(24u64 + fields.len() + body.len())
+    out.push_byte(108u8)
+    out.push_byte(OS_DBUS_TYPE_CALL)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(serial)
+    out.push_u32_le(fields.len().to_u32())
+    out.push_bytes(fields.view_of())
+    os_pad_bytes(mut out, 8u64)
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+/// Encodes a little-endian D-Bus v1 `SIGNAL`, `METHOD_RETURN`, or `ERROR` message.
+pub fn os_dbus_encode_msg(
+    msg_type: u8, serial: u32, reply_serial: u32,
+    path: str, iface: str, member: str, sender: str, sig: str, body: [u8],
+) -> Vec<u8> {
+    let fields = std.bytes.Bytes.with_capacity(128u64)
+    if path.len() > 0u64 { os_dbus_push_hdr_str(mut fields, 1u8, 111u8, path) }
+    if iface.len() > 0u64 { os_dbus_push_hdr_str(mut fields, 2u8, 115u8, iface) }
+    if member.len() > 0u64 { os_dbus_push_hdr_str(mut fields, 3u8, 115u8, member) }
+    if reply_serial != 0u32 { os_dbus_push_hdr_u32(mut fields, 5u8, reply_serial) }
+    if sender.len() > 0u64 { os_dbus_push_hdr_str(mut fields, 7u8, 115u8, sender) }
+    if sig.len() > 0u64 { os_dbus_push_hdr_sig(mut fields, sig) }
+    let out = std.bytes.Bytes.with_capacity(24u64 + fields.len() + body.len())
+    out.push_byte(108u8)
+    out.push_byte(msg_type)
+    out.push_byte(0u8)
+    out.push_byte(1u8)
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(serial)
+    out.push_u32_le(fields.len().to_u32())
+    out.push_bytes(fields.view_of())
+    os_pad_bytes(mut out, 8u64)
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+pub fn os_dbus_body_str(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(8u64 + s.len())
+    os_dbus_push_str(mut b, s)
+    b.into_vec()
+}
+
+pub fn os_dbus_body_u32(v: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    b.push_u32_le(v)
+    b.into_vec()
+}
+
+pub fn os_dbus_body_two_str(a: str, b_str: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16u64 + a.len() + b_str.len())
+    os_dbus_push_str(mut b, a)
+    os_dbus_push_str(mut b, b_str)
+    b.into_vec()
+}
+
+priv fn os_dbus_sig_align(sig: str, at: u64) -> Option<u64> {
+    if at >= sig.len() { return Option.None }
+    let c = sig.byte(at)
+    if c == 121u8 || c == 103u8 || c == 118u8 { return Option.Some { value: 1u64 } }
+    if c == 110u8 || c == 113u8 { return Option.Some { value: 2u64 } }
+    if c == 98u8 || c == 105u8 || c == 117u8 || c == 104u8 || c == 115u8 || c == 111u8 || c == 97u8 {
+        return Option.Some { value: 4u64 }
+    }
+    if c == 120u8 || c == 116u8 || c == 100u8 || c == 40u8 || c == 123u8 {
+        return Option.Some { value: 8u64 }
+    }
+    Option.None
+}
+
+priv fn os_dbus_complete_type_end(sig: str, start: u64, depth: u64) -> Option<u64> {
+    if start >= sig.len() || depth > OS_DBUS_MAX_SKIP_DEPTH { return Option.None }
+    let c = sig.byte(start)
+    if c == 121u8 || c == 98u8 || c == 110u8 || c == 113u8 || c == 105u8 || c == 117u8
+        || c == 120u8 || c == 116u8 || c == 100u8 || c == 104u8 || c == 115u8 || c == 111u8
+        || c == 103u8 || c == 118u8 {
+        return Option.Some { value: start + 1u64 }
+    }
+    if c == 97u8 { return os_dbus_complete_type_end(sig, start + 1u64, depth + 1u64) }
+    if c == 40u8 || c == 123u8 {
+        let close: u8 = if c == 40u8 { 41u8 } else { 125u8 }
+        let p = start + 1u64
+        if p >= sig.len() || sig.byte(p) == close { return Option.None }
+        while p < sig.len() && sig.byte(p) != close {
+            let Option.Some { value: next_p } = os_dbus_complete_type_end(sig, p, depth + 1u64) else {
+                return Option.None
+            }
+            p = next_p
+        }
+        if p >= sig.len() || sig.byte(p) != close { return Option.None }
+        return Option.Some { value: p + 1u64 }
+    }
+    Option.None
+}
+
+priv fn os_dbus_skip_one(
+    src: [u8], le: bool, sig: str, sig_at: u64, mut pos: u64, depth: u64,
+) -> Option<u64> {
+    if sig_at >= sig.len() || depth > OS_DBUS_MAX_SKIP_DEPTH { return Option.None }
+    let c = sig.byte(sig_at)
+    if c == 121u8 {
+        if pos >= src.len() { return Option.None }
+        pos += 1u64
+        return Option.Some { value: sig_at + 1u64 }
+    }
+    if c == 110u8 || c == 113u8 {
+        let p = os_align(pos, 2u64)
+        if p > src.len() || src.len() - p < 2u64 { return Option.None }
+        pos = p + 2u64
+        return Option.Some { value: sig_at + 1u64 }
+    }
+    if c == 98u8 || c == 105u8 || c == 117u8 || c == 104u8 {
+        let p = os_align(pos, 4u64)
+        if p > src.len() || src.len() - p < 4u64 { return Option.None }
+        pos = p + 4u64
+        return Option.Some { value: sig_at + 1u64 }
+    }
+    if c == 120u8 || c == 116u8 || c == 100u8 {
+        let p = os_align(pos, 8u64)
+        if p > src.len() || src.len() - p < 8u64 { return Option.None }
+        pos = p + 8u64
+        return Option.Some { value: sig_at + 1u64 }
+    }
+    if c == 115u8 || c == 111u8 {
+        let Option.Some { .. } = os_read_str(src, mut pos, le) else { return Option.None }
+        return Option.Some { value: sig_at + 1u64 }
+    }
+    if c == 103u8 {
+        let Option.Some { .. } = os_read_sig(src, mut pos) else { return Option.None }
+        return Option.Some { value: sig_at + 1u64 }
+    }
+    if c == 118u8 {
+        let Option.Some { value: inner_sig } = os_read_sig(src, mut pos) else { return Option.None }
+        let Option.Some { value: end_s } = os_dbus_skip_one(src, le, inner_sig, 0u64, mut pos, depth + 1u64) else {
+            return Option.None
+        }
+        if end_s != inner_sig.len() { return Option.None }
+        return Option.Some { value: sig_at + 1u64 }
+    }
+    if c == 97u8 {
+        let elem_at = sig_at + 1u64
+        let Option.Some { value: elem_align } = os_dbus_sig_align(sig, elem_at) else { return Option.None }
+        let Option.Some { value: next_sig } = os_dbus_complete_type_end(sig, elem_at, depth + 1u64) else {
+            return Option.None
+        }
+        let len_pos = os_align(pos, 4u64)
+        let Option.Some { value: arr_len32 } = os_read_u32(src, len_pos, le) else { return Option.None }
+        let arr_len = arr_len32.to_u64()
+        let start = os_align(len_pos + 4u64, elem_align)
+        if start > src.len() || src.len() - start < arr_len { return Option.None }
+        pos = start + arr_len
+        return Option.Some { value: next_sig }
+    }
+    if c == 40u8 || c == 123u8 {
+        let close: u8 = if c == 40u8 { 41u8 } else { 125u8 }
+        pos = os_align(pos, 8u64)
+        let p = sig_at + 1u64
+        if p >= sig.len() || sig.byte(p) == close { return Option.None }
+        while p < sig.len() && sig.byte(p) != close {
+            let Option.Some { value: next_p } = os_dbus_skip_one(src, le, sig, p, mut pos, depth + 1u64) else {
+                return Option.None
+            }
+            p = next_p
+        }
+        if p >= sig.len() || sig.byte(p) != close { return Option.None }
+        return Option.Some { value: p + 1u64 }
+    }
+    Option.None
+}
+
+/// Attempts to decode one complete D-Bus v1 message from the front of `buf`.
+pub fn os_dbus_try_decode(buf: [u8]) -> OsDbusFrame {
+    if buf.len() < 16u64 { return OsDbusFrame.NeedMore }
+    let le: bool = if buf[0u64] == 108u8 { true }
+        else if buf[0u64] == 66u8 { false }
+        else { return OsDbusFrame.Invalid }
+    let msg_type = buf[1u64]
+    if buf[3u64] != 1u8 || msg_type == 0u8 || msg_type > 4u8 { return OsDbusFrame.Invalid }
+    let Option.Some { value: body_len32 } = os_read_u32(buf, 4u64, le) else { return OsDbusFrame.Invalid }
+    let Option.Some { value: serial } = os_read_u32(buf, 8u64, le) else { return OsDbusFrame.Invalid }
+    let Option.Some { value: fields_len32 } = os_read_u32(buf, 12u64, le) else { return OsDbusFrame.Invalid }
+    let body_len = body_len32.to_u64()
+    let fields_len = fields_len32.to_u64()
+    if fields_len > OS_DBUS_MAX_FIELDS || body_len > OS_DBUS_MAX_FRAME { return OsDbusFrame.Invalid }
+    let fields_end = 16u64 + fields_len
+    let body_start = os_align(fields_end, 8u64)
+    let total = body_start + body_len
+    if total > OS_DBUS_MAX_FRAME { return OsDbusFrame.Invalid }
+    if buf.len() < total { return OsDbusFrame.NeedMore }
+
+    let path = ""
+    let iface = ""
+    let member = ""
+    let sender = ""
+    let sig = ""
+    let reply_serial: u32 = 0u32
+    let pos: u64 = 16u64
+    let hdr_slice = buf[0u64..fields_end]
+    while pos < fields_end {
+        pos = os_align(pos, 8u64)
+        if pos >= fields_end { break }
+        let code = hdr_slice[pos]
+        pos += 1u64
+        let Option.Some { value: vsig } = os_read_sig(hdr_slice, mut pos) else { return OsDbusFrame.Invalid }
+        if code == 1u8 && vsig == "o" {
+            let Option.Some { value: s } = os_read_str(hdr_slice, mut pos, le) else { return OsDbusFrame.Invalid }
+            path = s
+        } else if code == 2u8 && vsig == "s" {
+            let Option.Some { value: s } = os_read_str(hdr_slice, mut pos, le) else { return OsDbusFrame.Invalid }
+            iface = s
+        } else if code == 3u8 && vsig == "s" {
+            let Option.Some { value: s } = os_read_str(hdr_slice, mut pos, le) else { return OsDbusFrame.Invalid }
+            member = s
+        } else if code == 5u8 && vsig == "u" {
+            pos = os_align(pos, 4u64)
+            let Option.Some { value: rs } = os_read_u32(hdr_slice, pos, le) else { return OsDbusFrame.Invalid }
+            reply_serial = rs
+            pos += 4u64
+        } else if code == 7u8 && vsig == "s" {
+            let Option.Some { value: s } = os_read_str(hdr_slice, mut pos, le) else { return OsDbusFrame.Invalid }
+            sender = s
+        } else if code == 8u8 && vsig == "g" {
+            let Option.Some { value: s } = os_read_sig(hdr_slice, mut pos) else { return OsDbusFrame.Invalid }
+            sig = s
+        } else {
+            let Option.Some { value: end_s } = os_dbus_skip_one(hdr_slice, le, vsig, 0u64, mut pos, 0u64) else {
+                return OsDbusFrame.Invalid
+            }
+            if end_s != vsig.len() { return OsDbusFrame.Invalid }
+        }
+    }
+    let body = std.slice.to_vec(buf[body_start..total])
+    OsDbusFrame.Msg {
+        msg: OsDbusMsg { msg_type, little_endian: le, serial, reply_serial, path, iface, member, sender, sig, body },
+        consumed: total,
+    }
+}

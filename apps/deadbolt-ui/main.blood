@@ -144,7 +144,7 @@ impl ui.App<Msg> for AppState {
         for op in s.pending_ops {
             let exclusive = match op {
                 .SaveItem | .CreateVault | .RecoverVault | .ImportLegacy | .OpenVault | .ResolveConflict
-                    | .LoadConflicts | .PickVault | .RevokeDevice
+                    | .LoadConflicts | .PickVault | .RevokeDevice | .ChangePassphrase
                     | .Export | .Import(_) | .Trash | .Unlock | .CreateSend => true
                 _ => false
             }
@@ -207,6 +207,7 @@ impl ui.App<Msg> for AppState {
                     dui_start_job(mut s, .EnableTouch, "Enabling Touch ID…")
                 }
             }
+            .ChangePassphrase => dui_start_change_passphrase(mut s)
             .AddField => dui_add_field(mut s)
             .ExtraChanged { idx, label, change } => dui_extra_change(mut s, idx, label, change)
             .ToggleSecret { idx } => dui_toggle_secret(mut s, idx)
@@ -554,7 +555,7 @@ priv fn dui_parse_args(args: Vec<str>) -> Result<(Option<str>, bool), str> {
 
 priv fn dui_run(
     args: Vec<str>,
-) -> u8 needs { crypto.Crypto, deadbolt.VoKdfPolicy, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, ui.WindowHost, std.os.Libc,
+) -> u8 needs { crypto.Crypto, db_os.LogindSys, deadbolt.VoKdfPolicy, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, ui.WindowHost, std.os.Libc,
     std.sys.Process, std.sys.ProcSys, std.sys.Net, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks, DuiPairBridge, DuiLegacyBridge } {
     let (vault_dir, demo) = match dui_parse_args(args) {
         .Ok(parsed) => parsed,
@@ -577,7 +578,7 @@ priv fn dui_run(
     let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
     let text = ui.OutlineText {}
-    let watcher: Option<deadbolt.EncLockWatcher> = .None
+    let watcher: Option<DuiLockWatcher> = .None
     let input = std.sync.Channel.new<DuiWork>(1)
     let output = std.sync.Channel.new<DuiReply>(1)
     let legacy_in = std.sync.Channel.new<DuiLegacyWork>(1)
@@ -697,6 +698,7 @@ priv fn dui_run(
 pub fn main() -> u8 {
     provide {
         db_os.HardenSys,
+        db_os.LogindSys,
         deadbolt.VoKdfProd,
         crypto.awslc.Sys,
         crypto.awslc.Live,

@@ -265,3 +265,33 @@ test "device: lock wipes pending credential response after BUFFER_TOO_SMALL" {
         assert dbw_device_free_impl(h) == DBW_OK
     }
 }
+
+test "dbwt_device_change_passphrase_guards_and_rotation" {
+    provide { crypto.Unaudited } {
+        let h = dbw_device_new_impl(0u32)
+        assert h != 0u64
+        let pw1 = "correct horse battery staple"
+        let pw2 = "wasm-rotated-passphrase-2026!"
+        let cr = dbwt_call(h, "{\"op\":\"create\",\"password\":\"$pw1\",\"entropy\":\"$DBWT_ENT\",\"now_ms\":1700000000000}")
+        assert dbwt_ok(cr)
+        let sk = dbwt_str(cr, "secret_key")
+        let add = dbwt_call(h, "{\"op\":\"item_add\",\"title\":\"GitHub\",\"username\":\"alice\",\"password\":\"gh-pw-1\"}")
+        assert dbwt_ok(add)
+        let item_id = dbwt_str(add, "id")
+
+        // Wrong current and weak new rejected.
+        assert !dbwt_ok(dbwt_call(h, "{\"op\":\"change_passphrase\",\"current_password\":\"wrong-passphrase-123\",\"new_password\":\"$pw2\",\"secret_key\":\"$sk\"}"))
+        assert !dbwt_ok(dbwt_call(h, "{\"op\":\"change_passphrase\",\"current_password\":\"$pw1\",\"new_password\":\"weak\",\"secret_key\":\"$sk\"}"))
+
+        // Valid rotation succeeds and returns new unlock_key; old passphrase fails, new unlocks item.
+        let chg = dbwt_call(h, "{\"op\":\"change_passphrase\",\"current_password\":\"$pw1\",\"new_password\":\"$pw2\",\"secret_key\":\"$sk\"}")
+        assert dbwt_ok(chg)
+        assert dbwt_str(chg, "unlock_key").len() == 64u64
+        assert dbwt_ok(dbwt_call(h, "{\"op\":\"lock\"}"))
+        assert !dbwt_ok(dbwt_call(h, "{\"op\":\"unlock\",\"password\":\"$pw1\",\"secret_key\":\"$sk\"}"))
+        assert dbwt_ok(dbwt_call(h, "{\"op\":\"unlock\",\"password\":\"$pw2\",\"secret_key\":\"$sk\"}"))
+        let got = dbwt_call(h, "{\"op\":\"item_get\",\"id\":\"$item_id\"}")
+        assert dbwt_ok(got) && dbwt_str(got, "title") == "GitHub"
+        assert dbw_device_free_impl(h) == DBW_OK
+    }
+}

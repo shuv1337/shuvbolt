@@ -133,7 +133,7 @@ test "dbf_kdf_prod_policy_ignores_fast_kdf_on_setup_and_change_passphrase" {
         assert dbf_get_u32(v1, 13u64) == def_params.lanes
 
         let chg_res = try {
-            dbf_dispatch(std.bytes.of_str("{\"op\":\"change_passphrase\",\"session\":\"${rs.session}\",\"passphrase\":\"prod-pass-2\",\"fast_kdf\":true}"))?
+            dbf_dispatch(std.bytes.of_str("{\"op\":\"change_passphrase\",\"session\":\"${rs.session}\",\"current_passphrase\":\"prod-pass-1\",\"passphrase\":\"prod-pass-2\",\"fast_kdf\":true}"))?
         }
         assert chg_res is .Ok(_)
         let raw2 = std.sys.Fs.read("/mp/device.dbd")?

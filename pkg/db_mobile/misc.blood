@@ -24,27 +24,10 @@ pub fn dbf_gen_passphrase(words: u64, sep: str) -> str needs { crypto.Crypto, st
     try { db_crypto.pg_passphrase(words, sep, ent)? } catch { _ => fail dbf_bad_input("invalid passphrase options") }
 }
 
-/// Length- and variety-based passphrase gate for device setup (no dictionary model).
+/// Unified passphrase strength gate shared across CLI, desktop UI, mobile, and WASM.
 pub fn dbf_pass_check(p: str) -> DbfPassCheck {
-    let n = p.len()
-    if n < 8u64 { return DbfPassCheck { valid: false, score: 0u8, summary: "At least 8 characters required" } }
-    let lower = false
-    let upper = false
-    let digit = false
-    let other = false
-    let spaces: u64 = 0u64
-    for i in 0u64..n {
-        let b = p.byte(i)
-        if b >= 97u8 && b <= 122u8 { lower = true }
-        else if b >= 65u8 && b <= 90u8 { upper = true }
-        else if b >= 48u8 && b <= 57u8 { digit = true }
-        else if b == 32u8 || b == 45u8 { spaces += 1u64; other = true }
-        else { other = true }
-    }
-    let classes: u64 = (if lower { 1u64 } else { 0u64 }) + (if upper { 1u64 } else { 0u64 }) + (if digit { 1u64 } else { 0u64 }) + (if other { 1u64 } else { 0u64 })
-    if n >= 20u64 || (spaces >= 3u64 && n >= 16u64) { return DbfPassCheck { valid: true, score: 4u8, summary: "Strong passphrase" } }
-    if n >= 12u64 && classes >= 2u64 { return DbfPassCheck { valid: true, score: 2u8, summary: "Fair passphrase" } }
-    DbfPassCheck { valid: false, score: 1u8, summary: "Too easy to guess; add another word" }
+    let chk = db_vault.hl_check_passphrase(p)
+    DbfPassCheck { valid: chk.valid, score: chk.score, summary: chk.summary }
 }
 
 priv fn dbf_field_schema_kind(k: db_vault.FieldKind) -> str {

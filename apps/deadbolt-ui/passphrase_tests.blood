@@ -1,0 +1,98 @@
+/// Regression tests for guarded `ChangePassphrase` in `deadbolt-ui` (prefix `duip_`).
+namespace deadbolt_ui
+
+priv fn duip_set_secret(mut s: AppState, field: DuiInput, text: str) {
+    let cur = match field {
+        .CurrentPassword => s.form.current_password.mask.value.len(),
+        .Password => s.form.password.mask.value.len(),
+        .Confirm => s.form.confirm.mask.value.len(),
+        .Key => s.form.key.mask.value.len(),
+        _ => 0u64,
+    }
+    dui_on(mut s, .FormChanged { field, change: duit_replace_change(cur, text) })
+}
+
+test "duip_ui_change_passphrase_guards_and_lossless_rotation_with_prod_kdf" {
+    provide {
+        crypto.Unaudited, deadbolt.VoKdfFast,
+        std.sys.Fs = std.sys.MemFs, std.sys.Env.Test, std.sys.Random.Live, std.sys.Clock.Live,
+    } {
+        let dir = "/duip-vault"
+        let pw1 = "correct horse battery staple"
+        let pw2 = "ui-rotated-passphrase-2026!"
+        let init = deadbolt.vo_init_headless(dir, std.bytes.of_str(pw1))?
+        let sk = init.secret_key_hex.clone()
+
+        let setup_sess = deadbolt.la_unlock(dir, pw1, sk)?
+        let item_id = deadbolt.la_add_item(setup_sess, "Fastmail", "alice@fastmail.com", "fm-secret-42!", "https://fastmail.com", "important notes", "Login")?
+        let trash_id = deadbolt.la_add_item(setup_sess, "Temp Account", "temp", "temp-pw", "https://temp.example", "", "Login")?
+        deadbolt.la_trash_item(setup_sess, trash_id)?
+        deadbolt.la_wipe(mut setup_sess)
+
+        let app = dui_load_state_from_vault(dir)
+        dui_exec_unlock(mut app, dir, pw1, sk)
+        assert !app.locked && app.sk_saved && app.items.len() == 1u64 && app.trash_items.len() == 1u64
+        let boot_before = std.sys.Fs.read(deadbolt.vo_bootstrap_path(dir))?
+
+        // Open ChangePassphrase modal.
+        dui_on(mut app, .OpenModal { modal: .ChangePassphrase })
+        assert app.modal == .ChangePassphrase
+
+        // 1. Weak new passphrase is rejected before queueing any disk write.
+        duip_set_secret(mut app, .CurrentPassword, pw1)
+        duip_set_secret(mut app, .Password, "password123")
+        duip_set_secret(mut app, .Confirm, "password123")
+        dui_on(mut app, .ChangePassphrase)
+        assert app.pending_ops.len() == 0u64 && app.modal_error.len() > 0u64
+        assert db_crypto.ct_eq(std.sys.Fs.read(deadbolt.vo_bootstrap_path(dir))?.view_of(), boot_before.view_of())
+
+        // 2. Wrong current passphrase fails with auth error and leaves vault + session intact.
+        duip_set_secret(mut app, .CurrentPassword, "wrong horse battery staple")
+        duip_set_secret(mut app, .Password, pw2)
+        duip_set_secret(mut app, .Confirm, pw2)
+        dui_on(mut app, .ChangePassphrase)
+        assert app.pending_ops.len() == 1u64
+        assert dui_drain_pending(mut app)
+        assert app.modal == .ChangePassphrase && app.modal_error == "Current passphrase is incorrect."
+        assert !app.locked && app.session is .Some(_)
+        assert db_crypto.ct_eq(std.sys.Fs.read(deadbolt.vo_bootstrap_path(dir))?.view_of(), boot_before.view_of())
+
+        // 3. Same passphrase (new == current) rejected cleanly with zero disk mutation.
+        duip_set_secret(mut app, .CurrentPassword, pw1)
+        duip_set_secret(mut app, .Password, pw1)
+        duip_set_secret(mut app, .Confirm, pw1)
+        dui_on(mut app, .ChangePassphrase)
+        assert dui_drain_pending(mut app)
+        assert app.modal == .ChangePassphrase && app.modal_error.len() > 0u64
+        assert db_crypto.ct_eq(std.sys.Fs.read(deadbolt.vo_bootstrap_path(dir))?.view_of(), boot_before.view_of())
+
+        // 4. Valid rotation under VoKdfProd writes Prod Argon2id params and refreshes live session.
+        duip_set_secret(mut app, .CurrentPassword, pw1)
+        duip_set_secret(mut app, .Password, pw2)
+        duip_set_secret(mut app, .Confirm, pw2)
+        dui_on(mut app, .ChangePassphrase)
+        let drained = provide { deadbolt.VoKdfProd } { dui_drain_pending(mut app) }
+        assert drained
+        assert app.modal == .None && app.modal_error.len() == 0u64 && !app.locked
+        assert app.status_toast == "Passphrase changed"
+        assert app.form.current_password.field.value.len() == 0u64
+        assert app.form.password.field.value.len() == 0u64
+        assert app.form.confirm.field.value.len() == 0u64
+
+        let boot_after = deadbolt.vo_read_bootstrap(dir)?
+        let def_kdf = db_crypto.argon2_default()
+        assert boot_after.kdf.mem_kib == def_kdf.mem_kib
+            && boot_after.kdf.time_cost == def_kdf.time_cost
+            && boot_after.kdf.lanes == def_kdf.lanes
+
+        // Lock and verify old passphrase fails while new passphrase unlocks all items and trash.
+        dui_on(mut app, .Lock)
+        assert app.locked
+        dui_exec_unlock(mut app, dir, pw1, sk)
+        assert app.locked && app.unlock_error.len() > 0u64
+        dui_exec_unlock(mut app, dir, pw2, sk)
+        assert !app.locked && app.items.len() == 1u64 && app.trash_items.len() == 1u64
+        assert app.items[0u64].id == item_id && app.trash_items[0u64].id == trash_id
+        dui_lock_state(mut app)
+    }
+}

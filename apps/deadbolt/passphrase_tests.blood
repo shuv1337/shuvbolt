@@ -1,0 +1,228 @@
+/// Fault-injected and end-to-end regression tests for guarded `change-passphrase` (prefix `cpt_`).
+namespace deadbolt
+
+priv layer CptFailWriteAll: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 5i32 }, path: ".bootstrap.dbv.tmp" }
+    }
+    ..
+}
+
+priv layer CptFailSync: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 5i32 }, path: ".bootstrap.dbv.tmp" }
+    }
+    ..
+}
+
+priv layer CptFailRename: std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if (to.to_str() ?? "").ends_with("bootstrap.dbv") {
+            fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 5i32 }, path: to.to_str() ?? "" }
+        }
+        std.sys.Fs.rename_os(r#from, to)?
+    }
+    ..
+}
+
+priv fn cpt_setup_rich_vault(dir: str, pass: str) -> (str, str, str, str)
+    needs { crypto.Crypto, VoKdfPolicy, std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Stdio.CaptureControl }
+    fails { CliError } {
+    let init = vo_init_headless(dir, hx_str_to_vec(pass))?
+    let sk_hex = init.secret_key_hex.clone()
+    let sess = la_unlock(dir, pass, sk_hex)?
+    let login_id = la_add_item(sess, "GitHub", "alice@example.com", "gh-secret-99!", "https://github.com", "recovery notes", "Login")?
+    la_set_favorite(sess, login_id, true)?
+    let trash_id = la_add_item(sess, "Old Bank", "bob", "old-bank-pw", "https://oldbank.example", "archived", "Login")?
+    la_trash_item(sess, trash_id)?
+    la_wipe(mut sess)
+
+    std.sys.Env.TestControl.set("DEADBOLT_PASSWORD", pass)
+    std.sys.Env.TestControl.set("DEADBOLT_SECRET_KEY", sk_hex)
+    std.sys.Stdio.CaptureControl.clear_stdout()
+    assert mn_dispatch(["passkey", "create", "--rp-id", "example.com", "--rp-name", "Example", "--user", "alice", "--display", "Alice", "--vault", dir.clone()]) == 0u8
+    let pk_out = std.sys.Stdio.CaptureControl.stdout_text() ?? ""
+    let pk_id = fo_t_field(pk_out, "id")
+    assert pk_id.len() == 32u64
+    (sk_hex, login_id, trash_id, pk_id)
+}
+
+test "cpt_wrong_current_and_weak_new_leave_vault_untouched" {
+    provide { crypto.Unaudited, VoKdfFast } {
+        provide { std.sys.Fs = std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
+            let dir = "/cpt-guards"
+            let old_pw = "correct horse battery staple"
+            let (sk_hex, login_id, _, _) = cpt_setup_rich_vault(dir, old_pw)?
+            let sk = hx_decode_32(sk_hex)?
+            let boot_before = std.sys.Fs.read(vo_bootstrap_path(dir))?
+
+            // Wrong current passphrase -> CliError.Auth, bootstrap byte-for-byte untouched.
+            let bad_cur = try {
+                let (u, k) = cp_change_passphrase(dir, hx_str_to_vec("wrong horse battery staple"), hx_str_to_vec("new-strong-passphrase-2026"), sk)?
+                vo_wipe_unlocked(mut u)
+                db_crypto.wipe_bytes(mut k)
+                CliError.Usage
+            } catch { e => e }
+            assert bad_cur == CliError.Auth
+            assert db_crypto.ct_eq(std.sys.Fs.read(vo_bootstrap_path(dir))?.view_of(), boot_before.view_of())
+
+            // Empty current passphrase -> CliError.Auth.
+            let empty_cur = try {
+                let (u, k) = cp_change_passphrase(dir, [], hx_str_to_vec("new-strong-passphrase-2026"), sk)?
+                vo_wipe_unlocked(mut u)
+                db_crypto.wipe_bytes(mut k)
+                CliError.Usage
+            } catch { e => e }
+            assert empty_cur == CliError.Auth
+
+            // Wrong secret key -> CliError.Auth.
+            let wrong_sk = [0x11u8; 32]
+            let bad_sk = try {
+                let (u, k) = cp_change_passphrase(dir, hx_str_to_vec(old_pw), hx_str_to_vec("new-strong-passphrase-2026"), wrong_sk)?
+                vo_wipe_unlocked(mut u)
+                db_crypto.wipe_bytes(mut k)
+                CliError.Usage
+            } catch { e => e }
+            assert bad_sk == CliError.Auth
+
+            // Weak/empty/whitespace/common/same new passphrases -> CliError.Usage, zero disk mutation.
+            for weak in ["", "        ", "short", "password123", "aaaaaaaaaaaa", old_pw.clone()] {
+                let res = try {
+                    let (u, k) = cp_change_passphrase(dir, hx_str_to_vec(old_pw), hx_str_to_vec(weak), sk)?
+                    vo_wipe_unlocked(mut u)
+                    db_crypto.wipe_bytes(mut k)
+                    CliError.Auth
+                } catch { e => e }
+                assert res == CliError.Usage
+                assert db_crypto.ct_eq(std.sys.Fs.read(vo_bootstrap_path(dir))?.view_of(), boot_before.view_of())
+            }
+
+            // Old passphrase still unlocks and reads item cleanly.
+            let sess = la_unlock(dir, old_pw, sk_hex)?
+            defer la_wipe(mut sess)
+            let det = la_get_item(sess, login_id)?
+            assert det.title == "GitHub"
+        }
+    }
+}
+
+test "cpt_fault_injected_write_sync_rename_leave_vault_intact_and_clean" {
+    provide { crypto.Unaudited, VoKdfFast } {
+        provide { std.sys.Fs = std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
+            let dir = "/cpt-faults"
+            let old_pw = "correct horse battery staple"
+            let new_pw = "rotated-passphrase-2026!"
+            let (sk_hex, login_id, _, _) = cpt_setup_rich_vault(dir, old_pw)?
+            let sk = hx_decode_32(sk_hex)?
+            let boot_before = std.sys.Fs.read(vo_bootstrap_path(dir))?
+            let tmp_path = hx_join_path(dir, ".bootstrap.dbv.tmp")
+
+            // 1. Fault on write_all.
+            let err_w = provide { CptFailWriteAll } {
+                try {
+                    let (u, k) = cp_change_passphrase(dir, hx_str_to_vec(old_pw), hx_str_to_vec(new_pw), sk)?
+                    vo_wipe_unlocked(mut u)
+                    db_crypto.wipe_bytes(mut k)
+                    CliError.Usage
+                } catch { e => e }
+            }
+            assert err_w == CliError.Io
+            assert !(std.sys.Fs.exists(tmp_path) ?? true)
+            assert db_crypto.ct_eq(std.sys.Fs.read(vo_bootstrap_path(dir))?.view_of(), boot_before.view_of())
+
+            // 2. Fault on fsync (`sync`).
+            let err_s = provide { CptFailSync } {
+                try {
+                    let (u, k) = cp_change_passphrase(dir, hx_str_to_vec(old_pw), hx_str_to_vec(new_pw), sk)?
+                    vo_wipe_unlocked(mut u)
+                    db_crypto.wipe_bytes(mut k)
+                    CliError.Usage
+                } catch { e => e }
+            }
+            assert err_s == CliError.Io
+            assert !(std.sys.Fs.exists(tmp_path) ?? true)
+            assert db_crypto.ct_eq(std.sys.Fs.read(vo_bootstrap_path(dir))?.view_of(), boot_before.view_of())
+
+            // 3. Fault on atomic rename (`rename_os`).
+            let err_r = provide { CptFailRename } {
+                try {
+                    let (u, k) = cp_change_passphrase(dir, hx_str_to_vec(old_pw), hx_str_to_vec(new_pw), sk)?
+                    vo_wipe_unlocked(mut u)
+                    db_crypto.wipe_bytes(mut k)
+                    CliError.Usage
+                } catch { e => e }
+            }
+            assert err_r == CliError.Io
+            assert !(std.sys.Fs.exists(tmp_path) ?? true)
+            assert db_crypto.ct_eq(std.sys.Fs.read(vo_bootstrap_path(dir))?.view_of(), boot_before.view_of())
+
+            // Original vault remains 100% intact and unlockable with the old passphrase.
+            let old_ok = la_unlock(dir, old_pw, sk_hex)?
+            defer la_wipe(mut old_ok)
+            assert la_get_item(old_ok, login_id)?.title == "GitHub"
+            let new_fail = try { let s = la_unlock(dir, new_pw, sk_hex)?; la_wipe(mut s); false } catch { CliError.Auth => true, _ => ? }
+            assert new_fail
+        }
+    }
+}
+
+test "cpt_cli_rotation_lossless_items_passkeys_trash_and_prod_kdf" {
+    provide { crypto.Unaudited, VoKdfFast } {
+        provide { std.sys.Fs = std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.Clock.Live, std.sys.Random.Live } {
+            let dir = "/cpt-cli"
+            let pw1 = "correct horse battery staple"
+            let pw2 = "second-strong-passphrase-2026"
+            let pw3 = "third-prod-passphrase-2026!"
+            let (sk_hex, login_id, trash_id, pk_id) = cpt_setup_rich_vault(dir, pw1)?
+            let boot1 = vo_read_bootstrap(dir)?
+
+            // CLI rotation via --current-password / --new-password.
+            std.sys.Env.TestControl.set("DEADBOLT_SECRET_KEY", sk_hex)
+            std.sys.Stdio.CaptureControl.clear_stdout()
+            assert mn_dispatch(["change-passphrase", "--vault", dir.clone(), "--current-password", pw1.clone(), "--new-password", pw2.clone()]) == 0u8
+            assert (std.sys.Stdio.CaptureControl.stdout_text() ?? "") == "passphrase changed\n"
+
+            let boot2 = vo_read_bootstrap(dir)?
+            assert !db_crypto.ct_eq(boot1.salt, boot2.salt)
+            assert !db_crypto.ct_eq(boot1.nonce24, boot2.nonce24)
+            assert boot1.vault_id == boot2.vault_id && boot1.device_id == boot2.device_id
+
+            // Old passphrase rejected; new passphrase unlocks all items + trash.
+            let old_rej = try { let s = la_unlock(dir, pw1, sk_hex)?; la_wipe(mut s); false } catch { CliError.Auth => true, _ => ? }
+            assert old_rej
+            let s2 = la_unlock(dir, pw2, sk_hex)?
+            let det = la_get_item(s2, login_id)?
+            assert det.title == "GitHub" && det.notes == "recovery notes"
+            let items = la_list_items(s2)?
+            assert items.len() == 2u64
+            let trash = la_list_trash(s2)?
+            assert trash.len() == 1u64 && trash[0u64].id_hex == trash_id
+            la_wipe(mut s2)
+
+            // Passkey assertion succeeds under the new passphrase!
+            std.sys.Env.TestControl.set("DEADBOLT_PASSWORD", pw2)
+            let chal = db_crypto.base64url_encode(b"challenge-after-rotation-0123456")
+            std.sys.Stdio.CaptureControl.clear_stdout()
+            assert mn_dispatch(["passkey", "sign", "--id", pk_id.clone(), "--origin", "https://example.com", "--challenge", chal, "--vault", dir.clone()]) == 0u8
+            let sig_out = std.sys.Stdio.CaptureControl.stdout_text() ?? ""
+            assert std.text.contains(sig_out, "signature")
+
+            // CLI rotation via --passphrase-stdin under VoKdfProd enforces Prod Argon2id params!
+            std.sys.Stdio.CaptureControl.clear_stdout()
+            std.sys.Stdio.CaptureControl.feed_text("$pw2\n$pw3\n")
+            let rc_prod = provide { VoKdfProd } {
+                mn_dispatch(["change-passphrase", "--vault", dir.clone(), "--passphrase-stdin"])
+            }
+            assert rc_prod == 0u8
+            let boot3 = vo_read_bootstrap(dir)?
+            let def_kdf = db_crypto.argon2_default()
+            assert boot3.kdf.mem_kib == def_kdf.mem_kib
+                && boot3.kdf.time_cost == def_kdf.time_cost
+                && boot3.kdf.lanes == def_kdf.lanes
+            let s3 = la_unlock(dir, pw3, sk_hex)?
+            defer la_wipe(mut s3)
+            assert la_get_item(s3, login_id)?.title == "GitHub"
+            assert la_list_trash(s3)?.len() == 1u64
+        }
+    }
+}

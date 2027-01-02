@@ -61,6 +61,7 @@ pub fn dbw_device_dispatch(mut dev: DbwDevice, req: std.json.Value) -> str
     if op == "passkey_list" { return dbw_pk_list(dev, req)? }
     if op == "passkey_register" { return dbw_pk_register(dev, req)? }
     if op == "passkey_assert" { return dbw_pk_assert(dev, req)? }
+    if op == "change_passphrase" { return dbw_dop_change_passphrase(mut dev, req)? }
     fail .UnknownOp
 }
 
@@ -150,6 +151,23 @@ priv fn dbw_dop_unlock(mut dev: DbwDevice, req: std.json.Value) -> str needs { c
 /// Appends `"name":value` to an `{"ok":true,...}` object.
 priv fn dbw_with_field(obj: str, name: str, value: str) -> str {
     "${obj[0u64..obj.len() - 1u64]},${dbw_jstr(name)}:${value}}"
+}
+
+priv fn dbw_dop_change_passphrase(mut dev: DbwDevice, req: std.json.Value) -> str
+    needs { crypto.Crypto, std.sys.Fs, std.sys.Random } fails { DbwErr }
+{
+    if !dbw_vault_exists(dev) { fail .NoVault }
+    let cur = dbw_req_str(req, "current_password")?
+    let next = dbw_req_str(req, "new_password")?
+    let sk = dbw_req_str(req, "secret_key")?
+    let (sess, key) = provide { deadbolt.VoKdfProd } {
+        try { deadbolt.la_change_passphrase_resumable(dev.vault_dir, cur, next, sk)? } catch { e => fail dbw_cli_err(e) }
+    }
+    defer db_crypto.wipe_bytes(mut key)
+    dbw_device_clear_sessions(mut dev)
+    dev.sess.push(sess)
+    let st = dbw_dop_status(dev)
+    dbw_with_field(st, "unlock_key", dbw_jstr(dbw_hex_encode(key[0..32])))
 }
 
 // --- items ---

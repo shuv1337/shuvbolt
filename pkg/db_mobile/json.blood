@@ -148,7 +148,7 @@ pub fn dbf_read(path: str, max: u64) -> std.bytes.Bytes needs { std.sys.Fs } fai
 }
 
 pub fn dbf_write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { DbfFail } {
-    try { std.sys.Fs.write_atomic(path, bytes)? } catch { _ => fail dbf_fail(.Io, "cannot write ${path}") }
+    try { deadbolt.bt_write_file_atomic_replace(path, bytes)? } catch { _ => fail dbf_fail(.Io, "cannot write ${path}") }
 }
 
 pub fn dbf_mkdirs(path: str) needs { std.sys.Fs } fails { DbfFail } {

@@ -191,6 +191,14 @@ priv fn dui_pref_locking(p: DuiPalette, s: AppState, mut v: ui.View<Msg>) {
         v.end(move note)
     }
     dui_pref_rule(p, mut v, "screen_rule")
+    let pass_row = dui_pref(p, mut v, "passphrase", "Passphrase")
+    if s.is_demo {
+        dui_lbl(p, mut v, "state", "Unavailable in demo", .Hug, 20.0, 12.0, DUI_BODY, .Quiet)
+    } else {
+        dui_btn(p, s, mut v, "change", "Change…", .Fixed(96.0), 28.0, .Secondary, .OpenModal { modal: .ChangePassphrase })
+    }
+    v.end(move pass_row)
+    dui_pref_rule(p, mut v, "passphrase_rule")
     let lock = dui_pref(p, mut v, "lock", if std.os.target() is .MacOs { "Lock now (⌘L)" } else { "Lock now (Ctrl+L)" })
     dui_btn(p, s, mut v, "now", "Lock vault", .Fixed(96.0), 28.0, .Secondary, .Lock)
     v.end(move lock)
