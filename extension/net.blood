@@ -3,6 +3,9 @@
 /// device's actions and events carried between them.
 namespace deadbolt_ext
 
+pub const MAX_DEFERRED_NET_EVENTS: u64 = 64u64
+pub const MAX_DEFERRED_NET_BYTES: u64 = 262_144u64
+
 pub fn net_sock_key(s: State) -> str { "relay-${s.net_gen}" }
 
 /// The wait the pending tick was scheduled with.
@@ -20,12 +23,21 @@ pub fn net_listen(s: State, mut sub: web.Subs<Msg>) {
 /// True while a pairing or sync is running.
 pub fn net_busy(s: State) -> bool { s.net_next >= 0i64 }
 
+priv fn net_pairing_busy(s: State) -> bool { s.pair.active || s.pair_finishing }
+
 /// Drains the device's socket actions and schedules its next tick.
+/// Pauses while `webauthn_busy(s)` (unless pairing or finishing pairing) so sync never
+/// advertises tentative passkey deltas or mutates `MemoryVolume` mid-WebAuthn.
 pub fn net_pump(mut s: State, mut c: web.Cmds<Msg>) {
+    if webauthn_busy(s) && !net_pairing_busy(s) {
+        s.net_resume = true
+        return
+    }
     let poll: NetPoll = match core_net_poll(mut s.core, mut s.rand, now_u64(s)) {
         .Ok(p) => p,
         .Err(e) => {
             s.net_next = -1i64
+            s.pair_finishing = false
             s.net.phase = "failed"
             s.net.error = e
             return
@@ -53,7 +65,45 @@ pub fn net_pump(mut s: State, mut c: web.Cmds<Msg>) {
     on_net_status(mut s, poll.status, mut c)
 }
 
+priv fn net_abort_sync_on_overflow(mut s: State, mut c: web.Cmds<Msg>) {
+    let actions = core_net_abort(mut s.core, mut s.rand, now_u64(s))
+    for a in actions {
+        if a.t == "rtc" {
+            ask_rtc(mut c, a.cmd)
+        } else if a.t == "ws_close" {
+            s.net_url = ""
+        }
+    }
+    s.deferred_net_events = []
+    s.deferred_net_bytes = 0u64
+    s.net_url = ""
+    s.net_next = -1i64
+    s.net_resume = false
+    s.net_aborted = true
+    s.net = NetStatus {}
+    if !s.key.is_empty() { s.sync_again = true }
+}
+
 pub fn net_event(mut s: State, kind: str, text: str, bin: [u8], mut c: web.Cmds<Msg>) {
+    if webauthn_busy(s) && !net_pairing_busy(s) {
+        if s.net_aborted { return }
+        if kind == "tick" {
+            s.net_resume = true
+            return
+        }
+        let ev_bytes = kind.len() + text.len() + bin.len()
+        if s.deferred_net_events.len() >= MAX_DEFERRED_NET_EVENTS
+            || ev_bytes > MAX_DEFERRED_NET_BYTES
+            || s.deferred_net_bytes > MAX_DEFERRED_NET_BYTES - ev_bytes
+        {
+            net_abort_sync_on_overflow(mut s, mut c)
+            return
+        }
+        s.deferred_net_bytes += ev_bytes
+        s.deferred_net_events.push(DeferredNetEvent { kind: kind.clone(), text: text.clone(), bin: std.slice.to_vec(bin) })
+        s.net_resume = true
+        return
+    }
     match core_net_event(mut s.core, mut s.rand, now_u64(s), kind, text, bin) {
         .Ok(_) => (),
         .Err(e) => s.net.error = e,
@@ -82,6 +132,34 @@ pub fn sync_request(mut s: State, mut c: web.Cmds<Msg>) {
     c.clock("now")
 }
 
+/// Resumes a deferred or paused sync once `webauthn_busy(s)` clears.
+/// Never drops a queued follow-up `s.sync_again` while pumping or replaying deferred events;
+/// `s.sync_again` is consumed strictly when starting the follow-up sync from idle.
+pub fn sync_resume_if_needed(mut s: State, mut c: web.Cmds<Msg>) {
+    if webauthn_busy(s) || s.key.is_empty() { return }
+    if !s.deferred_net_events.is_empty() {
+        s.net_resume = false
+        let n = s.deferred_net_events.len()
+        for i in 0u64..n {
+            let kind = s.deferred_net_events[i].kind.clone()
+            let text = s.deferred_net_events[i].text.clone()
+            let bin = s.deferred_net_events[i].bin.view_of()
+            let _ = core_net_event(mut s.core, mut s.rand, now_u64(s), kind, text, bin)
+        }
+        s.deferred_net_events = []
+        s.deferred_net_bytes = 0u64
+        net_pump(mut s, mut c)
+        return
+    }
+    if net_busy(s) || s.net_resume {
+        s.net_resume = false
+        net_pump(mut s, mut c)
+    } else if s.sync_again {
+        s.sync_again = false
+        sync_request(mut s, mut c)
+    }
+}
+
 /// Runs work that waited for the clock.
 pub fn on_clock(mut s: State, mut c: web.Cmds<Msg>) {
     if s.want_pair {
@@ -97,11 +175,12 @@ pub fn on_clock(mut s: State, mut c: web.Cmds<Msg>) {
 /// Starts a sync with the vault's other devices, or queues one behind the running one.
 pub fn sync_start(mut s: State, mut c: web.Cmds<Msg>) {
     if s.key.is_empty() { return }
-    if net_busy(s) {
+    if webauthn_busy(s) || net_busy(s) || net_pairing_busy(s) {
         s.sync_again = true
         return
     }
     s.sync_again = false
+    s.net_aborted = false
     match core_sync(mut s.core, mut s.rand, now_u64(s), s.relay) {
         .Ok(_) => net_pump(mut s, mut c),
         .Err(e) => s.net.error = e,
@@ -114,24 +193,46 @@ priv fn on_net_status(mut s: State, move st: NetStatus, mut c: web.Cmds<Msg>) {
     let paired: Option<Paired> = st.paired.clone()
     s.net = move st
     if paired is .Some(p) {
-        // The device repeats `paired` until its pairing task winds down: take it once.
+        // The device repeats `paired` until its pairing task winds down: take it once, keep
+        // pumping until idle (`!net_busy(s)`), then schedule any queued `sync_again`.
         if s.pair.active { pair_done(mut s, p, mut c) }
+        if !net_busy(s) {
+            s.pair_finishing = false
+            if !webauthn_busy(s) && s.sync_again {
+                s.sync_again = false
+                sync_request(mut s, mut c)
+            }
+        }
         return
     }
     if s.pair.active {
         s.pair.status = if s.net.error.is_empty() { phase_label(s.net.phase) } else { "${phase_label(s.net.phase)} (${s.net.error})" }
         if s.net.phase == "failed" {
             s.pair.active = false
+            s.pair_finishing = false
             s.pair.status = if s.net.error.is_empty() { "Pairing failed" } else { "Pairing failed: ${s.net.error}" }
         }
         return
     }
-    if (merged_more || finished_sync) && !s.key.is_empty() {
-        persist(mut s, mut c)
-        refresh_items(mut s)
-        compute_offer(mut s)
+    if s.pair_finishing {
+        if net_busy(s) { return }
+        s.pair_finishing = false
+        if !webauthn_busy(s) && s.sync_again {
+            s.sync_again = false
+            sync_request(mut s, mut c)
+        }
+        return
     }
-    if !net_busy(s) && s.sync_again {
+    if (merged_more || finished_sync) && !s.key.is_empty() {
+        if webauthn_busy(s) {
+            s.sync_again = true
+        } else {
+            persist(mut s, mut c)
+            refresh_items(mut s)
+            compute_offer(mut s)
+        }
+    }
+    if !net_busy(s) && !webauthn_busy(s) && s.sync_again {
         s.sync_again = false
         sync_request(mut s, mut c)
     }
@@ -163,6 +264,7 @@ pub fn pair_start(mut s: State, mut c: web.Cmds<Msg>) {
         s.pair.status = "Waiting for browser entropy, try again"
         return
     }
+    s.net_aborted = false
     match core_pair(mut s.core, mut s.rand, now_u64(s), s.pair.code, s.pair.password, s.pair.name, s.relay) {
         .Ok(_) => {
             s.pair.active = true
@@ -175,6 +277,7 @@ pub fn pair_start(mut s: State, mut c: web.Cmds<Msg>) {
 
 pub fn pair_cancel(mut s: State) {
     s.pair.active = false
+    s.pair_finishing = false
     s.pair.status = ""
     s.net_url = ""
     s.net_next = -1i64
@@ -182,14 +285,19 @@ pub fn pair_cancel(mut s: State) {
 
 priv fn pair_done(mut s: State, p: Paired, mut c: web.Cmds<Msg>) {
     s.pair = Pairing {}
+    s.pair_finishing = net_busy(s)
     s.saved_secret = ""
     s.vault_name = if s.create_name.trim().is_empty() { "Personal" } else { s.create_name.trim() }
     let j = Jo.new()
     j.s(KEY_VAULT_NAME, s.vault_name)
     ask_set(mut c, "local", j.done(), "save.local")
     ask_remove(mut c, "local", [KEY_SECRET], "local.clear_secret")
+    let st = core_status(mut s.core, mut s.rand, now_u64(s))
+    s.vault_id = st.vault_id.clone()
+    s.archive_unconfirmed = true
+    s.baseline_vault_id = ""
     persist(mut s, mut c)
-    let u = Unlocked { unlock_key: p.unlock_key.clone() }
+    let u = Unlocked { vault_id: st.vault_id.clone(), device_id: st.device_id.clone(), unlock_key: p.unlock_key.clone(), user_verified: st.user_verified }
     enter_main(mut s, u, mut c)
     s.kit = Kit { secret_key: p.secret_key.clone() }
     s.screen = .Kit

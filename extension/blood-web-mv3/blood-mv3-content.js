@@ -12,6 +12,7 @@
   let token = 0;
 
   // WebAuthn relay. The page hook keeps the first port offered, before any page script runs.
+  const WEBAUTHN_TTL_MS = 60000;
   const calls = new Map();
   const channel = new MessageChannel();
   window.postMessage({ bw: "webauthn-port" }, location.origin === "null" ? "*" : location.origin, [channel.port2]);
@@ -26,11 +27,20 @@
       return;
     }
     if (op !== "create" && op !== "get") return;
-    const ms = Math.min(Math.max(timeout || 300000, 60000), 600000);
-    calls.set(id, setTimeout(() => answer({ id, ok: false, error: { name: "NotAllowedError" } }), ms));
+    const rawTimeout = Number(timeout);
+    const ttlMs = Math.min(Math.max(1000, Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : WEBAUTHN_TTL_MS), WEBAUTHN_TTL_MS);
+    const expiresAt = Date.now() + ttlMs;
+    calls.set(id, setTimeout(() => {
+      if (!calls.has(id)) return;
+      answer({ id, ok: false, error: { name: "NotAllowedError", message: "The operation timed out." } });
+      try { chrome.runtime.sendMessage({ bw: "webauthn.clear", callId: id, clearSession: true, clearBadge: true }).catch(() => {}); } catch {}
+    }, ttlMs));
     try {
-      chrome.runtime.sendMessage({ bw: "webauthn", id, kind: op, options: payload }).then(
-        (r) => { if (r?.fallback) answer({ id, fallback: true }); },
+      chrome.runtime.sendMessage({ bw: "webauthn", id, kind: op, ttl_ms: ttlMs, expires_at: expiresAt, options: payload }).then(
+        (r) => {
+          if (r?.fallback) answer({ id, fallback: true });
+          else if (r?.error) answer({ id, ok: false, error: r.error });
+        },
         () => answer({ id, fallback: true }),
       );
     } catch { answer({ id, fallback: true }); }

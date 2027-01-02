@@ -458,6 +458,13 @@ test "dbwt_send_and_passkey_ops" {
         let rand64 = dbwt_repeat_hex("2a", 64u64)
         let created = dbwt_call_str("{\"op\":\"passkey_create\",\"rp_id\":\"github.com\",\"rp_name\":\"GitHub\",\"user_id_hex\":\"01020304\",\"user_name\":\"octo\",\"user_display\":\"Octo\",\"now_secs\":1700000000,\"rand64_hex\":\"$rand64\"}")
         assert dbwt_json_ok(created)
+        // Stateless passkey_create defaults user_verified to false (authData[32] & 0x04 == 0).
+        let create_auth = dbw_hex_decode(dbwt_json_str(created, "auth_data_hex"))?
+        assert create_auth.len() >= 37u64 && (create_auth[32u64] & 0x01u8) != 0u8 && (create_auth[32u64] & 0x04u8) == 0u8
+        let created_uv = dbwt_call_str("{\"op\":\"passkey_create\",\"rp_id\":\"github.com\",\"rp_name\":\"GitHub\",\"user_id_hex\":\"01020304\",\"user_name\":\"octo\",\"user_display\":\"Octo\",\"now_secs\":1700000000,\"rand64_hex\":\"$rand64\",\"user_verified\":true}")
+        assert dbwt_json_ok(created_uv)
+        let create_uv_auth = dbw_hex_decode(dbwt_json_str(created_uv, "auth_data_hex"))?
+        assert create_uv_auth.len() >= 37u64 && (create_uv_auth[32u64] & 0x04u8) != 0u8
         let rec1 = dbwt_json_str(created, "record_b64url")
         let pk = dbwt_json_str(created, "pub_key_hex")
         assert dbwt_json_str(created, "cred_id_hex").len() == 64u64

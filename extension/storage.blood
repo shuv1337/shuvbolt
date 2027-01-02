@@ -1,0 +1,223 @@
+/// Durable local storage staging, per-vault baseline confirmation, lock cleanup, and WebAuthn
+/// effect emission for the MV3 popup.
+namespace deadbolt_ext
+
+/// True only when `s.archive` is durably confirmed in `chrome.storage.local` for the exact
+/// currently unlocked vault (`s.vault_id`). Prevents a newly created/imported unconfirmed vault B
+/// from staging an older vault A's archive as B's rollback snapshot.
+pub fn webauthn_has_confirmed_baseline(s: State) -> bool {
+    !s.archive.is_empty()
+        && !s.archive_unconfirmed
+        && !s.vault_id.is_empty()
+        && s.baseline_vault_id == s.vault_id
+}
+
+/// Stages a monotonic non-WebAuthn `KEY_ARCHIVE` write; `s.archive` advances strictly on ack.
+pub fn stage_local_archive_write(mut s: State, archive: str, mut c: web.Cmds<Msg>) {
+    s.archive_write_seq += 1u64
+    let seq = s.archive_write_seq
+    let tag = "save.local.${seq}"
+    s.pending_local_saves.push(PendingLocalSave {
+        seq,
+        tag: tag.clone(),
+        archive: archive.clone(),
+        vault_id: s.vault_id.clone(),
+        is_import: false,
+    })
+    let j = Jo.new()
+    j.s(KEY_ARCHIVE, archive)
+    ask_set(mut c, "local", j.done(), tag)
+}
+
+/// Stages a replacement import `KEY_ARCHIVE` write; if storage rejects it, `on_local_save_ack`
+/// restores `s.core` back to the last durably persisted archive (vault A) rather than leaving B
+/// loaded in memory with A's archive on disk.
+pub fn stage_import_archive_write(mut s: State, archive: str, mut c: web.Cmds<Msg>) {
+    s.archive_write_seq += 1u64
+    let seq = s.archive_write_seq
+    let tag = "save.local.${seq}"
+    s.pending_local_saves.push(PendingLocalSave {
+        seq,
+        tag: tag.clone(),
+        archive: archive.clone(),
+        vault_id: "",
+        is_import: true,
+    })
+    let j = Jo.new()
+    j.s(KEY_ARCHIVE, archive)
+    ask_set(mut c, "local", j.done(), tag)
+}
+
+pub fn is_pending_local_save(s: State, tag: str) -> bool {
+    if tag.is_empty() { return false }
+    for p in s.pending_local_saves { if p.tag == tag { return true } }
+    false
+}
+
+pub fn on_local_save_ack(mut s: State, r: Reply, mut c: web.Cmds<Msg>) {
+    let kept: Vec<PendingLocalSave> = []
+    let matched: Option<PendingLocalSave> = .None
+    for p in s.pending_local_saves {
+        if matched is .None && p.tag == r.tag {
+            matched = .Some(p.clone())
+        } else {
+            kept.push(p.clone())
+        }
+    }
+    s.pending_local_saves = move kept
+    let .Some(entry) = matched else { return }
+    if r.ok {
+        if entry.seq > s.archive_acked_seq {
+            s.archive = entry.archive
+            s.archive_acked_seq = entry.seq
+            s.archive_unconfirmed = false
+            if entry.is_import {
+                s.baseline_vault_id = if !s.vault_id.is_empty() { s.vault_id.clone() } else { "" }
+            } else if !entry.vault_id.is_empty() {
+                s.baseline_vault_id = entry.vault_id
+            } else if !s.vault_id.is_empty() {
+                s.baseline_vault_id = s.vault_id.clone()
+            }
+        }
+    } else {
+        let why = if !r.error.is_empty() { r.error } else { "storage write failed" }
+        toast_err(mut s, "Could not save the vault: ${why}")
+        if entry.is_import {
+            let snap = if s.archive.is_empty() { EMPTY_ARCHIVE } else { s.archive.clone() }
+            let _ = core_load(mut s.core, mut s.rand, now_u64(s), snap)
+            s.key = ""
+            s.user_verified = false
+            s.vault_id = ""
+            s.device_id = ""
+            s.items = []
+            s.passkeys = []
+            clear_detail(mut s)
+            s.archive_unconfirmed = false
+            ask_remove(mut c, "session", [KEY_UNLOCK, KEY_SEEN], "session.clear")
+            s.screen = if s.archive.is_empty() { .Create } else { .Unlock }
+        }
+    }
+    sync_resume_if_needed(mut s, mut c)
+}
+
+/// Seals the device's vault files into one archive and keeps it in `chrome.storage.local`.
+/// Serialized against in-flight WebAuthn saves/restores: never snapshots tentative unacknowledged
+/// passkey state into `s.archive` or `chrome.storage.local`, and advances `s.archive` strictly on
+/// monotonic storage acknowledgement.
+pub fn persist(mut s: State, mut c: web.Cmds<Msg>) {
+    if webauthn_busy(s) {
+        if !s.key.is_empty() { s.sync_again = true }
+        return
+    }
+    match core_save(mut s.core, mut s.rand, now_u64(s)) {
+        .Ok(a) => stage_local_archive_write(mut s, a, mut c),
+        .Err(e) => toast_err(mut s, "Could not save the vault: ${e}"),
+    }
+}
+
+pub fn save_session(s: State, mut c: web.Cmds<Msg>) {
+    let j = Jo.new()
+    j.s(KEY_UNLOCK, s.key)
+    j.i(KEY_SEEN, s.now_ms)
+    // The service worker removes these keys at `bw.lock_at` (or when the OS locks), so the
+    // unlock key never outlives the timeout while the popup is closed.
+    j.i(KEY_LOCK_AT, s.now_ms + LOCK_AFTER_MS)
+    j.s(KEY_LOCK_KEYS, "${KEY_UNLOCK},${KEY_SEEN}")
+    ask_set(mut c, "session", j.done(), "save.session")
+}
+
+pub fn clear_detail(mut s: State) {
+    s.detail = ItemFull {}
+    s.show_password = false
+    s.totp_uri = ""
+    s.totp_code = ""
+    s.totp_left = 0u64
+    s.confirm_delete = false
+}
+
+/// Clears all unlocked vault, unlock-credential, passkey, and form secret state on lock.
+/// Note: in Blood `v0.0.28`, `str` is immutable and cannot be overwritten in place via
+/// `volatile_zero`; clearing these fields drops references from live state while binary
+/// secret buffers inside `s.core` are explicitly volatile-zeroed by `core_lock`.
+pub fn lock_clear_state(mut s: State) {
+    core_lock(mut s.core, mut s.rand, now_u64(s))
+    s.key = ""
+    s.user_verified = false
+    s.vault_id = ""
+    s.device_id = ""
+    s.session_key = ""
+    s.saved_secret = ""
+    s.unlock_secret = ""
+    s.unlock_password = ""
+    s.create_password = ""
+    s.kit = Kit {}
+    s.items = []
+    s.devices = []
+    s.passkeys = []
+    clear_detail(mut s)
+    s.draft = Draft {}
+    s.generated = ""
+    s.import_text = ""
+    s.rec_id = ""
+    s.rec_words = ""
+    s.fill = PendingFill {}
+    s.offer = Offer {}
+    s.capture = DomCapture {}
+    s.pair = Pairing {}
+    s.pair_finishing = false
+    s.webauthn = WebAuthnAsk {}
+    s.pending_webauthn = PendingWebAuthn {}
+    // Retain `pending_local_saves`, `baseline_vault_id`, `archive_unconfirmed`,
+    // `pending_cancel_reply`, `archive_write_seq`, and `archive_acked_seq` across Lock so late
+    // storage acks still advance `s.archive` / reconcile rollback monotonically.
+    s.net = NetStatus {}
+    s.deferred_net_events = []
+    s.deferred_net_bytes = 0u64
+    s.sync_again = false
+    s.net_resume = false
+    s.net_aborted = false
+    s.want_sync = false
+    s.want_pair = false
+    s.screen = .Unlock
+    s.net_url = ""
+    s.net_next = -1i64
+}
+
+pub fn lock_now(mut s: State, mut c: web.Cmds<Msg>) {
+    let pk_effs = webauthn_abort_on_lock(mut s)
+    lock_clear_state(mut s)
+    webauthn_emit(mut s, pk_effs, mut c)
+    ask_remove(mut c, "session", [KEY_UNLOCK, KEY_SEEN], "session.clear")
+    ask_remove(mut c, "local", [KEY_SECRET], "local.clear_secret")
+    compute_offer(mut s)
+}
+
+/// Translates ordered `WebAuthnEffect`s into `web.Cmds<Msg>` host commands.
+pub fn webauthn_emit(mut s: State, effects: Vec<WebAuthnEffect>, mut c: web.Cmds<Msg>) {
+    for eff in effects {
+        match eff {
+            .SaveLocal { tag, archive, rollback } => {
+                let j = Jo.new()
+                j.s(KEY_ARCHIVE, archive)
+                if !rollback.is_empty() { j.s(KEY_WEBAUTHN_ROLLBACK, rollback) }
+                ask_set(mut c, "local", j.done(), tag)
+            },
+            .SaveRestore { tag, archive } => {
+                let j = Jo.new()
+                j.s(KEY_ARCHIVE, archive)
+                ask_set(mut c, "local", j.done(), tag)
+            },
+            .SaveRollbackMarker { tag, archive } => {
+                let j = Jo.new()
+                j.s(KEY_WEBAUTHN_ROLLBACK, archive)
+                ask_set(mut c, "local", j.done(), tag)
+            },
+            .ClearRollbackMarker { tag } => ask_remove(mut c, "local", [KEY_WEBAUTHN_ROLLBACK], tag),
+            .ReplyTab { tab_id, msg, tag } => ask_tab_send(mut c, tab_id, msg, tag),
+            .ClearSession { tab_id, call_id } => ask_webauthn_clear_session(mut c, tab_id, call_id),
+            .ClearBadge { tab_id, call_id } => ask_webauthn_clear_badge(mut c, tab_id, call_id),
+            .Close { delay_ms, tab_id, call_id } => ask_webauthn_close(mut c, delay_ms, tab_id, call_id),
+            .Sync => sync_resume_if_needed(mut s, mut c),
+        }
+    }
+}

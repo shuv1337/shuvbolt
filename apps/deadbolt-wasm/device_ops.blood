@@ -44,6 +44,7 @@ pub fn dbw_device_dispatch(mut dev: DbwDevice, req: std.json.Value) -> str
     if op == "totp_uri" { return dbw_dop_totp_uri(dev, req)? }
     if op == "net_poll" { return dbw_net_poll(mut dev)? }
     if op == "net_event" { return dbw_net_event(mut dev, req)? }
+    if op == "net_abort" { return dbw_net_abort(mut dev) }
     if op == "sync_status" { return dbw_net_status(dev) }
     if op == "pair" { return dbw_pair_start(mut dev, req)? }
     if dev.sess.len() == 0u64 { fail .Locked }
@@ -68,8 +69,9 @@ pub fn dbw_device_dispatch(mut dev: DbwDevice, req: std.json.Value) -> str
 // --- lifecycle ---
 
 priv fn dbw_dop_status(dev: DbwDevice) -> str needs { std.sys.Fs } {
-    let out: str = "\"vault\":${dbw_jbool(dbw_vault_exists(dev))},\"unlocked\":${dbw_jbool(dev.sess.len() > 0u64)}"
-    if dev.sess.len() > 0u64 {
+    let unlocked = dev.sess.len() > 0u64
+    let out: str = "\"vault\":${dbw_jbool(dbw_vault_exists(dev))},\"unlocked\":${dbw_jbool(unlocked)},\"user_verified\":${dbw_jbool(unlocked && dev.user_verified)}"
+    if unlocked {
         let u = dev.sess[0].unlocked
         out.push(",\"vault_id\":${dbw_jstr(dbw_hex_encode(u.bootstrap.vault_id.bytes[0..32]))}")
         out.push(",\"device_id\":${dbw_jstr(dbw_hex_encode(u.bootstrap.device_id.bytes[0..32]))}")
@@ -110,6 +112,7 @@ priv fn dbw_dop_create(mut dev: DbwDevice, req: std.json.Value) -> str
     let (sess, key) = try { deadbolt.la_unlock_resumable(dev.vault_dir, pw, res.secret_key_hex)? } catch { e => fail dbw_cli_err(e) }
     defer db_crypto.wipe_bytes(mut key)
     dev.sess.push(sess)
+    dev.user_verified = true
     let out: str = "\"vault_id\":${dbw_jstr(res.vault_id_hex)},\"device_id\":${dbw_jstr(res.device_id_hex)}"
     out.push(",\"unlock_key\":${dbw_jstr(dbw_hex_encode(key[0..32]))}")
     let boot = try { deadbolt.vo_read_bootstrap(dev.vault_dir)? } catch { e => fail dbw_cli_err(e) }
@@ -125,6 +128,7 @@ priv fn dbw_dop_unlock(mut dev: DbwDevice, req: std.json.Value) -> str needs { c
     if !dbw_vault_exists(dev) { fail .NoVault }
     let key: [u8; 32] = [0u8; 32]
     defer db_crypto.wipe_bytes(mut key)
+    let verified: bool = false
     let sess = match dbw_opt_str(req, "unlock_key")? {
         .Some(hex) => {
             let raw = dbw_hex_decode(hex)?
@@ -139,11 +143,13 @@ priv fn dbw_dop_unlock(mut dev: DbwDevice, req: std.json.Value) -> str needs { c
             let (s, k) = try { deadbolt.la_unlock_resumable(dev.vault_dir, pw, sk)? } catch { e => fail dbw_cli_err(e) }
             key = k
             db_crypto.wipe_bytes(mut k)
+            verified = true
             s
         },
     }
     dbw_device_lock(mut dev)
     dev.sess.push(sess)
+    dev.user_verified = verified
     let st = dbw_dop_status(dev)
     dbw_with_field(st, "unlock_key", dbw_jstr(dbw_hex_encode(key[0..32])))
 }
@@ -176,6 +182,7 @@ priv fn dbw_dop_change_passphrase(mut dev: DbwDevice, req: std.json.Value) -> st
     defer db_crypto.wipe_bytes(mut key)
     dbw_device_clear_sessions(mut dev)
     dev.sess.push(sess)
+    dev.user_verified = true
     let st = dbw_dop_status(dev)
     dbw_with_field(st, "unlock_key", dbw_jstr(dbw_hex_encode(key[0..32])))
 }

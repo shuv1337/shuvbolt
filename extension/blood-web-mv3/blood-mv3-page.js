@@ -11,6 +11,13 @@
   Object.defineProperty(proto, mark, { value: true });
 
   let port = null;
+  // Per-document random base (32 random bits * 2^20, strictly < Number.MAX_SAFE_INTEGER) so
+  // call IDs never collide across page reloads or navigations.
+  const idBase = (() => {
+    const b = new Uint32Array(1);
+    crypto.getRandomValues(b);
+    return (b[0] || 1) * 1048576;
+  })();
   let seq = 0;
   const waiting = new Map();
   const NAMES = new Set(["NotAllowedError", "InvalidStateError", "SecurityError", "AbortError", "NotSupportedError"]);
@@ -46,9 +53,11 @@
     if (kind === "create") {
       if (!Array.from(pk.pubKeyCredParams || []).some((p) => p.alg === -7)) return null;
       return { rp_id: pk.rp?.id || "", rp_name: pk.rp?.name || "", user_id: b64u(pk.user.id), user_name: pk.user.name || "",
-        user_display: pk.user.displayName || "", challenge: b64u(pk.challenge), exclude: ids(pk.excludeCredentials) };
+        user_display: pk.user.displayName || "", challenge: b64u(pk.challenge), exclude: ids(pk.excludeCredentials),
+        user_verification: pk.authenticatorSelection?.userVerification || "preferred" };
     }
-    return { rp_id: pk.rpId || "", challenge: b64u(pk.challenge), allow: ids(pk.allowCredentials) };
+    return { rp_id: pk.rpId || "", challenge: b64u(pk.challenge), allow: ids(pk.allowCredentials),
+      user_verification: pk.userVerification || "preferred" };
   }
 
   function define(o, props) {
@@ -72,11 +81,16 @@
         clientDataJSON: cd, authenticatorData: auth, signature: unb64u(r.signature), userHandle: r.userHandle ? unb64u(r.userHandle) : null });
       json = { clientDataJSON: r.clientDataJSON, authenticatorData: r.authenticatorData, signature: r.signature, userHandle: r.userHandle || null };
     }
-    return define(Object.create(globalThis.PublicKeyCredential?.prototype ?? Object.prototype), {
+    const cred = define(Object.create(globalThis.PublicKeyCredential?.prototype ?? Object.prototype), {
       id: r.credentialId, rawId: unb64u(r.credentialId), type: "public-key", response, authenticatorAttachment: "platform",
       getClientExtensionResults: () => ({}),
-      toJSON: () => ({ id: r.credentialId, rawId: r.credentialId, type: "public-key", authenticatorAttachment: "platform", clientExtensionResults: {}, response: json }),
     });
+    // Keep `toJSON` writable so relying-party libraries (e.g. GitHub's webauthn-json) can wrap or assign it.
+    Object.defineProperty(cred, "toJSON", {
+      value: () => ({ id: r.credentialId, rawId: r.credentialId, type: "public-key", authenticatorAttachment: "platform", clientExtensionResults: {}, response: json }),
+      writable: true, enumerable: true, configurable: true,
+    });
+    return cred;
   }
 
   function hook(kind, original) {
@@ -90,7 +104,7 @@
       if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
       const self = this;
       return new Promise((resolve, reject) => {
-        const id = ++seq;
+        const id = idBase + (++seq);
         const abort = () => {
           waiting.delete(id);
           port.postMessage({ id, op: "cancel" });

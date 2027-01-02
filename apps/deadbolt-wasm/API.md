@@ -77,8 +77,8 @@ where the system filesystem, randomness and clock answer and `load` takes
 | `autofill` | `url` of the tab | `items` with `score` (100 same host, 80 same site; https items never fill http) |
 | `health` | | `score`, `total_items`, `weak_count`, `reused_count`, `common_count`, `old_count`, `missing_2fa_count`, `expiring_count`, `findings`: `[{id_hex, title, kind, severity, detail, entropy_bits}]` (no passwords) |
 | `passkey_list` | `origin`, `rp_id`? | `rp_id`, `passkeys`: `[{id, title, username, credential_id}]` |
-| `passkey_register` | `origin`, `rp_id`?, `rp_name`?, `user_id` (b64url), `user_name`, `user_display`?, `challenge` (b64url), `exclude`?: `[credential_id]` | `id`, `credential_id`, `client_data_json`, `attestation_object`, `authenticator_data`, `public_key`, `public_key_algorithm` (-7) |
-| `passkey_assert` | `origin`, `rp_id`?, `challenge` (b64url), `allow`?: `[credential_id]`, `id`? (item to use) | `id`, `credential_id`, `client_data_json`, `authenticator_data`, `signature`, `user_handle` |
+| `passkey_register` | `origin`, `rp_id`?, `rp_name`?, `user_id` (b64url), `user_name`, `user_display`?, `challenge` (b64url), `exclude`?: `[credential_id]`, `user_verification`? (`required`/`preferred`/`discouraged`) | `id`, `credential_id`, `client_data_json`, `attestation_object`, `authenticator_data`, `public_key`, `public_key_algorithm` (-7) |
+| `passkey_assert` | `origin`, `rp_id`?, `challenge` (b64url), `allow`?: `[credential_id]`, `id`? (item to use), `user_verification`? (`required`/`preferred`/`discouraged`) | `id`, `credential_id`, `client_data_json`, `authenticator_data`, `signature`, `user_handle` |
 | `devices` | | `devices`: `[{id, name, role, active, current}]` |
 | `pair` | `code` (the 22-character pairing code, or a URL ending in it), `password`, `name`? (this device's name, default `Browser`) | starts joining; progress in `sync_status` |
 | `sync_now` | `rtc`? (the host runs WebRTC) | starts a sync with every peer device |

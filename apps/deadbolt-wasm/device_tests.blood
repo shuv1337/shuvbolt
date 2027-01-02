@@ -334,3 +334,213 @@ test "dbwt_device_change_passphrase_locks_on_post_rename_sync_dir_fault" {
         assert dbw_device_free_impl(h) == DBW_OK
     }
 }
+
+priv fn dbwt_auth_flags(v: std.json.Value) -> u8 {
+    let b64 = dbwt_str(v, "authenticator_data")
+    let raw = match db_crypto.base64url_decode(b64) { .Some { value } => value, .None => [] }
+    assert raw.len() >= 37u64
+    raw[32u64]
+}
+
+test "passkey UV enforcement: interactive unlock vs cached session resume (WebAuthn 7.2)" {
+    provide { crypto.Unaudited } {
+        let h = dbw_device_new_impl(0u32)
+        assert h != 0u64
+        let cr = dbwt_call(h, "{\"op\":\"create\",\"password\":\"pw-uv\",\"entropy\":\"$DBWT_ENT\",\"now_ms\":1700000000000}")
+        assert dbwt_ok(cr)
+        let sk = dbwt_str(cr, "secret_key")
+        let uk = dbwt_str(cr, "unlock_key")
+        assert std.text.contains(dbwt_raw(h, "{\"op\":\"status\"}"), "\"user_verified\":true")
+
+        // Interactive create session: user_verification=required sets UV=true (0x04) and UP=true (0x01).
+        let reg1 = dbwt_call(h, "{\"op\":\"passkey_register\",\"origin\":\"https://github.com\",\"rp_name\":\"GitHub\",\"user_id\":\"dXNlci0x\",\"user_name\":\"ada\",\"challenge\":\"Y2hhbGxlbmdlLTAxMjM0NTY3ODk\",\"user_verification\":\"required\"}")
+        assert dbwt_ok(reg1)
+        let id1 = dbwt_str(reg1, "id")
+        let f_reg1 = dbwt_auth_flags(reg1)
+        assert (f_reg1 & 0x01u8) != 0u8 && (f_reg1 & 0x04u8) != 0u8
+
+        let asrt1 = dbwt_call(h, "{\"op\":\"passkey_assert\",\"origin\":\"https://github.com\",\"challenge\":\"Y2hhbGxlbmdlLTAxMjM0NTY3ODk\",\"id\":\"$id1\",\"user_verification\":\"required\"}")
+        assert dbwt_ok(asrt1)
+        let f_asrt1 = dbwt_auth_flags(asrt1)
+        assert (f_asrt1 & 0x01u8) != 0u8 && (f_asrt1 & 0x04u8) != 0u8
+
+        // Save vault and resume in a fresh device using ONLY cached unlock_key (no fresh UV).
+        let arc = dbwt_str(dbwt_call(h, "{\"op\":\"save\"}"), "archive")
+        assert dbw_device_free_impl(h) == DBW_OK
+
+        let h2 = dbw_device_new_impl(0u32)
+        assert dbwt_ok(dbwt_call(h2, "{\"op\":\"load\",\"archive\":\"$arc\",\"entropy\":\"$DBWT_ENT\",\"now_ms\":1700000005000}"))
+        let res_u = dbwt_raw(h2, "{\"op\":\"unlock\",\"unlock_key\":\"$uk\"}")
+        assert std.text.contains(res_u, "\"ok\":true") && std.text.contains(res_u, "\"user_verified\":false")
+
+        // On session-resumed unlock: user_verification=required MUST be rejected with zero mutation.
+        let rej_reg = dbwt_call(h2, "{\"op\":\"passkey_register\",\"origin\":\"https://github.com\",\"rp_name\":\"GitHub\",\"user_id\":\"dXNlci0y\",\"user_name\":\"bob\",\"challenge\":\"Y2hhbGxlbmdlLTAxMjM0NTY3ODk\",\"user_verification\":\"required\"}")
+        assert !dbwt_ok(rej_reg)
+        assert dbwt_len(dbwt_call(h2, "{\"op\":\"passkey_list\",\"origin\":\"https://github.com\"}"), "passkeys") == 1u64
+
+        let rej_asrt = dbwt_call(h2, "{\"op\":\"passkey_assert\",\"origin\":\"https://github.com\",\"challenge\":\"Y2hhbGxlbmdlLTAxMjM0NTY3ODk\",\"id\":\"$id1\",\"user_verification\":\"required\"}")
+        assert !dbwt_ok(rej_asrt)
+        assert std.text.contains(dbwt_raw(h2, "{\"op\":\"item_get\",\"id\":\"$id1\"}"), "\"name\":\"sign_count\",\"value\":\"1\"")
+
+        // On session-resumed unlock: preferred and discouraged succeed with UV=false (0x04 == 0), UP=true.
+        let reg_pref = dbwt_call(h2, "{\"op\":\"passkey_register\",\"origin\":\"https://github.com\",\"rp_name\":\"GitHub\",\"user_id\":\"dXNlci0y\",\"user_name\":\"bob\",\"challenge\":\"Y2hhbGxlbmdlLTAxMjM0NTY3ODk\",\"user_verification\":\"preferred\"}")
+        assert dbwt_ok(reg_pref)
+        let f_rp = dbwt_auth_flags(reg_pref)
+        assert (f_rp & 0x01u8) != 0u8 && (f_rp & 0x04u8) == 0u8
+
+        let reg_disc = dbwt_call(h2, "{\"op\":\"passkey_register\",\"origin\":\"https://github.com\",\"rp_name\":\"GitHub\",\"user_id\":\"dXNlci0z\",\"user_name\":\"carol\",\"challenge\":\"Y2hhbGxlbmdlLTAxMjM0NTY3ODk\",\"user_verification\":\"discouraged\"}")
+        assert dbwt_ok(reg_disc)
+        let f_rd = dbwt_auth_flags(reg_disc)
+        assert (f_rd & 0x01u8) != 0u8 && (f_rd & 0x04u8) == 0u8
+
+        let asrt_pref = dbwt_call(h2, "{\"op\":\"passkey_assert\",\"origin\":\"https://github.com\",\"challenge\":\"Y2hhbGxlbmdlLTAxMjM0NTY3ODk\",\"id\":\"$id1\",\"user_verification\":\"preferred\"}")
+        assert dbwt_ok(asrt_pref)
+        let f_ap = dbwt_auth_flags(asrt_pref)
+        assert (f_ap & 0x01u8) != 0u8 && (f_ap & 0x04u8) == 0u8
+
+        let asrt_disc = dbwt_call(h2, "{\"op\":\"passkey_assert\",\"origin\":\"https://github.com\",\"challenge\":\"Y2hhbGxlbmdlLTAxMjM0NTY3ODk\",\"id\":\"$id1\",\"user_verification\":\"discouraged\"}")
+        assert dbwt_ok(asrt_disc)
+        let f_ad = dbwt_auth_flags(asrt_disc)
+        assert (f_ad & 0x01u8) != 0u8 && (f_ad & 0x04u8) == 0u8
+
+        // Invalid user_verification value rejected.
+        assert !dbwt_ok(dbwt_call(h2, "{\"op\":\"passkey_assert\",\"origin\":\"https://github.com\",\"challenge\":\"Y2hhbGxlbmdlLTAxMjM0NTY3ODk\",\"id\":\"$id1\",\"user_verification\":\"always\"}"))
+
+        // Challenges > 1KB (e.g. 2048 B) work up to DBW_PK_MAX_CHALLENGE; > 8192 chars rejected.
+        let long_raw: Vec<u8> = Vec.with_capacity<u8>(2048u64)
+        for _i in 0u64..2048u64 { long_raw.push(0x42u8) }
+        let long_chal = db_crypto.base64url_encode(long_raw.view_of())
+        assert long_chal.len() > 1366u64 && long_chal.len() <= 8192u64
+        assert dbwt_ok(dbwt_call(h2, "{\"op\":\"passkey_assert\",\"origin\":\"https://github.com\",\"challenge\":\"$long_chal\",\"id\":\"$id1\",\"user_verification\":\"preferred\"}"))
+
+        // Interactive passphrase+secret_key unlock restores UV=true.
+        let re_u = dbwt_raw(h2, "{\"op\":\"unlock\",\"password\":\"pw-uv\",\"secret_key\":\"$sk\"}")
+        assert std.text.contains(re_u, "\"ok\":true") && std.text.contains(re_u, "\"user_verified\":true")
+        let asrt_uv = dbwt_call(h2, "{\"op\":\"passkey_assert\",\"origin\":\"https://github.com\",\"challenge\":\"Y2hhbGxlbmdlLTAxMjM0NTY3ODk\",\"id\":\"$id1\",\"user_verification\":\"required\"}")
+        assert dbwt_ok(asrt_uv)
+        let f_uv = dbwt_auth_flags(asrt_uv)
+        assert (f_uv & 0x01u8) != 0u8 && (f_uv & 0x04u8) != 0u8
+        assert dbw_device_free_impl(h2) == DBW_OK
+    }
+}
+
+priv fn dbwt_sig_in(text: str, from: [u8; 32]) -> db_p2p.SigIn {
+    let v = match try { std.json.decode_value_bytes(std.bytes.of_str(text).view_of(), 32u64)? } {
+        .Ok(val) => val,
+        .Err(_) => return .Ignored,
+    }
+    let kind = dbwt_str(v, "type")
+    if kind.is_empty() { kind = dbwt_str(v, "kind") }
+    if kind == "offer" { return .Offer { from, sdp: dbwt_str(v, "sdp"), protocol: dbwt_str(v, "protocol") } }
+    if kind == "answer" { return .Answer { from, sdp: dbwt_str(v, "sdp") } }
+    if kind == "candidate" { return .Candidate { from, candidate: dbwt_str(v, "candidate") } }
+    .Ignored
+}
+
+test "astra #5: dbw_net_abort emits close-only rtc/ws_close actions and discards outbound sync frames" {
+    provide { crypto.Unaudited } {
+        let now_ns: u64 = 5_000_000_000u64
+        let b_seed: [u8; 32] = [0x11u8; 32]
+        let n_seed: [u8; 32] = [0x22u8; 32]
+        let b_pub = db_crypto.ed25519_public(b_seed)
+        let n_pub = db_crypto.ed25519_public(n_seed)
+        let rnd_b: [u8; 64] = [0x33u8; 64]
+        let rnd_n: [u8; 64] = [0x44u8; 64]
+        // Establish a real connected sync link so dp_link_rtc_active(b) becomes true via public API.
+        let b = db_p2p.dp_link_dial(b_seed, n_pub, db_p2p.DP_PROTO_SYNC, [], rnd_b, 1700000000u64, now_ns)
+        db_p2p.dp_link_want_rtc(mut b, now_ns)
+        let n_opt: Option<db_p2p.Link> = .None
+        for _step in 0u64..128u64 {
+            now_ns += 50_000_000u64
+            db_p2p.dp_link_tick(mut b, now_ns)
+            for o in move db_p2p.dp_link_take_out(mut b) {
+                match move o {
+                    .WsText { text } => {
+                        match dbwt_sig_in(text, b_pub) {
+                            .Offer { sdp, protocol, .. } => {
+                                if n_opt is .None {
+                                    let accepted = db_p2p.dp_link_accept(n_seed, b_pub, protocol, sdp, [], rnd_n, 1700000000u64, now_ns) catch { _ => { assert false; return } }
+                                    n_opt = .Some(move accepted)
+                                }
+                            },
+                            sig => {
+                                if std.mem.take(mut n_opt) is .Some(n) {
+                                    let n = n
+                                    db_p2p.dp_link_on_sig(mut n, sig, now_ns)
+                                    n_opt = .Some(move n)
+                                }
+                            },
+                        }
+                    },
+                    .WsBinary { bytes } => {
+                        if db_p2p.dp_sig_relay_parse(bytes.view_of()) is .Some((_, payload)) {
+                            if std.mem.take(mut n_opt) is .Some(n) {
+                                let n = n
+                                db_p2p.dp_link_on_relay(mut n, payload.view_of(), now_ns)
+                                n_opt = .Some(move n)
+                            }
+                        }
+                    },
+                    .Udp { .. } => (),
+                }
+            }
+            if std.mem.take(mut n_opt) is .Some(n) {
+                let n = n
+                db_p2p.dp_link_tick(mut n, now_ns)
+                for o in move db_p2p.dp_link_take_out(mut n) {
+                    match move o {
+                        .WsText { text } => db_p2p.dp_link_on_sig(mut b, dbwt_sig_in(text, n_pub), now_ns),
+                        .WsBinary { bytes } => {
+                            if db_p2p.dp_sig_relay_parse(bytes.view_of()) is .Some((_, payload)) {
+                                db_p2p.dp_link_on_relay(mut b, payload.view_of(), now_ns)
+                            }
+                        },
+                        .Udp { .. } => (),
+                    }
+                }
+                n_opt = .Some(move n)
+            }
+            if db_p2p.dp_link_rtc_active(b) { break }
+        }
+        assert db_p2p.dp_link_rtc_active(b)
+        if std.mem.take(mut n_opt) is .Some(n) {
+            let n = n
+            db_p2p.dp_link_wipe(mut n)
+        }
+
+        // Attach the live RTC link to a DbwDevice in active Sync + queue outbound frames.
+        let h = dbw_device_new_impl(0u32)
+        assert h != 0u64
+        let .Some(dev) = std.hot.try_box_take<DbwDevice>(h) else { assert false; return }
+        dev.now_ms = 1700000000000u64
+        dev.net.task = DbwTask.Sync
+        dev.net.phase = "syncing"
+        dev.net.ws = DbwWs.Authed
+        dev.net.rtc = true
+        dev.net.rtc_id = 7u64
+        dev.net.links.push(move b)
+        // Queue outbound sync/data frames that MUST be discarded on abort.
+        dev.net.out.push("{\"t\":\"ws_text\",\"text\":\"outbound-signal\"}")
+        dev.net.out.push("{\"t\":\"ws_bin\",\"b64\":\"AAAA\"}")
+        dev.net.out.push("{\"t\":\"rtc\",\"cmd\":\"{\\\"op\\\":\\\"send\\\",\\\"id\\\":7,\\\"b64\\\":\\\"BBBB\\\"}\"}")
+        std.hot.box_put<DbwDevice>(h, move dev)
+
+        // Dispatch through the real JSON `net_abort` op path!
+        let res = dbwt_raw(h, "{\"op\":\"net_abort\",\"entropy\":\"$DBWT_ENT\",\"now_ms\":1700000001000}")
+        assert std.text.contains(res, "\"ok\":true")
+        assert std.text.contains(res, "\"phase\":\"idle\"")
+        assert std.text.contains(res, "\"t\":\"rtc\"")
+        assert std.text.contains(res, "\\\"op\\\":\\\"close\\\"")
+        assert std.text.contains(res, "\\\"id\\\":7")
+        assert std.text.contains(res, "{\"t\":\"ws_close\"}")
+        // Outbound sync/data frames MUST NOT be emitted on abort.
+        assert !std.text.contains(res, "ws_text")
+        assert !std.text.contains(res, "ws_bin")
+        assert !std.text.contains(res, "outbound-signal")
+        assert !std.text.contains(res, "\\\"op\\\":\\\"send\\\"")
+        // Subsequent net_poll has drained actions and idle phase.
+        let poll = dbwt_raw(h, "{\"op\":\"net_poll\",\"now_ms\":1700000002000}")
+        assert std.text.contains(poll, "\"actions\":[]") && std.text.contains(poll, "\"phase\":\"idle\"")
+        assert dbw_device_free_impl(h) == DBW_OK
+    }
+}
