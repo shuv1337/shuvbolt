@@ -612,6 +612,12 @@ impl App {
                     reply.lease = lease;
                     return Ok(reply);
                 }
+                DecisionPayload::AllowPasskey { .. } => {
+                    return Err(Failure::assert(
+                        "allow-payload",
+                        "an Allow decision for a secret request sealed an AllowPasskey",
+                    ));
+                }
                 DecisionPayload::Deny => {
                     return Err(Failure::assert(
                         "allow-payload",
