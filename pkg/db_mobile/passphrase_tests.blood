@@ -1,0 +1,180 @@
+/// Guarded `change_passphrase` regression & fault-injection tests for `db_mobile` (prefix `dbfpt_`).
+namespace db_mobile
+
+priv layer DbfptFailWriteAll: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 5i32 }, path: ".device.dbd.tmp" }
+    }
+    ..
+}
+
+priv layer DbfptFailSync: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 5i32 }, path: ".device.dbd.tmp" }
+    }
+    ..
+}
+
+priv layer DbfptFailRename: std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if (to.to_str() ?? "").ends_with("device.dbd") {
+            fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 5i32 }, path: to.to_str() ?? "" }
+        }
+        std.sys.Fs.rename_os(r#from, to)?
+    }
+    ..
+}
+
+priv layer DbfptFailSyncDir: std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 5i32 }, path: dir.to_str() ?? "" }
+    }
+    ..
+}
+
+priv layer DbfptCheckUniqueStage: std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let s = path.to_str() ?? ""
+        if s.ends_with(".tmp") {
+            // Must never use a fixed `.device.dbd.tmp` staging filename.
+            assert !s.ends_with("/.device.dbd.tmp") && s != ".device.dbd.tmp"
+            assert how is std.sys.OpenHow.CreateNew && mode == 384u32
+        }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+    ..
+}
+
+priv fn dbfpt_call(json: str) -> Result<str, DbfFail>
+    needs { crypto.Crypto, DbfKdfPolicy, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio } {
+    try { dbf_dispatch(std.bytes.of_str(json))? }
+}
+
+priv fn dbfpt_has_any_tmp(dir: str) -> bool needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        if e.name.ends_with(".tmp") { return true }
+    }
+    false
+}
+
+test "dbfpt_change_passphrase_guards_faults_unique_stage_syncdir_and_lossless_vaults" {
+    provide {
+        crypto.Unaudited, DbfKdfFast,
+        std.sys.Fs = std.sys.MemFs, std.sys.Env.Test, std.sys.Random.Live,
+        std.sys.Clock.Live, std.sys.Stdio.Capture,
+        std.sys.Net.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Empty,
+    } {
+        let pdir = "/mob-cp-priv"
+        let sdir = "/mob-cp-shared"
+        let pw1 = "mobile-pass-one-2026"
+        let pw2 = "mobile-pass-two-2026!"
+        let pw3 = "mobile-pass-three-2027!"
+
+        let .Ok(setup_js) = dbfpt_call("{\"op\":\"device_setup\",\"private_dir\":\"$pdir\",\"shared_dir\":\"$sdir\",\"passphrase\":\"$pw1\",\"device_name\":\"Phone\",\"fast_kdf\":true}") else {
+            assert false; return
+        }
+        let rs = std.json.decode<RsSession>(setup_js) catch { _ => RsSession { session: "" } }
+        assert rs.session.len() > 0u64
+
+        let .Ok(bio_js) = dbfpt_call("{\"op\":\"biometric_enroll\",\"session\":\"${rs.session}\"}") else {
+            assert false; return
+        }
+        let bio_k = std.json.decode<RsKey>(bio_js) catch { _ => RsKey { wrapping_key: "" } }
+        assert bio_k.wrapping_key.len() == 64u64
+
+        let .Ok(vc_js) = dbfpt_call("{\"op\":\"vault_create\",\"session\":\"${rs.session}\",\"name\":\"Main\"}") else {
+            assert false; return
+        }
+        let vinfo = std.json.decode<DbfVaultCreated>(vc_js) catch { _ => { assert false; return } }
+        let vid = vinfo.vault.id.clone()
+        let .Ok(it1_js) = dbfpt_call("{\"op\":\"item_create\",\"session\":\"${rs.session}\",\"vault\":\"$vid\",\"kind\":\"login\",\"title\":\"Email\",\"fields\":[{\"name\":\"username\",\"value\":\"alice\"},{\"name\":\"password\",\"value\":\"secret-99!\"}]}") else {
+            assert false; return
+        }
+        let it1 = std.json.decode<RsId>(it1_js) catch { _ => RsId { id: "" } }
+        let .Ok(it2_js) = dbfpt_call("{\"op\":\"item_create\",\"session\":\"${rs.session}\",\"vault\":\"$vid\",\"kind\":\"login\",\"title\":\"Old\",\"fields\":[{\"name\":\"password\",\"value\":\"old-pw\"}]}") else {
+            assert false; return
+        }
+        let it2 = std.json.decode<RsId>(it2_js) catch { _ => RsId { id: "" } }
+        assert dbfpt_call("{\"op\":\"item_trash\",\"session\":\"${rs.session}\",\"vault\":\"$vid\",\"id\":\"${it2.id}\"}") is .Ok(_)
+
+        let dev_path = "$pdir/device.dbd"
+        let before = std.sys.Fs.read(dev_path)?
+
+        // 1. Missing or wrong current_passphrase -> WrongPassphrase, device.dbd untouched.
+        assert dbfpt_call("{\"op\":\"change_passphrase\",\"session\":\"${rs.session}\",\"passphrase\":\"$pw2\",\"fast_kdf\":true}") is .Err(DbfFail { code: .WrongPassphrase, .. })
+        assert dbfpt_call("{\"op\":\"change_passphrase\",\"session\":\"${rs.session}\",\"current_passphrase\":\"wrong-pass-1234\",\"passphrase\":\"$pw2\",\"fast_kdf\":true}") is .Err(DbfFail { code: .WrongPassphrase, .. })
+        assert db_crypto.ct_eq(std.sys.Fs.read(dev_path)?.view_of(), before.view_of())
+
+        // 2. Weak/empty/common/same new passphrase -> InvalidInput, device.dbd untouched.
+        for weak in ["", "        ", "short", "password123", "aaaaaaaaaaaa", pw1.clone()] {
+            assert dbfpt_call("{\"op\":\"change_passphrase\",\"session\":\"${rs.session}\",\"current_passphrase\":\"$pw1\",\"passphrase\":\"$weak\",\"fast_kdf\":true}") is .Err(DbfFail { code: .InvalidInput, .. })
+            assert db_crypto.ct_eq(std.sys.Fs.read(dev_path)?.view_of(), before.view_of())
+        }
+
+        // 3. Injected pre-commit I/O faults during write_all, fsync, and rename_os leave device.dbd intact & zero .tmp files.
+        assert (provide { DbfptFailWriteAll } {
+            dbfpt_call("{\"op\":\"change_passphrase\",\"session\":\"${rs.session}\",\"current_passphrase\":\"$pw1\",\"passphrase\":\"$pw2\",\"fast_kdf\":true}")
+        }) is .Err(DbfFail { code: .Io, .. })
+        assert !dbfpt_has_any_tmp(pdir)
+        assert db_crypto.ct_eq(std.sys.Fs.read(dev_path)?.view_of(), before.view_of())
+
+        assert (provide { DbfptFailSync } {
+            dbfpt_call("{\"op\":\"change_passphrase\",\"session\":\"${rs.session}\",\"current_passphrase\":\"$pw1\",\"passphrase\":\"$pw2\",\"fast_kdf\":true}")
+        }) is .Err(DbfFail { code: .Io, .. })
+        assert !dbfpt_has_any_tmp(pdir)
+        assert db_crypto.ct_eq(std.sys.Fs.read(dev_path)?.view_of(), before.view_of())
+
+        assert (provide { DbfptFailRename } {
+            dbfpt_call("{\"op\":\"change_passphrase\",\"session\":\"${rs.session}\",\"current_passphrase\":\"$pw1\",\"passphrase\":\"$pw2\",\"fast_kdf\":true}")
+        }) is .Err(DbfFail { code: .Io, .. })
+        assert !dbfpt_has_any_tmp(pdir)
+        assert db_crypto.ct_eq(std.sys.Fs.read(dev_path)?.view_of(), before.view_of())
+
+        // 4. Unique staging file check + post-rename `sync_dir_os` fault reconciles committed state and succeeds!
+        let r_sd = provide { DbfptCheckUniqueStage, DbfptFailSyncDir } {
+            dbfpt_call("{\"op\":\"change_passphrase\",\"session\":\"${rs.session}\",\"current_passphrase\":\"$pw1\",\"passphrase\":\"$pw2\",\"fast_kdf\":true}")
+        }
+        assert r_sd is .Ok(_) && !dbfpt_has_any_tmp(pdir)
+
+        // 5. Rotation under DbfKdfProd enforces Prod Argon2id params even with fast_kdf:true.
+        let r_ok = provide { DbfKdfProd, DbfptCheckUniqueStage } {
+            dbfpt_call("{\"op\":\"change_passphrase\",\"session\":\"${rs.session}\",\"current_passphrase\":\"$pw2\",\"passphrase\":\"$pw3\",\"fast_kdf\":true}")
+        }
+        assert r_ok is .Ok(_) && !dbfpt_has_any_tmp(pdir)
+        let after = std.sys.Fs.read(dev_path)?
+        let av: [u8] = after.view_of()
+        let def_p = db_crypto.argon2_default()
+        assert dbf_get_u32(av, 5u64) == def_p.mem_kib
+            && dbf_get_u32(av, 9u64) == def_p.time_cost
+            && dbf_get_u32(av, 13u64) == def_p.lanes
+
+        // Lock, verify old passphrases fail, new passphrase unlocks & preserves items + trash, and biometrics still work.
+        assert dbfpt_call("{\"op\":\"lock\",\"session\":\"${rs.session}\"}") is .Ok(_)
+        assert dbfpt_call("{\"op\":\"unlock\",\"private_dir\":\"$pdir\",\"shared_dir\":\"$sdir\",\"passphrase\":\"$pw1\"}") is .Err(DbfFail { code: .WrongPassphrase, .. })
+        assert dbfpt_call("{\"op\":\"unlock\",\"private_dir\":\"$pdir\",\"shared_dir\":\"$sdir\",\"passphrase\":\"$pw2\"}") is .Err(DbfFail { code: .WrongPassphrase, .. })
+
+        let .Ok(u2_js) = dbfpt_call("{\"op\":\"unlock\",\"private_dir\":\"$pdir\",\"shared_dir\":\"$sdir\",\"passphrase\":\"$pw3\"}") else {
+            assert false; return
+        }
+        let rs2 = std.json.decode<RsSession>(u2_js) catch { _ => RsSession { session: "" } }
+        assert rs2.session.len() > 0u64
+        let .Ok(got_js) = dbfpt_call("{\"op\":\"item_get\",\"session\":\"${rs2.session}\",\"vault\":\"$vid\",\"id\":\"${it1.id}\"}") else {
+            assert false; return
+        }
+        assert std.text.contains(got_js, "secret-99!")
+        let .Ok(trash_js) = dbfpt_call("{\"op\":\"items\",\"session\":\"${rs2.session}\",\"vault\":\"$vid\",\"trash\":true}") else {
+            assert false; return
+        }
+        assert std.text.contains(trash_js, it2.id)
+        assert dbfpt_call("{\"op\":\"lock\",\"session\":\"${rs2.session}\"}") is .Ok(_)
+
+        // Biometric slot still unlocks the same k_dev after passphrase rotation.
+        let .Ok(ubio_js) = dbfpt_call("{\"op\":\"unlock\",\"private_dir\":\"$pdir\",\"shared_dir\":\"$sdir\",\"wrapping_key\":\"${bio_k.wrapping_key}\"}") else {
+            assert false; return
+        }
+        let rs3 = std.json.decode<RsSession>(ubio_js) catch { _ => RsSession { session: "" } }
+        assert rs3.session.len() > 0u64
+        assert dbfpt_call("{\"op\":\"lock\",\"session\":\"${rs3.session}\"}") is .Ok(_)
+    }
+}

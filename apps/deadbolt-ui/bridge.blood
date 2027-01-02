@@ -124,6 +124,8 @@ priv fn dui_lock_state(mut s: AppState) {
     dui_clear_form(mut s)
     s.live = .None
     s.watcher_failed = false
+    s.watcher_retry_at_ns = 0
+    s.watcher_backoff_ns = 0
     s.copied = .None
     dui_wipe_unlock_inputs(mut s)
     dui_reset_filter(mut s)
@@ -430,6 +432,7 @@ priv fn dui_exec_op(mut s: AppState, move op: PendingOp) needs { crypto.Crypto, 
         .Export => dui_exec_export(mut s)
         .RevokeDevice { id_hex } => dui_revoke_real(mut s, id_hex)
         .ToggleFavorite { id_hex, favorite } => dui_exec_favorite(mut s, id_hex, favorite)
+        .ChangePassphrase => dui_exec_change_passphrase(mut s)
         PendingOp.Unlock { vault_dir, password, secret_key_hex } => {
             dui_exec_unlock(mut s, vault_dir, password, secret_key_hex)
         }

@@ -1,0 +1,708 @@
+/// Linux `systemd-logind` screen-lock and sleep observer over D-Bus `AF_UNIX` (prefix `os_`).
+///
+/// Pure-Blood D-Bus client with zero subprocesses, zero shell/PATH lookup, strict
+/// `org.freedesktop.login1` unique-owner sender verification, strict resolved session-path
+/// matching (never wildcard), startup `AddMatch` error verification, monotonic wall-clock
+/// handshake timeout, bounded non-blocking I/O, fail-closed degradation, and clean
+/// single-fd shutdown (`os_logind_stop`).
+namespace db_os
+
+pub const OS_DBUS_SYSTEM_SOCKET: str = "/run/dbus/system_bus_socket"
+pub const OS_DBUS_HANDSHAKE_TIMEOUT_NS: u64 = 5_000_000_000u64
+
+priv const OS_AF_UNIX: i32 = 1i32
+priv const OS_SOCK_STREAM: i32 = 1i32
+priv const OS_DBUS_MAX_RX_BUF: u64 = 131_072u64
+priv const OS_DBUS_MAX_AUTH_LINE: u64 = 512u64
+priv const OS_DBUS_MAX_POLL_READS: u64 = 16u64
+
+priv const OS_SERIAL_HELLO: u32 = 1u32
+priv const OS_SERIAL_MATCH_SLEEP: u32 = 2u32
+priv const OS_SERIAL_MATCH_LOCK: u32 = 3u32
+priv const OS_SERIAL_MATCH_PROPS: u32 = 4u32
+priv const OS_SERIAL_MATCH_OWNER: u32 = 5u32
+priv const OS_SERIAL_GET_OWNER: u32 = 6u32
+priv const OS_SERIAL_GET_SESSION_PID: u32 = 7u32
+priv const OS_SERIAL_GET_USER: u32 = 8u32
+priv const OS_SERIAL_GET_SESSIONS: u32 = 9u32
+priv const OS_SERIAL_GET_LOCKED_HINT: u32 = 10u32
+
+priv const OS_MATCH_ALL_MASK: u8 = 0x0fu8
+
+priv const OS_LOGIN1_BUS: str = "org.freedesktop.login1"
+priv const OS_LOGIN1_PATH: str = "/org/freedesktop/login1"
+priv const OS_LOGIN1_MGR_IFACE: str = "org.freedesktop.login1.Manager"
+priv const OS_LOGIN1_SESSION_IFACE: str = "org.freedesktop.login1.Session"
+priv const OS_LOGIN1_USER_IFACE: str = "org.freedesktop.login1.User"
+priv const OS_LOGIN1_SESSION_PREFIX: str = "/org/freedesktop/login1/session/"
+priv const OS_DBUS_BUS: str = "org.freedesktop.DBus"
+priv const OS_DBUS_PATH: str = "/org/freedesktop/DBus"
+priv const OS_DBUS_PROPS_IFACE: str = "org.freedesktop.DBus.Properties"
+
+/// Normalized lock/sleep trigger observed from `systemd-logind`.
+@derive(Copy, Eq, Show)
+pub enum OsLockEvent {
+    Sleep,
+    ScreenLock,
+}
+
+@derive(Copy, Eq, Show)
+priv enum OsLogindState {
+    AuthWait,
+    Running,
+    Closed,
+}
+
+/// Linux `struct sockaddr_un` (`sa_family_t` + 108-byte `sun_path`).
+@derive(Eq)
+@repr(C)
+pub struct OsSockAddrUn {
+    pub family: u16,
+    pub path: [u8; 108],
+}
+
+/// Two connected socket file descriptors returned by `socketpair`.
+@derive(Copy, Eq)
+@repr(C)
+pub struct OsSocketPair {
+    pub a: i32,
+    pub b: i32,
+}
+
+/// Minimal Linux POSIX libc bindings for `AF_UNIX` D-Bus connection and UID lookup.
+pub shareable extern service LogindSys {
+    @target(os: "linux")
+    fn connect_un(fd: i32, addr: OsSockAddrUn, len: u32) -> i32 fails { std.os.Errno } = "connect";
+
+    @target(os: "linux")
+    fn getuid() -> u32 = "getuid";
+
+    @target(os: "linux")
+    fn socketpair(domain: i32, ty: i32, proto: i32, mut sv: OsSocketPair) -> i32 fails { std.os.Errno } = "socketpair";
+}
+
+/// Non-blocking Linux `systemd-logind` observer owning a single `AF_UNIX` socket fd.
+pub struct OsLogindWatcher {
+    pub fd: i32,
+    pub uid: u32,
+    pub alive: bool,
+    pub established: bool,
+    pub login1_owner: str,
+    pub session_path: str,
+    session_id_hint: str,
+    state: OsLogindState,
+    tx_buf: Vec<u8>,
+    tx_off: u64,
+    rx_buf: Vec<u8>,
+    handshake_deadline_ns: u64,
+    matches_mask: u8,
+    pending_mask: u16,
+    user_queried: bool,
+    sessions_queried: bool,
+    locked_hint_queried: bool,
+    locked_hint_checked: bool,
+}
+
+// --- pure logind body decoders and signal classifier ---
+
+pub fn os_dbus_decode_bool_body(msg: OsDbusMsg) -> Option<bool> {
+    let Option.Some { value: v } = os_read_u32(msg.body.view_of(), 0u64, msg.little_endian) else {
+        return Option.None
+    }
+    if v == 1u32 { Option.Some { value: true } }
+    else if v == 0u32 { Option.Some { value: false } }
+    else { Option.None }
+}
+
+pub fn os_dbus_decode_str_body(msg: OsDbusMsg) -> Option<str> {
+    let pos: u64 = 0u64
+    os_read_str(msg.body.view_of(), mut pos, msg.little_endian)
+}
+
+pub fn os_dbus_decode_name_owner_changed(msg: OsDbusMsg) -> Option<(str, str, str)> {
+    let pos: u64 = 0u64
+    let v = msg.body.view_of()
+    let Option.Some { value: name } = os_read_str(v, mut pos, msg.little_endian) else { return Option.None }
+    let Option.Some { value: old_o } = os_read_str(v, mut pos, msg.little_endian) else { return Option.None }
+    let Option.Some { value: new_o } = os_read_str(v, mut pos, msg.little_endian) else { return Option.None }
+    Option.Some { value: (name, old_o, new_o) }
+}
+
+pub fn os_dbus_decode_bool_variant(msg: OsDbusMsg) -> Option<bool> {
+    if msg.sig != "v" { return Option.None }
+    let pos: u64 = 0u64
+    let v = msg.body.view_of()
+    let Option.Some { value: vsig } = os_read_sig(v, mut pos) else { return Option.None }
+    if vsig != "b" { return Option.None }
+    let cur = os_align(pos, 4u64)
+    let Option.Some { value: bv } = os_read_u32(v, cur, msg.little_endian) else { return Option.None }
+    if cur + 4u64 != v.len() { return Option.None }
+    if bv == 1u32 { Option.Some { value: true } }
+    else if bv == 0u32 { Option.Some { value: false } }
+    else { Option.None }
+}
+
+pub fn os_dbus_decode_user_sessions(msg: OsDbusMsg) -> Option<Vec<(str, str)>> {
+    if msg.sig != "v" { return Option.None }
+    let pos: u64 = 0u64
+    let v = msg.body.view_of()
+    let Option.Some { value: vsig } = os_read_sig(v, mut pos) else { return Option.None }
+    if vsig != "a(so)" { return Option.None }
+    let len_pos = os_align(pos, 4u64)
+    let Option.Some { value: arr_len32 } = os_read_u32(v, len_pos, msg.little_endian) else {
+        return Option.None
+    }
+    let arr_len = arr_len32.to_u64()
+    let arr_start = os_align(len_pos + 4u64, 8u64)
+    if arr_start > v.len() || v.len() - arr_start != arr_len { return Option.None }
+    let arr_end = arr_start + arr_len
+    let cur = arr_start
+    let out: Vec<(str, str)> = []
+    while cur < arr_end {
+        cur = os_align(cur, 8u64)
+        if cur >= arr_end { return Option.None }
+        let Option.Some { value: sid } = os_read_str(v, mut cur, msg.little_endian) else {
+            return Option.None
+        }
+        let Option.Some { value: spath } = os_read_str(v, mut cur, msg.little_endian) else {
+            return Option.None
+        }
+        if sid.len() == 0u64 || !spath.starts_with(OS_LOGIN1_SESSION_PREFIX)
+            || spath.len() <= OS_LOGIN1_SESSION_PREFIX.len() {
+            return Option.None
+        }
+        out.push((sid, spath))
+    }
+    if cur != v.len() { return Option.None }
+    Option.Some { value: move out }
+}
+
+priv fn os_logind_select_session(sessions: [(str, str)], session_id_hint: str) -> Option<str> {
+    if session_id_hint.len() > 0u64 {
+        let matched: Option<str> = Option.None
+        for entry in sessions {
+            let (sid, spath) = entry
+            if sid == session_id_hint {
+                if matched is Option.Some { .. } { return Option.None }
+                matched = Option.Some { value: spath.clone() }
+            }
+        }
+        return matched
+    }
+    if sessions.len() == 1u64 {
+        let (_, spath) = sessions[0u64]
+        return Option.Some { value: spath.clone() }
+    }
+    Option.None
+}
+
+/// Decodes `org.freedesktop.DBus.Properties.PropertiesChanged` `(sa{sv}as)` and extracts
+/// `LockedHint` when the interface is `org.freedesktop.login1.Session`.
+pub fn os_dbus_decode_locked_hint_changed(msg: OsDbusMsg) -> Option<bool> {
+    let v = msg.body.view_of()
+    let pos: u64 = 0u64
+    let Option.Some { value: iface_name } = os_read_str(v, mut pos, msg.little_endian) else {
+        return Option.None
+    }
+    if iface_name != OS_LOGIN1_SESSION_IFACE { return Option.None }
+    let len_pos = os_align(pos, 4u64)
+    let Option.Some { value: dict_len32 } = os_read_u32(v, len_pos, msg.little_endian) else {
+        return Option.None
+    }
+    let dict_start = os_align(len_pos + 4u64, 8u64)
+    let dict_len = dict_len32.to_u64()
+    if dict_start > v.len() || v.len() - dict_start < dict_len { return Option.None }
+    let dict_end = dict_start + dict_len
+    let dpos = dict_start
+    while dpos < dict_end {
+        dpos = os_align(dpos, 8u64)
+        if dpos >= dict_end { break }
+        let Option.Some { value: key } = os_read_str(v[0u64..dict_end], mut dpos, msg.little_endian) else {
+            return Option.None
+        }
+        let Option.Some { value: vsig } = os_read_sig(v[0u64..dict_end], mut dpos) else {
+            return Option.None
+        }
+        if key == "LockedHint" {
+            if vsig != "b" { return Option.None }
+            dpos = os_align(dpos, 4u64)
+            let Option.Some { value: bv } = os_read_u32(v[0u64..dict_end], dpos, msg.little_endian) else {
+                return Option.None
+            }
+            if bv == 1u32 { return Option.Some { value: true } }
+            if bv == 0u32 { return Option.Some { value: false } }
+            return Option.None
+        }
+        let Option.Some { value: end_s } = os_dbus_skip_one(
+            v[0u64..dict_end], msg.little_endian, vsig, 0u64, mut dpos, 0u64,
+        ) else {
+            return Option.None
+        }
+        if end_s != vsig.len() { return Option.None }
+    }
+    Option.None
+}
+
+/// Strictly requires a resolved, non-empty `session_path` (never wildcard-matches foreign sessions).
+priv fn os_logind_session_matches(msg_path: str, session_path: str) -> bool {
+    session_path.len() > 0u64 && msg_path == session_path
+}
+
+/// Classifies one verified D-Bus signal from `org.freedesktop.login1` into `OsLockEvent`.
+/// Requires `login1_owner` to be non-empty and match `msg.sender` to block spoofed signals,
+/// and requires a resolved `session_path` for all session-scoped lock signals.
+pub fn os_logind_classify_signal(
+    msg: OsDbusMsg, login1_owner: str, session_path: str,
+) -> Option<OsLockEvent> {
+    if msg.msg_type != OS_DBUS_TYPE_SIGNAL { return Option.None }
+    if login1_owner.len() == 0u64 || msg.sender != login1_owner { return Option.None }
+    if msg.iface == OS_LOGIN1_MGR_IFACE && msg.member == "PrepareForSleep" && msg.path == OS_LOGIN1_PATH {
+        if os_dbus_decode_bool_body(msg) == (Option.Some { value: true }) {
+            return Option.Some { value: OsLockEvent.Sleep }
+        }
+        return Option.None
+    }
+    if msg.iface == OS_LOGIN1_SESSION_IFACE && msg.member == "Lock" {
+        if os_logind_session_matches(msg.path, session_path) {
+            return Option.Some { value: OsLockEvent.ScreenLock }
+        }
+        return Option.None
+    }
+    if msg.iface == OS_DBUS_PROPS_IFACE && msg.member == "PropertiesChanged" {
+        if !os_logind_session_matches(msg.path, session_path) { return Option.None }
+        if os_dbus_decode_locked_hint_changed(msg) == (Option.Some { value: true }) {
+            return Option.Some { value: OsLockEvent.ScreenLock }
+        }
+        return Option.None
+    }
+    Option.None
+}
+
+// --- SASL EXTERNAL framing & initial subscriptions ---
+
+priv fn os_hex_nibble(n: u8) -> u8 {
+    let v = n & 0x0fu8
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+/// Builds `\0AUTH EXTERNAL <hex(ascii(uid))>\r\n` for D-Bus Unix-socket authentication.
+pub fn os_dbus_sasl_external(uid: u32) -> Vec<u8> {
+    let uid_str = ""
+    std.text.push_u64(mut uid_str, uid.to_u64())
+    let out = std.bytes.Bytes.with_capacity(20u64 + uid_str.len() * 2u64)
+    out.push_byte(0u8)
+    out.push_str("AUTH EXTERNAL ")
+    for i in 0u64..uid_str.len() {
+        let b = uid_str.byte(i)
+        out.push_byte(os_hex_nibble(b >> 4u8))
+        out.push_byte(os_hex_nibble(b))
+    }
+    out.push_str("\r\n")
+    out.into_vec()
+}
+
+priv fn os_append_bytes(mut dst: Vec<u8>, src: [u8]) {
+    for b in src { dst.push(b) }
+}
+
+priv fn os_sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn os_serial_bit(serial: u32) -> u16 {
+    if serial >= 1u32 && serial <= 10u32 { 1u16 << serial.to_u16() } else { 0u16 }
+}
+
+priv fn os_logind_reply_sender_ok(w: OsLogindWatcher, msg: OsDbusMsg) -> bool {
+    let rs = msg.reply_serial
+    if rs == OS_SERIAL_HELLO || rs == OS_SERIAL_GET_OWNER
+        || rs == OS_SERIAL_MATCH_SLEEP || rs == OS_SERIAL_MATCH_LOCK
+        || rs == OS_SERIAL_MATCH_PROPS || rs == OS_SERIAL_MATCH_OWNER {
+        return msg.sender == OS_DBUS_BUS
+    }
+    if rs == OS_SERIAL_GET_SESSION_PID || rs == OS_SERIAL_GET_USER
+        || rs == OS_SERIAL_GET_SESSIONS || rs == OS_SERIAL_GET_LOCKED_HINT {
+        if w.login1_owner.len() > 0u64 && msg.sender == w.login1_owner { return true }
+        return msg.msg_type == OS_DBUS_TYPE_ERROR && msg.sender == OS_DBUS_BUS
+    }
+    false
+}
+
+priv fn os_logind_queue_startup(mut w: OsLogindWatcher) {
+    w.pending_mask = os_serial_bit(OS_SERIAL_HELLO)
+        | os_serial_bit(OS_SERIAL_MATCH_SLEEP)
+        | os_serial_bit(OS_SERIAL_MATCH_LOCK)
+        | os_serial_bit(OS_SERIAL_MATCH_PROPS)
+        | os_serial_bit(OS_SERIAL_MATCH_OWNER)
+        | os_serial_bit(OS_SERIAL_GET_OWNER)
+        | os_serial_bit(OS_SERIAL_GET_SESSION_PID)
+    os_append_bytes(mut w.tx_buf, b"BEGIN\r\n")
+    let empty: [u8; 0] = []
+    os_append_bytes(mut w.tx_buf, os_dbus_encode_call(
+        OS_SERIAL_HELLO, OS_DBUS_BUS, OS_DBUS_PATH, OS_DBUS_BUS, "Hello", "", empty,
+    ).view_of())
+    os_append_bytes(mut w.tx_buf, os_dbus_encode_call(
+        OS_SERIAL_MATCH_SLEEP, OS_DBUS_BUS, OS_DBUS_PATH, OS_DBUS_BUS, "AddMatch", "s",
+        os_dbus_body_str("type='signal',sender='org.freedesktop.login1',interface='org.freedesktop.login1.Manager',member='PrepareForSleep'").view_of(),
+    ).view_of())
+    os_append_bytes(mut w.tx_buf, os_dbus_encode_call(
+        OS_SERIAL_MATCH_LOCK, OS_DBUS_BUS, OS_DBUS_PATH, OS_DBUS_BUS, "AddMatch", "s",
+        os_dbus_body_str("type='signal',sender='org.freedesktop.login1',interface='org.freedesktop.login1.Session',member='Lock'").view_of(),
+    ).view_of())
+    os_append_bytes(mut w.tx_buf, os_dbus_encode_call(
+        OS_SERIAL_MATCH_PROPS, OS_DBUS_BUS, OS_DBUS_PATH, OS_DBUS_BUS, "AddMatch", "s",
+        os_dbus_body_str("type='signal',sender='org.freedesktop.login1',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.freedesktop.login1.Session'").view_of(),
+    ).view_of())
+    os_append_bytes(mut w.tx_buf, os_dbus_encode_call(
+        OS_SERIAL_MATCH_OWNER, OS_DBUS_BUS, OS_DBUS_PATH, OS_DBUS_BUS, "AddMatch", "s",
+        os_dbus_body_str("type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='org.freedesktop.login1'").view_of(),
+    ).view_of())
+    os_append_bytes(mut w.tx_buf, os_dbus_encode_call(
+        OS_SERIAL_GET_OWNER, OS_DBUS_BUS, OS_DBUS_PATH, OS_DBUS_BUS, "GetNameOwner", "s",
+        os_dbus_body_str(OS_LOGIN1_BUS).view_of(),
+    ).view_of())
+    os_append_bytes(mut w.tx_buf, os_dbus_encode_call(
+        OS_SERIAL_GET_SESSION_PID, OS_LOGIN1_BUS, OS_LOGIN1_PATH, OS_LOGIN1_MGR_IFACE,
+        "GetSessionByPID", "u", os_dbus_body_u32(0u32).view_of(),
+    ).view_of())
+}
+
+// --- socket I/O and non-blocking state machine ---
+
+priv fn os_close_fd(mut fd: i32) needs { std.os.Libc } {
+    if fd >= 0i32 { std.sys.close_raw(fd); fd = -1i32 }
+}
+
+priv fn os_logind_fail(mut w: OsLogindWatcher) needs { std.os.Libc } {
+    w.alive = false
+    w.state = OsLogindState.Closed
+    w.tx_buf.clear()
+    w.tx_off = 0u64
+    w.rx_buf.clear()
+    os_close_fd(mut w.fd)
+}
+
+priv fn os_logind_query_user_fallback(mut w: OsLogindWatcher) needs { std.os.Libc } {
+    if w.user_queried {
+        os_logind_fail(mut w)
+        return
+    }
+    w.user_queried = true
+    w.pending_mask = w.pending_mask | os_serial_bit(OS_SERIAL_GET_USER)
+    os_append_bytes(mut w.tx_buf, os_dbus_encode_call(
+        OS_SERIAL_GET_USER, OS_LOGIN1_BUS, OS_LOGIN1_PATH, OS_LOGIN1_MGR_IFACE,
+        "GetUser", "u", os_dbus_body_u32(w.uid).view_of(),
+    ).view_of())
+}
+
+priv fn os_logind_update_established(mut w: OsLogindWatcher) {
+    if !w.alive || w.login1_owner.len() == 0u64 || w.session_path.len() == 0u64
+        || w.matches_mask != OS_MATCH_ALL_MASK {
+        return
+    }
+    if !w.locked_hint_queried {
+        w.locked_hint_queried = true
+        w.pending_mask = w.pending_mask | os_serial_bit(OS_SERIAL_GET_LOCKED_HINT)
+        os_append_bytes(mut w.tx_buf, os_dbus_encode_call(
+            OS_SERIAL_GET_LOCKED_HINT, OS_LOGIN1_BUS, w.session_path, OS_DBUS_PROPS_IFACE,
+            "Get", "ss", os_dbus_body_two_str(OS_LOGIN1_SESSION_IFACE, "LockedHint").view_of(),
+        ).view_of())
+        return
+    }
+    if w.locked_hint_checked { w.established = true }
+}
+
+priv fn os_logind_flush_tx(mut w: OsLogindWatcher) needs { std.os.Libc } {
+    if !w.alive || w.fd < 0i32 || w.tx_off >= w.tx_buf.len() { return }
+    loop {
+        if w.tx_off >= w.tx_buf.len() {
+            w.tx_buf.clear()
+            w.tx_off = 0u64
+            return
+        }
+        let rem = w.tx_buf.view_of()[w.tx_off..w.tx_buf.len()]
+        let step: Result<i64, i32> = try {
+            Result.Ok { value: std.os.Libc.write(w.fd, rem)? }
+        } catch {
+            std.os.Errno { code } => Result.Err { error: code }
+        }
+        match step {
+            Result.Ok { value: n } => {
+                if n <= 0 { os_logind_fail(mut w); return }
+                w.tx_off += n.to_u64()
+            }
+            Result.Err { error: code } => {
+                if code == std.os.EINTR { continue }
+                if code == std.os.EAGAIN { return }
+                os_logind_fail(mut w)
+                return
+            }
+        }
+    }
+}
+
+priv fn os_logind_drain_rx(mut w: OsLogindWatcher) needs { std.os.Libc } {
+    if !w.alive || w.fd < 0i32 { return }
+    let tmp: [u8; 2048] = [0u8; 2048]
+    let reads: u64 = 0u64
+    while reads < OS_DBUS_MAX_POLL_READS {
+        let step: Result<u64, i32> = try {
+            Result.Ok { value: std.sys.read_raw(w.fd, mut tmp)? }
+        } catch {
+            std.os.Errno { code } => Result.Err { error: code }
+        }
+        match step {
+            Result.Ok { value: n } => {
+                if n == 0u64 { os_logind_fail(mut w); return }
+                if w.rx_buf.len() + n > OS_DBUS_MAX_RX_BUF { os_logind_fail(mut w); return }
+                for i in 0u64..n { w.rx_buf.push(tmp[i]) }
+                reads += 1u64
+                if n < 2048u64 { break }
+            }
+            Result.Err { error: code } => {
+                if code == std.os.EINTR { continue }
+                if code != std.os.EAGAIN { os_logind_fail(mut w) }
+                break
+            }
+        }
+    }
+}
+
+priv fn os_logind_handle_msg(mut w: OsLogindWatcher, msg: OsDbusMsg, mut events: Vec<OsLockEvent>) needs { std.os.Libc } {
+    if msg.msg_type == OS_DBUS_TYPE_RETURN || msg.msg_type == OS_DBUS_TYPE_ERROR {
+        let bit = os_serial_bit(msg.reply_serial)
+        if bit == 0u16 || (w.pending_mask & bit) == 0u16 || !os_logind_reply_sender_ok(w, msg) {
+            return
+        }
+        w.pending_mask = w.pending_mask ^ bit
+    }
+    if msg.msg_type == OS_DBUS_TYPE_RETURN {
+        if msg.reply_serial == OS_SERIAL_GET_OWNER {
+            if os_dbus_decode_str_body(msg) is Option.Some { value: owner } && owner.len() > 0u64 {
+                w.login1_owner = owner
+            } else {
+                os_logind_fail(mut w)
+            }
+        } else if msg.reply_serial == OS_SERIAL_MATCH_SLEEP {
+            w.matches_mask = w.matches_mask | 1u8
+        } else if msg.reply_serial == OS_SERIAL_MATCH_LOCK {
+            w.matches_mask = w.matches_mask | 2u8
+        } else if msg.reply_serial == OS_SERIAL_MATCH_PROPS {
+            w.matches_mask = w.matches_mask | 4u8
+        } else if msg.reply_serial == OS_SERIAL_MATCH_OWNER {
+            w.matches_mask = w.matches_mask | 8u8
+        } else if msg.reply_serial == OS_SERIAL_GET_SESSION_PID {
+            if os_dbus_decode_str_body(msg) is Option.Some { value: spath }
+                && spath.starts_with(OS_LOGIN1_SESSION_PREFIX) {
+                w.session_path = spath
+            } else {
+                // Malformed or empty GetSessionByPID reply: fall back to GetUser(uid)->Sessions.
+                os_logind_query_user_fallback(mut w)
+            }
+        } else if msg.reply_serial == OS_SERIAL_GET_USER {
+            if !w.sessions_queried && os_dbus_decode_str_body(msg) is Option.Some { value: upath }
+                && upath.starts_with("/org/freedesktop/login1/user/") {
+                w.sessions_queried = true
+                w.pending_mask = w.pending_mask | os_serial_bit(OS_SERIAL_GET_SESSIONS)
+                os_append_bytes(mut w.tx_buf, os_dbus_encode_call(
+                    OS_SERIAL_GET_SESSIONS, OS_LOGIN1_BUS, upath, OS_DBUS_PROPS_IFACE, "Get", "ss",
+                    os_dbus_body_two_str(OS_LOGIN1_USER_IFACE, "Sessions").view_of(),
+                ).view_of())
+            } else {
+                os_logind_fail(mut w)
+            }
+        } else if msg.reply_serial == OS_SERIAL_GET_SESSIONS {
+            if os_dbus_decode_user_sessions(msg) is Option.Some { value: sessions } {
+                if os_logind_select_session(sessions.view_of(), w.session_id_hint) is Option.Some { value: spath } {
+                    w.session_path = spath
+                } else {
+                    os_logind_fail(mut w)
+                }
+            } else {
+                os_logind_fail(mut w)
+            }
+        } else if msg.reply_serial == OS_SERIAL_GET_LOCKED_HINT {
+            if w.locked_hint_queried && os_dbus_decode_bool_variant(msg) is Option.Some { value: locked } {
+                w.locked_hint_checked = true
+                if locked { events.push(OsLockEvent.ScreenLock) }
+            } else {
+                os_logind_fail(mut w)
+            }
+        }
+        os_logind_update_established(mut w)
+        return
+    }
+    if msg.msg_type == OS_DBUS_TYPE_ERROR {
+        if msg.reply_serial == OS_SERIAL_GET_SESSION_PID && msg.sender != OS_DBUS_BUS {
+            os_logind_query_user_fallback(mut w)
+        } else {
+            os_logind_fail(mut w)
+        }
+        return
+    }
+    if msg.msg_type == OS_DBUS_TYPE_SIGNAL {
+        if msg.sender == OS_DBUS_BUS && msg.iface == OS_DBUS_BUS && msg.member == "NameOwnerChanged" {
+            if os_dbus_decode_name_owner_changed(msg) is Option.Some { value: (name, _, new_o) }
+                && name == OS_LOGIN1_BUS {
+                if new_o.len() == 0u64 || (w.login1_owner.len() > 0u64 && new_o != w.login1_owner) {
+                    // logind exited or restarted under a new owner: fail closed so callers lock
+                    // and reconnect cleanly from fresh state.
+                    os_logind_fail(mut w)
+                } else {
+                    w.login1_owner = new_o
+                    os_logind_update_established(mut w)
+                }
+            }
+            return
+        }
+        if os_logind_classify_signal(msg, w.login1_owner, w.session_path) is Option.Some { value: ev } {
+            events.push(ev)
+        }
+    }
+}
+
+priv fn os_logind_step_auth(mut w: OsLogindWatcher) needs { std.os.Libc } {
+    let lf: u64 = 0u64
+    let found = false
+    while lf < w.rx_buf.len() {
+        if w.rx_buf[lf] == 10u8 { found = true; break }
+        lf += 1u64
+    }
+    if !found {
+        if w.rx_buf.len() > OS_DBUS_MAX_AUTH_LINE { os_logind_fail(mut w) }
+        return
+    }
+    let end = if lf > 0u64 && w.rx_buf[lf - 1u64] == 13u8 { lf - 1u64 } else { lf }
+    let Result.Ok { value: line } = (try { std.text.from_utf8_slice(w.rx_buf.view_of()[0u64..end])? }) else {
+        os_logind_fail(mut w)
+        return
+    }
+    w.rx_buf = std.slice.to_vec(w.rx_buf.view_of()[lf + 1u64..w.rx_buf.len()])
+    if !line.starts_with("OK ") {
+        os_logind_fail(mut w)
+        return
+    }
+    w.state = OsLogindState.Running
+    os_logind_queue_startup(mut w)
+    os_logind_flush_tx(mut w)
+}
+
+/// Wraps an already-connected `AF_UNIX` stream fd into a non-blocking `OsLogindWatcher`
+/// with a monotonic handshake deadline (`now_ns + OS_DBUS_HANDSHAKE_TIMEOUT_NS`).
+pub fn os_logind_from_fd(
+    fd: i32, uid: u32, now_ns: u64, session_id_hint: str,
+) -> Option<OsLogindWatcher> needs { std.os.Libc } {
+    if fd < 0i32 { return Option.None }
+    let f = fd
+    let ok: bool = try {
+        std.sys.close_on_exec(f)?
+        std.os.fcntl_nonblocking(f, true)?
+        true
+    } catch { std.os.Errno { .. } => false }
+    if !ok { os_close_fd(mut f); return Option.None }
+    let w = OsLogindWatcher {
+        fd: f,
+        uid: uid,
+        alive: true,
+        established: false,
+        login1_owner: "",
+        session_path: "",
+        session_id_hint: session_id_hint.clone(),
+        state: OsLogindState.AuthWait,
+        tx_buf: os_dbus_sasl_external(uid),
+        tx_off: 0u64,
+        rx_buf: [],
+        handshake_deadline_ns: os_sat_add_u64(now_ns, OS_DBUS_HANDSHAKE_TIMEOUT_NS),
+        matches_mask: 0u8,
+        pending_mask: 0u16,
+        user_queried: false,
+        sessions_queried: false,
+        locked_hint_queried: false,
+        locked_hint_checked: false,
+    }
+    os_logind_flush_tx(mut w)
+    if !w.alive { return Option.None }
+    Option.Some { value: move w }
+}
+
+/// Non-blocking connect to a Linux D-Bus `AF_UNIX` socket path.
+/// Fails closed (`Option.None`) immediately on non-Linux or when the socket is unavailable.
+pub fn os_logind_connect_path(
+    socket_path: str, now_ns: u64, session_id_hint: str,
+) -> Option<OsLogindWatcher> needs { std.os.Libc, LogindSys } {
+    if !(std.os.target() is .Linux) { return Option.None }
+    if socket_path.len() == 0u64 || socket_path.len() >= 108u64 { return Option.None }
+    for i in 0u64..socket_path.len() {
+        if socket_path.byte(i) == 0u8 { return Option.None }
+    }
+    let fd: i32 = match try { std.os.Libc.socket(OS_AF_UNIX, OS_SOCK_STREAM, 0i32)? } {
+        Result.Ok { value: v } => v,
+        Result.Err { .. } => return Option.None,
+    }
+    if fd < 0i32 { return Option.None }
+    let setup_ok: bool = try {
+        std.sys.close_on_exec(fd)?
+        std.os.fcntl_nonblocking(fd, true)?
+        true
+    } catch { std.os.Errno { .. } => false }
+    if !setup_ok { os_close_fd(mut fd); return Option.None }
+
+    let addr = OsSockAddrUn { family: OS_AF_UNIX.to_u16(), path: [0u8; 108] }
+    for i in 0u64..socket_path.len() { addr.path[i] = socket_path.byte(i) }
+    let addr_len: u32 = (2u64 + socket_path.len() + 1u64).to_u32()
+    let connected: bool = try {
+        let _ = LogindSys.connect_un(fd, addr, addr_len)?
+        true
+    } catch {
+        std.os.Errno { code } => code == std.os.EINPROGRESS
+    }
+    if !connected { os_close_fd(mut fd); return Option.None }
+    let uid = LogindSys.getuid()
+    os_logind_from_fd(fd, uid, now_ns, session_id_hint)
+}
+
+/// Connects to the canonical Linux system bus socket (`/run/dbus/system_bus_socket`).
+pub fn os_logind_connect_default(
+    now_ns: u64, session_id_hint: str,
+) -> Option<OsLogindWatcher> needs { std.os.Libc, LogindSys } {
+    os_logind_connect_path(OS_DBUS_SYSTEM_SOCKET, now_ns, session_id_hint)
+}
+
+/// Drives non-blocking I/O and returns any `Sleep` / `ScreenLock` events received since last poll.
+/// Enforces the monotonic wall-clock handshake deadline until `w.established` becomes `true`.
+pub fn os_logind_poll(mut w: OsLogindWatcher, now_ns: u64) -> Vec<OsLockEvent> needs { std.os.Libc } {
+    let events: Vec<OsLockEvent> = []
+    if !w.alive || w.fd < 0i32 { return events }
+    if !w.established && now_ns >= w.handshake_deadline_ns {
+        os_logind_fail(mut w)
+        return events
+    }
+    os_logind_flush_tx(mut w)
+    if !w.alive { return events }
+    os_logind_drain_rx(mut w)
+    if !w.alive { return events }
+    if w.state is OsLogindState.AuthWait {
+        os_logind_step_auth(mut w)
+        if !w.alive { return events }
+    }
+    if w.state is OsLogindState.Running {
+        loop {
+            match os_dbus_try_decode(w.rx_buf.view_of()) {
+                OsDbusFrame.NeedMore => break,
+                OsDbusFrame.Invalid => { os_logind_fail(mut w); return events }
+                OsDbusFrame.Msg { msg, consumed } => {
+                    w.rx_buf = std.slice.to_vec(w.rx_buf.view_of()[consumed..w.rx_buf.len()])
+                    os_logind_handle_msg(mut w, msg, mut events)
+                    if !w.alive { return events }
+                }
+            }
+        }
+        os_logind_flush_tx(mut w)
+    }
+    events
+}
+
+/// Closes the watcher's socket fd and releases buffers cleanly (idempotent).
+pub fn os_logind_stop(mut w: OsLogindWatcher) needs { std.os.Libc } {
+    os_logind_fail(mut w)
+}

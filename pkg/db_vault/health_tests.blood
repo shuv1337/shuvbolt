@@ -187,3 +187,43 @@ test "hl_t_unicode_scalar_min_length" {
     assert !hl_t_has(rep.findings.view_of(), "u2", HealthKind.WeakPassword, HealthSeverity.High)
     assert !hl_t_has(rep.findings.view_of(), "u2", HealthKind.WeakPassword, HealthSeverity.Medium)
 }
+
+test "hl_check_passphrase_enforces_unified_strength_policy" {
+    for bad in [
+        "",
+        "        ",
+        "   abc   ",
+        "Ab1!xyz",
+        "password",
+        "password123",
+        "P@ssw0rd",
+        "12345678",
+        "aaaaaaaaaaaa",
+        "abababababab",
+        "abcdefghij",
+        "pass1234",
+        "good-pass-1\n",
+        "good-pass-1\r",
+        "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+        "😀😎🚀😀😎🚀😀😎🚀😀😎🚀😀😎🚀😀😎🚀😀😎",
+    ] {
+        let r = hl_check_passphrase(bad)
+        assert !r.valid
+    }
+    let nul_bytes: [u8; 12] = [97u8, 66u8, 49u8, 33u8, 99u8, 68u8, 50u8, 64u8, 0u8, 120u8, 121u8, 122u8]
+    assert !hl_check_passphrase_bytes(nul_bytes).valid
+    let bad_utf8: [u8; 10] = [0xffu8, 0xfeu8, 65u8, 98u8, 49u8, 33u8, 99u8, 100u8, 101u8, 102u8]
+    assert !hl_check_passphrase_bytes(bad_utf8).valid
+
+    for good in [
+        "prod-pass-1",
+        "Summer!2026x",
+        "Abcdef123456",
+        "correct horse battery staple",
+        "mobile e2e passphrase",
+        "a-very-long-random-passphrase-2026",
+    ] {
+        let r = hl_check_passphrase(good)
+        assert r.valid && r.score >= 2u8
+    }
+}

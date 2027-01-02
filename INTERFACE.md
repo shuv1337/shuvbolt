@@ -23,7 +23,7 @@ Formats, domains and rules every host must agree on. [`docs/ARCHITECTURE.md`](do
 | `pkg/db_p2p` | `spine` `dp_`, `signal` `dp_sig_`, `link` `dp_link_`, `sync_frame` `dp_frame_`, `sync_client` `dp_sc_`, `sync_server` `dp_ss_`, `pair` `dp_ph_`/`dp_pj_`, `legacy_rdv` `dp_lr_` |
 | `pkg/db_broker` | `spine`, `broker` `brk_` |
 | `pkg/db_mobile` | `dbf_` (`dispatch`, `device`, `items`, `viewer`, `misc`, `handles`, `json`) |
-| `apps/deadbolt` (`deadbolt`) | `boot` `bt_`, `vault_ops` `vo_`, `replay` `rp_`, `item_ops` `io_`, `compact_ops` `cm_`, `recover_ops` `rc_`, `device_ops` `dv_`, `pair_ops` `po_`, `join_api` `ja_`, `pair_p2p` `pp_`, `net_p2p`/`net_p2p_host` `nh_`/`np_`, `net_p2p_sync` `nps_`, `net_udp` `nu_`, `net_ws` `nws_`, `ws_frame` `ws_`, `net_node*` `nn_`/`nl_`/`nns_`, `net_merge` `nm_`, `net_common` `nc_`, `ask_ops` `ao_`, `ask_store` `aks_`, `broker_ops` `bo_`, `vault_registry` `vr_`, `template_ops` `to_`, `local_api*` `la_`, `feature_ops*` `fo_`, `update_ops` `up_`, `enclave_ops` `enc_`, `win_acl` `wa_`, `hex` `hx_` |
+| `apps/deadbolt` (`deadbolt`) | `boot` `bt_`, `vault_ops` `vo_`, `passphrase_ops` `cp_`, `replay` `rp_`, `item_ops` `io_`, `compact_ops` `cm_`, `recover_ops` `rc_`, `device_ops` `dv_`, `pair_ops` `po_`, `join_api` `ja_`, `pair_p2p` `pp_`, `net_p2p`/`net_p2p_host` `nh_`/`np_`, `net_p2p_sync` `nps_`, `net_udp` `nu_`, `net_ws` `nws_`, `ws_frame` `ws_`, `net_node*` `nn_`/`nl_`/`nns_`, `net_merge` `nm_`, `net_common` `nc_`, `ask_ops` `ao_`, `ask_store` `aks_`, `broker_ops` `bo_`, `vault_registry` `vr_`, `template_ops` `to_`, `local_api*` `la_`, `feature_ops*` `fo_`, `update_ops` `up_`, `enclave_ops` `enc_`, `win_acl` `wa_`, `hex` `hx_` |
 | `apps/deadbolt-ui` | `dui_` |
 | `apps/deadbolt-wasm` | `dbw_` |
 

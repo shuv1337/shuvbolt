@@ -467,3 +467,108 @@ pub fn hl_hibp_parse_count(response_body: str, suffix_upper: str) -> u64 {
     if suffix_upper.len() == 0u64 { return 0u64 }
     hl_hibp_scan(response_body, suffix_upper)
 }
+
+/// Unified device/vault passphrase strength verdict shared across CLI, desktop UI, mobile, and WASM.
+@derive(Eq, Show)
+pub struct PassphraseCheck {
+    pub valid: bool,
+    pub score: u8,
+    pub summary: str,
+}
+
+priv const HL_MAX_PASSPHRASE_BYTES: u64 = 4096u64
+
+/// Evaluates whether `pw` satisfies the minimum passphrase strength policy (matching `#83`):
+/// rejects empty/whitespace-only, control characters (NUL/CR/LF), oversize (> 4096 B),
+/// fewer than 8 trimmed characters, top-100 common passwords, low distinct-character variety,
+/// and low length/class strength.
+pub fn hl_check_passphrase(pw: str) -> PassphraseCheck {
+    if pw.len() == 0u64 {
+        return PassphraseCheck { valid: false, score: 0u8, summary: "Passphrase cannot be empty" }
+    }
+    if pw.len() > HL_MAX_PASSPHRASE_BYTES {
+        return PassphraseCheck { valid: false, score: 0u8, summary: "Passphrase is too long" }
+    }
+    for i in 0u64..pw.len() {
+        let b = pw.byte(i)
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            return PassphraseCheck { valid: false, score: 0u8, summary: "Passphrase cannot contain line breaks or null bytes" }
+        }
+    }
+    let (lo, hi) = hl_trim_bounds(pw)
+    if hi <= lo {
+        return PassphraseCheck { valid: false, score: 0u8, summary: "Passphrase cannot be blank" }
+    }
+    let trimmed_chars: u64 = 0u64
+    let lower = false
+    let upper = false
+    let digit = false
+    let other = false
+    let separators: u64 = 0u64
+    let seen: [u32; 6] = [0u32; 6]
+    let distinct: u64 = 0u64
+    let i: u64 = lo
+    while i < hi {
+        let b = pw.byte(i)
+        let cp: u32 = b.to_u32()
+        let step: u64 = 1u64
+        if b < 0x80u8 {
+            if b >= 97u8 && b <= 122u8 { lower = true }
+            else if b >= 65u8 && b <= 90u8 { upper = true }
+            else if b >= 48u8 && b <= 57u8 { digit = true }
+            else if b == 32u8 || b == 45u8 || b == 95u8 || b == 46u8 { separators += 1u64; other = true }
+            else { other = true }
+        } else {
+            other = true
+            if (b & 0xe0u8) == 0xc0u8 && i + 1u64 < hi {
+                cp = ((b & 0x1fu8).to_u32() << 6u32) | (pw.byte(i + 1u64) & 0x3fu8).to_u32(); step = 2u64
+            } else if (b & 0xf0u8) == 0xe0u8 && i + 2u64 < hi {
+                cp = ((b & 0x0fu8).to_u32() << 12u32) | ((pw.byte(i + 1u64) & 0x3fu8).to_u32() << 6u32) | (pw.byte(i + 2u64) & 0x3fu8).to_u32(); step = 3u64
+            } else if (b & 0xf8u8) == 0xf0u8 && i + 3u64 < hi {
+                cp = ((b & 0x07u8).to_u32() << 18u32) | ((pw.byte(i + 1u64) & 0x3fu8).to_u32() << 12u32) | ((pw.byte(i + 2u64) & 0x3fu8).to_u32() << 6u32) | (pw.byte(i + 3u64) & 0x3fu8).to_u32(); step = 4u64
+            }
+        }
+        trimmed_chars += 1u64
+        if distinct < 6u64 {
+            let found = false
+            for j in 0u64..distinct { if seen[j] == cp { found = true; break } }
+            if !found { seen[distinct] = cp; distinct += 1u64 }
+        }
+        i += step
+    }
+    if trimmed_chars < 8u64 {
+        return PassphraseCheck { valid: false, score: 0u8, summary: "At least 8 characters required" }
+    }
+    if hl_is_common(pw) {
+        return PassphraseCheck { valid: false, score: 1u8, summary: "Passphrase is too common; choose something harder to guess" }
+    }
+    if distinct < 4u64 {
+        return PassphraseCheck { valid: false, score: 1u8, summary: "Passphrase has too few distinct characters" }
+    }
+    let classes: u64 = (if lower { 1u64 } else { 0u64 })
+        + (if upper { 1u64 } else { 0u64 })
+        + (if digit { 1u64 } else { 0u64 })
+        + (if other { 1u64 } else { 0u64 })
+    if trimmed_chars >= 20u64 || (separators >= 3u64 && trimmed_chars >= 16u64 && distinct >= 5u64) {
+        return PassphraseCheck { valid: true, score: 4u8, summary: "Strong passphrase" }
+    }
+    if (trimmed_chars >= 12u64 && classes >= 2u64 && distinct >= 5u64)
+        || (trimmed_chars >= 8u64 && classes >= 3u64 && distinct >= 6u64) {
+        return PassphraseCheck { valid: true, score: 2u8, summary: "Fair passphrase" }
+    }
+    PassphraseCheck { valid: false, score: 1u8, summary: "Too easy to guess; add another word or mix character types" }
+}
+
+/// Validates a raw UTF-8 passphrase byte slice against `hl_check_passphrase`.
+pub fn hl_check_passphrase_bytes(pw: [u8]) -> PassphraseCheck {
+    if pw.len() == 0u64 {
+        return PassphraseCheck { valid: false, score: 0u8, summary: "Passphrase cannot be empty" }
+    }
+    if pw.len() > HL_MAX_PASSPHRASE_BYTES {
+        return PassphraseCheck { valid: false, score: 0u8, summary: "Passphrase is too long" }
+    }
+    match try { std.text.from_utf8_slice(pw)? } {
+        Result.Ok { value: s } => hl_check_passphrase(s),
+        Result.Err { .. } => PassphraseCheck { valid: false, score: 0u8, summary: "Passphrase must be valid UTF-8" },
+    }
+}

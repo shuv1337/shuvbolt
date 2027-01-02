@@ -112,6 +112,7 @@ priv fn dbf_pass_key(params: db_crypto.Argon2Params, passphrase: str, salt: [u8]
 priv fn dbf_write_pass_slot(private_dir: str, k_dev: [u8; 32], passphrase: str, fast: bool) needs { crypto.Crypto, DbfKdfPolicy, std.sys.Fs, std.sys.Random } fails { DbfFail } {
     let params = dbf_kdf(fast)
     let rnd = dbf_rand(40u64)?
+    defer db_crypto.wipe_bytes(mut rnd)
     let salt = dbf_copy16(rnd, 0u64)
     let nonce = dbf_copy24(rnd, 16u64)
     let key = dbf_pass_key(params, passphrase, salt)?
@@ -185,7 +186,8 @@ pub fn dbf_park_session(move s: DbfSession) -> u64 fails { DbfFail } {
 pub fn dbf_device_setup(
     private_dir: str, shared_dir: str, passphrase: str, device_name: str, fast: bool,
 ) -> u64 needs { crypto.Crypto, DbfKdfPolicy, std.sys.Fs, std.sys.Random } fails { DbfFail } {
-    if passphrase.len() < 8u64 { fail dbf_bad_input("passphrase must be at least 8 characters") }
+    let chk = dbf_pass_check(passphrase)
+    if !chk.valid { fail dbf_bad_input(chk.summary) }
     if dbf_device_initialized(private_dir) { fail dbf_fail(.AlreadyInitialized, "this device is already set up") }
     dbf_mkdirs(private_dir)?
     dbf_mkdirs(shared_dir)?
@@ -250,9 +252,30 @@ pub fn dbf_bio_enroll(s: DbfSession) -> Vec<u8> needs { crypto.Crypto, std.sys.F
     out
 }
 
-pub fn dbf_change_passphrase(s: DbfSession, passphrase: str, fast: bool) needs { crypto.Crypto, DbfKdfPolicy, std.sys.Fs, std.sys.Random } fails { DbfFail } {
-    if passphrase.len() < 8u64 { fail dbf_bad_input("passphrase must be at least 8 characters") }
-    dbf_write_pass_slot(s.private_dir, s.k_dev, passphrase, fast)?
+/// Verifies `current_passphrase` against the on-disk device slot, enforces the unified
+/// passphrase strength gate, rejects no-op rotation, and atomically replaces `device.dbd`
+/// under `DbfKdfPolicy` (`DbfKdfProd` in production FFI roots).
+pub fn dbf_change_passphrase(
+    s: DbfSession, current_passphrase: str, new_passphrase: str, fast: bool,
+) needs { crypto.Crypto, DbfKdfPolicy, std.sys.Fs, std.sys.Random } fails { DbfFail } {
+    let chk = dbf_pass_check(new_passphrase)
+    if !chk.valid { fail dbf_bad_input(chk.summary) }
+    if current_passphrase.len() == 0u64 {
+        fail dbf_fail(.WrongPassphrase, "current passphrase is required")
+    }
+    let opened = dbf_open_pass_slot(s.private_dir, current_passphrase)?
+    defer db_crypto.wipe_bytes(mut opened)
+    if !db_crypto.ct_eq(opened, s.k_dev) {
+        fail dbf_fail(.WrongPassphrase, "authentication failed")
+    }
+    let cur_b = std.bytes.of_str(current_passphrase)
+    defer db_crypto.wipe_bytes(mut cur_b)
+    let new_b = std.bytes.of_str(new_passphrase)
+    defer db_crypto.wipe_bytes(mut new_b)
+    if db_crypto.ct_eq(cur_b, new_b) {
+        fail dbf_bad_input("new passphrase must differ from current passphrase")
+    }
+    dbf_write_pass_slot(s.private_dir, s.k_dev, new_passphrase, fast)?
 }
 
 /// Claims a parked session for one op; the caller must `dbf_put_session` it back.

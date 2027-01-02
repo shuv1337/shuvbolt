@@ -164,6 +164,7 @@ priv fn dui_draw_modal(p: DuiPalette, s: AppState, mut v: ui.View<Msg>) {
         .ResolveConflict => dui_conflict_dialog(p, s, mut v)
         .TouchID => dui_touch_dialog(p, s, mut v)
         .Legacy => dui_legacy_dialog(p, s, mut v)
+        .ChangePassphrase => dui_change_passphrase_dialog(p, s, mut v)
         .Send => dui_send_dialog(p, s, mut v)
         .NewItem | .EditItem | .None => ()
     }

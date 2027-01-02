@@ -1,0 +1,248 @@
+/// Tests for the Linux `systemd-logind` observer wired into `deadbolt-ui`.
+namespace deadbolt_ui
+
+priv fn duil_align(pos: u64, align: u64) -> u64 {
+    let rem = pos % align
+    if rem == 0u64 { pos } else { pos + (align - rem) }
+}
+
+priv fn duil_pad(mut b: std.bytes.Bytes, align: u64) {
+    let target = duil_align(b.len(), align)
+    while b.len() < target { b.push_byte(0u8) }
+}
+
+priv fn duil_push_str(mut b: std.bytes.Bytes, s: str) {
+    duil_pad(mut b, 4u64)
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+    b.push_byte(0u8)
+}
+
+priv fn duil_locked_hint_body(locked: bool) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    duil_push_str(mut b, "org.freedesktop.login1.Session")
+    let dict = std.bytes.Bytes.new()
+    duil_pad(mut dict, 8u64)
+    duil_push_str(mut dict, "LockedHint")
+    dict.push_byte(1u8)
+    dict.push_byte(98u8)
+    dict.push_byte(0u8)
+    duil_pad(mut dict, 4u64)
+    dict.push_u32_le(if locked { 1u32 } else { 0u32 })
+    duil_pad(mut b, 4u64)
+    b.push_u32_le(dict.len().to_u32())
+    duil_pad(mut b, 8u64)
+    b.push_bytes(dict.view_of())
+    duil_pad(mut b, 4u64)
+    b.push_u32_le(0u32)
+    b.into_vec()
+}
+
+priv fn duil_name_owner_changed_body(name: str, old_o: str, new_o: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    duil_push_str(mut b, name)
+    duil_push_str(mut b, old_o)
+    duil_push_str(mut b, new_o)
+    b.into_vec()
+}
+
+priv fn duil_make_unlocked_real_state(dir: str) -> AppState
+    needs { crypto.Crypto, deadbolt.VoKdfPolicy, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock }
+    fails { deadbolt.CliError } {
+    let init = deadbolt.vo_init_headless(dir, std.bytes.of_str("correct horse battery staple"))?
+    let sess = deadbolt.la_unlock(dir, "correct horse battery staple", init.secret_key_hex)?
+    let _ = deadbolt.la_add_item(sess, "GitHub", "alice", "s3cr3t-pass!", "https://github.com", "note", "Login")?
+    deadbolt.la_wipe(mut sess)
+    let st = dui_load_state_from_vault(dir)
+    dui_exec_unlock(mut st, dir, "correct horse battery staple", init.secret_key_hex)
+    st.legacy_queue.push(DuiLegacyVault { dir: "/legacy", name: "old", key: "0000000000000000000000000000000000000000000000000000000000000000", words: ["word"], items: 1u64 })
+    st
+}
+
+priv fn duil_setup_mock_bus(
+    mut watcher: Option<DuiLockWatcher>, mut app: AppState, now_ns: u64,
+) -> i32 needs { db_os.LogindSys, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.os.Libc } {
+    let sv = db_os.OsSocketPair { a: -1i32, b: -1i32 }
+    let ok = match try { db_os.LogindSys.socketpair(1i32, 1i32, 0i32, mut sv)? } {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    assert ok && sv.a >= 0i32 && sv.b >= 0i32
+    let server_fd = sv.b
+    let _ = try { std.os.fcntl_nonblocking(server_fd, true)? }
+    let .Some(lw) = db_os.os_logind_from_fd(sv.a, 1000u32, now_ns, "") else {
+        std.sys.close_raw(sv.a)
+        assert false
+        return server_fd
+    }
+    watcher = .Some(DuiLockWatcher.Linux { handle: move lw })
+    let sbuf: [u8; 256] = [0u8; 256]
+    let _ = try { std.sys.read_raw(server_fd, mut sbuf)? }
+    let _ = try { std.os.write_raw_all(server_fd, b"OK 0123456789abcdef0123456789abcdef\r\n")? }
+    let _ = dui_watch_lock(mut watcher, mut app, now_ns + 1_000_000u64)
+    let drain: [u8; 4096] = [0u8; 4096]
+    let _ = try { std.sys.read_raw(server_fd, mut drain)? }
+    let r_hello = db_os.os_dbus_encode_msg(2u8, 1u32, 1u32, "", "", "", "org.freedesktop.DBus", "s", db_os.os_dbus_body_str(":1.42").view_of())
+    let r_owner = db_os.os_dbus_encode_msg(2u8, 2u32, 6u32, "", "", "", "org.freedesktop.DBus", "s", db_os.os_dbus_body_str(":1.7").view_of())
+    let r_sess = db_os.os_dbus_encode_msg(2u8, 3u32, 7u32, "", "", "", ":1.7", "o", db_os.os_dbus_body_str("/org/freedesktop/login1/session/_42").view_of())
+    let _ = try { std.os.write_raw_all(server_fd, r_hello.view_of())? }
+    let empty: [u8; 0] = []
+    for ser in [2u32, 3u32, 4u32, 5u32] {
+        let rm = db_os.os_dbus_encode_msg(2u8, 100u32 + ser, ser, "", "", "", "org.freedesktop.DBus", "", empty)
+        let _ = try { std.os.write_raw_all(server_fd, rm.view_of())? }
+    }
+    let _ = try { std.os.write_raw_all(server_fd, r_owner.view_of())? }
+    let _ = try { std.os.write_raw_all(server_fd, r_sess.view_of())? }
+    let _ = dui_watch_lock(mut watcher, mut app, now_ns + 2_000_000u64)
+    let _ = try { std.sys.read_raw(server_fd, mut drain)? }
+    let lh_false: [u8; 8] = [1u8, 98u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let r_lh = db_os.os_dbus_encode_msg(2u8, 110u32, 10u32, "", "", "", ":1.7", "v", lh_false)
+    let _ = try { std.os.write_raw_all(server_fd, r_lh.view_of())? }
+    let _ = dui_watch_lock(mut watcher, mut app, now_ns + 3_000_000u64)
+    server_fd
+}
+
+@target(os: "linux")
+test "dui_logind_sleep_and_screen_lock_respect_settings_and_wipe_full_state" {
+    provide {
+        crypto.Unaudited, deadbolt.VoKdfFast, db_os.LogindSys,
+        std.sys.Fs = std.sys.MemFs, std.sys.Env.Test, std.sys.Random.Live,
+        std.sys.Clock.Live, std.sys.SystemProcess, std.sys.ProcSys, std.os.Libc,
+    } {
+        let t0: u64 = 10_000_000_000u64
+
+        // Case 1: PrepareForSleep(false) ignored; PrepareForSleep(true) ignored when lock_on_sleep=false;
+        // PrepareForSleep(true) triggers full dui_lock_state when lock_on_sleep=true.
+        let app = duil_make_unlocked_real_state("/v-logind-sleep")?
+        assert !app.locked && app.session is .Some(_) && app.sk_saved
+        assert app.items.len() == 1u64 && app.detail is .Some(_) && app.devices.len() > 0u64 && app.legacy_queue.len() == 1u64
+        app.settings.lock_on_sleep = false
+        app.settings.lock_on_screen_lock = true
+
+        let watcher: Option<DuiLockWatcher> = .None
+        let server_fd = duil_setup_mock_bus(mut watcher, mut app, t0)
+        defer { if server_fd >= 0i32 { std.sys.close_raw(server_fd) } }
+        defer dui_stop_watcher(mut watcher)
+
+        let wake = db_os.os_dbus_encode_msg(4u8, 10u32, 0u32, "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "PrepareForSleep", ":1.7", "b", db_os.os_dbus_body_u32(0u32).view_of())
+        let sleep_sig = db_os.os_dbus_encode_msg(4u8, 11u32, 0u32, "/org/freedesktop/login1", "org.freedesktop.login1.Manager", "PrepareForSleep", ":1.7", "b", db_os.os_dbus_body_u32(1u32).view_of())
+        let _ = try { std.os.write_raw_all(server_fd, wake.view_of())? }
+        let _ = try { std.os.write_raw_all(server_fd, sleep_sig.view_of())? }
+        assert !dui_watch_lock(mut watcher, mut app, t0 + 10_000_000u64)
+        assert !app.locked
+
+        app.settings.lock_on_sleep = true
+        let _ = try { std.os.write_raw_all(server_fd, sleep_sig.view_of())? }
+        assert dui_watch_lock(mut watcher, mut app, t0 + 20_000_000u64)
+        assert app.locked && app.session is .None && !app.sk_saved && app.remembered_sk_dir.len() == 0u64
+        for b in app.remembered_sk { assert b == 0u8 }
+        assert app.items.len() == 0u64 && app.detail is .None && app.devices.len() == 0u64 && app.legacy_queue.len() == 0u64
+        assert watcher is .None
+
+        // Case 2: LockedHint=false ignored; LockedHint=true triggers full wipe when lock_on_screen_lock=true.
+        let app2 = duil_make_unlocked_real_state("/v-logind-hint")?
+        app2.settings.lock_on_sleep = false
+        app2.settings.lock_on_screen_lock = true
+        let watcher2: Option<DuiLockWatcher> = .None
+        let server_fd2 = duil_setup_mock_bus(mut watcher2, mut app2, t0)
+        defer { if server_fd2 >= 0i32 { std.sys.close_raw(server_fd2) } }
+        defer dui_stop_watcher(mut watcher2)
+
+        let hint_f = db_os.os_dbus_encode_msg(4u8, 20u32, 0u32, "/org/freedesktop/login1/session/_42", "org.freedesktop.DBus.Properties", "PropertiesChanged", ":1.7", "sa{sv}as", duil_locked_hint_body(false).view_of())
+        let _ = try { std.os.write_raw_all(server_fd2, hint_f.view_of())? }
+        assert !dui_watch_lock(mut watcher2, mut app2, t0 + 10_000_000u64)
+        assert !app2.locked
+
+        let hint_t = db_os.os_dbus_encode_msg(4u8, 21u32, 0u32, "/org/freedesktop/login1/session/_42", "org.freedesktop.DBus.Properties", "PropertiesChanged", ":1.7", "sa{sv}as", duil_locked_hint_body(true).view_of())
+        let _ = try { std.os.write_raw_all(server_fd2, hint_t.view_of())? }
+        assert dui_watch_lock(mut watcher2, mut app2, t0 + 20_000_000u64)
+        assert app2.locked && app2.session is .None && !app2.sk_saved
+        for b in app2.remembered_sk { assert b == 0u8 }
+        assert app2.items.len() == 0u64 && app2.detail is .None && app2.devices.len() == 0u64 && app2.legacy_queue.len() == 0u64
+        assert watcher2 is .None
+
+        // Case 3: Session.Lock ignored when lock_on_screen_lock=false, locks when true.
+        let app3 = duil_make_unlocked_real_state("/v-logind-lock")?
+        app3.settings.lock_on_sleep = true
+        app3.settings.lock_on_screen_lock = false
+        let watcher3: Option<DuiLockWatcher> = .None
+        let server_fd3 = duil_setup_mock_bus(mut watcher3, mut app3, t0)
+        defer { if server_fd3 >= 0i32 { std.sys.close_raw(server_fd3) } }
+        defer dui_stop_watcher(mut watcher3)
+
+        let empty: [u8; 0] = []
+        let lock_sig = db_os.os_dbus_encode_msg(4u8, 30u32, 0u32, "/org/freedesktop/login1/session/_42", "org.freedesktop.login1.Session", "Lock", ":1.7", "", empty)
+        let _ = try { std.os.write_raw_all(server_fd3, lock_sig.view_of())? }
+        assert !dui_watch_lock(mut watcher3, mut app3, t0 + 10_000_000u64)
+        assert !app3.locked
+
+        app3.settings.lock_on_screen_lock = true
+        let _ = try { std.os.write_raw_all(server_fd3, lock_sig.view_of())? }
+        assert dui_watch_lock(mut watcher3, mut app3, t0 + 20_000_000u64)
+        assert app3.locked && app3.session is .None && !app3.sk_saved
+        for b in app3.remembered_sk { assert b == 0u8 }
+    }
+}
+
+@target(os: "linux")
+test "dui_logind_fails_closed_on_established_disconnect_and_uses_bounded_backoff_reconnect" {
+    provide {
+        crypto.Unaudited, deadbolt.VoKdfFast, db_os.LogindSys,
+        std.sys.Fs = std.sys.MemFs, std.sys.Env.Test, std.sys.Random.Live,
+        std.sys.Clock.Live, std.sys.SystemProcess, std.sys.ProcSys, std.os.Libc,
+    } {
+        let t0: u64 = 100_000_000_000u64
+
+        // 1. Mid-run disconnect (EOF) of an ESTABLISHED watcher fails closed by locking the vault!
+        let app = duil_make_unlocked_real_state("/v-logind-eof")?
+        app.settings.lock_on_sleep = true
+        app.settings.lock_on_screen_lock = true
+        let watcher: Option<DuiLockWatcher> = .None
+        let server_fd = duil_setup_mock_bus(mut watcher, mut app, t0)
+        std.sys.close_raw(server_fd)
+        assert dui_watch_lock(mut watcher, mut app, t0 + 10_000_000u64)
+        assert app.locked && app.session is .None && !app.sk_saved && watcher is .None
+        for b in app.remembered_sk { assert b == 0u8 }
+        assert app.items.len() == 0u64 && app.detail is .None && app.devices.len() == 0u64 && app.legacy_queue.len() == 0u64
+        assert std.text.contains(app.unlock_error, "disconnected")
+
+        // 2. logind restart (NameOwnerChanged new_owner="") on an established watcher also fails closed!
+        let app_r = duil_make_unlocked_real_state("/v-logind-restart")?
+        app_r.settings.lock_on_sleep = true
+        app_r.settings.lock_on_screen_lock = true
+        let watcher_r: Option<DuiLockWatcher> = .None
+        let server_fd_r = duil_setup_mock_bus(mut watcher_r, mut app_r, t0)
+        defer { if server_fd_r >= 0i32 { std.sys.close_raw(server_fd_r) } }
+        let noc = db_os.os_dbus_encode_msg(4u8, 40u32, 0u32, "/org/freedesktop/DBus", "org.freedesktop.DBus", "NameOwnerChanged", "org.freedesktop.DBus", "sss", duil_name_owner_changed_body("org.freedesktop.login1", ":1.7", "").view_of())
+        let _ = try { std.os.write_raw_all(server_fd_r, noc.view_of())? }
+        assert dui_watch_lock(mut watcher_r, mut app_r, t0 + 10_000_000u64)
+        assert app_r.locked && app_r.session is .None && watcher_r is .None
+
+        // 3. Initial unavailability / handshake failure uses bounded exponential backoff and recovers cleanly.
+        let app_b = duil_make_unlocked_real_state("/v-logind-backoff")?
+        app_b.settings.lock_on_sleep = true
+        app_b.settings.lock_on_screen_lock = true
+        let watcher_b: Option<DuiLockWatcher> = .None
+        let changed = dui_watch_lock(mut watcher_b, mut app_b, t0)
+        if watcher_b is .None {
+            // In sandboxed/headless environments without /run/dbus/system_bus_socket:
+            assert changed && app_b.watcher_failed && !app_b.locked
+            assert app_b.watcher_backoff_ns == DUI_WATCHER_BACKOFF_MIN_NS
+            assert app_b.watcher_retry_at_ns == t0 + DUI_WATCHER_BACKOFF_MIN_NS
+            // Before retry deadline: zero-cost no-op (no busy-spin).
+            assert !dui_watch_lock(mut watcher_b, mut app_b, t0 + 1_000_000_000u64)
+            assert app_b.watcher_backoff_ns == DUI_WATCHER_BACKOFF_MIN_NS
+            // After retry deadline: retries once and doubles backoff (bounded at 30s).
+            let t1 = app_b.watcher_retry_at_ns
+            let _ = dui_watch_lock(mut watcher_b, mut app_b, t1)
+            assert app_b.watcher_backoff_ns == DUI_WATCHER_BACKOFF_MIN_NS * 2u64
+            // Once a watcher subsequently becomes established, watcher_failed and backoff reset cleanly.
+            let sfd_rec = duil_setup_mock_bus(mut watcher_b, mut app_b, t1 + 1_000_000u64)
+            defer { if sfd_rec >= 0i32 { std.sys.close_raw(sfd_rec) } }
+            defer dui_stop_watcher(mut watcher_b)
+            assert !app_b.watcher_failed && app_b.watcher_backoff_ns == 0u64 && app_b.watcher_retry_at_ns == 0u64
+        } else {
+            dui_stop_watcher(mut watcher_b)
+        }
+    }
+}

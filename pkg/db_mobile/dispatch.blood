@@ -7,7 +7,14 @@ namespace db_mobile
 @derive(std.Json) priv struct RqSetup { private_dir: str, shared_dir: str, passphrase: str, device_name: str = "", fast_kdf: bool = false }
 @derive(std.Json) priv struct RqUnlock { private_dir: str, shared_dir: str, passphrase: str = "", wrapping_key: str = "" }
 @derive(std.Json) priv struct RqSess { session: str }
-@derive(std.Json) priv struct RqPass { session: str, passphrase: str, fast_kdf: bool = false }
+@derive(std.Json) priv struct RqPass {
+    session: str,
+    current_passphrase: str = "",
+    current: str = "",
+    passphrase: str = "",
+    new_passphrase: str = "",
+    fast_kdf: bool = false,
+}
 @derive(std.Json) priv struct RqName { session: str, name: str = "", vault: str = "", words: str = "", code: str = "", relay: str = "" }
 @derive(std.Json) priv struct RqVault { session: str, vault: str, trash: bool = false, now: u64 = 0u64, relay: str = "", timeout_ms: u64 = 0u64 }
 @derive(std.Json) priv struct RqItem { session: str, vault: str, id: str, trash: bool = false, now_ms: u64 = 0u64, favorite: bool = false }
@@ -159,7 +166,9 @@ priv fn dbf_dispatch_session(op: str, req: [u8]) -> str needs { crypto.Crypto, D
     if op == "biometric_enroll" { return std.json.encode(RsKey { wrapping_key: dbf_hex(dbf_bio_enroll(s)?) }) }
     if op == "change_passphrase" {
         let r = dbf_decode<RqPass>(req)?
-        dbf_change_passphrase(s, r.passphrase, r.fast_kdf)?
+        let cur = if r.current_passphrase.len() > 0u64 { r.current_passphrase } else { r.current }
+        let next = if r.new_passphrase.len() > 0u64 { r.new_passphrase } else { r.passphrase }
+        dbf_change_passphrase(s, cur, next, r.fast_kdf)?
         return "null"
     }
     if op == "vaults" { return std.json.encode(dbf_vault_infos(s)) }

@@ -219,6 +219,32 @@ pub fn bt_write_file_atomic_replace(path: str, bytes: [u8]) needs { std.sys.Fs }
     try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(sync_dir))? } catch { err => fail bt_map_io(err) }
 }
 
+/// Atomically replaces `path` via a unique random-hex sibling (`CreateNew`, `0o600`), never
+/// deleting any pre-existing sibling file. Sets `renamed = true` immediately after `rename_os`.
+pub fn bt_write_file_atomic_replace_unique(
+    path: str, bytes: [u8], mut renamed: bool,
+) needs { std.sys.Fs, std.sys.Random } fails { CliError } {
+    renamed = false
+    let path_os = std.path.OsPath.from_str(path)
+    if bt_stat_opt(path_os)? is Option.Some { value: st } { if !(st.kind is std.sys.FileKind.File) { fail .Io } }
+    let dir = hx_parent_dir(path)
+    let sync_dir: str = if dir.len() == 0u64 { "." } else { dir.clone() }
+    let tmp_name: str = ".${hx_basename(path)}.${hx_encode(hx_rand_bytes(16u64)?.view_of())}.tmp"
+    let tmp_os = std.path.OsPath.from_str(if dir.len() == 0u64 { tmp_name } else { hx_join_path(dir, tmp_name) })
+    let fd = try { std.sys.Fs.open_mode_os(tmp_os, std.sys.OpenHow.CreateNew, BT_MODE_FILE)? } catch { err => fail bt_map_io(err) }
+    {
+        errdefer bt_remove_quiet(tmp_os)
+        {
+            errdefer std.sys.Fs.close_quiet(move fd)
+            try { std.sys.Fs.write_all(fd, bytes)?; std.sys.Fs.sync(fd, std.os.SyncMode.Stable)? } catch { err => fail bt_map_io(err) }
+        }
+        try { std.sys.Fs.close(move fd)? } catch { err => fail bt_map_io(err) }
+        try { std.sys.Fs.rename_os(tmp_os, path_os)? } catch { err => fail bt_map_io(err) }
+    }
+    renamed = true
+    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(sync_dir))? } catch { err => fail bt_map_io(err) }
+}
+
 priv fn bt_take(mut at: u64, end: u64, n: u64) -> u64 fails { CliError } {
     if end - at < n { fail .Corrupt }
     let start: u64 = at
