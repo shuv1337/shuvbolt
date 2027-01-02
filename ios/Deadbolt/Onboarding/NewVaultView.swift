@@ -90,6 +90,9 @@ struct NewVaultView: View {
     private func kit(_ created: MobileVaultCreated) -> some View {
         let words = created.recoveryKit.split(whereSeparator: \.isWhitespace).map(String.init)
         return List {
+            if let warning = created.durabilityWarning, !warning.isEmpty {
+                Section { InlineError(message: warning) }
+            }
             Section {
                 RecoveryWordsGrid(words: words)
                     .privacySensitive()

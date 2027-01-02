@@ -179,3 +179,62 @@ test "dbfpt_change_passphrase_guards_faults_unique_stage_syncdir_and_lossless_va
         assert dbfpt_call("{\"op\":\"lock\",\"session\":\"${rs3.session}\"}") is .Ok(_)
     }
 }
+
+priv layer DbfptFailKeyringRename: std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(r#from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        if (to.to_str() ?? "").ends_with("keyring.dbk") { fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 5i32 }, path: to.to_str() ?? "" } }
+        std.sys.Fs.rename_os(r#from, to)?
+    }
+    ..
+}
+
+priv layer DbfptFailKeyringSyncDir: std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        let s = dir.to_str() ?? ""
+        if s == "/mob-vc-priv" {
+            assert (std.sys.Fs.exists("$s/keyring.dbk") ?? false) && !dbfpt_has_any_tmp(s)
+            fail std.sys.IoError { kind: std.sys.IoKind.Other { code: 5i32 }, path: s }
+        }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+test "dbfpt_create_vault_post_rename_syncdir_returns_recovery_kit_and_warning" {
+    provide {
+        crypto.Unaudited, DbfKdfFast, std.sys.Fs = std.sys.MemFs, std.sys.Env.Test, std.sys.Random.Live,
+        std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Net.Live, std.sys.Dns.Memory, std.sys.TlsRoots.Empty,
+    } {
+        let (pdir, sdir, pw) = ("/mob-vc-priv", "/mob-vc-shared", "mobile-vault-create-2027!")
+        let .Ok(setup_js) = dbfpt_call("{\"op\":\"device_setup\",\"private_dir\":\"$pdir\",\"shared_dir\":\"$sdir\",\"passphrase\":\"$pw\",\"device_name\":\"Phone\",\"fast_kdf\":true}") else { assert false; return }
+        let rs = std.json.decode<RsSession>(setup_js) catch { _ => { assert false; return } }
+
+        // Clean vault_create omits durability_warning for JSON backwards compatibility.
+        let .Ok(clean_js) = dbfpt_call("{\"op\":\"vault_create\",\"session\":\"${rs.session}\",\"name\":\"Clean\"}") else { assert false; return }
+        assert !std.text.contains(clean_js, "durability_warning")
+        let clean = std.json.decode<DbfVaultCreated>(clean_js) catch { _ => { assert false; return } }
+        assert clean.durability_warning is .None && clean.recovery_words.len() == 24u64
+
+        // Pre-rename keyring.dbk failure still fails cleanly and rolls back in-memory ring entry.
+        assert (provide { DbfptFailKeyringRename } { dbfpt_call("{\"op\":\"vault_create\",\"session\":\"${rs.session}\",\"name\":\"Aborted\"}") }) is .Err(DbfFail { code: .Io, .. })
+        let .Ok(v_abort) = dbfpt_call("{\"op\":\"vaults\",\"session\":\"${rs.session}\"}") else { assert false; return }
+        assert !dbfpt_has_any_tmp(pdir) && !std.text.contains(v_abort, "\"Aborted\"")
+
+        // Post-rename sync_dir_os failure on keyring.dbk STILL returns the one-time recovery kit + explicit warning.
+        let .Ok(warn_js) = (provide { DbfptFailKeyringSyncDir } { dbfpt_call("{\"op\":\"vault_create\",\"session\":\"${rs.session}\",\"name\":\"Warned\"}") }) else { assert false; return }
+        assert std.text.contains(warn_js, "\"durability_warning\"") && !dbfpt_has_any_tmp(pdir)
+        let created = std.json.decode<DbfVaultCreated>(warn_js) catch { _ => { assert false; return } }
+        assert created.recovery_words.len() == 24u64 && created.secret_key.len() == 64u64
+            && std.text.contains(created.recovery_kit, created.secret_key) && std.text.contains(created.recovery_kit, created.recovery_words[0u64])
+        let .Some(warn) = created.durability_warning else { assert false; return }
+        assert std.text.contains(warn, "persistence is unconfirmed") && std.text.contains(warn, "recovery kit")
+
+        // Vault is present in live session and survives lock/unlock from the renamed keyring.dbk.
+        assert dbfpt_call("{\"op\":\"lock\",\"session\":\"${rs.session}\"}") is .Ok(_)
+        let .Ok(u_js) = dbfpt_call("{\"op\":\"unlock\",\"private_dir\":\"$pdir\",\"shared_dir\":\"$sdir\",\"passphrase\":\"$pw\"}") else { assert false; return }
+        let rs2 = std.json.decode<RsSession>(u_js) catch { _ => { assert false; return } }
+        let .Ok(vs_js) = dbfpt_call("{\"op\":\"vaults\",\"session\":\"${rs2.session}\"}") else { assert false; return }
+        assert std.text.contains(vs_js, created.vault.id) && std.text.contains(vs_js, "\"Warned\"")
+        assert dbfpt_call("{\"op\":\"lock\",\"session\":\"${rs2.session}\"}") is .Ok(_)
+    }
+}

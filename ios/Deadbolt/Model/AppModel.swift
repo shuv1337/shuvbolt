@@ -972,7 +972,10 @@ final class AppModel {
     /// being closed), its settings say so.
     func recoveryKitShown(_ created: MobileVaultCreated) {
         preferences.unsavedRecoveryKits.insert(created.vault.id)
-        if session != nil { unconfirmedKit = created }
+        if session != nil {
+            unconfirmedKit = created
+            if let warning = created.durabilityWarning, !warning.isEmpty { alert = warning }
+        }
     }
 
     func recoveryKitStored(vault id: String) {

@@ -54,7 +54,7 @@ data class MobileLegacyImport(
     val skipped: List<String>,
 )
 
-data class MobileVaultCreated(val vault: MobileVaultInfo, val recoveryKit: String)
+data class MobileVaultCreated(val vault: MobileVaultInfo, val recoveryKit: String, val durabilityWarning: String? = null)
 
 /** A running pairing: its code shows up in [MobileSession.pairingCode] once the relay has it. */
 @JvmInline value class MobilePairing(val handle: String)

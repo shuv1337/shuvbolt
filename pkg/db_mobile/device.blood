@@ -148,7 +148,7 @@ priv fn dbf_open_pass_slot(private_dir: str, passphrase: str) -> [u8; 32] needs 
     dbf_copy32(pt, 0u64)
 }
 
-pub fn dbf_save_ring(private_dir: str, k_dev: [u8; 32], ring: DbfRing) needs { crypto.Crypto, std.sys.Fs, std.sys.Random } fails { DbfFail } {
+pub fn dbf_save_ring_report_sync(private_dir: str, k_dev: [u8; 32], ring: DbfRing) -> Option<str> needs { crypto.Crypto, std.sys.Fs, std.sys.Random } fails { DbfFail } {
     let js = std.bytes.of_str(std.json.encode(ring))
     defer db_crypto.wipe_bytes(mut js)
     let nonce = dbf_copy24(dbf_rand(24u64)?, 0u64)
@@ -158,7 +158,13 @@ pub fn dbf_save_ring(private_dir: str, k_dev: [u8; 32], ring: DbfRing) needs { c
     b.push_byte(1u8)
     b.push_bytes(nonce)
     b.push_bytes(ct)
-    dbf_write(dbf_path(private_dir, DBF_RING_FILE), b.view_of())?
+    dbf_write_report_sync(dbf_path(private_dir, DBF_RING_FILE), b.view_of())?
+}
+
+pub fn dbf_save_ring(private_dir: str, k_dev: [u8; 32], ring: DbfRing) needs { crypto.Crypto, std.sys.Fs, std.sys.Random } fails { DbfFail } {
+    if dbf_save_ring_report_sync(private_dir, k_dev, ring)? is Option.Some { value: warn } {
+        fail dbf_fail(.Io, warn)
+    }
 }
 
 priv fn dbf_load_ring(private_dir: str, k_dev: [u8; 32], code: DbfError) -> DbfRing needs { crypto.Crypto, std.sys.Fs } fails { DbfFail } {
